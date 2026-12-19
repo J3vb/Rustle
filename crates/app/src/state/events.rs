@@ -164,8 +164,16 @@ impl MailState {
                 }
             }
             Event::FlagsUpdated { message, flags } => {
+                let read_elsewhere = flags.seen
+                    && self.read_later == Some(*message)
+                    && self.left_unread != Some(*message)
+                    && self.selected().is_some_and(|m| m.id == *message && !m.flags.seen);
                 if let Some(m) = self.loaded_mut().find(|m| m.id == *message) {
                     m.flags = *flags;
+                }
+                if read_elsewhere {
+                    self.read_later = None;
+                    self.remember_auto_read();
                 }
                 self.refresh_counts();
                 if self.search.is_some()
@@ -248,7 +256,9 @@ impl MailState {
                     Status::Ok("Sent".into())
                 };
             }
-            Event::SendQueued { id, .. } => self.status = Status::Ok(self.queued_text(*id)),
+            Event::SendQueued { id, .. } => {
+                self.status = self.scheduled_status(*id).unwrap_or_else(|| Status::Ok("Sending…".into()));
+            }
             Event::OutboxChanged => {}
             Event::SendFailed { error, kept, .. } => {
                 use rustle_engine::Kept;

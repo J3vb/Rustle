@@ -111,24 +111,55 @@ fn alarm_lines(f: &EventFields) -> Vec<String> {
     }
 }
 
-fn moved_trigger(line: &str, fields: &EventFields, zone: Option<DisplayZone>) -> Option<String> {
-    let (prefix, offset) = crate::ics::start_trigger(line)?;
-    let duration = offset.as_chrono_duration()?;
-    // A named-zone day becomes 24 hours after rewriting DTSTART in UTC. Work
-    // out its real length even when moving within the same clock-change day.
-    if let (Some(zone), When::Timed { start, .. }) = (zone, fields.when)
-        && offset.nominal_days < 0
-        && offset.exact_secs == 0
-    {
-        let elapsed = start - zone.shift_days(start, offset.nominal_days)?;
-        if elapsed == -duration {
-            return None;
+// DTSTART is saved in UTC. Keep the original day count and zone on each
+// converted VALARM, even on dates where the day happens to be 24 hours.
+// Other clients can use the standard TRIGGER without knowing this property.
+const DAY_ALARM: &str = "X-RUSTLE-DAY-ALARM:";
+
+fn saved_day(value: &str, trigger: &str) -> Option<(chrono_tz::Tz, i64)> {
+    let mut parts = value.split_ascii_whitespace();
+    let zone = parts.next()?.parse().ok()?;
+    let days = parts.next()?.parse::<i64>().ok()?;
+    // Another client can replace P1D with PT24H without removing the marker.
+    let unchanged = parts.next()? == trigger.trim();
+    (unchanged && days < 0 && parts.next().is_none()).then_some((zone, days))
+}
+
+fn retime_alarm(block: &mut Vec<String>, fields: &EventFields, zone: Option<DisplayZone>) {
+    let saved = block.iter().find_map(|l| l.strip_prefix(DAY_ALARM)).map(str::to_owned);
+    block.retain(|l| !l.starts_with(DAY_ALARM));
+    let found = block.iter().enumerate().find_map(|(i, line)| crate::ics::start_trigger(line).map(|t| (i, t)));
+    let Some((index, (prefix, offset))) = found else { return };
+    let value = &block[index][prefix.len()..];
+    let day = match zone {
+        Some(DisplayZone::Zone(tz)) if offset.nominal_days < 0 && offset.exact_secs == 0 => {
+            Some((tz, offset.nominal_days))
         }
-        let minutes = u32::try_from(elapsed.num_minutes()).ok()?;
-        return Some(format!("{prefix}{}", trigger(minutes)));
+        Some(_) => return,
+        None => saved.as_deref().and_then(|marker| saved_day(marker, value)),
+    };
+    if let Some((tz, days)) = day {
+        match fields.when {
+            When::Timed { start, .. } => {
+                let Some(at) = DisplayZone::Zone(tz).shift_days(start, days) else { return };
+                let Ok(minutes) = u32::try_from((start - at).num_minutes()) else { return };
+                let elapsed = trigger(minutes);
+                block[index] = format!("{prefix}{elapsed}");
+                block.insert(block.len() - 1, format!("{DAY_ALARM}{tz} {days} {elapsed}"));
+            }
+            When::AllDay { .. } => block[index] = format!("{prefix}-P{}D", days.unsigned_abs()),
+        }
+        return;
     }
-    let ReminderChoice::MoveDay { previous, minutes } = fields.reminder else { return None };
-    (duration == -Duration::minutes(i64::from(previous))).then(|| format!("{prefix}{}", trigger(minutes)))
+    // Older Rustle files can have a shortened or lengthened day in minutes.
+    // An explicit PT24H (or PT1440M) is always an elapsed duration.
+    if let ReminderChoice::MoveDay { previous, minutes } = fields.reminder
+        && saved.is_none()
+        && (offset.nominal_days != 0 || !previous.is_multiple_of(1440))
+        && offset.as_chrono_duration() == Some(-Duration::minutes(i64::from(previous)))
+    {
+        block[index] = format!("{prefix}{}", trigger(minutes));
+    }
 }
 
 /// A move must preserve extra reminders, alarm actions and server metadata.
@@ -151,11 +182,7 @@ fn keep_alarm(
         return Vec::new();
     }
     if change_times {
-        for line in &mut block {
-            if let Some(updated) = moved_trigger(line, fields, zone) {
-                *line = updated;
-            }
-        }
+        retime_alarm(&mut block, fields, zone);
     }
     block
 }
@@ -218,8 +245,8 @@ pub fn update_exception_ics(
 /// Change the main event (the one without RECURRENCE-ID) of an existing file.
 /// With `change_times` false the start and end stay as they are (repeating
 /// events, whose times Rustle doesn't edit). An explicit reminder change
-/// replaces the reminders Rustle shows. A date move can instead adjust one
-/// trigger in place. Server mail alarms and unrelated properties stay.
+/// replaces the reminders Rustle shows. A date move can instead adjust each
+/// day trigger in place. Server mail alarms and unrelated properties stay.
 pub fn update_event_ics(existing: &str, fields: &EventFields, change_times: bool, now: DateTime<Utc>) -> String {
     // Work on unfolded lines, write folded ones.
     let lines = crate::ics::unfold(existing);
@@ -274,7 +301,7 @@ pub fn update_event_ics(existing: &str, fields: &EventFields, change_times: bool
     } else {
         None
     };
-    let edit_alarms = fields.reminder != ReminderChoice::Keep || zone.is_some();
+    let edit_alarms = fields.reminder != ReminderChoice::Keep || change_times;
     let mut depth = 0usize;
     let mut kept: Vec<String> = Vec::new();
     // The lines of the alarm being read, until its end says if it stays.

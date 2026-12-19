@@ -132,7 +132,7 @@ fn tracking_pixels_and_hidden_pictures_are_never_asked_for() {
     let (page, pictures) = safe_page(html);
     assert_eq!(pictures, vec!["https://img.example/logo.png", "https://img.example/wide.png"]);
     assert!(page.contains("width=\"1\" height=\"1\"") && !page.contains("//track.example"), "{page}");
-    let hidden = hidden_images(html);
+    let hidden = image_info(html).hidden;
     for url in [
         "https://track.example/open?id=1&u=2",
         "https://track.example/b.gif",
@@ -557,5 +557,71 @@ fn print_resolves_height_and_overflow_overrides_before_clipping() {
         let (page, _) = safe_page(&html);
         let printed = print_page("Test", &[], Some(&page), "");
         assert!(printed.contains("<div>Total</div>"), "{style}: {printed}");
+    }
+}
+
+#[test]
+fn print_respects_first_and_last_child_specificity_before_pruning() {
+    let html = r#"<style>
+        div > .x:first-child:last-child { display:block }
+        div > .x:first-child { display:none }
+        section:LAST-CHILD > .extra { display:none }
+        </style>
+        <div>Due <p class="x">€ 42</p> today</div>
+        <div><p class="x">First only</p><i hidden>Hidden sibling</i></div>
+        <div><p class="x">Teaser</p><i style="display:none">Other sibling</i></div>
+        <div><section><p class="extra">Details</p></section>
+        <section><p class="extra">Duplicate</p></section> end</div>"#;
+    let (page, _) = safe_page(html);
+    let printed = print_page("Test", &[], Some(&page), "");
+    assert!(printed.contains("Due <p>€ 42</p> today"), "{printed}");
+    assert!(printed.contains("<p>Details</p>"), "{printed}");
+    for omitted in ["First only", "Teaser", "Duplicate", ":last-child"] {
+        assert!(!printed.contains(omitted), "{printed}");
+    }
+}
+
+#[test]
+fn print_omits_clipped_zero_height_even_with_a_zero_percent_minimum() {
+    let html = r#"<style>.preview { height:0!important } .crop { overflow-y:clip }</style>
+        <div style="height:120px">
+        <div style="height:0;overflow:hidden">Hidden preview</div>
+        <div style="max-height:0;overflow:hidden;min-height:0%">Hidden summary</div>
+        <div class="preview crop" style="height:20px;max-height:none">Hidden teaser</div>
+        <div style="height:0;overflow:hidden;min-height:20%">Total</div>
+        <div style="height:0;overflow:hidden;height:auto">Restored</div>
+        <div style="height:0;overflow:visible">Unclipped</div>
+        </div>"#;
+    let (page, _) = safe_page(html);
+    let printed = print_page("Test", &[], Some(&page), "");
+    for omitted in ["Hidden preview", "Hidden summary", "Hidden teaser"] {
+        assert!(!printed.contains(omitted), "{printed}");
+    }
+    for visible in ["Total", "Restored", "Unclipped"] {
+        assert!(printed.contains(visible), "{printed}");
+    }
+}
+
+#[test]
+fn print_clips_sized_boxes_but_keeps_inline_text() {
+    let html = r#"<style>
+        .crop { max-height:0; overflow:hidden }
+        .block { display:block }
+        .inline { display:inline!important }
+        </style>
+        <p>Due <span style="max-height:0;overflow:hidden">€ 42</span>
+        <strong style="height:0;overflow:clip">today</strong></p>
+        <div class="crop inline" style="display:block">Details</div>
+        <span class="crop block">Block preview</span>
+        <span class="crop" style="display:inline-block">Sized preview</span>
+        <span class="crop block" style="display:inline">Restored</span>"#;
+    let (page, _) = safe_page(html);
+    let printed = print_page("Test", &[], Some(&page), "");
+    assert!(printed.contains("Due <span>€ 42</span>"), "{printed}");
+    for visible in ["today", "Details", "Restored"] {
+        assert!(printed.contains(visible), "{printed}");
+    }
+    for omitted in ["Block preview", "Sized preview", "max-height"] {
+        assert!(!printed.contains(omitted), "{printed}");
     }
 }

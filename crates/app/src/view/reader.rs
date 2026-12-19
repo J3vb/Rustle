@@ -308,17 +308,16 @@ impl MailView {
     /// or Outbox retry has no such owner and belongs on the main window's status line.
     fn apply_reader_event(&mut self, event: &Event) {
         match event {
-            Event::SendQueued { account, .. } => {
+            Event::SendQueued { account, id } => {
                 let sent = self.reader_send.take_if(|(owner, _)| *owner == *account);
                 let Some((_, Submission::Reply(at))) = sent else { return };
                 let rejection = self.reader_rejection.take();
                 if matches!(self.state.status, Status::Error(_)) && rejection.as_ref() != Some(&self.state.status) {
                     return;
                 }
-                let queued = Status::Ok(match at {
-                    Some(at) => format!("In the Outbox, sends {}", crate::compose_logic::local_time(at)),
-                    None => "Your message was queued.".into(),
-                });
+                let queued = at
+                    .and_then(|_| self.state.scheduled_status(*id))
+                    .unwrap_or_else(|| Status::Ok("Your message was queued.".into()));
                 if let Some(previous) = &mut self.before_print
                     && !matches!(self.state.status, Status::Error(_))
                 {

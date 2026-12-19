@@ -425,6 +425,16 @@ pub(crate) fn start_trigger(line: &str) -> Option<(&str, IcsDuration)> {
     Some((line.strip_suffix(value)?, parse_duration_parts(value)?))
 }
 
+/// The original header and value for rewriting, with the same identity as the reader.
+pub(crate) fn attendee_line(line: &str) -> Option<(&str, &str, Person)> {
+    let (name, params, value) = split_line(line)?;
+    if name != "ATTENDEE" {
+        return None;
+    }
+    let head = line.strip_suffix(value)?.strip_suffix(':')?;
+    Some((head, value, parse_person(value, &params)?))
+}
+
 /// `;CN=Ann Peeters:mailto:ann@example.org`. `None` without a mail address.
 fn parse_person(value: &str, params: &Params) -> Option<Person> {
     let value = value.trim();
@@ -497,7 +507,7 @@ fn split_line(line: &str) -> Option<(String, Params, &str)> {
     Some((name, params, value))
 }
 
-fn split_outside_quotes(s: &str, sep: char) -> Vec<&str> {
+pub(crate) fn split_outside_quotes(s: &str, sep: char) -> Vec<&str> {
     let mut out = Vec::new();
     let mut in_quotes = false;
     let mut start = 0;

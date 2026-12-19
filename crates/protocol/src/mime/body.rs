@@ -4,10 +4,11 @@ use super::{Message, MessageBody, PartKind, attachment_list, from_lines, html_li
 
 /// The parser already separates alternatives. Its HTML list can also contain
 /// plain paragraphs, for instance after a photo in a multipart/mixed message.
-pub(super) fn read(msg: &Message<'_>) -> (MessageBody, Option<String>) {
+pub(super) fn read(msg: &Message<'_>) -> (MessageBody, Option<Vec<String>>) {
     let mut lines = Vec::new();
     let mut page = Vec::new();
     let mut has_html = false;
+    let mut embedded = false;
     if msg.html_body().any(|p| matches!(p.kind(), PartKind::Html)) {
         for part in msg.html_body() {
             match part.kind() {
@@ -16,7 +17,8 @@ pub(super) fn read(msg: &Message<'_>) -> (MessageBody, Option<String>) {
                     if html.trim().is_empty() {
                         continue;
                     }
-                    let rendered = html_lines(&html);
+                    let (rendered, has_picture) = html_lines(&html);
+                    embedded |= has_picture;
                     has_html |= rendered.iter().any(|l| !l.is_blank());
                     lines.extend(rendered);
                     page.push(html.into_owned());
@@ -46,7 +48,8 @@ pub(super) fn read(msg: &Message<'_>) -> (MessageBody, Option<String>) {
     }
     let mut body = from_lines(lines, has_html, attachment_list(msg));
     body.invite = invite_in(msg);
-    (body, has_html.then(|| page.join("\n<br>\n")))
+    // A ticket in a data URL can coexist with a better text alternative for quoting and search.
+    (body, (has_html || embedded).then_some(page))
 }
 
 #[cfg(test)]
@@ -78,6 +81,85 @@ mod tests {
             assert_eq!(files.len(), 1);
             assert_eq!(files[0].filename, photo.filename);
             assert_eq!(files[0].data, b"abc");
+        }
+    }
+
+    #[test]
+    fn mixed_html_applies_styles_only_inside_their_own_part() {
+        let raw = b"MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=X\r\n\r\n\
+                    --X\r\nContent-Type: text/html\r\n\r\n\
+                    <p class=x>Amount due 42</p><img src='cid:logo'>\
+                    <img style='width:1px' src='https://tracker.example/o.gif'>\r\n\
+                    --X\r\nContent-Type: text/html\r\n\r\n\
+                    <style>.x{display:none}</style><p class=x>Hidden preview</p>\
+                    <a href='https://shop.example/'>Contact</a><img src='cid:logo'>\r\n--X--\r\n";
+        let opened = open_mail(raw, 0);
+        assert!(opened.body.text.contains("Amount due 42"));
+        let page = opened.original.unwrap();
+        assert_eq!(page.pictures, ["cid:logo"]);
+        assert_eq!(page.links["https://shop.example/"], ["Contact"]);
+        let print = crate::original::print_page("Invoice", &[], Some(&page.html), &opened.body.text);
+        for html in [&page.html, &print] {
+            assert!(html.contains("<p>Amount due 42</p>"), "{html}");
+            assert!(html.contains("Contact"), "{html}");
+            assert!(!html.contains("Hidden preview") && !html.contains(".x{"), "{html}");
+        }
+    }
+
+    #[test]
+    fn mixed_html_keeps_screen_and_print_rules_separate() {
+        let raw = b"Content-Type: multipart/mixed; boundary=X\r\n\r\n\
+                    --X\r\nContent-Type: text/html\r\n\r\n<p class=screen>Always visible</p>\r\n\
+                    --X\r\nContent-Type: text/html\r\n\r\n\
+                    <style>@media print{.screen{display:none}}@media screen{.paper{display:none}}</style>\
+                    <p class=screen>Read online</p><p class=paper>Paper copy</p>\r\n--X--\r\n";
+        let page = open_mail(raw, 0).original.unwrap();
+        let screen = page.html.split_once("<section class=\"rustle-screen\">").unwrap().1;
+        let screen = screen.split_once("</section>").unwrap().0;
+        assert!(screen.contains("Read online") && !screen.contains("Paper copy"));
+        assert!(page.html.contains("@media screen{.rustle-paper{display:none}}"));
+        let print = crate::original::print_page("Test", &[], Some(&page.html), "");
+        assert!(print.contains("Always visible") && print.contains("Paper copy"), "{print}");
+        assert!(!print.contains("Read online"), "{print}");
+    }
+
+    #[test]
+    fn embedded_ticket_keeps_the_original_and_the_readable_text_alternative() {
+        let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACgAAAAUCAYAAAD/Rn+7AAAAMElEQVR4\
+                   nO3OsQ0AAAjDsJ7O5+UKFIYM3p1O+lnogEGDdMCgQTpg0CAdMGiQDhi8toT2yioiEGpUAAAAAElFTkSuQmCC";
+        let raw = format!(
+            "MIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=X\r\n\r\n\
+             --X\r\nContent-Type: text/plain\r\n\r\nSee your ticket below\r\n\
+             --X\r\nContent-Type: text/html\r\n\r\n<img src='{png}'>\r\n--X--\r\n"
+        );
+        let opened = open_mail(raw.as_bytes(), 0);
+        assert_eq!(parse_body(raw.as_bytes()), opened.body);
+        assert_eq!(opened.body.text, "See your ticket below");
+        assert!(!opened.body.from_html);
+        let page = opened.original.unwrap();
+        assert!(page.pictures.is_empty());
+        assert!(page.html.contains(png));
+        let print = crate::original::print_page("Ticket", &[], Some(&page.html), &opened.body.text);
+        assert!(print.contains(png));
+    }
+
+    #[test]
+    fn hidden_or_disallowed_images_do_not_replace_a_readable_alternative() {
+        for html in [
+            "<img src='data:image/svg+xml;base64,AAAA'>",
+            "<img src='data:image/png;base64,'>",
+            "<img width=1 src='data:image/png;base64,AAAA'>",
+            "<div hidden><img src='data:image/png;base64,AAAA'></div>",
+            "<style>.x{display:none}</style><img class=x src='data:image/png;base64,AAAA'>",
+        ] {
+            let raw = format!(
+                "Content-Type: multipart/alternative; boundary=X\r\n\r\n\
+                 --X\r\nContent-Type: text/plain\r\n\r\nRead this\r\n\
+                 --X\r\nContent-Type: text/html\r\n\r\n{html}\r\n--X--\r\n"
+            );
+            let opened = open_mail(raw.as_bytes(), 0);
+            assert!(opened.original.is_none(), "{html}");
+            assert_eq!(opened.body.text, "Read this");
         }
     }
 

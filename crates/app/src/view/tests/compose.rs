@@ -268,6 +268,37 @@ fn undo_send_takes_the_message_back_into_the_compose_screen(cx: &mut TestAppCont
     }
 }
 
+#[gpui::test]
+fn two_accepted_sends_can_both_be_undone(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let (view, rec, cx) = open_with(cx, store.clone());
+    let send = |cx: &mut VisualTestContext, to: &str| {
+        cx.simulate_keystrokes("ctrl-n");
+        cx.simulate_input(to);
+        cx.simulate_keystrokes("ctrl-enter");
+        queue_sent(&view, &rec, cx);
+    };
+    send(cx, "first@example.be");
+    let height = cx.debug_bounds("undo-send").unwrap().size.height;
+    send(cx, "second@example.be");
+    let bars = cx.debug_bounds("undo-send").unwrap();
+    assert_eq!(bars.size.height, height * 2.);
+    assert_eq!(store.outbox_count().unwrap(), 2);
+
+    // Both rows use the same Undo button. Click the top one first.
+    let first = gpui::point(center(cx, "undo-send-button").x, bars.top() + height / 2.);
+    cx.simulate_click(first, Modifiers::none());
+    let compose = compose_of(&view, cx).unwrap();
+    assert_eq!(compose.read_with(cx, |c, cx| c.to_text(cx)), "first@example.be");
+    assert_eq!(store.outbox_count().unwrap(), 1);
+    cx.simulate_keystrokes("escape");
+    click(cx, "undo-send-button");
+    let compose = compose_of(&view, cx).unwrap();
+    assert_eq!(compose.read_with(cx, |c, cx| c.to_text(cx)), "second@example.be");
+    assert_eq!(store.outbox_count().unwrap(), 0);
+    assert!(cx.debug_bounds("undo-send").is_none());
+}
+
 /// Review: Undo while another message is open must not drop the bar and still send.
 #[gpui::test]
 fn undo_with_another_message_open_says_to_close_it_first(cx: &mut TestAppContext) {

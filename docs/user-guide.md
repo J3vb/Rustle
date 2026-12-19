@@ -160,9 +160,9 @@ The **Contacts** tab at the top (Ctrl+3) lists the people in your Gmail, Outlook
 
 After an upgrade, Rustle may ask you to check addresses saved by an older version before you can write to the group. Choose **Keep fixed address** to keep using that address, or **Follow** beside a matching local contact to use future changes to their address. Remove any outdated address with ✕. Check every member so nobody is silently left out.
 
-To enter a name containing `@` or a semicolon, put it in quotes, as in `"Shop @ Work" <shop@example.org>`. If an address already follows a contact, typing it again keeps the link. To use it as a fixed address, remove the group member first and add the address again.
+To enter a name containing `@` or a semicolon, put it in quotes, as in `"Shop @ Work" <shop@example.org>`. If an address already follows a contact, typing it again keeps the link. To enter it separately, remove the group member first and add the address again.
 
-If a contact changes to an address already entered separately in the same group, the group keeps one entry that follows the contact. Rustle asks you to check the group first if that address follows another person or still needs review.
+If a contact changes to an address you typed separately in the same group, the group keeps one entry that follows the contact. Rustle asks you to check the group first if the address follows another person, still needs review or was marked **Keep fixed address**. Older versions saved some typed addresses in the same way as fixed addresses, so Rustle protects those too. To keep the address fixed, remove the contact's old entry from the group before changing the contact. To follow the contact instead, remove the fixed entry first.
 
 Right-click: a message (or a selection of several) gives a menu with reply, forward, mark read, flag, archive, spam, move and delete. A folder gives **Mark all read**, **New folder inside…**, **Rename…** and **Delete…**. An account name gives **New folder…** and **Sync now**. Esc or a click next to the menu closes it.
 ## Folders

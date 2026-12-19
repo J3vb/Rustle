@@ -89,10 +89,7 @@ pub fn open_mail(raw: &[u8], preview_limit: usize) -> OpenedMail {
     for src in body.lines.iter().filter_map(|l| l.image.as_ref()).map(|i| i.src.as_str()) {
         collect_inline(src);
     }
-    let original = html.map(|html| {
-        let (html, pictures, links) = crate::original::safe_page_with_links(&html);
-        OriginalPage { html, pictures, links }
-    });
+    let original = html.map(|parts| crate::original::safe_parts(&parts));
     if let Some(page) = &original {
         crate::scam::add_page_link_signs(&mut body.scam, &page.links);
     }
@@ -294,8 +291,8 @@ fn attachment_list(msg: &Message<'_>) -> Vec<AttachmentInfo> {
 /// Stands in for a picture without alt text, so it still reaches us.
 const NO_ALT: &str = "\u{FFFC}";
 
-fn html_lines(html: &str) -> Vec<BodyLine> {
-    let hidden = crate::original::hidden_images(html);
+fn html_lines(html: &str) -> (Vec<BodyLine>, bool) {
+    let images = crate::original::image_info(html);
     // "1 | Soup | €4.50" in three table cells reads as one line, not three.
     let joined = crate::rows::join_short_rows(html);
     let html = match &joined {
@@ -316,7 +313,7 @@ fn html_lines(html: &str) -> Vec<BodyLine> {
         Ok(l) => l,
         Err(e) => {
             tracing::warn!(error = %e, "could not convert HTML, showing it as text");
-            return plain_lines(html);
+            return (plain_lines(html), images.embedded);
         }
     };
     let mut out = Vec::new();
@@ -339,7 +336,7 @@ fn html_lines(html: &str) -> Vec<BodyLine> {
                     quote_of_line.get_or_insert(l.quote);
                     out.push(l);
                 }
-                if is_shown_image(&src) && !hidden.contains(&src) {
+                if is_shown_image(&src) && !images.hidden.contains(&src) {
                     let alt = clean(&ts.s).replace(NO_ALT, "").trim().to_string();
                     out.push(BodyLine {
                         quote: quote_of_line.unwrap_or(0),
@@ -367,7 +364,7 @@ fn html_lines(html: &str) -> Vec<BodyLine> {
             out.push(strip_prefixes(spans));
         }
     }
-    out
+    (out, images.embedded)
 }
 
 fn is_shown_image(src: &str) -> bool {

@@ -58,6 +58,42 @@ fn word_and_excel_attachments_show_a_preview(cx: &mut TestAppContext) {
     view.read_with(cx, |v, _| assert!(v.office.keys().all(|(m, _)| *m != id), "other mail forgets them"));
 }
 
+#[gpui::test]
+fn scrolling_a_wide_excel_preview_brings_the_last_column_into_view(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    let id = open_first_with_body(&view, cx, &raw_with_office());
+    view.update(cx, |v, cx| {
+        let Some(OfficeView::Ready(Preview::Sheet { rows, .. }, _)) = v.office.get_mut(&(id, 1)) else {
+            panic!("Excel preview not ready");
+        };
+        *rows = vec![vec!["Value".into(); crate::office::MAX_COLS]];
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let pane = cx.debug_bounds("reading").unwrap();
+    let sheet = cx.debug_bounds("office-sheet-1").unwrap();
+    if sheet.bottom() > pane.bottom() {
+        cx.simulate_event(gpui::ScrollEvent {
+            position: pane.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), pane.bottom() - sheet.bottom() - px(20.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+    }
+    let sheet = cx.debug_bounds("office-sheet-1").unwrap();
+    let row = cx.debug_bounds("office-row-1-0").unwrap();
+    assert!(row.right() > sheet.right());
+    cx.simulate_event(gpui::ScrollEvent {
+        position: sheet.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(-row.size.width, px(0.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    let moved = cx.debug_bounds("office-row-1-0").unwrap();
+    assert!(moved.left() < row.left());
+    assert!(moved.right() <= sheet.right() + px(1.), "{moved:?} in {sheet:?}");
+}
+
 /// Review: mail in Junk is not read by itself, so its files get no preview either.
 #[gpui::test]
 fn no_preview_for_mail_in_junk(cx: &mut TestAppContext) {

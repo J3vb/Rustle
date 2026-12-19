@@ -36,16 +36,16 @@ impl ComposeView {
 
     /// A saved id only identifies an older version. Success means these exact edits were written.
     pub fn save_draft(&mut self, cx: &mut Context<Self>) -> bool {
-        self.try_save(cx) == Some(true)
+        self.try_save(None, cx) == Some(true)
     }
 
     /// Some(false) is an untouched message, None a failed save that must keep its editor open.
-    pub(super) fn try_save(&mut self, cx: &mut Context<Self>) -> Option<bool> {
+    pub(super) fn try_save(&mut self, revision: Option<&str>, cx: &mut Context<Self>) -> Option<bool> {
         if self.draft_id.is_none() && !self.busy && !self.is_edited(cx) {
             return Some(false);
         }
         if let (Some(store), Some(account)) = (&self.store, self.draft_account()) {
-            match store.save_draft(self.draft_id, account, &self.content(cx)) {
+            match store.save_draft_with_revision(self.draft_id, account, &self.content(cx), revision) {
                 Ok(id) => {
                     self.draft_id = Some(id);
                     self.recovered = false;
@@ -70,7 +70,7 @@ impl ComposeView {
     }
 
     pub fn can_close(&mut self, cx: &mut Context<Self>) -> bool {
-        self.try_save(cx).is_some()
+        self.try_save(None, cx).is_some()
     }
 
     /// Save the draft a moment after the last change.

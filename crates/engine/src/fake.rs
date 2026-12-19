@@ -74,6 +74,7 @@ struct State {
     move_applied: Option<tokio::sync::oneshot::Sender<()>>,
     arrives_after_copy: Option<(String, String)>,
     refuse_moves_from: Option<String>,
+    refuse_after_first_uid: bool,
     refuse_delete: bool,
     refuse_rename: bool,
     allow_parent_delete: bool,
@@ -381,6 +382,13 @@ impl FakeBackend {
         }
     }
 
+    /// Change the recipient in the server's header response.
+    pub fn set_recipient(&self, path: &str, uid: u32, to: &str) {
+        let mut st = self.state.lock().unwrap();
+        let folder = st.folders.get_mut(path).expect("no such fake folder");
+        folder.messages.get_mut(&uid).expect("no such mail").to = vec![Address { name: None, email: to.into() }];
+    }
+
     pub fn set_flags(&self, path: &str, uid: u32, flags: Flags) {
         let mut st = self.state.lock().unwrap();
         if let Some(m) = st.folders.get_mut(path).and_then(|f| f.messages.get_mut(&uid)) {
@@ -585,6 +593,11 @@ impl FakeBackend {
     /// UIDPLUS without MOVE: COPY succeeds but STORE is refused during delivery.
     pub fn refuse_store_after_copy_as_mail_arrives(&self, subject: &str, from: &str) {
         self.state.lock().unwrap().arrives_after_copy = Some((subject.into(), from.into()));
+    }
+
+    /// One UID MOVE succeeds for the first UID and ends with a tagged NO.
+    pub fn refuse_move_after_first_uid(&self) {
+        self.state.lock().unwrap().refuse_after_first_uid = true;
     }
 
     pub fn refuse_moves_from(&self, path: &str) {

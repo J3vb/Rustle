@@ -114,7 +114,7 @@ fn transfer_parts(
         content.attachment_names.clear();
     }
 
-    let id = crate::drafts::write_draft(tx, None, item.account, &content)?;
+    let id = crate::drafts::write_draft(tx, None, item.account, &content, None)?;
     let copied = tx.execute(
         "INSERT INTO draft_attachments (draft_id, position, filename, mime, data)
          SELECT ?1, position, filename, mime, data FROM outbox_attachments WHERE outbox_id = ?2",
@@ -129,7 +129,7 @@ fn transfer_parts(
         content.saved_attachments = stmt
             .query_map([id.0], |r| Ok(DraftAttachment { draft: id, position: r.get(0)?, filename: r.get(1)? }))?
             .collect::<rusqlite::Result<_>>()?;
-        crate::drafts::write_draft(tx, Some(id), item.account, &content)?;
+        crate::drafts::write_draft(tx, Some(id), item.account, &content, None)?;
     }
     Ok(id)
 }

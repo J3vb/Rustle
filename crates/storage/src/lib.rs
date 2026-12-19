@@ -307,12 +307,46 @@ impl Store {
     /// A folder got another path on the server. Its subfolders move along, and the
     /// mail stored for all of them stays.
     pub fn rename_folder(&self, account: AccountId, from: &str, to: &str, delimiter: &str) -> Result<usize> {
-        let n = self.conn().execute(
+        let mut conn = self.conn();
+        let tx = write_tx(&mut conn)?;
+        // RENAME moves both names of any child awaiting recovery. The stale
+        // rename trigger clears its marker on the path change, so restore the
+        // translated marker in this same transaction, before rules can run.
+        let mut children = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT f.id, f.path, p.temporary, p.retry_later FROM pending_folder_renames p
+                 JOIN folders f ON f.id = p.folder_id WHERE f.account_id = ?1",
+            )?;
+            let mut rows = stmt.query([account.0])?;
+            let prefix = format!("{from}{delimiter}");
+            while let Some(row) = rows.next()? {
+                let path: String = row.get(1)?;
+                if path == from {
+                    return Err(StoreError::InvalidInput("Folder recovery pending. Sync and try again."));
+                }
+                if from != to && !delimiter.is_empty() && path.starts_with(&prefix) {
+                    let mut temporary: String = row.get(2)?;
+                    if let Some(suffix) = temporary.strip_prefix(&prefix) {
+                        temporary = format!("{to}{delimiter}{suffix}");
+                    }
+                    children.push((row.get::<_, i64>(0)?, temporary, row.get::<_, bool>(3)?));
+                }
+            }
+        }
+        let n = tx.execute(
             "UPDATE folders SET path = ?3 || substr(path, length(?2) + 1)
              WHERE account_id = ?1
                AND (path = ?2 OR (?4 <> '' AND substr(path, 1, length(?2) + length(?4)) = ?2 || ?4))",
             params![account.0, from, to, delimiter],
         )?;
+        for (id, temporary, deferred) in children {
+            tx.execute(
+                "INSERT INTO pending_folder_renames (folder_id, temporary, retry_later) VALUES (?1, ?2, ?3)",
+                params![id, temporary, deferred],
+            )?;
+        }
+        tx.commit()?;
         debug!(folders = n, "folder renamed locally");
         Ok(n)
     }

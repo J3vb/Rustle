@@ -459,6 +459,59 @@ async fn a_refused_second_group_does_not_cancel_returns_already_in_the_inbox() {
 }
 
 #[tokio::test]
+async fn a_partial_uid_move_without_copyuid_protects_only_the_returned_mail() {
+    for with_id in [false, true] {
+        let s = with_trash();
+        s.server.without_uidplus(true);
+        if with_id {
+            s.server.deliver("Trash", "Offer", "shop@example.org", 1);
+        } else {
+            s.server.deliver_without_id("Trash", "Offer", "shop@example.org", 1);
+        }
+        let refused = s.server.deliver_without_id("Trash", "Offer", "other@example.org", 2);
+        s.sync().await;
+        move_offers_to_archive(&s);
+        let rows = s.store.list_messages(folder_id(&s, "Trash"), 2, 0).unwrap();
+        let pool = s.pool();
+        s.server.refuse_move_after_first_uid();
+        assert!(pool.move_messages(&[rows[0].id, rows[1].id], s.inbox().id).await.is_err());
+        assert_eq!(s.server.uids("INBOX"), [1]);
+        assert_eq!(s.server.uids("Trash"), [refused]);
+
+        // An actual delivery matching the refused UID must still run the rule.
+        let fresh = s.server.deliver_without_id("INBOX", "Offer", "other@example.org", 2);
+        let report = s.sync().await;
+        assert_eq!(report.new_mail.len(), 1);
+        let delivery = report.new_mail[0].message;
+        assert_eq!(s.store.message_location(delivery).unwrap().uid, fresh);
+        let (notices, rules) = rustle_engine::rules::on_new_mail(&s.store, &pool, s.account.id, report.new_mail).await;
+        assert!(notices.is_empty());
+        assert_eq!(rules.moved, [delivery]);
+        assert_eq!(s.server.uids("INBOX"), [1]);
+        assert_eq!(s.server.uids("Trash"), [refused]);
+    }
+}
+
+#[tokio::test]
+async fn an_unverifiable_partial_move_keeps_the_fallback_without_replaying() {
+    let s = with_trash();
+    s.server.without_uidplus(true);
+    s.server.deliver("Trash", "Offer", "shop@example.org", 1);
+    s.server.deliver("Trash", "Second", "other@example.org", 2);
+    s.sync().await;
+    move_offers_to_archive(&s);
+    let rows = s.store.list_messages(folder_id(&s, "Trash"), 2, 0).unwrap();
+    let pool = s.pool();
+    s.server.refuse_move_after_first_uid();
+    s.server.refuse_next_flag_fetch();
+    assert!(pool.move_messages(&[rows[0].id, rows[1].id], s.inbox().id).await.is_err());
+    let report = s.sync().await;
+    assert!(report.new_mail.is_empty());
+    assert_eq!(s.server.uids("INBOX"), [1]);
+    assert_eq!(s.server.uids("Trash"), [2]);
+}
+
+#[tokio::test]
 async fn a_return_copied_before_a_store_refusal_still_skips_the_rules() {
     let s = with_trash();
     s.server.deliver("Trash", "restored", "old@example.com", 1);
@@ -581,6 +634,40 @@ async fn without_copyuid_ambiguous_returns_keep_notices_but_skip_automatic_rules
         assert_eq!(next.len(), 1, "the fallback was consumed once");
         assert_eq!(run(next).await.1.moved.len(), 1);
     }
+}
+
+#[tokio::test]
+async fn without_copyuid_a_different_recipient_still_triggers_the_delivery_rule() {
+    use rustle_domain::{Rule, RuleAction, RuleField};
+    let s = with_trash();
+    s.server.without_uidplus(true);
+    let old = s.server.deliver_without_id("Trash", "Offer", "shop@example.org", 1);
+    s.server.set_recipient("Trash", old, "one@example.org");
+    s.sync().await;
+    let back = s.store.list_messages(folder_id(&s, "Trash"), 1, 0).unwrap()[0].id;
+    let pool = s.pool();
+    pool.move_messages(&[back], s.inbox().id).await.unwrap();
+    let fresh = s.server.deliver_without_id("INBOX", "Offer", "shop@example.org", 1);
+    s.server.set_recipient("INBOX", fresh, "two@example.org");
+    s.store
+        .save_rule(&Rule {
+            id: None,
+            account: s.account.id,
+            field: RuleField::To,
+            contains: "two@example.org".into(),
+            action: RuleAction::Move(folder_id(&s, "Archive")),
+            enabled: true,
+        })
+        .unwrap();
+
+    let report = s.sync().await;
+    assert_eq!(report.new_mail.len(), 1);
+    let delivery = report.new_mail[0].message;
+    assert_eq!(s.store.message_location(delivery).unwrap().uid, fresh);
+    let (_, rules) = rustle_engine::rules::on_new_mail(&s.store, &pool, s.account.id, report.new_mail).await;
+    assert_eq!(rules.moved, [delivery]);
+    assert_eq!(s.server.uids("INBOX"), [1]);
+    assert_eq!(s.server.uids("Archive"), [1]);
 }
 
 fn move_offers_to_archive(s: &Setup) {

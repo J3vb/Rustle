@@ -211,8 +211,13 @@ fn a_failed_server_copy_shows_how_to_retry_in_drafts(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("ctrl-n");
     cx.simulate_input("anna@example.be");
     cx.simulate_keystrokes("escape");
-    let (account, token) = server_token(&rec.take());
-    view.read_with(cx, |v, _| v.state.store().cancel_server_upload(account, &token).unwrap());
+    let commands = rec.take();
+    let (account, token) = server_token(&commands);
+    let [Command::SaveDraftOnServer { draft, .. }] = &commands[..] else { panic!() };
+    let revision = draft.upload_revision.as_deref().unwrap();
+    view.read_with(cx, |v, _| {
+        assert!(v.state.store().begin_server_upload(account, &token, Some(revision)).unwrap());
+    });
     rec.events.try_send(Event::DraftCopyFailed).unwrap();
     cx.run_until_parked();
     view.read_with(cx, |v, _| {

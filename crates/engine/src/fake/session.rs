@@ -37,6 +37,8 @@ impl FakeSession {
         let lost = std::mem::take(&mut st.lose_copy_answer);
         let copy_only = lost || arrival.is_some();
         let uidplus = !st.no_uidplus && !lost;
+        let partial = uids.len() > 1 && std::mem::take(&mut st.refuse_after_first_uid);
+        let uids = if partial { &uids[..1] } else { uids };
         let mut moving = Vec::new();
         {
             let src = st.folders.get_mut(&path).ok_or_else(|| EngineError::Server(format!("folder {path} gone")))?;
@@ -61,6 +63,9 @@ impl FakeSession {
                 dst.raw.insert(m.uid, raw);
             }
             dst.messages.insert(m.uid, m);
+        }
+        if partial {
+            return Err(st.failure("NO could not move every message"));
         }
         if let Some((subject, from)) = arrival {
             super::insert_mail(&mut st, "INBOX", &subject, &from, 900, super::plain_mail(&subject, &from));

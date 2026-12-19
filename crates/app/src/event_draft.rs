@@ -380,6 +380,64 @@ mod tests {
         }
     }
 
+    fn read_occurrence(ics: &str, date: NaiveDate) -> Occurrence {
+        let from = date.and_time(NaiveTime::MIN);
+        let events = rustle_calendar::parse(ics);
+        rustle_calendar::expand(&events, from, from + Duration::days(1), &BRUSSELS).remove(0)
+    }
+
+    #[test]
+    fn two_moves_retime_the_day_alarm_even_when_the_form_shows_fifteen_minutes() {
+        let day = d(2026, 3, 29);
+        let normal = d(2026, 4, 4);
+        let mut ics = String::from(
+            "BEGIN:VCALENDAR\nPRODID:-//Other//Calendar//EN\nBEGIN:VEVENT\nUID:u\nSUMMARY:Visit\n\
+             DTSTART;TZID=Europe/Brussels:20260329T100000\nDTEND;TZID=Europe/Brussels:20260329T120000\n\
+             BEGIN:VALARM\nACTION:DISPLAY\nDESCRIPTION:Day\nTRIGGER;RELATED=START:-P1D\nEND:VALARM\n\
+             BEGIN:VALARM\nACTION:DISPLAY\nTRIGGER:-PT15M\nEND:VALARM\nEND:VEVENT\nEND:VCALENDAR",
+        );
+        for (from, to) in [(day, day), (day, normal), (normal, day)] {
+            let mut values = FormValues::for_event(&read_occurrence(&ics, from));
+            assert_eq!(values.reminder, Some(15));
+            values.start_time = "11:00".into();
+            values.start_date = show_date(to);
+            values.end_date = show_date(to);
+            let fields = values.to_fields(&BRUSSELS, from).unwrap();
+            assert_eq!(fields.reminder, ReminderChoice::Keep);
+            ics = rustle_calendar::update_event_ics(&ics, &fields, true, Utc::now());
+            let prior = to.pred_opt().unwrap().and_hms_opt(11, 0, 0).unwrap();
+            let quarter = to.and_hms_opt(10, 45, 0).unwrap();
+            let saved = read_occurrence(&ics, to);
+            assert_eq!(saved.reminders, [prior, quarter]);
+            assert_eq!(saved.reminder_utc, [BRUSSELS.to_utc(prior), BRUSSELS.to_utc(quarter)]);
+            assert_eq!(ics.matches("BEGIN:VALARM").count(), 2);
+            assert!(ics.contains("DESCRIPTION:Day\r\nTRIGGER;RELATED=START:"));
+        }
+    }
+
+    #[test]
+    fn an_exact_twenty_four_hour_alarm_stays_exact_across_clock_changes() {
+        let normal = d(2026, 4, 4);
+        for trigger in ["-PT24H", "-PT1440M"] {
+            let ics = format!(
+                "BEGIN:VCALENDAR\nPRODID:-//Other//Calendar//EN\nBEGIN:VEVENT\nUID:u\nSUMMARY:Visit\n\
+                 DTSTART:20260404T090000Z\nDTEND:20260404T100000Z\n\
+                 BEGIN:VALARM\nACTION:DISPLAY\nTRIGGER:{trigger}\nEND:VALARM\nEND:VEVENT\nEND:VCALENDAR"
+            );
+            for day in [d(2026, 3, 29), d(2026, 10, 25)] {
+                let mut values = FormValues::for_event(&read_occurrence(&ics, normal));
+                values.start_date = show_date(day);
+                values.end_date = show_date(day);
+                let fields = values.to_fields(&BRUSSELS, normal).unwrap();
+                let saved = rustle_calendar::update_event_ics(&ics, &fields, true, Utc::now());
+                assert!(saved.contains(&format!("TRIGGER:{trigger}\r\n")));
+                let event = read_occurrence(&saved, day);
+                let start = event.utc_bounds.unwrap().0;
+                assert_eq!(event.reminder_utc, [Some(start - Duration::hours(24))]);
+            }
+        }
+    }
+
     #[test]
     fn all_day_events_include_their_last_day() {
         let v = FormValues {

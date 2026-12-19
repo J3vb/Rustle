@@ -837,4 +837,22 @@ pub const MIGRATIONS: &[&str] = &[
         forward_layout TEXT
     );
     "#,
+    // 54: Preserve explicit group choices and identify consecutive sign-ins to the same servers.
+    r#"
+    ALTER TABLE contact_group_members ADD COLUMN fixed_address INTEGER NOT NULL DEFAULT 0;
+    -- Versions 46-53 stored Keep fixed address and separately typed addresses alike.
+    -- Protect both from automatic merges. Pending reviews and contact links stay as they are.
+    UPDATE contact_group_members SET fixed_address = 1 WHERE needs_review = 0 AND contact_id IS NULL;
+
+    ALTER TABLE accounts ADD COLUMN credential_revision INTEGER NOT NULL DEFAULT 0;
+    "#,
+    // 55: Fence late server draft uploads across closes with the same server token.
+    r#"
+    ALTER TABLE drafts ADD COLUMN upload_revision TEXT;
+    -- Once a complete replacement is recorded, never prefer an earlier forward.
+    CREATE TRIGGER drafts_release_forward_copy AFTER UPDATE OF local_only ON drafts
+    WHEN OLD.local_only = 1 AND NEW.local_only = 0 BEGIN
+        DELETE FROM draft_forward_copies WHERE draft_id = NEW.id;
+    END;
+    "#,
 ];

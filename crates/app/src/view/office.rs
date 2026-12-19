@@ -257,6 +257,8 @@ impl MailView {
                     for cell in row {
                         line = line.child(div().w(px(144.)).flex_none().px_1().py(px(2.)).child(cell.clone()));
                     }
+                    #[cfg(test)]
+                    let line = line.debug_selector(move || format!("office-row-{ix}-{r}"));
                     table = table.child(line);
                 }
                 col = col

@@ -106,6 +106,15 @@ impl MailView {
             recipients.push("no visible recipients".to_string());
         }
         let to = recipients.join(" · ");
+        let details = div()
+            .flex()
+            .gap_1()
+            .text_xs()
+            .text_color(Theme::muted())
+            .child(format!("{to} · {account} ·"))
+            .child(div().font_family(Theme::mono_family()).child(format_date_long(m.date)));
+        #[cfg(test)]
+        let details = details.debug_selector(move || format!("mail-recipients-{to}"));
 
         let head = div()
             .flex()
@@ -149,15 +158,7 @@ impl MailView {
                                     )
                                     .child(div().text_color(Theme::muted()).child(email)),
                             )
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap_1()
-                                    .text_xs()
-                                    .text_color(Theme::muted())
-                                    .child(format!("{to} · {account} ·"))
-                                    .child(div().font_family(Theme::mono_family()).child(format_date_long(m.date))),
-                            ),
+                            .child(details),
                     ),
             )
             .child(self.message_buttons(m.id, cx))

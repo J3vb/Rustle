@@ -6,6 +6,34 @@ use tracing::info;
 
 use crate::{Result, Store, StoreError};
 
+/// rusqlite's consuming commit rolls back on error, releasing the writer lock.
+/// Keep the transaction alive through undo if SQLite still holds that lock.
+fn commit_with_credential<E: From<StoreError>>(
+    tx: rusqlite::Transaction<'_>,
+    id: AccountId,
+    previous_revision: Option<i64>,
+    undo: impl FnOnce() -> std::result::Result<(), E>,
+) -> std::result::Result<(), E> {
+    let Err(error) = tx.execute_batch("COMMIT") else { return Ok(()) };
+    if tx.is_autocommit() {
+        // SQLite itself rolled back or the outcome is uncertain. Reclaim the writer
+        // lock before checking for a reused ID or another sign-in, even on identical
+        // servers. The transaction guard rolls back this empty transaction on drop.
+        tx.execute_batch("BEGIN IMMEDIATE").map_err(StoreError::from)?;
+        let current: Option<i64> = tx
+            .query_row("SELECT credential_revision FROM accounts WHERE id = ?1", [id.0], |row| row.get(0))
+            .optional()
+            .map_err(StoreError::from)?;
+        if current != previous_revision {
+            tracing::warn!(%id, "account changed after failed commit, keeping its current credential");
+            return Err(StoreError::from(error).into());
+        }
+    }
+    tracing::warn!(%id, "account commit failed, restoring the previous credential");
+    undo()?;
+    Err(StoreError::from(error).into())
+}
+
 impl Store {
     /// Insert once and save the credential before another reader can see the new account.
     /// The callback must not re-enter this store. It returns an undo operation for a failed commit.
@@ -31,11 +59,7 @@ impl Store {
         }
         let id = Self::insert_account_on(&tx, cfg)?;
         let undo = save(id)?;
-        if let Err(error) = tx.commit() {
-            tracing::warn!(%id, "account commit failed, restoring the previous credential");
-            undo()?;
-            return Err(StoreError::from(error).into());
-        }
+        commit_with_credential(tx, id, None, undo)?;
         Ok(Some(id))
     }
 
@@ -97,12 +121,25 @@ impl Store {
             let message = "Sync to recover the interrupted folder change before switching IMAP servers.";
             return Err(StoreError::InvalidInput(message).into());
         }
-        tx.execute(
-            "UPDATE accounts SET imap_host = ?2, imap_port = ?3, imap_security = ?4,
-                                 smtp_host = ?5, smtp_port = ?6, smtp_security = ?7 WHERE id = ?1",
-            params![id.0, imap.host, imap.port, imap.security.as_str(), smtp.host, smtp.port, smtp.security.as_str()],
-        )
-        .map_err(StoreError::from)?;
+        // A password-only sign-in must also invalidate an older undo operation.
+        let previous_revision = tx
+            .query_row(
+                "UPDATE accounts SET imap_host = ?2, imap_port = ?3, imap_security = ?4,
+                                     smtp_host = ?5, smtp_port = ?6, smtp_security = ?7,
+                                     credential_revision = credential_revision + 1
+                  WHERE id = ?1 RETURNING credential_revision - 1",
+                params![
+                    id.0,
+                    imap.host,
+                    imap.port,
+                    imap.security.as_str(),
+                    smtp.host,
+                    smtp.port,
+                    smtp.security.as_str(),
+                ],
+                |row| row.get(0),
+            )
+            .map_err(StoreError::from)?;
         if changed {
             crate::drafts::detach_server_drafts(&tx, id)?;
             // UIDs, even with matching UIDVALIDITY, are meaningful only on their own server.
@@ -118,11 +155,7 @@ impl Store {
             tx.execute("DELETE FROM folders WHERE account_id = ?1", [id.0]).map_err(StoreError::from)?;
         }
         let undo = save_password()?;
-        if let Err(error) = tx.commit() {
-            tracing::warn!(%id, "server commit failed, restoring the previous credential");
-            undo()?;
-            return Err(StoreError::from(error).into());
-        }
+        commit_with_credential(tx, id, Some(previous_revision), undo)?;
         info!(reset_mail_cache = changed, "servers saved");
         Ok(())
     }
@@ -139,7 +172,8 @@ impl Store {
         let tx = crate::write_tx(&mut conn).map_err(StoreError::from)?;
         let changed = tx
             .execute(
-                "UPDATE accounts SET auth = ?2 WHERE id = ?1 AND provider = ?3 AND auth = ?4",
+                "UPDATE accounts SET auth = ?2, credential_revision = credential_revision + 1
+                  WHERE id = ?1 AND provider = ?3 AND auth = ?4",
                 params![id.0, AuthKind::OAuth2.as_str(), Provider::Gmail.as_str(), AuthKind::Password.as_str()],
             )
             .map_err(StoreError::from)?;
@@ -200,6 +234,94 @@ mod tests {
         assert!(matches!(result, Err(StoreError::Sqlite(_))));
         assert_eq!(writes.get(), 2);
         assert!(store.list_accounts().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_failed_commit_keeps_the_writer_lock_through_credential_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("rustle.db");
+        let key = crate::DbKey::generate().unwrap();
+        let app = Store::open(&db, &key).unwrap();
+        let cli = Store::open(&db, &key).unwrap();
+        cli.conn().busy_timeout(std::time::Duration::ZERO).unwrap();
+        let fail = "CREATE TABLE reject_commit (id INTEGER REFERENCES accounts(id) DEFERRABLE INITIALLY DEFERRED);
+                    CREATE TEMP TRIGGER reject_account AFTER INSERT ON main.accounts BEGIN
+                        INSERT INTO reject_commit VALUES (-1);
+                    END;";
+        app.conn().execute_batch(fail).unwrap();
+        let mut cfg = sample_config("me@example.org");
+        cfg.provider = rustle_domain::Provider::Custom;
+        let credential = std::cell::Cell::new("untouched");
+        let add_from_cli = || -> Result<Option<AccountId>> {
+            cli.insert_account_once_with(&cfg, |_| {
+                credential.set("cli");
+                Ok(|| Ok(()))
+            })
+        };
+        let result: Result<_> = app.insert_account_once_with(&cfg, |_| {
+            credential.set("app");
+            Ok(|| {
+                let err = add_from_cli().unwrap_err();
+                let StoreError::Sqlite(error) = err else { panic!("expected a busy database") };
+                assert_eq!(error.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy));
+                credential.set("old");
+                Ok(())
+            })
+        });
+        assert!(matches!(result, Err(StoreError::Sqlite(_))));
+        assert_eq!(credential.get(), "old");
+        assert!(add_from_cli().unwrap().is_some());
+        assert_eq!(credential.get(), "cli");
+    }
+
+    #[test]
+    fn a_late_undo_cannot_overwrite_a_reused_id_or_a_new_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("rustle.db");
+        let key = crate::DbKey::generate().unwrap();
+        let app = Store::open(&db, &key).unwrap();
+        let cli = Store::open(&db, &key).unwrap();
+        let mut cfg = sample_config("me@example.org");
+        cfg.provider = rustle_domain::Provider::Custom;
+        let credential = std::cell::Cell::new("app");
+        let undo = || -> Result<()> {
+            credential.set("old");
+            Ok(())
+        };
+
+        // Model a failure where SQLite has already ended the transaction.
+        // If nobody claimed the ID we can still restore the old credential.
+        let mut conn = app.conn();
+        let tx = crate::write_tx(&mut conn).unwrap();
+        let id = Store::insert_account_on(&tx, &cfg).unwrap();
+        tx.execute_batch("ROLLBACK").unwrap();
+        assert!(commit_with_credential(tx, id, None, undo).is_err());
+        assert_eq!(credential.get(), "old");
+
+        // Now let the second connection finish before the first can observe the lost lock.
+        let tx = crate::write_tx(&mut conn).unwrap();
+        assert_eq!(Store::insert_account_on(&tx, &cfg).unwrap(), id);
+        credential.set("app");
+        tx.execute_batch("ROLLBACK").unwrap();
+        let added: Result<_> = cli.insert_account_once_with(&cfg, |_| {
+            credential.set("cli");
+            Ok(|| Ok(()))
+        });
+        assert_eq!(added.unwrap(), Some(id));
+        assert!(commit_with_credential(tx, id, None, undo).is_err());
+        assert_eq!(credential.get(), "cli");
+
+        // A password-only change keeps every visible field identical.
+        let tx = crate::write_tx(&mut conn).unwrap();
+        credential.set("app");
+        tx.execute_batch("ROLLBACK").unwrap();
+        let changed: Result<()> = cli.set_servers_with(id, &cfg, &cfg.imap, &cfg.smtp, || {
+            credential.set("new");
+            Ok(|| Ok(()))
+        });
+        changed.unwrap();
+        assert!(commit_with_credential(tx, id, Some(0), undo).is_err());
+        assert_eq!(credential.get(), "new");
     }
 
     #[test]

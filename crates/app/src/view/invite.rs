@@ -11,7 +11,7 @@ use rustle_engine::Command;
 
 use super::{MailView, Screen};
 use crate::invite::{InviteCard, answer_draft, answer_word, card, current_answer, sender_differs};
-use crate::state::Status;
+use crate::state::{BodyView, Status};
 use crate::theme::{Theme, scaled};
 
 const ADDING_ANSWER: &str = "Adding your answer to the Outbox…";
@@ -100,17 +100,23 @@ impl MailView {
         let invited =
             |email: &str| invite.event.attendees.iter().any(|a| a.who.email.trim().eq_ignore_ascii_case(email.trim()));
         // Copies sent to different attendees can carry identical calendar parts.
-        // Prefer a To recipient among our invited addresses, then the usual default.
+        // Prefer our invited To addresses, then Cc from this copy's MIME headers.
         let to = self.message_summary(id).map(|m| m.to).unwrap_or_default();
-        let addressed = |email: &str| to.iter().any(|a| a.email.trim().eq_ignore_ascii_case(email.trim()));
+        let cc = match &self.state.body {
+            BodyView::Ready(shown, body) if *shown == id => body.cc.as_slice(),
+            _ => &[],
+        };
         let primary = invited(&account.config.email);
-        if primary && addressed(&account.config.email) {
-            return Ok(None);
-        }
         let mut aliases = self.state.store().aliases(account.id)?;
         aliases.retain(|a| invited(&a.email));
-        if let Some(alias) = aliases.iter().find(|a| addressed(&a.email)) {
-            return Ok(Some(alias.clone()));
+        for recipients in [to.as_slice(), cc] {
+            let addressed = |email: &str| recipients.iter().any(|a| a.email.trim().eq_ignore_ascii_case(email.trim()));
+            if primary && addressed(&account.config.email) {
+                return Ok(None);
+            }
+            if let Some(alias) = aliases.iter().find(|a| addressed(&a.email)) {
+                return Ok(Some(alias.clone()));
+            }
         }
         Ok(if primary { None } else { aliases.into_iter().next() })
     }

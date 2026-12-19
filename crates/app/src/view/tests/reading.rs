@@ -23,6 +23,18 @@ fn opening_a_cached_message_shows_text_and_attachments(cx: &mut TestAppContext) 
     view.read_with(cx, |v, _| assert!(v.state.messages[0].flags.seen));
 }
 
+#[gpui::test]
+fn the_reading_pane_shows_cc_even_without_a_to_header(cx: &mut TestAppContext) {
+    let store = Store::open_in_memory().unwrap();
+    let account = store.insert_account(&preset(Provider::Telenet, "me@telenet.be", "Me")).unwrap();
+    let inbox = store.upsert_folder(account, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+    store.upsert_messages(inbox, &store_headers(1)).unwrap();
+    let (view, _rec, cx) = open_with(cx, store);
+    open_first_with_body(&view, cx, b"Cc: alias@example.org\r\n\r\nHello");
+    assert!(cx.debug_bounds("mail-recipients-cc alias@example.org").is_some());
+    assert!(cx.debug_bounds("mail-recipients-no visible recipients").is_none());
+}
+
 /// Asked for: attachments should show a preview in the app.
 #[gpui::test]
 fn attached_pictures_show_a_preview(cx: &mut TestAppContext) {

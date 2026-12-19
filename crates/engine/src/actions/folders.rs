@@ -240,6 +240,10 @@ impl SessionPool {
                 let (store, source) = (self.store.clone(), f.clone());
                 Box::pin(async move {
                     check_source(&store, &source)?;
+                    let pending = store.pending_folder_renames(source.account_id)?;
+                    if pending.iter().any(|(id, _)| *id == source.id) {
+                        return Err(EngineError::Invalid(RECOVERY_DEFERRED.into()));
+                    }
                     // A second try after the rename was sent and its connection lost: it
                     // may have got through. Only then; a first try that never got that far
                     // says nothing about a folder with the new name on the server.
@@ -518,13 +522,16 @@ async fn identify_mailbox(
     candidate: Option<&rustle_protocol::RemoteFolder>,
 ) -> Result<MailboxMatch, EngineError> {
     let Some(folder) = candidate else { return Ok(MailboxMatch::AbsentOrReplaced) };
-    if !folder.selectable || folder.role.is_some() || source.uid_validity.is_none_or(|v| v == 0) {
+    if !folder.selectable || source.uid_validity.is_none_or(|v| v == 0) {
         return Ok(MailboxMatch::Unverified);
     }
     match s.examine(&folder.path).await {
         Ok(status) if status.uid_validity == 0 => Ok(MailboxMatch::Unverified),
-        Ok(status) if Some(status.uid_validity) == source.uid_validity => Ok(MailboxMatch::Original),
-        Ok(_) => Ok(MailboxMatch::AbsentOrReplaced),
+        Ok(status) if Some(status.uid_validity) != source.uid_validity => Ok(MailboxMatch::AbsentOrReplaced),
+        // A special-use replacement can be synced under a new id. Never send
+        // a restoring RENAME for a temporary mailbox the server now uses itself.
+        Ok(_) if folder.role.is_some() && folder.path != source.path => Ok(MailboxMatch::Unverified),
+        Ok(_) => Ok(MailboxMatch::Original),
         Err(e @ (EngineError::Server(_) | EngineError::NotUnderstood(_))) => {
             if !s.is_alive().await {
                 return Err(e.into_lost());

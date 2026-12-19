@@ -937,7 +937,15 @@ impl MoveGroup {
             let markers = store.begin_inbox_return(dest, after, &rows)?;
             let mut copied = Vec::new();
             let result = s.move_with_uids(&uids, &dest.path, &mut copied).await;
-            if !copied.is_empty() || !result.as_ref().is_err_and(|e| e.connection_lost()) {
+            if uids.len() > 1 && copied.is_empty() && matches!(result, Err(EngineError::Server(_))) {
+                // A tagged NO can follow a partial UID MOVE (RFC 6851 §3.3).
+                // Check just these UIDs in the still-selected source. A failed
+                // check leaves the pre-command fallback intact, as for a lost reply.
+                let flags = s.fetch_flags(&uids).await?;
+                let present: std::collections::HashSet<_> = flags.into_iter().map(|(uid, _)| uid).collect();
+                let outcomes = markers.into_iter().zip(&rows).map(|(id, row)| (id, !present.contains(&row.uid)));
+                store.reconcile_inbox_return(dest, outcomes, &[])?;
+            } else if !copied.is_empty() || !result.as_ref().is_err_and(|e| e.connection_lost()) {
                 let applied = result.is_ok() || result.as_ref().is_err_and(|e| e.move_may_have_applied());
                 store.finish_inbox_return(dest, &markers, &copied, applied)?;
             }

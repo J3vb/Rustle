@@ -26,7 +26,7 @@ impl Store {
             )?;
             for m in rows {
                 let id = m.message_id_header.as_deref();
-                let key = signature(id, &m.subject, m.from.as_ref(), m.date, m.size);
+                let key = signature(id, &m.subject, m.from.as_ref(), Some(&m.to), m.date, m.size);
                 // Without a Message-ID even a single match needs a positive reply to silence its notice.
                 let uncertain = id.is_none_or(|id| id.trim().is_empty());
                 markers.push(add.query_row(params![dest.id.0, key, after, uncertain], |r| r.get(0))?);
@@ -45,19 +45,29 @@ impl Store {
         copied: &[(u32, u32)],
         applied: bool,
     ) -> Result<()> {
+        self.reconcile_inbox_return(dest, markers.iter().map(|&id| (id, applied)), copied)
+    }
+
+    /// Commit each (marker, moved) outcome together, including partial MOVE failures.
+    pub fn reconcile_inbox_return(
+        &self,
+        dest: &Folder,
+        outcomes: impl Iterator<Item = (i64, bool)>,
+        copied: &[(u32, u32)],
+    ) -> Result<()> {
         let mut conn = self.conn();
         let tx = write_tx(&mut conn)?;
         if !same_inbox(&tx, dest)? {
             return Ok(());
         }
         {
-            let sql = if copied.is_empty() && applied {
-                "UPDATE inbox_returns SET uncertain = 0 WHERE folder_id = ?1 AND rowid = ?2 AND uid IS NULL"
-            } else {
-                "DELETE FROM inbox_returns WHERE folder_id = ?1 AND rowid = ?2 AND uid IS NULL"
-            };
-            let mut finish = tx.prepare(sql)?;
-            for marker in markers {
+            let mut confirm = tx.prepare(
+                "UPDATE inbox_returns SET uncertain = 0 WHERE folder_id = ?1 AND rowid = ?2 AND uid IS NULL",
+            )?;
+            let mut remove =
+                tx.prepare("DELETE FROM inbox_returns WHERE folder_id = ?1 AND rowid = ?2 AND uid IS NULL")?;
+            for (marker, moved) in outcomes {
+                let finish = if moved && copied.is_empty() { &mut confirm } else { &mut remove };
                 finish.execute(params![dest.id.0, marker])?;
             }
             let mut add = tx.prepare("INSERT OR IGNORE INTO inbox_returns (folder_id, uid) VALUES (?1, ?2)")?;
@@ -92,10 +102,31 @@ fn same_inbox(tx: &Transaction<'_>, dest: &Folder) -> Result<bool> {
     )?)
 }
 
-fn signature(id: Option<&str>, subject: &str, from: Option<&Address>, date: i64, size: u32) -> Vec<u8> {
-    let fields = (id, subject, from.map(|a| &a.email), date, size);
-    let bytes = serde_json::to_vec(&fields).expect("serializable headers");
-    digest(&SHA256, &bytes).as_ref().to_vec()
+// Older pending markers are bare SHA-256 digests. Tag new ones so upgrades
+// only need to compute both keys while an old move is still outstanding.
+const LEGACY_KEY_LEN: usize = 32;
+const SIGNATURE_VERSION: u8 = 2;
+
+// Use all the address fields a rule can match. Even an empty recipient list
+// is distinct from a marker written by a version that did not record To.
+fn signature(
+    id: Option<&str>,
+    subject: &str,
+    from: Option<&Address>,
+    to: Option<&[Address]>,
+    date: i64,
+    size: u32,
+) -> Vec<u8> {
+    let bytes = match to {
+        Some(to) => serde_json::to_vec(&(id, subject, from, to, date, size)),
+        None => serde_json::to_vec(&(id, subject, from.map(|a| &a.email), date, size)),
+    }
+    .expect("serializable headers");
+    let mut key = digest(&SHA256, &bytes).as_ref().to_vec();
+    if to.is_some() {
+        key.push(SIGNATURE_VERSION);
+    }
+    key
 }
 
 pub(super) fn exclude(
@@ -124,9 +155,15 @@ pub(super) fn exclude(
     }
     if !pending.is_empty() {
         let mut candidates: HashMap<_, Vec<_>> = HashMap::new();
+        let legacy = pending.keys().any(|key| key.len() == LEGACY_KEY_LEN);
         for m in msgs.iter().filter(|m| !returned.contains(&m.uid)) {
-            let key = signature(m.message_id_header.as_deref(), &m.subject, m.from.as_ref(), m.date, m.size);
+            let id = m.message_id_header.as_deref();
+            let key = signature(id, &m.subject, m.from.as_ref(), Some(&m.to), m.date, m.size);
             candidates.entry(key).or_default().push(m.uid);
+            if legacy {
+                let key = signature(id, &m.subject, m.from.as_ref(), None, m.date, m.size);
+                candidates.entry(key).or_default().push(m.uid);
+            }
         }
         let mut ambiguous = HashSet::new();
         for (key, mut moves) in pending {
@@ -152,4 +189,15 @@ pub(super) fn exclude(
     }
     added.retain(|(uid, _)| !returned.contains(uid));
     Ok(())
+}
+
+#[test]
+fn old_return_markers_use_the_original_header_tuple() {
+    let from = Address { name: Some("Shop".into()), email: "shop@example.org".into() };
+    let legacy = signature(None, "Offer", Some(&from), None, 1, 1024);
+    let bytes = br#"[null,"Offer","shop@example.org",1,1024]"#;
+    assert_eq!(legacy, digest(&SHA256, bytes).as_ref());
+    assert_eq!(legacy.len(), LEGACY_KEY_LEN);
+    let current = signature(None, "Offer", Some(&from), Some(&[]), 1, 1024);
+    assert_ne!(current.len(), LEGACY_KEY_LEN);
 }

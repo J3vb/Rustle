@@ -149,19 +149,26 @@ impl MailState {
             return Vec::new();
         }
         self.set_seen_locally(id, true);
+        self.remember_auto_read();
+        vec![Command::SetFlags { message: id, change: FlagChange { seen: Some(true), ..Default::default() } }]
+    }
+
+    /// The other window may have finished reading this very mail first. Keep its header
+    /// before the confirmed read removes it from the list, without sending a second command.
+    pub(super) fn remember_auto_read(&mut self) {
+        let Some(mail) = self.selected() else { return };
         let unread_only = match &self.search {
             Some(q) => rustle_storage::SearchQuery::parse(q).is_some_and(|query| query.unread == Some(true)),
-            None => self.quick.unread,
+            None => self.quick.unread && !self.quick_pending,
         };
         self.auto_read = unread_only.then(|| AutoRead {
-            mail: self.messages[ix].clone(),
+            mail: mail.clone(),
             folder: self.selected_folder,
             all_inboxes: self.all_inboxes,
             quick: self.quick.clone(),
             search: self.search.clone(),
             place: self.search_place,
         });
-        vec![Command::SetFlags { message: id, change: FlagChange { seen: Some(true), ..Default::default() } }]
     }
 
     /// Mark these read without opening them (a button on a new-mail notice).

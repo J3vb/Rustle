@@ -71,22 +71,23 @@ fn update_memberships(tx: &rusqlite::Transaction<'_>, id: i64, name: &str, kept:
             tx.execute("DELETE FROM contact_group_members WHERE contact_id = ?1 AND email = ?2", params![id, email])?;
         } else if removed.len() == 1 && added.len() == 1 {
             // A linked contact can catch up with an address already typed into the same group.
-            // Keep one following entry. Never take over another card or decide a legacy link.
+            // Never take over a fixed address, another card or a pending review.
             let conflict: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM contact_group_members
-                 WHERE email = ?3 AND (contact_id IS NOT NULL OR needs_review != 0)
+                 WHERE email = ?3 AND (contact_id IS NOT NULL OR needs_review != 0 OR fixed_address != 0)
                    AND group_id IN (SELECT group_id FROM contact_group_members WHERE contact_id = ?1 AND email = ?2))",
                 params![id, email, added[0]],
                 |r| r.get(0),
             )?;
             if conflict {
                 return Err(crate::StoreError::InvalidInput(
-                    "The new address already belongs to a group member. Check its link in Groups first.",
+                    "The new address is fixed, linked or awaiting review. Check it in Groups first.",
                 ));
             }
             tx.execute(
-                "DELETE FROM contact_group_members WHERE email = ?3 AND contact_id IS NULL AND needs_review = 0
-                 AND group_id IN (SELECT group_id FROM contact_group_members WHERE contact_id = ?1 AND email = ?2)",
+                "DELETE FROM contact_group_members WHERE email = ?3
+                   AND contact_id IS NULL AND needs_review = 0 AND fixed_address = 0
+                   AND group_id IN (SELECT group_id FROM contact_group_members WHERE contact_id = ?1 AND email = ?2)",
                 params![id, email, added[0]],
             )?;
             tx.execute(
@@ -257,14 +258,19 @@ impl Store {
         let tx = crate::write_tx(&mut conn)?;
         let count: i64 =
             tx.query_row("SELECT COUNT(*) FROM contact_group_members WHERE group_id = ?1", [group], |r| r.get(0))?;
-        let existing: Option<Option<i64>> = tx
+        let existing: Option<(Option<i64>, bool)> = tx
             .query_row(
-                "SELECT contact_id FROM contact_group_members WHERE group_id = ?1 AND email = ?2",
+                "SELECT contact_id, fixed_address FROM contact_group_members WHERE group_id = ?1 AND email = ?2",
                 params![group, email],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if let Some(Some(owner)) = existing
+        if contact.is_some() && matches!(existing, Some((_, true))) {
+            return Err(crate::StoreError::InvalidInput(
+                "This address is fixed. Remove it from the group first to follow a contact.",
+            ));
+        }
+        if let Some((Some(owner), _)) = existing
             && contact != Some(owner)
         {
             return Err(crate::StoreError::InvalidInput(
@@ -297,7 +303,8 @@ impl Store {
     /// Keep a legacy entry independent. A stale click must never detach a newly linked contact.
     pub fn keep_group_address(&self, group: i64, email: &str) -> Result<()> {
         self.conn().execute(
-            "UPDATE contact_group_members SET needs_review = 0 WHERE group_id = ?1 AND email = ?2 AND needs_review = 1",
+            "UPDATE contact_group_members SET needs_review = 0, fixed_address = 1
+              WHERE group_id = ?1 AND email = ?2 AND needs_review = 1 AND contact_id IS NULL",
             params![group, email],
         )?;
         Ok(())
@@ -416,6 +423,44 @@ mod tests {
         assert_eq!(after[0].members[0], ("Ann".to_string(), "ann@example.org".to_string()));
         assert_eq!(after[0].members[1], ("Chris".to_string(), "new@example.org".to_string()));
         assert_eq!(after[1], groups[1], "the other group still needs its own decision");
+    }
+
+    #[test]
+    fn a_fixed_address_survives_a_collision_with_a_followed_contact() {
+        // Review after upgrading from 45, or upgrade a choice already saved in 53.
+        for version in [45, 53] {
+            let conn = rusqlite::Connection::open_in_memory().unwrap();
+            for migration in &crate::MIGRATIONS[..version] {
+                conn.execute_batch(migration).unwrap();
+            }
+            conn.pragma_update(None, "user_version", version as u32).unwrap();
+            conn.execute_batch(
+                "INSERT INTO own_contacts (id, name, created_at) VALUES (1, 'Ann', 1), (2, 'Bob', 1);
+                 INSERT INTO own_contact_emails (contact_id, email) VALUES
+                    (1, 'ann@example.org'), (2, 'team@example.org');
+                 INSERT INTO contact_groups (id, name) VALUES (1, 'Family');
+                 INSERT INTO contact_group_members (group_id, email, name, contact_id) VALUES
+                    (1, 'ann@example.org', 'Ann', 1), (1, 'team@example.org', 'Team', NULL);",
+            )
+            .unwrap();
+            let store = Store::init(conn).unwrap();
+            if version == 45 {
+                assert!(store.add_contact_to_group(1, 1, "ann@example.org").unwrap());
+                store.keep_group_address(1, "team@example.org").unwrap();
+            }
+            let before = store.groups().unwrap();
+            assert!(before[0].unconfirmed.is_empty());
+            assert!(store.add_contact_to_group(1, 2, "team@example.org").is_err(), "stale Follow");
+            let result = store.save_own_contact(Some(1), "Anna", &["team@example.org".into()], 2);
+            assert!(matches!(result, Err(crate::StoreError::InvalidInput(_))));
+            assert_eq!(store.groups().unwrap(), before);
+            assert_eq!(store.own_contact(1).unwrap(), Some(("Ann".into(), vec!["ann@example.org".into()])));
+
+            store.save_own_contact(Some(1), "Anna", &["last@example.org".into()], 3).unwrap();
+            let ann = ("Anna".to_string(), "last@example.org".to_string());
+            let team = ("Team".to_string(), "team@example.org".to_string());
+            assert_eq!(store.groups().unwrap()[0].members, [ann, team]);
+        }
     }
 
     #[test]

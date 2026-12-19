@@ -788,6 +788,10 @@ pub struct OutgoingDraft {
     pub from: Option<Address>,
     /// Stable Message-ID persisted when queued in the outbox so retries never mint duplicates.
     pub message_id: Option<String>,
+    /// Identifies one editor close, including while its files are still being read.
+    /// Only needed to admit a server draft job. Never part of saved mail or retries.
+    #[serde(skip)]
+    pub upload_revision: Option<String>,
 }
 
 impl OutgoingDraft {

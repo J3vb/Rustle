@@ -51,31 +51,50 @@ pub(crate) fn write_draft(
     id: Option<DraftId>,
     account: AccountId,
     content: &DraftContent,
+    revision: Option<&str>,
 ) -> Result<DraftId> {
     let data = serde_json::to_string(content)
         .map_err(|e| StoreError::Corrupt { column: "drafts.data", value: e.to_string() })?;
     // Even when a missing file prevents a new upload, never replay a
     // superseded version after a restart. Leave offline deletes untouched.
     if let (Some(previous), Some(token)) = (id, &content.server_token) {
+        let owner = content.server_account.unwrap_or(account);
+        // A missing file can prevent a new snapshot even on an unchanged close.
+        // Keep a complete forward available for local recovery only. Its layout
+        // still has to match before any disk attachment can be restored.
+        if content.attachments_from.is_some() {
+            conn.execute(
+                "INSERT OR REPLACE INTO draft_forward_copies (draft_id, raw, forward_layout)
+                 SELECT ?3, raw, forward_layout FROM queued_server_drafts
+                  WHERE account_id = ?1 AND token = ?2 AND raw IS NOT NULL
+                    AND EXISTS (SELECT 1 FROM drafts WHERE id = ?3 AND (data <> ?4 OR ?5 IS NOT NULL))",
+                params![owner.0, token, previous.0, data, revision],
+            )?;
+        }
         conn.execute(
             "DELETE FROM server_draft_jobs WHERE account_id = ?1 AND token = ?2
               AND retired_for IS NULL AND (raw IS NOT NULL OR pending_forward IS NOT NULL)
-              AND EXISTS (SELECT 1 FROM drafts WHERE id = ?3 AND data <> ?4)",
-            params![content.server_account.unwrap_or(account).0, token, previous.0, data],
+              AND EXISTS (SELECT 1 FROM drafts WHERE id = ?3 AND (data <> ?4 OR ?5 IS NOT NULL))",
+            params![owner.0, token, previous.0, data, revision],
         )?;
     }
     let row = conn.query_row(
-        "INSERT INTO drafts (id, account_id, data, updated_at)
+        "INSERT INTO drafts (id, account_id, data, updated_at, upload_revision, local_only)
          VALUES (coalesce(?1, (SELECT max(coalesce((SELECT max(id) FROM drafts), 0), last) + 1
-                               FROM id_floors WHERE name = 'drafts')), ?2, ?3, unixepoch())
+                               FROM id_floors WHERE name = 'drafts')), ?2, ?3, unixepoch(), ?4, ?4 IS NOT NULL)
          ON CONFLICT (id) DO UPDATE SET
             account_id = excluded.account_id, updated_at = excluded.updated_at,
+            -- An autosave of edited content also invalidates a snapshot in progress.
+            upload_revision = CASE WHEN ?4 IS NOT NULL THEN ?4
+                WHEN data = excluded.data AND account_id = excluded.account_id THEN upload_revision END,
+            local_only = CASE WHEN ?4 IS NOT NULL OR (upload_revision IS NOT NULL AND
+                (data <> excluded.data OR account_id <> excluded.account_id)) THEN 1 ELSE local_only END,
             -- An editor still open during a server change must not restore its previous mark.
             data = CASE WHEN retired_token = json_extract(excluded.data, '$.server_token')
                    THEN json_remove(excluded.data, '$.server_token', '$.server_account')
                    ELSE excluded.data END
          RETURNING id",
-        params![id.map(|d| d.0), account.0, data],
+        params![id.map(|d| d.0), account.0, data, revision],
         |r| r.get(0),
     )?;
     Ok(DraftId(row))
@@ -85,9 +104,21 @@ impl Store {
     /// Keep a draft. Without an id a new one is made; with an id that one is
     /// replaced (or made again, if it was deleted in the meantime).
     pub fn save_draft(&self, id: Option<DraftId>, account: AccountId, content: &DraftContent) -> Result<DraftId> {
+        self.save_draft_with_revision(id, account, content, None)
+    }
+
+    /// The server mark survives many closes. Only the latest close may queue
+    /// its snapshot, including when a missing file prevents a replacement.
+    pub fn save_draft_with_revision(
+        &self,
+        id: Option<DraftId>,
+        account: AccountId,
+        content: &DraftContent,
+        revision: Option<&str>,
+    ) -> Result<DraftId> {
         let id = self.durable(|conn| {
             let tx = conn.unchecked_transaction()?;
-            let saved = write_draft(&tx, id, account, content)?;
+            let saved = write_draft(&tx, id, account, content, revision)?;
             tx.commit()?;
             Ok(saved)
         })?;
@@ -168,6 +199,7 @@ fn queue_job(
     raw: Option<&[u8]>,
     pending: Option<&str>,
     layout: Option<&str>,
+    revision: Option<&str>,
 ) -> Result<Option<i64>> {
     Ok(conn
         .query_row(
@@ -175,12 +207,12 @@ fn queue_job(
              SELECT id, ?2, ?3, ?4, ?5 FROM accounts WHERE id = ?1 AND NOT EXISTS (
                 SELECT 1 FROM server_draft_jobs WHERE account_id = ?1 AND token = ?2 AND retired_for IS NOT NULL
              ) AND ((?3 IS NULL AND ?4 IS NULL) OR EXISTS (
-                SELECT 1 FROM drafts WHERE CASE WHEN json_valid(data) THEN
+                SELECT 1 FROM drafts WHERE upload_revision IS ?6 AND CASE WHEN json_valid(data) THEN
                     json_extract(data, '$.server_token') = ?2 AND
                     coalesce(json_extract(data, '$.server_account'), account_id) = ?1
                 ELSE 0 END
              )) RETURNING id",
-            params![account.0, token, raw, pending, layout],
+            params![account.0, token, raw, pending, layout, revision],
             |r| r.get(0),
         )
         .optional()?)
@@ -188,7 +220,7 @@ fn queue_job(
 
 impl Store {
     pub fn queue_server_draft(&self, account: AccountId, token: &str, raw: Option<&[u8]>) -> Result<Option<i64>> {
-        self.durable(|conn| queue_job(conn, account, token, raw, None, None))
+        self.durable(|conn| queue_job(conn, account, token, raw, None, None, None))
     }
 
     /// The attachment layout belongs to the command that supplied the bytes.
@@ -201,7 +233,8 @@ impl Store {
         raw: &[u8],
     ) -> Result<Option<i64>> {
         let layout = recovery::layout(draft)?;
-        self.durable(|conn| queue_job(conn, account, token, Some(raw), None, layout.as_deref()))
+        let revision = draft.upload_revision.as_deref();
+        self.durable(|conn| queue_job(conn, account, token, Some(raw), None, layout.as_deref(), revision))
     }
 
     /// A delayed command after an IMAP change must not recreate a cancelled delete.
@@ -227,13 +260,15 @@ impl Store {
         parts: &[OutgoingAttachment],
     ) -> Result<Option<i64>> {
         let layout = recovery::layout(&draft)?;
+        let revision = draft.upload_revision.take();
         draft.files.clear();
         draft.saved_attachments.clear();
         let data =
             serde_json::to_string(&(draft, parts.len())).map_err(|_| StoreError::InvalidInput("Invalid forward."))?;
         self.durable(|conn| {
             let tx = conn.unchecked_transaction()?;
-            let Some(id) = queue_job(&tx, account, token, None, Some(&data), layout.as_deref())? else {
+            let job = queue_job(&tx, account, token, None, Some(&data), layout.as_deref(), revision.as_deref())?;
+            let Some(id) = job else {
                 return Ok(None);
             };
             for (position, part) in parts.iter().enumerate() {
@@ -291,24 +326,32 @@ impl Store {
 
     /// A failed local snapshot must not leave the previous version ready to replay.
     pub fn cancel_server_upload(&self, account: AccountId, token: &str) -> Result<()> {
+        self.begin_server_upload(account, token, None).map(|_| ())
+    }
+
+    /// Check before cancelling as well as when the bytes are ready. The editor
+    /// can race both sides of the file read, even with an unchanged server mark.
+    pub fn begin_server_upload(&self, account: AccountId, token: &str, revision: Option<&str>) -> Result<bool> {
         self.durable(|conn| {
             let tx = conn.unchecked_transaction()?;
+            let matching = tx.execute(
+                "UPDATE drafts SET local_only = 1 WHERE upload_revision IS ?3
+                 AND CASE WHEN json_valid(data) THEN
+                    json_extract(data, '$.server_token') = ?2 AND
+                    coalesce(json_extract(data, '$.server_account'), account_id) = ?1
+                 ELSE 0 END",
+                params![account.0, token, revision],
+            )?;
+            if matching == 0 {
+                return Ok(false);
+            }
             tx.execute(
                 "DELETE FROM server_draft_jobs WHERE account_id = ?1 AND token = ?2
                   AND retired_for IS NULL AND (raw IS NOT NULL OR pending_forward IS NOT NULL)",
                 params![account.0, token],
             )?;
-            // If reading files fails or shutdown interrupts the close, the user
-            // still sees which copy needs attention after restarting.
-            tx.execute(
-                "UPDATE drafts SET local_only = 1 WHERE CASE WHEN json_valid(data) THEN
-                    json_extract(data, '$.server_token') = ?2 AND
-                    coalesce(json_extract(data, '$.server_account'), account_id) = ?1
-                 ELSE 0 END",
-                params![account.0, token],
-            )?;
             tx.commit()?;
-            Ok(())
+            Ok(true)
         })
     }
 
@@ -364,6 +407,101 @@ impl Store {
 mod tests {
     use super::*;
     use crate::tests::sample_config;
+
+    #[test]
+    fn closing_an_unchanged_forward_without_its_file_keeps_the_only_complete_copy() {
+        let store = Store::open_in_memory().unwrap();
+        let mut cfg = sample_config("me@example.org");
+        let account = store.insert_account(&cfg).unwrap();
+        let token = "offline1";
+        let content = DraftContent {
+            attachments_from: Some(rustle_domain::MessageId(42)),
+            attachment_names: vec!["original.pdf".into()],
+            files: vec!["gone.pdf".into()],
+            server_account: Some(account),
+            server_token: Some(token.into()),
+            ..Default::default()
+        };
+        let local = store.save_draft_with_revision(None, account, &content, Some("first")).unwrap();
+        let first = OutgoingDraft {
+            attachments_from: content.attachments_from,
+            files: content.files.clone(),
+            upload_revision: Some("first".into()),
+            ..Default::default()
+        };
+        store.queue_draft_copy(account, token, &first, b"complete").unwrap().unwrap();
+        store.save_draft_with_revision(Some(local), account, &content, Some("second")).unwrap();
+        assert!(store.server_draft_jobs(account).unwrap().is_empty());
+        assert!(store.local_only_drafts().unwrap().contains(&local));
+        cfg.imap.port += 1;
+        store.set_servers(account, &cfg.imap, &cfg.smtp).unwrap();
+        let opened = store
+            .resume_draft(local, |raw| {
+                assert_eq!(raw, b"complete");
+                vec![
+                    OutgoingAttachment { filename: "original.pdf".into(), mime: "application/pdf".into(), data: vec![1] },
+                    OutgoingAttachment { filename: "gone.pdf".into(), mime: "application/pdf".into(), data: vec![2] },
+                ]
+            })
+            .unwrap()
+            .unwrap();
+        let parts = store.draft_attachments(&opened.content.saved_attachments).unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].data, [1]);
+        assert_eq!(parts[1].data, [2]);
+        assert!(opened.content.files.is_empty());
+    }
+
+    #[test]
+    fn a_late_snapshot_cannot_replace_a_newer_close_or_clear_its_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("rustle.db");
+        let key = crate::DbKey::generate().unwrap();
+        let store = Store::open(&db, &key).unwrap();
+        let account = store.insert_account(&sample_config("me@example.org")).unwrap();
+        let token = "offline1";
+        let mut content = DraftContent {
+            server_account: Some(account),
+            server_token: Some(token.into()),
+            subject: "A".into(),
+            files: vec!["first.pdf".into(), "slow.pdf".into()],
+            ..Default::default()
+        };
+        let local = store.save_draft_with_revision(None, account, &content, Some("first")).unwrap();
+        let first = OutgoingDraft { upload_revision: Some("first".into()), ..Default::default() };
+        assert!(store.begin_server_upload(account, token, Some("first")).unwrap());
+
+        // The first file disappeared after being read. The new close cannot start
+        // another upload, and the original snapshot is still reading the second file.
+        content.subject = "B".into();
+        store.save_draft_with_revision(Some(local), account, &content, Some("second")).unwrap();
+        assert_eq!(store.queue_draft_copy(account, token, &first, b"old").unwrap(), None);
+        assert_eq!(store.queue_server_forward(account, token, first.clone(), &[]).unwrap(), None);
+        drop(store);
+
+        let store = Store::open(&db, &key).unwrap();
+        assert!(store.server_draft_jobs(account).unwrap().is_empty());
+        assert!(store.local_only_drafts().unwrap().contains(&local));
+        assert_eq!(store.get_draft(local).unwrap().unwrap().content, content);
+
+        // A retry can even have identical editor fields. Its bytes and job must win.
+        store.save_draft_with_revision(Some(local), account, &content, Some("retry")).unwrap();
+        assert!(store.begin_server_upload(account, token, Some("retry")).unwrap());
+        let next = OutgoingDraft { upload_revision: Some("retry".into()), ..Default::default() };
+        let job = store.queue_draft_copy(account, token, &next, b"new").unwrap().unwrap();
+        assert!(!store.begin_server_upload(account, token, Some("second")).unwrap());
+        assert_eq!(store.queue_draft_copy(account, token, &first, b"old").unwrap(), None);
+        assert_eq!(store.server_draft_jobs(account).unwrap(), [job]);
+        assert!(!store.local_only_drafts().unwrap().contains(&local));
+
+        store.save_draft(Some(local), account, &content).unwrap();
+        assert_eq!(store.server_draft_jobs(account).unwrap(), [job]);
+        content.body = "Autosaved edit".into();
+        store.save_draft(Some(local), account, &content).unwrap();
+        assert_eq!(store.queue_draft_copy(account, token, &next, b"late").unwrap(), None);
+        assert!(store.local_only_drafts().unwrap().contains(&local));
+        assert!(store.server_draft_jobs(account).unwrap().is_empty());
+    }
 
     #[test]
     fn retired_snapshots_stay_local_across_restart_until_a_new_close_or_discard() {

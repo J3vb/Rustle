@@ -414,3 +414,114 @@ fn sending_later_after_undo_replaces_the_readers_not_sent_status(cx: &mut TestAp
     reader.read_with(own, |r, _| assert_eq!(r.state.status, Status::Ok(format!("In the Outbox, sends {when}"))));
     assert!(own.debug_bounds("undo-send").is_none());
 }
+
+fn reader_marks_first(cx: &mut TestAppContext, search: bool) {
+    let store = store_with_mail();
+    let (view, rec, cx) = open_with(cx, store.clone());
+    if search {
+        cx.simulate_keystrokes("ctrl-e");
+        cx.simulate_input("is:unread");
+        cx.executor().advance_clock(SEARCH_DELAY);
+        cx.run_until_parked();
+    } else {
+        click(cx, "quick-unread");
+    }
+    cache_for_reading(&view, cx, 0);
+    cache_for_reading(&view, cx, 1);
+    double_click(cx, "message-0");
+    let mut windows = own_windows(&view, cx);
+    let (message, reader, own) = &mut windows[0];
+    let message = *message;
+
+    // Restart only the main window's read timer. The reader keeps its head start.
+    cx.executor().advance_clock(READ_DELAY / 2);
+    click(cx, "message-1");
+    click(cx, "message-0");
+    rec.take();
+    cx.executor().advance_clock(READ_DELAY / 2);
+    cx.run_until_parked();
+    let flags = reader.read_with(own, |r, _| r.state.selected().unwrap().flags);
+    assert!(flags.seen);
+    view.read_with(cx, |v, _| assert!(!v.state.selected().unwrap().flags.seen));
+    assert!(matches!(rec.take().as_slice(), [Command::SetFlags { message: id, .. }] if *id == message));
+    store.set_message_flags(message, flags).unwrap();
+    rec.events.try_send(Event::FlagsUpdated { message, flags }).unwrap();
+    cx.run_until_parked();
+    cx.executor().advance_clock(READ_DELAY);
+    cx.run_until_parked();
+    assert!(rec.take().iter().all(|cmd| !matches!(cmd, Command::SetFlags { .. })));
+    assert!(cx.debug_bounds("body").is_some());
+    view.read_with(cx, |v, _| {
+        assert!(v.state.messages.iter().all(|m| m.id != message));
+        assert!(v.state.selection().is_empty());
+        assert_eq!(v.state.reading().map(|m| (m.id, m.flags.seen)), Some((message, true)));
+        assert!(matches!(&v.state.body, BodyView::Ready(id, b) if *id == message && b.text.contains("Hello")));
+    });
+
+    if search {
+        view.update(cx, |v, cx| {
+            v.state.set_search("is:unread other");
+            cx.notify();
+        });
+    } else {
+        let place = store.message_location(message).unwrap();
+        store.delete_uids(place.folder, &[place.uid]).unwrap();
+        rec.events.try_send(Event::Relocated { account: place.account, count: 1 }).unwrap();
+    }
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| assert_eq!(v.state.body, BodyView::Nothing));
+}
+
+#[gpui::test]
+fn the_readers_timer_keeps_the_unread_filter_body_open_until_deletion(cx: &mut TestAppContext) {
+    reader_marks_first(cx, false);
+}
+
+#[gpui::test]
+fn the_readers_timer_keeps_the_unread_search_body_open_until_the_query_changes(cx: &mut TestAppContext) {
+    reader_marks_first(cx, true);
+}
+
+#[gpui::test]
+fn deleting_or_changing_a_scheduled_reply_clears_only_its_readers_status(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let (view, rec, cx) = open_with(cx, store.clone());
+    for row in [0, 2] {
+        cache_for_reading(&view, cx, row);
+    }
+    double_click(cx, "message-0");
+    double_click(cx, "message-2");
+    let mut windows = own_windows(&view, cx);
+    for (_, reader, own) in &mut windows {
+        rec.take();
+        own.simulate_keystrokes("ctrl-r");
+        own.simulate_input("Thanks!");
+        click(own, "compose-later");
+        click(own, "compose-later-1");
+        let Some(Command::Send { account, draft, source }) = rec.take().pop() else { panic!("no scheduled reply") };
+        let when = crate::compose_logic::local_time(draft.send_at.unwrap());
+        let id = store.outbox_add(account, &draft, source.as_deref()).unwrap();
+        rec.events.try_send(Event::SendQueued { account, id }).unwrap();
+        cx.run_until_parked();
+        let scheduled = Status::Ok(format!("In the Outbox, sends {when}"));
+        reader.read_with(own, |r, _| assert_eq!(r.state.status, scheduled));
+    }
+
+    let [(_, first, a), (_, second, b)] = windows.as_mut_slice() else { panic!("expected two readers") };
+    let other = second.read_with(b, |r, _| r.state.status.clone());
+    click(cx, "outbox-button");
+    click(cx, "outbox-delete-0");
+    assert!(a.debug_bounds("reader-status").is_some(), "still awaiting confirmation");
+    click(cx, "outbox-delete-0");
+    assert_eq!(store.outbox_count().unwrap(), 1);
+    view.read_with(cx, |v, _| assert_eq!(v.state.status, Status::Ok("Deleted. It was not sent.".into())));
+    first.read_with(a, |r, _| assert_eq!(r.state.status, Status::Idle));
+    assert!(a.debug_bounds("reader-status").is_none());
+    second.read_with(b, |r, _| assert_eq!(r.state.status, other));
+
+    click(cx, "outbox-edit-0");
+    assert_eq!(store.outbox_count().unwrap(), 0);
+    assert!(compose_of(&view, cx).is_some());
+    second.read_with(b, |r, _| assert_eq!(r.state.status, Status::Idle));
+    assert!(b.debug_bounds("reader-status").is_none());
+}

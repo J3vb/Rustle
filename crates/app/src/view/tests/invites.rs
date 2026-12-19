@@ -30,22 +30,34 @@ fn the_invited_alias_is_the_attendee_and_the_sender(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn copies_of_one_invitation_use_their_own_to_address_and_queue_both_replies(cx: &mut TestAppContext) {
+    check_invited_copies(cx, false);
+}
+
+#[gpui::test]
+fn an_invited_alias_only_in_cc_keeps_its_own_reply_and_queue_entry(cx: &mut TestAppContext) {
+    check_invited_copies(cx, true);
+}
+
+fn check_invited_copies(cx: &mut TestAppContext, alias_in_cc: bool) {
     let store = Store::open_in_memory().unwrap();
     let account = store.insert_account(&preset(Provider::Telenet, "me@telenet.be", "Me")).unwrap();
     let inbox = store.upsert_folder(account, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
     let alias = Address { name: Some("Jo".into()), email: "jo@example.org".into() };
     store.set_aliases(account, std::slice::from_ref(&alias)).unwrap();
     let mut messages = store_headers(2);
-    for (mail, to) in messages.iter_mut().zip(["JO@example.org", "me@telenet.be"]) {
+    let recipient = if alias_in_cc { "other@example.org" } else { "JO@example.org" };
+    for (mail, to) in messages.iter_mut().zip([recipient, "me@telenet.be"]) {
         mail.from = Some(Address { name: None, email: "ann@example.org".into() });
         mail.to = vec![Address { name: None, email: to.into() }];
     }
     store.upsert_messages(inbox, &messages).unwrap();
     let (view, rec, cx) = open_with(cx, store.clone());
     let raw = invite_mail("REQUEST", "ATTENDEE:mailto:me@telenet.be\r\n");
+    let copied = [b"Cc: Jo <JO@example.org>\r\n".as_slice(), &raw].concat();
     view.read_with(cx, |v, _| {
         for mail in &v.state.messages {
-            store.save_body(mail.id, &raw).unwrap();
+            let cc = alias_in_cc && mail.to[0].email == recipient;
+            store.save_body(mail.id, if cc { &copied } else { &raw }).unwrap();
         }
     });
     let copies = [("message-0", "invite-accept", None), ("message-1", "invite-decline", Some(&alias))];

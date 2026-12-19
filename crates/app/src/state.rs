@@ -155,6 +155,8 @@ pub struct MailState {
     pub list_error: Option<String>,
     pub selected_message: Option<usize>,
     pub status: Status,
+    /// The Outbox row behind a scheduled send on this window's status line.
+    scheduled_send: Option<(rustle_domain::OutboxId, i64, Status)>,
     /// Only the window requesting an unsubscribe may display its result.
     pub pending_unsubscribe: HashSet<MessageId>,
     /// A retry can clear this specific failure while preserving a newer problem.
@@ -302,6 +304,7 @@ impl MailState {
             list_error: None,
             selected_message: None,
             status: Status::Idle,
+            scheduled_send: None,
             pending_unsubscribe: HashSet::new(),
             unsubscribe_error: None,
             last_sync: None,

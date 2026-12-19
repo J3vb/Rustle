@@ -374,20 +374,27 @@ impl DavClient {
 </card:addressbook-multiget>"#
             );
             let (base, text) = self.request("REPORT", book, 1, body).await?;
-            let mut missing: std::collections::HashSet<_> = chunk.iter().map(String::as_str).collect();
-            for r in parse_rows(&text, &base, true)? {
-                if !missing.remove(r.url.as_str()) {
-                    return Err(incomplete_book());
-                }
-                let data = r.address_data.filter(|s| !s.trim().is_empty()).ok_or_else(incomplete_book)?;
-                out.push(DavObject { etag: r.etag.ok_or_else(incomplete_book)?, url: r.url, ics: Some(data) });
-            }
-            if !missing.is_empty() {
-                return Err(incomplete_book());
-            }
+            out.extend(card_objects(&text, &base, chunk)?);
         }
         Ok(out)
     }
+}
+
+/// Only accept complete REPORT batches so a partial response never advances sync.
+fn card_objects(text: &str, base: &Url, requested: &[String]) -> Result<Vec<DavObject>, ProtocolError> {
+    let mut out = Vec::with_capacity(requested.len());
+    let mut missing: std::collections::HashSet<_> = requested.iter().map(String::as_str).collect();
+    for r in parse_rows(text, base, true)? {
+        if !missing.remove(r.url.as_str()) {
+            return Err(incomplete_book());
+        }
+        let data = r.address_data.filter(|s| !s.trim().is_empty()).ok_or_else(incomplete_book)?;
+        out.push(DavObject { etag: r.etag.ok_or_else(incomplete_book)?, url: r.url, ics: Some(data) });
+    }
+    if !missing.is_empty() {
+        return Err(incomplete_book());
+    }
+    Ok(out)
 }
 
 /// Relative `<d:href>` for a multiget request: preserves path and query string, drops fragment.
@@ -660,6 +667,36 @@ mod tests {
         assert_eq!(work.ctag.as_deref(), Some("\"42\""));
         assert_eq!(work.color.as_deref(), Some("#3A87ADFF"));
         assert_eq!(all[2].components.as_deref(), Some(&["VTODO".to_string()][..]));
+    }
+
+    #[test]
+    fn a_card_batch_requires_one_version_and_nonempty_data_per_requested_url() {
+        let base = base();
+        let urls = [base.join("a.vcf").unwrap().to_string(), base.join("b.vcf").unwrap().to_string()];
+        let response = |name: &str, props: &str| {
+            format!(
+                "<response><href>{name}.vcf</href><propstat><prop>{props}</prop>
+                 <status>HTTP/1.1 200 OK</status></propstat></response>"
+            )
+        };
+        let version = "<getetag>v2</getetag>";
+        let data = "<c:address-data>BEGIN:VCARD&#10;FN:Ann&#10;END:VCARD</c:address-data>";
+        let full = format!("{version}{data}");
+        let first = response("a", &full);
+        let batch = |second: &str| {
+            let xml = format!(r#"<multistatus xmlns="DAV:" xmlns:c="{CARDDAV}">{first}{second}</multistatus>"#);
+            card_objects(&xml, &base, &urls)
+        };
+        for props in [data, version, &format!("{version}<c:address-data> </c:address-data>")] {
+            assert!(batch(&response("b", props)).is_err());
+        }
+        assert!(batch("").is_err());
+        assert!(batch(&first).is_err());
+        assert!(batch(&response("other", &full)).is_err());
+        let cards = batch(&response("b", &full)).unwrap();
+        assert_eq!(cards.len(), 2);
+        assert_eq!(cards[1].etag, "v2");
+        assert!(cards[1].ics.as_deref().unwrap().contains("FN:Ann"));
     }
 
     #[test]

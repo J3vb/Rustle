@@ -63,7 +63,16 @@ impl Reminder {
     }
 
     fn key_for(&self, event: &str) -> String {
-        let pass = if self.second_pass { "#2" } else { "" };
+        // Bare Graph resource-ID keys are reserved for 0.3.0 dismissals, which
+        // could refer to either pass. A new dismissal must identify the first
+        // pass too, including when a later sync supplies a different iCalUId.
+        let pass = if self.second_pass {
+            "#2"
+        } else if self.previous_event.as_deref() == Some(event) && !event.ends_with("#2") {
+            "#1"
+        } else {
+            ""
+        };
         format!("{event}|{}{pass}", self.at.format("%Y%m%dT%H%M"))
     }
 
@@ -755,6 +764,43 @@ pub(crate) mod tests {
         let later = second + Duration::minutes(10);
         upgraded.plan(find(&store, &BRUSSELS, BRUSSELS.show(later)));
         assert_eq!(titles(&upgraded.tick_at(BRUSSELS.show(later), Some(later))), vec!["Late"]);
+    }
+
+    #[test]
+    fn a_changed_graph_alarm_rings_at_the_same_clock_minute_in_the_second_autumn_hour() {
+        use chrono::TimeZone;
+        let (store, cal, _) = crate::calendar_state::tests::store_with_events();
+        let file = "https://graph.microsoft.com/v1.0/me/events/old";
+        let mut appointment = serde_json::json!({
+            "id": "old", "subject": "Late", "isReminderOn": true, "reminderMinutesBeforeStart": 120,
+            "start": {"dateTime": "2026-10-25T02:30:00", "timeZone": "UTC"},
+            "end": {"dateTime": "2026-10-25T03:00:00", "timeZone": "UTC"}
+        });
+        let save = |event: &serde_json::Value, tag: &str| {
+            let ics = rustle_protocol::graph::event_to_ics(event).unwrap();
+            store.upsert_calendar_object(cal, file, tag, &ics).unwrap();
+        };
+        save(&appointment, "1");
+        let first = Utc.with_ymd_and_hms(2026, 10, 25, 0, 30, 0).unwrap();
+        let second = first + Duration::hours(1);
+        let now = BRUSSELS.show(first);
+        assert_eq!(now, BRUSSELS.show(second));
+        let mut live = Reminders::default();
+        live.plan(find(&store, &BRUSSELS, now));
+        let event = live.tick_at(now, Some(first))[0].event.clone();
+        let keys = live.dismiss(&event);
+        store.reminders_mark_done(&keys, first.timestamp()).unwrap();
+        let mut restarted = Reminders::with_done(store.reminders_done().unwrap());
+        restarted.plan(find(&store, &BRUSSELS, now));
+        assert!(restarted.tick_at(now, Some(first)).is_empty());
+
+        appointment["reminderMinutesBeforeStart"] = 60.into();
+        save(&appointment, "2");
+        for reminders in [&mut live, &mut restarted] {
+            reminders.plan(find(&store, &BRUSSELS, now));
+            assert!(reminders.tick_at(now, Some(first)).is_empty());
+            assert_eq!(titles(&reminders.tick_at(now, Some(second))), vec!["Late"]);
+        }
     }
 
     #[test]

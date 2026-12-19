@@ -371,6 +371,9 @@ async fn recording_server_with(
                 "EXAMINE" => format!("{opened}{tag} OK [READ-ONLY] done\r\n"),
                 "SELECT" => format!("{opened}{tag} OK [READ-WRITE] done\r\n"),
                 "UID" if rest.starts_with("UID COPY ") => format!("{tag} OK [COPYUID 42 7 91] copied\r\n"),
+                "UID" if rest.starts_with("UID MOVE ") && caps == "IMAP4rev1 MOVE" => {
+                    format!("* 2 EXISTS\r\n* 2 EXPUNGE\r\n{tag} NO could not move every message\r\n")
+                }
                 "UID" if rest.starts_with("UID MOVE ") => {
                     format!("* OK [COPYUID 42 7:9 91,95:96] moved\r\n{tag} OK done\r\n")
                 }
@@ -778,6 +781,23 @@ async fn a_refusal_after_uid_copy_reports_the_copy_already_made() {
     assert_eq!(recorded(&seen, "UID COPY").await, 1);
     assert_eq!(recorded(&seen, "UID STORE").await, 1);
     assert_eq!(recorded(&seen, "UID EXPUNGE").await, 0);
+}
+
+#[tokio::test]
+async fn a_tagged_no_after_expunge_leaves_the_source_available_for_reconciliation() {
+    let (server, seen) = recording_server_with("IMAP4rev1 MOVE", "").await;
+    let creds = Credentials::Password("pw".into());
+    let mut conn =
+        ImapConnection::connect_with_timeout(&server, "me@example.com", &creds, Duration::from_secs(5)).await.unwrap();
+    conn.select("Trash").await.unwrap();
+    let mut copied = Vec::new();
+    let err = conn.move_with_uids(&[1, 2], "INBOX", &mut copied).await.unwrap_err();
+    assert!(matches!(err, ProtocolError::Imap(async_imap::error::Error::No(_))));
+    assert!(copied.is_empty());
+    let remaining = conn.fetch_flags(&[1, 2]).await.unwrap();
+    assert_eq!(remaining.iter().map(|(uid, _)| *uid).collect::<Vec<_>>(), [1]);
+    assert_eq!(recorded(&seen, "UID MOVE 1:2 ").await, 1);
+    assert_eq!(recorded(&seen, "UID FETCH 1:2 ").await, 1);
 }
 
 #[tokio::test]

@@ -740,6 +740,71 @@ async fn an_unverified_rename_cannot_redirect_a_rule_or_a_manual_move() {
 }
 
 #[tokio::test]
+async fn renaming_a_parent_preserves_child_recovery_and_rule_protection_across_restart() {
+    use rustle_domain::{Rule, RuleAction, RuleField};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("child-recovery.db");
+    let key = rustle_storage::DbKey::generate().unwrap();
+    let mut s = setup();
+    s.store = Store::open(&path, &key).unwrap();
+    let account = s.account.id;
+    assert_eq!(s.store.insert_account(&s.account.config).unwrap(), account);
+    s.server.add_folder("P", None);
+    s.server.add_folder("P/Work", None);
+    s.server.deliver("P/Work", "original", "x@example.com", 1);
+    s.sync().await;
+    let parent = folder_id(&s, "P");
+    let work = folder_id(&s, "P/Work");
+    s.store
+        .save_rule(&Rule {
+            id: None,
+            account,
+            field: RuleField::Subject,
+            contains: "plan".into(),
+            action: RuleAction::Move(work),
+            enabled: true,
+        })
+        .unwrap();
+
+    s.server.disconnect_after_rename(true);
+    assert!(s.pool().delete_folder_confirmed(work, true).await.is_err());
+    let temporary = s.store.pending_folder_renames(account).unwrap().remove(0).1;
+    s.server.unreachable(false);
+    s.server.fail_folder(Some(&temporary));
+    assert_eq!(s.sync().await.folder_errors.len(), 1);
+    s.server.add_folder("P/Work", None);
+    // Even a matching UIDVALIDITY at the reused path cannot bypass recovery.
+    assert!(s.pool().rename_folder(work, "Other").await.is_err());
+    s.server.reset_uid_validity("P/Work");
+    s.server.deliver("P/Work", "replacement", "x@example.com", 2);
+    s.pool().rename_folder(parent, "Q").await.unwrap();
+    let renamed = temporary.replacen("P/", "Q/", 1);
+    assert!(s.server.has_folder(&renamed));
+    s.server.fail_folder(Some(&renamed));
+
+    drop(s.store);
+    s.store = Store::open(&path, &key).unwrap();
+    assert_eq!(s.store.pending_folder_renames(account).unwrap(), [(work, renamed.clone())]);
+    let uid = s.server.deliver("INBOX", "plan", "friend@example.com", 3);
+    let report = s.sync().await;
+    assert_eq!(report.folder_errors.len(), 1);
+    let pool = s.pool();
+    let (notices, rules) = rustle_engine::rules::on_new_mail(&s.store, &pool, account, report.new_mail).await;
+    assert!(rules.moved.is_empty());
+    assert_eq!(notices.len(), 1);
+    assert!(pool.move_messages(&[notices[0].message], work).await.is_err());
+    assert_eq!(s.server.uids("INBOX"), [uid]);
+    assert_eq!(s.server.uids("Q/Work"), [1]);
+
+    s.server.fail_folder(None);
+    assert!(s.sync().await.folder_errors.is_empty());
+    assert_eq!(folder_id(&s, &renamed), work);
+    assert_ne!(folder_id(&s, "Q/Work"), work);
+    assert_eq!(s.store.rules(account).unwrap()[0].action, RuleAction::Move(work));
+    assert!(s.store.pending_folder_renames(account).unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn losing_the_temporary_folder_never_redirects_old_moves_to_a_replacement() {
     use rustle_domain::{Rule, RuleAction, RuleField};
     for disappeared in [true, false] {
@@ -795,6 +860,44 @@ async fn losing_the_temporary_folder_never_redirects_old_moves_to_a_replacement(
             assert_eq!(s.server.uids(&temporary), [1]);
         }
     }
+}
+
+#[tokio::test]
+async fn a_new_archive_at_the_old_name_syncs_without_inheriting_move_rules() {
+    use rustle_domain::{Rule, RuleAction, RuleField};
+    let s = setup();
+    let (work, temporary) = interrupt_removal(&s).await;
+    let account = s.account.id;
+    let rule = Rule {
+        id: None,
+        account,
+        field: RuleField::Subject,
+        contains: "plan".into(),
+        action: RuleAction::Move(work),
+        enabled: true,
+    };
+    s.store.save_rule(&rule).unwrap();
+    assert_eq!(s.sync().await.folder_errors.len(), 1);
+    s.server.remove_folder(&temporary);
+    s.server.fail_folder(None);
+    s.server.add_folder("Work", Some(FolderRole::Archive));
+    s.server.reset_uid_validity("Work");
+    s.server.deliver("Work", "replacement", "x@example.com", 2);
+
+    assert!(s.sync().await.folder_errors.is_empty());
+    let archive = folder_id(&s, "Work");
+    assert_ne!(archive, work);
+    assert_eq!(s.store.folder(archive).unwrap().role, Some(FolderRole::Archive));
+    assert_eq!(s.store.list_messages(archive, 1, 0).unwrap()[0].subject, "replacement");
+    assert!(s.store.pending_folder_renames(account).unwrap().is_empty());
+    let paused = &s.store.rules(account).unwrap()[0];
+    assert_eq!(paused.action, RuleAction::DetachedMove);
+    assert!(!paused.enabled);
+
+    s.server.deliver("Work", "more", "x@example.com", 3);
+    let report = s.pool().refresh_folders(account, &[archive], &SyncOptions::default()).await.unwrap();
+    assert!(report.folder_errors.is_empty());
+    assert_eq!(s.store.count_messages(archive).unwrap(), 2);
 }
 
 #[tokio::test]

@@ -233,7 +233,10 @@ impl SessionPool {
             return Err(EngineError::Invalid("bad draft mark".into()));
         }
         let Some(draft) = draft else { return Ok(self.store.queued_server_delete(account, token)?) };
-        self.store.cancel_server_upload(account, token)?;
+        let revision = draft.upload_revision.as_deref();
+        if !self.store.begin_server_upload(account, token, revision)? && revision.is_some() {
+            return Ok(None);
+        }
         let local = snapshot(self.local_draft_parts(&draft)).await?;
         if let Some(src) = draft.attachments_from
             && !self.store.has_body(src)?

@@ -57,10 +57,23 @@ pub fn as_draft(item: &OutboxItem) -> DraftContent {
 impl MailView {
     /// Read the outbox again after something in it changed.
     pub(super) fn refresh_outbox(&mut self, cx: &mut Context<Self>) {
-        self.outbox = self.state.store().outbox_list().unwrap_or_else(|e| {
+        let items = self.state.store().outbox_list().unwrap_or_else(|e| {
             tracing::error!(error = %e, "could not read the outbox");
             Vec::new()
         });
+        let check = |view: &mut Self, cx: &mut Context<Self>| {
+            if let Some(old) = view.state.retire_schedule(&items) {
+                if view.before_print.as_ref() == Some(&old) {
+                    view.before_print = Some(Status::Idle);
+                }
+                cx.notify();
+            }
+        };
+        check(self, cx);
+        for (_, reader) in &self.readers {
+            let _ = reader.update(cx, |view, _, cx| check(view, cx));
+        }
+        self.outbox = items;
         if self.outbox.is_empty() {
             self.show_outbox = false;
         }

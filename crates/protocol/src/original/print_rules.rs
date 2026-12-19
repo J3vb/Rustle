@@ -1,4 +1,4 @@
-//! Resolve newsletter visibility before stripping all sender CSS from a print page.
+//! Resolve newsletter visibility before removing styles from print pages or individual HTML parts.
 
 use std::collections::{HashMap, HashSet};
 
@@ -6,10 +6,11 @@ use html5ever::Attribute;
 use markup5ever_rcdom::{NodeData, RcDom};
 
 const FIRST_CHILD: &str = ":first-child";
+const LAST_CHILD: &str = ":last-child";
 
-// display, visibility, opacity, max-height, overflow-y, min-height.
+// display:none, visibility, opacity, max-height, overflow-y, min-height, height, display with a sized box.
 // Each declaration records !important and the condition tested in visibility().
-const PROPERTIES: usize = 6;
+const PROPERTIES: usize = 8;
 type Declarations = [Option<(bool, bool)>; PROPERTIES];
 type Specificity = (usize, usize, usize);
 type Priority = (bool, bool, Specificity, usize);
@@ -62,24 +63,38 @@ struct PrintRules {
 /// Drop hidden subtrees while the elements still have their classes, ids and styles.
 /// The page builder strips the styles afterwards, including rules we did not interpret.
 pub(super) fn prune(dom: &RcDom) {
-    let rules = PrintRules::read(dom);
+    prune_for(dom, "print");
+}
+
+/// Each HTML part must resolve its own screen styles before being joined to another part.
+pub(super) fn prune_screen(dom: &RcDom) {
+    prune_for(dom, "screen");
+}
+
+fn prune_for(dom: &RcDom, medium: &str) {
+    let rules = PrintRules::read(dom, medium);
     let mut ancestors = Vec::new();
     let mut todo = vec![(dom.document.clone(), 0, Element::new(), true)];
     while let Some((node, depth, keys, visible)) = todo.pop() {
         ancestors.truncate(depth);
         ancestors.push(keys);
-        let mut first_element = true;
-        node.children.borrow_mut().retain(|child| {
+        // Count elements before pruning: hidden siblings count, text and comments do not.
+        let mut children = node.children.borrow_mut();
+        let count = children.iter().filter(|child| matches!(child.data, NodeData::Element { .. })).count();
+        let mut position = 0;
+        children.retain(|child| {
             let NodeData::Element { name, attrs, .. } = &child.data else { return visible };
-            // Text does not count for :first-child, but even a hidden element does.
-            let first = std::mem::take(&mut first_element);
+            position += 1;
             let attrs = attrs.borrow();
             if attr(&attrs, "hidden").is_some() {
                 return false;
             }
             let mut keys = Element::from(["*".to_string(), str::to_ascii_lowercase(&name.local)]);
-            if first {
+            if position == 1 {
                 keys.insert(FIRST_CHILD.to_string());
+            }
+            if position == count {
+                keys.insert(LAST_CHILD.to_string());
             }
             if let Some(id) = attr(&attrs, "id") {
                 keys.insert(format!("#{id}"));
@@ -87,7 +102,8 @@ pub(super) fn prune(dom: &RcDom) {
             if let Some(names) = attr(&attrs, "class") {
                 keys.extend(names.split_ascii_whitespace().map(|name| format!(".{name}")));
             }
-            let Some(show) = rules.visibility(&keys, &ancestors, attr(&attrs, "style"), visible) else {
+            let inline_css = attr(&attrs, "style");
+            let Some(show) = rules.visibility(&name.local, &keys, &ancestors, inline_css, visible) else {
                 return false;
             };
             if !show && child.children.borrow().is_empty() {
@@ -104,7 +120,7 @@ fn attr<'a>(attrs: &'a [Attribute], name: &str) -> Option<&'a str> {
 }
 
 impl PrintRules {
-    fn read(dom: &RcDom) -> Self {
+    fn read(dom: &RcDom, medium: &str) -> Self {
         let mut rules = Self::default();
         let mut todo = vec![dom.document.clone()];
         while let Some(node) = todo.pop() {
@@ -115,7 +131,7 @@ impl PrintRules {
                 }
                 if &*name.local == "style"
                     && &*name.ns == "http://www.w3.org/1999/xhtml"
-                    && applies_to_print(&attrs.borrow())
+                    && applies_to(&attrs.borrow(), medium)
                 {
                     let mut css = String::new();
                     for child in node.children.borrow().iter() {
@@ -123,7 +139,7 @@ impl PrintRules {
                             css.push_str(&contents.borrow());
                         }
                     }
-                    rules.add_sheet(&css);
+                    rules.add_sheet(&css, medium);
                 }
             }
             // Later equal-priority rules win, including across style elements.
@@ -132,7 +148,7 @@ impl PrintRules {
         rules
     }
 
-    fn add_sheet(&mut self, css: &str) {
+    fn add_sheet(&mut self, css: &str, medium: &str) {
         enum Scope<'a> {
             Sheet,
             Rule(&'a str),
@@ -150,7 +166,7 @@ impl PrintRules {
                 } else if let Some(at) = part.strip_prefix('@') {
                     let at = at.to_ascii_lowercase();
                     match at.strip_prefix("media") {
-                        Some(query) if print_media(query) => Scope::Sheet,
+                        Some(query) if matches_media(query, medium) => Scope::Sheet,
                         _ => Scope::Skip,
                     }
                 } else {
@@ -170,7 +186,7 @@ impl PrintRules {
         }
     }
 
-    /// Tags, classes, ids and :first-child, optionally scoped by ancestors.
+    /// Tags, classes, ids, :first-child and :last-child, optionally scoped by ancestors.
     fn add_selector(&mut self, selector: &str, declarations: Declarations) {
         let mut ancestors = Vec::new();
         let mut parents = Chain::new();
@@ -198,11 +214,12 @@ impl PrintRules {
                 if token == "*" {
                     names.push(token.to_string());
                 } else if token.starts_with(':') {
-                    if !token.eq_ignore_ascii_case(FIRST_CHILD) {
+                    let pseudo = token.to_ascii_lowercase();
+                    if !matches!(pseudo.as_str(), FIRST_CHILD | LAST_CHILD) {
                         return;
                     }
                     specificity.1 += 1;
-                    names.push(FIRST_CHILD.to_string());
+                    names.push(pseudo);
                 } else if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
                     || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
                 {
@@ -232,7 +249,14 @@ impl PrintRules {
     }
 
     /// Display, opacity and clipping can hide a whole subtree. A descendant can restore visibility.
-    fn visibility(&self, keys: &Element, ancestors: &[Element], inline: Option<&str>, parent: bool) -> Option<bool> {
+    fn visibility(
+        &self,
+        tag: &str,
+        keys: &Element,
+        ancestors: &[Element],
+        inline: Option<&str>,
+        parent: bool,
+    ) -> Option<bool> {
         let mut winners: [Option<(Priority, bool)>; PROPERTIES] = [None; PROPERTIES];
         let mut apply = |values: Declarations, inline, specificity, order| {
             for (slot, value) in winners.iter_mut().zip(values) {
@@ -252,24 +276,80 @@ impl PrintRules {
             apply(declarations(&mask_values(css)), true, (0, 0, 0), 0);
         }
         let chosen = winners.map(|winner| winner.map(|(_, value)| value));
-        let [display, visibility, opacity, zero_max, clips_y, has_min] = chosen;
-        // A minimum height can keep the box open even if its maximum height is zero.
-        let collapsed = zero_max == Some(true) && clips_y == Some(true) && has_min != Some(true);
-        if display == Some(true) || opacity == Some(true) || collapsed {
+        let [display_none, visibility, opacity, zero_max, clips_y, has_min, zero_height, sized] = chosen;
+        // A positive minimum keeps the box open. Ordinary inline text ignores height constraints.
+        let collapsed = clips_y == Some(true)
+            && (zero_height == Some(true) || zero_max == Some(true))
+            && has_min != Some(true)
+            && sized.unwrap_or_else(|| sized_by_default(tag));
+        if display_none == Some(true) || opacity == Some(true) || collapsed {
             return None;
         }
         Some(visibility.map_or(parent, |hidden| !hidden))
     }
 }
 
-fn print_media(query: &str) -> bool {
-    query.split(',').map(str::trim_ascii).any(|s| s.eq_ignore_ascii_case("print") || s.eq_ignore_ascii_case("all"))
+/// Common HTML block boxes and replaced elements, before any display override.
+fn sized_by_default(tag: &str) -> bool {
+    matches!(
+        tag,
+        "address"
+            | "article"
+            | "aside"
+            | "blockquote"
+            | "body"
+            | "button"
+            | "canvas"
+            | "center"
+            | "dd"
+            | "details"
+            | "dialog"
+            | "dir"
+            | "div"
+            | "dl"
+            | "dt"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "header"
+            | "hgroup"
+            | "hr"
+            | "html"
+            | "img"
+            | "input"
+            | "li"
+            | "main"
+            | "menu"
+            | "nav"
+            | "ol"
+            | "p"
+            | "pre"
+            | "section"
+            | "select"
+            | "summary"
+            | "svg"
+            | "textarea"
+            | "ul"
+            | "video"
+    )
 }
 
-fn applies_to_print(attrs: &[Attribute]) -> bool {
+fn matches_media(query: &str, medium: &str) -> bool {
+    query.split(',').map(str::trim_ascii).any(|s| s.eq_ignore_ascii_case(medium) || s.eq_ignore_ascii_case("all"))
+}
+
+fn applies_to(attrs: &[Attribute], medium: &str) -> bool {
     attrs.iter().all(|a| match &*a.name.local {
         "type" => a.value.trim_ascii().eq_ignore_ascii_case("text/css"),
-        "media" => print_media(&a.value),
+        "media" => matches_media(&a.value, medium),
         "title" | "disabled" | "scoped" => false,
         _ => true,
     })
@@ -323,29 +403,55 @@ fn declarations(css: &str) -> Declarations {
             Some((v, flag)) if flag.trim_ascii() == "important" => (v.trim_ascii(), true),
             _ => (value.as_str(), false),
         };
-        let (property, flag) = match name.trim_ascii().to_ascii_lowercase().as_str() {
-            "display" => (Some(0), value == "none"),
-            "visibility" => (Some(1), matches!(value, "hidden" | "collapse")),
+        let mut set = |index: usize, flag| {
+            if important || !matches!(values[index], Some((true, _))) {
+                values[index] = Some((important, flag));
+            }
+        };
+        match name.trim_ascii().to_ascii_lowercase().as_str() {
+            "display" => {
+                // Both flags must follow the same cascade, including !important and all.
+                set(0, value == "none");
+                let sized = value.split_ascii_whitespace().any(|word| {
+                    matches!(
+                        word,
+                        "block"
+                            | "inline-block"
+                            | "flow-root"
+                            | "list-item"
+                            | "flex"
+                            | "inline-flex"
+                            | "grid"
+                            | "inline-grid"
+                    )
+                });
+                set(7, sized);
+            }
+            "visibility" => set(1, matches!(value, "hidden" | "collapse")),
             "opacity" => {
                 let n = value.strip_suffix('%').unwrap_or(value).parse::<f32>();
-                (Some(2), n.is_ok_and(|v| v.is_finite() && v <= 0.0))
+                set(2, n.is_ok_and(|v| v.is_finite() && v <= 0.0));
             }
-            "max-height" => (Some(3), zero_length(value)),
+            "max-height" => set(3, zero_length(value)),
             "overflow" => {
                 let mut axes = value.split_ascii_whitespace();
                 let first = axes.next();
                 let vertical = axes.next().or(first);
-                (Some(4), axes.next().is_none() && matches!(vertical, Some("hidden" | "clip")))
+                set(4, axes.next().is_none() && matches!(vertical, Some("hidden" | "clip")));
             }
-            "overflow-y" => (Some(4), matches!(value, "hidden" | "clip")),
-            "min-height" => (Some(5), !matches!(value, "auto" | "initial" | "unset") && !zero_length(value)),
-            "all" => (None, false),
-            _ => continue,
-        };
-        for (index, slot) in values.iter_mut().enumerate() {
-            if property.is_none_or(|p| p == index) && (important || !matches!(slot, Some((true, _)))) {
-                *slot = Some((important, flag));
+            "overflow-y" => set(4, matches!(value, "hidden" | "clip")),
+            "min-height" => {
+                // A zero percentage imposes no minimum, even with a definite parent height.
+                let zero_percent = value.strip_suffix('%').is_some_and(|n| n.parse::<f64>() == Ok(0.0));
+                set(5, !matches!(value, "auto" | "initial" | "unset") && !zero_length(value) && !zero_percent);
             }
+            "height" => set(6, zero_length(value)),
+            "all" => {
+                for index in 0..PROPERTIES {
+                    set(index, false);
+                }
+            }
+            _ => {}
         }
     }
     values

@@ -364,6 +364,7 @@ fn draft_with(seed: &Seed, typed: &Typed, to: Vec<String>, cc: Vec<String>, bcc:
         send_at: None,
         from: None,
         message_id: None,
+        upload_revision: None,
     }
 }
 
