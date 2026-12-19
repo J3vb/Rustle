@@ -356,8 +356,8 @@ RRULE:FREQ=MINUTELY\nRDATE:20261203T003030Z\nEND:VEVENT");
     let start_f = in_frame(&start, frame);
     let day = |d: u32, h: u32, m: u32| start_f + (at(2026, 12, d, h, m) - at(2026, 12, 1, 0, 0));
     let windows = [(day(1, 0, 0), day(1, 23, 59)), (day(3, 0, 0), day(3, 1, 0))];
-    let found = repeat(ev, ev.rrule.as_deref().unwrap(), start_f, frame, &windows).unwrap();
-    assert_eq!(found.iter().filter(|t| **t <= windows[0].1).count(), usize::from(MAX_PER_EVENT));
+    let found = repeat(ev, ev.rrule.as_deref().unwrap(), start_f, frame, &windows, &HashMap::new()).unwrap();
+    assert_eq!(found.iter().filter(|t| **t <= windows[0].1).count(), BASE_WINDOW_LIMIT);
     assert_eq!(found.iter().filter(|t| **t >= windows[1].0).count(), 62, "the later window still gets its times");
 }
 
@@ -447,4 +447,71 @@ fn an_hourly_series_fills_the_last_day_of_a_six_week_grid() {
     let last = expand(&events, to - Duration::days(1), to, &BRUSSELS);
     assert_eq!(grid.len(), 42 * 24);
     assert_eq!(&grid[41 * 24..], last);
+}
+
+#[test]
+fn one_long_period_cannot_hide_a_later_day_of_hourly_events_or_alarms() {
+    let events = cal("BEGIN:VEVENT\nUID:long\nDTSTART:20260101T000000\nDURATION:PT30M\nRRULE:FREQ=HOURLY\n\
+RDATE;VALUE=PERIOD:20260101T001500/P60D\n\
+BEGIN:VALARM\nACTION:DISPLAY\nTRIGGER;RELATED=END:-PT5M\nEND:VALARM\nEND:VEVENT");
+    let june = at(2026, 6, 15, 0, 0);
+    let day = expand(&events, june, june + Duration::days(1), &BRUSSELS);
+    assert_eq!(day.len(), 24);
+    for (hour, event) in day.iter().enumerate() {
+        let start = june + Duration::hours(hour as i64);
+        assert_eq!(event.start, start);
+        assert_eq!(event.end, start + Duration::minutes(30));
+        assert_eq!(event.reminders, [start + Duration::minutes(25)]);
+    }
+
+    // The extra period must still be found when it starts well before the normal search window.
+    let february = at(2026, 2, 15, 0, 0);
+    let day = expand(&events, february, february + Duration::days(1), &BRUSSELS);
+    assert_eq!(day.len(), 25);
+    assert_eq!(day[0].start, at(2026, 1, 1, 0, 15));
+    assert_eq!(day[0].end, at(2026, 3, 2, 0, 15));
+    assert_eq!(day[0].reminders, [at(2026, 3, 2, 0, 10)]);
+}
+
+#[test]
+fn explicit_periods_after_until_respect_exclusions_overrides_duplicates_and_end_bounds() {
+    let events = cal("BEGIN:VEVENT\nUID:p\nDTSTART:20260101T080000\nDURATION:PT30M\n\
+RRULE:FREQ=DAILY;UNTIL=20260102T080000\nRDATE:20260103T080000\n\
+RDATE;VALUE=PERIOD:20260103T080000/20260203T100000,20260104T080000/P60D,20260105T080000/P60D\n\
+EXDATE:20260104T080000\nEND:VEVENT\n\
+BEGIN:VEVENT\nUID:p\nRECURRENCE-ID:20260105T080000\nSTATUS:CANCELLED\nEND:VEVENT");
+    let end = at(2026, 2, 3, 10, 0);
+    let found = expand(&events, end - Duration::minutes(1), end, &BRUSSELS);
+    assert_eq!(found.len(), 1);
+    assert_eq!((found[0].start, found[0].end), (at(2026, 1, 3, 8, 0), end));
+    assert!(expand(&events, end, end + Duration::hours(1), &BRUSSELS).is_empty());
+}
+
+#[test]
+fn half_hourly_occurrences_match_the_day_view_through_the_last_day_of_the_grid() {
+    let from = at(2026, 12, 1, 0, 0);
+    let to = from + Duration::days(42);
+    for rule in ["FREQ=MINUTELY;INTERVAL=30", "FREQ=HOURLY;BYMINUTE=0,30"] {
+        let events = cal(&format!(
+            "BEGIN:VEVENT\nUID:h\nDTSTART:20261101T000000\nDURATION:PT15M\nRRULE:{rule}\nEND:VEVENT"
+        ));
+        let grid = expand(&events, from, to, &BRUSSELS);
+        assert_eq!(grid.len(), 42 * 48, "{rule}");
+        for (slot, event) in grid.iter().enumerate() {
+            assert_eq!(event.start, from + Duration::minutes(30 * slot as i64));
+        }
+        let last = expand(&events, to - Duration::days(1), to, &BRUSSELS);
+        assert_eq!(&grid[41 * 48..], last);
+    }
+}
+
+#[test]
+fn a_full_rule_window_keeps_an_independent_bounded_allowance_for_explicit_dates() {
+    let events = cal("BEGIN:VEVENT\nUID:m\nDTSTART:20261201T000000\nRRULE:FREQ=MINUTELY\n\
+RDATE:20261201T235930\nEND:VEVENT");
+    let from = at(2026, 12, 1, 0, 0);
+    let day = expand(&events, from, from + Duration::days(1), &BRUSSELS);
+    assert_eq!(day.len(), BASE_WINDOW_LIMIT + 1);
+    assert_eq!(day.last().unwrap().start, from + Duration::days(1) - Duration::seconds(30));
+    assert_eq!(window_limit(Duration::days(1_000_000)), MAX_WINDOW_LIMIT);
 }

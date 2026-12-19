@@ -1,6 +1,6 @@
 //! Turn events (repeating or not) into the concrete times they happen.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, Duration, NaiveDateTime, NaiveTime, Offset, TimeZone, Utc};
 use rrule::{RRule, Tz as RTz, Unvalidated};
@@ -71,8 +71,15 @@ pub struct Occurrence {
     pub reminder_utc: Vec<Option<DateTime<Utc>>>,
 }
 
-/// Enough room for hourly events across a six-week grid plus padding and DST.
-const MAX_PER_EVENT: u16 = 1200;
+/// Small windows keep the original limit. A longer grid gets room for every quarter hour
+/// of its padded span, with a hard ceiling even for excessive durations or display ranges.
+const BASE_WINDOW_LIMIT: usize = 1_200;
+const MAX_WINDOW_LIMIT: usize = 8_192;
+
+fn window_limit(span: Duration) -> usize {
+    let count = span.num_minutes() / 15 + 1;
+    count.clamp(BASE_WINDOW_LIMIT as i64, MAX_WINDOW_LIMIT as i64) as usize
+}
 
 /// Times are worked out in the event's own zone. Dates, floating times and
 /// zones we don't know are kept as plain clock times.
@@ -516,31 +523,28 @@ pub fn expand(events: &[VEvent], from: NaiveDateTime, to: NaiveDateTime, zone: &
         let start_f = in_frame(&start, frame);
         let length = event_length(ev, &start, start_f, &end, frame);
         let all_day = start.is_date();
-        let periods: HashMap<_, _> =
-            ev.periods.iter().map(|(s, e)| (in_frame(s, frame), in_frame(e, frame))).filter(|(s, e)| e > s).collect();
+        let periods: HashMap<_, _> = ev
+            .periods
+            .iter()
+            .take(MAX_STEPS)
+            .map(|(s, e)| (in_frame(s, frame), in_frame(e, frame)))
+            .filter(|(s, e)| e > s)
+            .collect();
 
         let starts: Vec<DateTime<RTz>> = match (&ev.rrule, &ev.recurrence_id) {
             (Some(rule), None) => {
-                let longest = periods.iter().map(|(s, e)| *e - *s).fold(length, Duration::max);
-                let windows = overrides.repeat_windows(ev.uid.as_str(), frame, longest, from, to);
-                repeat(ev, rule, start_f, frame, &windows).unwrap_or_else(|e| {
+                let windows = overrides.repeat_windows(ev.uid.as_str(), frame, length, from, to);
+                repeat(ev, rule, start_f, frame, &windows, &periods).unwrap_or_else(|e| {
                     debug!(uid = %ev.uid, error = %e, "repeat rule not understood; showing the first time only");
                     vec![start_f]
                 })
             }
             _ => {
-                let exdates: HashSet<DateTime<RTz>> = ev.exdates.iter().map(|d| in_frame(d, frame)).collect();
-                let mut v = Vec::with_capacity(1 + ev.rdates.len());
-                if !exdates.contains(&start_f) {
-                    v.push(start_f);
-                }
-                for d in &ev.rdates {
-                    let dt = in_frame(d, frame);
-                    if !exdates.contains(&dt) && !v.contains(&dt) {
-                        v.push(dt);
-                    }
-                }
-                v
+                let mut seen: HashSet<_> = ev.exdates.iter().map(|d| in_frame(d, frame)).collect();
+                std::iter::once(start_f)
+                    .chain(ev.rdates.iter().take(MAX_STEPS).map(|d| in_frame(d, frame)))
+                    .filter(|dt| seen.insert(*dt))
+                    .collect()
             }
         };
         let skip_utc = if ev.recurrence_id.is_none() { overrides.utc.get(ev.uid.as_str()) } else { None };
@@ -641,6 +645,7 @@ fn repeat(
     start: DateTime<RTz>,
     frame: Frame,
     windows: &[(DateTime<RTz>, DateTime<RTz>)],
+    periods: &HashMap<DateTime<RTz>, DateTime<RTz>>,
 ) -> Result<Vec<DateTime<RTz>>, String> {
     // UNTIL is applied here, so its zone can never clash with DTSTART's.
     let mut until = None;
@@ -670,34 +675,50 @@ fn repeat(
         return Ok(Vec::new());
     };
     let rule_before = until.map_or(max_before, |u| u.min(max_before));
-    // Each window has its own budget, so one window full of times leaves room for the others.
-    let cap = usize::from(MAX_PER_EVENT);
-    let mut used = vec![0usize; windows.len()];
-    let mut room_for = |dt: DateTime<RTz>| {
-        let open: Vec<usize> =
-            (0..windows.len()).filter(|&i| windows[i].0 <= dt && dt <= windows[i].1 && used[i] < cap).collect();
-        open.iter().for_each(|&i| used[i] += 1);
-        (!open.is_empty(), used.iter().all(|n| *n >= cap))
-    };
-    let mut dates = Vec::new();
+    // Each inverse-shifted window keeps its own quota. A long explicit PERIOD never
+    // expands the rule's lookback or spends the quota needed for ordinary occurrences.
+    let mut rule_slots: Vec<_> = windows.iter().map(|&(a, b)| window_limit(b - a)).collect();
+    let mut explicit_slots = rule_slots.clone();
+    let mut dates = BTreeSet::new();
     for dt in set.into_iter().take(MAX_STEPS).take_while(|dt| rule_before >= start && *dt <= rule_before) {
-        let (room, full) = room_for(dt);
-        if room {
-            dates.push(dt);
+        if reserve(windows, &mut rule_slots, dt, dt) {
+            dates.insert(dt);
         }
-        if full {
+        if rule_slots.iter().all(|n| *n == 0) {
             break;
         }
     }
-    // RFC 5545 §3.8.5.2: UNTIL bounds RRULE only, never explicit RDATE entries.
-    for d in &ev.rdates {
+
+    // UNTIL limits RRULE only. Check each RDATE with its own end, including periods
+    // starting before all regular windows. The final overlap check also applies overrides.
+    for d in ev.rdates.iter().take(MAX_STEPS) {
         let dt = in_frame(d, frame);
-        if !exdates.contains(&dt) && !dates.contains(&dt) && room_for(dt).0 {
-            dates.push(dt);
+        if exdates.contains(&dt) || dates.contains(&dt) {
+            continue;
+        }
+        let end = periods.get(&dt).copied().unwrap_or(dt);
+        if reserve(windows, &mut explicit_slots, dt, end) {
+            dates.insert(dt);
         }
     }
-    dates.sort();
-    Ok(dates)
+    Ok(dates.into_iter().collect())
+}
+
+/// Admit the date once, charging every matching window with space left.
+fn reserve(
+    windows: &[(DateTime<RTz>, DateTime<RTz>)],
+    remaining: &mut [usize],
+    start: DateTime<RTz>,
+    end: DateTime<RTz>,
+) -> bool {
+    let mut admitted = false;
+    for (&(after, before), slots) in windows.iter().zip(remaining) {
+        if *slots > 0 && after <= end && start <= before {
+            *slots -= 1;
+            admitted = true;
+        }
+    }
+    admitted
 }
 
 fn parse_until(value: &str, frame: Frame) -> Option<DateTime<RTz>> {
