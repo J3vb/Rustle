@@ -462,3 +462,30 @@ fn lock_now_flushes_held_delete_and_clears_own_clipboard(cx: &mut TestAppContext
         "clipboard cleared on lock"
     );
 }
+
+#[gpui::test]
+fn a_failed_save_keeps_the_editor_and_lock_recovers_the_latest_version(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    let security = security_with_password();
+    view.update(cx, |v, cx| v.use_security(Some(security.clone()), cx));
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let into = seen.clone();
+    cx.update(|_, cx| cx.subscribe(&view, move |_, l: &Locked, _| into.borrow_mut().push(l.clone())).detach());
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("anna@example.be");
+    let editor = compose_of(&view, cx).unwrap();
+    assert!(editor.update(cx, |c, cx| c.save_draft(cx)));
+    editor.update(cx, |c, cx| {
+        c.disconnect_store();
+        c.set_body_for_test("Unsaved text", cx);
+    });
+    cx.simulate_keystrokes("escape");
+    assert!(compose_of(&view, cx).is_some());
+    assert!(rec.take().is_empty());
+    assert!(!view.update(cx, |v, cx| v.keep_drafts_before_closing(cx)));
+    view.update(cx, |v, cx| v.lock_now(Why::Asked, cx));
+    cx.run_until_parked();
+    let locked = seen.borrow();
+    let (_, _, draft) = security.key.unlock_draft(&locked[0].drafts[0]).unwrap();
+    assert_eq!(draft.body, "Unsaved text");
+}

@@ -217,3 +217,130 @@ fn send_and_its_buttons_sit_in_the_top_row(cx: &mut TestAppContext) {
     click(cx, "compose-send");
     assert!(matches!(&rec.take()[..], [Command::Send { .. }]));
 }
+
+#[gpui::test]
+fn reply_and_forward_wait_for_the_original(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_keystrokes("down");
+    for kind in [ComposeKind::Reply, ComposeKind::ReplyAll, ComposeKind::Forward] {
+        view.update(cx, |v, cx| v.start_compose(kind, cx));
+        assert!(compose_of(&view, cx).is_none());
+    }
+    let raw = b"From: Anna <anna@example.be>\r\nReply-To: team@example.be\r\nCc: b@example.be\r\n\r\nHi";
+    view.update(cx, |v, cx| {
+        v.state.store().save_body(v.state.selected().unwrap().id, raw).unwrap();
+        v.start_compose(ComposeKind::ReplyAll, cx);
+    });
+    let editor = compose_of(&view, cx).unwrap();
+    let (to, cc, _, body) = editor.read_with(cx, |c, cx| c.fields(cx));
+    assert!(to.contains("team@example.be"));
+    assert!(cc.contains("b@example.be"));
+    assert!(body.contains("> Hi"));
+}
+
+#[gpui::test]
+fn pasted_recipient_lines_stay_separate(cx: &mut TestAppContext) {
+    let (_view, rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_keystrokes("ctrl-n");
+    let list = "Ann <a@example.org>\r\nBart <b@example.org>\n";
+    cx.update(|_, cx| crate::view::write_clipboard(list.into(), cx));
+    cx.simulate_keystrokes("ctrl-v ctrl-enter");
+    match &rec.take()[..] {
+        [Command::Send { draft, .. }] => assert_eq!(draft.to, ["Ann <a@example.org>", "Bart <b@example.org>"]),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[gpui::test]
+fn tab_and_enter_cannot_replace_an_address_from_another_field(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let account = store.list_accounts().unwrap()[0].id;
+    store.upsert_contact(account, "1", "e", "Joann", &["joann@example.net".into()]).unwrap();
+    let (view, _rec, cx) = open_with(cx, store);
+    cx.simulate_keystrokes("ctrl-n");
+    let editor = compose_of(&view, cx).unwrap();
+    cx.simulate_input("ann@example.net");
+    cx.simulate_keystrokes("tab");
+    cx.simulate_input("joa");
+    assert!(cx.debug_bounds("suggestion-0").is_some());
+    click(cx, "compose-later");
+    cx.simulate_keystrokes("enter tab");
+    let (to, cc, _, _) = editor.read_with(cx, |c, cx| c.fields(cx));
+    assert_eq!(to, "ann@example.net");
+    assert_eq!(cc, "joa");
+}
+
+#[gpui::test]
+fn shared_alias_uses_the_selected_account(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let first = store.list_accounts().unwrap()[0].id;
+    let second = store.insert_account(&preset(Provider::Telenet, "second@telenet.be", "Second")).unwrap();
+    let alias = Address { name: None, email: "shared@example.org".into() };
+    for account in [first, second] {
+        store.set_aliases(account, std::slice::from_ref(&alias)).unwrap();
+    }
+    let (view, _rec, cx) = open_with(cx, store);
+    view.update(cx, |v, cx| {
+        let mut senders = v.senders();
+        senders.sort_by_key(|s| s.account != first);
+        let editor = cx.new(|cx| {
+            ComposeView::new(ComposeKind::Reply, Default::default(), senders, second, cx)
+                .prefer_sender(Some(&alias.email))
+        });
+        let sender = editor.read(cx).sender().unwrap();
+        assert_eq!(sender.account, second);
+        assert_eq!(sender.email, alias.email);
+    });
+}
+
+#[gpui::test]
+fn unavailable_alias_and_files_survive_reopening(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let account = store.list_accounts().unwrap()[0].id;
+    let dir = tempfile::tempdir().unwrap();
+    let content = rustle_domain::DraftContent {
+        to: "team@example.org".into(),
+        from: Some(Address { name: None, email: "removed@example.org".into() }),
+        files: vec![dir.path().join("offline.pdf")],
+        ..Default::default()
+    };
+    let id = store.save_draft(None, account, &content).unwrap();
+    let (view, rec, cx) = open_with(cx, store.clone());
+    view.update(cx, |v, cx| v.resume_draft(id, cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-enter");
+    assert!(rec.take().is_empty());
+    assert!(compose_of(&view, cx).unwrap().read_with(cx, |c, _| c.sender().is_none()));
+    click(cx, "compose-close");
+    assert!(rec.take().is_empty(), "the server copy was left alone");
+    let kept = store.get_draft(id).unwrap().unwrap().content;
+    assert_eq!(kept.from, content.from);
+    assert_eq!(kept.files, content.files);
+    view.update(cx, |v, cx| v.resume_draft(id, cx));
+    cx.run_until_parked();
+    click(cx, "compose-from");
+    assert!(compose_of(&view, cx).unwrap().read_with(cx, |c, _| c.sender().is_some()));
+}
+
+#[gpui::test]
+fn a_reader_owns_its_draft_until_it_closes(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    let first = view.read_with(cx, |v, _| v.state.messages[0].id);
+    view.read_with(cx, |v, _| v.state.store().save_body(first, RAW_WITH_ATTACHMENT).unwrap());
+    double_click(cx, "message-0");
+    let (_, reader, mut own) = own_windows(&view, cx).remove(0);
+    own.simulate_keystrokes("ctrl-r");
+    own.simulate_input("Latest version");
+    let editor = compose_of(&reader, &mut own).unwrap();
+    assert!(editor.update(&mut own, |c, cx| c.save_draft(cx)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("drafts-button").is_some());
+    let id = stored_drafts(&view, cx)[0].id;
+    view.update(cx, |v, cx| {
+        v.resume_draft(id, cx);
+        v.delete_draft(id, cx);
+        v.delete_draft(id, cx);
+    });
+    assert!(compose_of(&view, cx).is_none());
+    assert_eq!(stored_drafts(&view, cx).len(), 1);
+}

@@ -261,11 +261,11 @@ struct AfterLock {
     back: Option<Back>,
 }
 
-/// What a locked mail window passes on to the next one: the reminders that were snoozed or on
-/// screen (event ids and times only). Its place is in the layout file, saved at the lock.
+/// The lock passes on reminder ids and times, and encrypted drafts only when a save failed.
 #[derive(Clone)]
 struct Back {
     reminders: crate::reminders::KeptReminders,
+    drafts: Vec<rustle_storage::vault::LockedDraft>,
 }
 
 /// The small window that asks for the unlock password; opens the mail window once it is right.
@@ -379,7 +379,6 @@ fn open_main(
     let log_dir = paths.log_dir();
     // The demo must not change the real sign-in ids.
     let oauth_file = (!demo).then(|| paths.oauth_clients());
-    let reminders = back.map(|b| b.reminders);
     let place = layout_file.0.as_deref().map(Layout::load).and_then(|l| l.window);
     let mut options = placed_window_options("Rustle", 1280., 800., place, cx);
     if let Some(bar) = options.titlebar.as_mut() {
@@ -394,8 +393,11 @@ fn open_main(
                 view.use_oauth_file(file);
             }
             view.use_security(security, cx);
-            if let Some(kept) = reminders {
-                view.restore_reminders(kept);
+            if let Some(kept) = back {
+                view.restore_reminders(kept.reminders);
+                if !kept.drafts.is_empty() {
+                    view.recover_drafts(kept.drafts, cx);
+                }
             }
             if let Some(maker) = web_maker {
                 view.use_web(maker, cx);
@@ -424,7 +426,9 @@ fn open_main(
             // Not while a web view is being made: then the window closes right after.
             main.update(cx, |view, cx| {
                 view.save_before_closing();
-                view.keep_drafts_before_closing(cx);
+                if !view.keep_drafts_before_closing(cx) {
+                    return false;
+                }
                 // A delete that still waits for an undo goes to the server before the window is gone.
                 view.send_held_delete();
                 view.close_readers(cx);
@@ -446,7 +450,7 @@ fn open_main(
                 view::remove_taskbar_badge();
                 let stopping = view.update(cx, |v, _| v.take_engine_stopper());
                 view.update(cx, |v, _| v.save_layout_now());
-                let back = Some(Back { reminders: locked.reminders.clone() });
+                let back = Some(Back { reminders: locked.reminders.clone(), drafts: locked.drafts.clone() });
                 let after = AfterLock { not_kept: locked.not_kept.clone(), stopping, back };
                 // The unlock window opens first, so the app is never without a window. Without
                 // it the mail must not stay on screen: close Rustle instead.

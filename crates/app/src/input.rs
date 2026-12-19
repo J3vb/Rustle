@@ -86,6 +86,7 @@ pub struct TextInput {
     /// What a screen reader calls the field, when the placeholder is not a name.
     name: Option<SharedString>,
     masked: bool,
+    recipients: bool,
     /// No border or background of its own: the box around it draws them.
     bare: bool,
     selected_range: Range<usize>,
@@ -108,6 +109,7 @@ impl TextInput {
             placeholder: placeholder.into(),
             name: None,
             masked: false,
+            recipients: false,
             bare: false,
             selected_range: 0..0,
             selection_reversed: false,
@@ -122,6 +124,12 @@ impl TextInput {
     /// The name a screen reader says for the field, like the label shown beside it.
     pub fn named(mut self, name: impl Into<SharedString>) -> Self {
         self.name = Some(name.into());
+        self
+    }
+
+    /// Pasted lines in address fields must stay separate recipients.
+    pub fn recipients(mut self) -> Self {
+        self.recipients = true;
         self
     }
 
@@ -392,7 +400,8 @@ impl TextInput {
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            let text = text.trim_end_matches(['\r', '\n']).replace(['\r', '\n'], " ");
+            let separator = if self.recipients { ", " } else { " " };
+            let text = text.trim_end_matches(['\r', '\n']).replace("\r\n", "\n").replace(['\r', '\n'], separator);
             self.edit(self.selected_range.clone(), &text, Edit::Other, window, cx);
         }
     }

@@ -12,6 +12,10 @@ impl ComposeView {
     /// Engine work that puts this version in the server's Drafts folder. A copy kept
     /// for another account before (the sender was changed) is removed there.
     pub(super) fn server_copy(&mut self, cx: &App) -> Vec<Command> {
+        // Never replace a complete server copy with one missing a temporarily unavailable file.
+        if self.files.iter().any(|(_, size)| size.is_none()) {
+            return Vec::new();
+        }
         let (Some(sender), Some(token)) = (self.sender().cloned(), self.server_token.clone()) else {
             return Vec::new();
         };

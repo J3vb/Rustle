@@ -318,8 +318,18 @@ pub fn to_draft(seed: &Seed, typed: &Typed) -> Result<OutgoingDraft, String> {
 
 /// `name@domain`, with or without a name in front.
 fn is_address(entry: &str) -> bool {
+    // Never let the last pair of brackets hide a second pasted recipient.
+    let entry = entry.trim();
+    if let Some((name, rest)) = entry.rsplit_once('<') {
+        let quoted = name.trim().starts_with('"') && name.trim().ends_with('"');
+        if !rest.ends_with('>') || (!quoted && name.contains(['<', '>', '@'])) {
+            return false;
+        }
+    }
     let addr = email_of(entry);
-    matches!(addr.split_once('@'), Some((u, d)) if !u.is_empty() && !d.is_empty() && !addr.contains(' '))
+    matches!(addr.split_once('@'), Some((u, d)) if !u.is_empty() && !d.is_empty() && !d.contains('@'))
+        && !addr.contains(['<', '>'])
+        && !addr.chars().any(char::is_whitespace)
 }
 
 fn draft_with(seed: &Seed, typed: &Typed, to: Vec<String>, cc: Vec<String>, bcc: Vec<String>) -> OutgoingDraft {
@@ -498,7 +508,7 @@ pub fn complete(text: &str, a: &Address) -> String {
 /// and not addresses that are already in it.
 pub fn worth_suggesting(text: &str, found: Vec<Address>) -> Vec<Address> {
     let term = typed_term(text);
-    if term.chars().count() < 2 {
+    if term.chars().count() < 2 || is_address(term) {
         return Vec::new();
     }
     let head = &text[..term_start(text)];
@@ -731,7 +741,17 @@ mod tests {
         assert!(worth_suggesting("a", vec![ann.clone()]).is_empty());
         assert_eq!(worth_suggesting("an", vec![ann.clone(), anna.clone()]).len(), 2);
         assert_eq!(worth_suggesting("Ann <ann@example.net>, an", vec![ann.clone(), anna.clone()]), vec![anna]);
-        assert!(worth_suggesting("ann@example.net", vec![ann]).is_empty(), "typed in full already");
+        let joann = addr(None, "joann@example.net");
+        assert!(worth_suggesting("ann@example.net", vec![ann, joann.clone()]).is_empty());
+        assert!(worth_suggesting("Ann <ann@example.net>", vec![joann]).is_empty());
+    }
+
+    #[test]
+    fn joined_addresses_cannot_hide_a_recipient() {
+        assert!(!is_address("Anne <a@example.org> Bill <b@example.org>"));
+        assert!(!is_address("a@example.org Bill <b@example.org>"));
+        assert!(!is_address("Anne <a@example.org> b@example.org"));
+        assert!(is_address("\"Jones, Anne\" <a@example.org>"));
     }
 
     #[test]

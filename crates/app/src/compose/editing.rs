@@ -99,8 +99,10 @@ impl ComposeView {
         for path in paths {
             match std::fs::metadata(&path) {
                 Ok(meta) if meta.is_file() => {
-                    if !self.files.iter().any(|(p, _)| *p == path) {
-                        self.files.push((path, meta.len()));
+                    if let Some((_, size)) = self.files.iter_mut().find(|(p, _)| *p == path) {
+                        *size = Some(meta.len());
+                    } else {
+                        self.files.push((path, Some(meta.len())));
                     }
                 }
                 Ok(_) => debug!("skipped a folder dropped on compose"),

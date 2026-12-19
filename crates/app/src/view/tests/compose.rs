@@ -73,7 +73,8 @@ fn a_reply_to_a_subject_about_an_attachment_is_not_held(cx: &mut TestAppContext)
         has_attachments: false,
         references: Vec::new(),
     };
-    store.upsert_messages(inbox, &[invoice]).unwrap();
+    let id = store.upsert_messages(inbox, &[invoice]).unwrap()[0].1;
+    store.save_body(id, b"From: shop@example.be\r\n\r\nInvoice").unwrap();
     let (view, rec, cx) = open_with(cx, store);
     cx.simulate_keystrokes("down");
     rec.take();
@@ -377,7 +378,8 @@ fn mail_sent_to_an_alias_is_answered_from_it_and_a_draft_remembers_it(cx: &mut T
         has_attachments: false,
         references: Vec::new(),
     };
-    store.upsert_messages(inbox, &[order]).unwrap();
+    let id = store.upsert_messages(inbox, &[order]).unwrap()[0].1;
+    store.save_body(id, b"From: client@example.org\r\n\r\nOrder").unwrap();
     let (view, rec, cx) = open_with(cx, store);
     cx.simulate_keystrokes("down");
     rec.take();
@@ -527,4 +529,39 @@ fn closing_the_main_window_keeps_what_is_being_written(cx: &mut TestAppContext) 
     let store = view.read_with(cx, |v, _| v.state.store().clone());
     let drafts = store.list_drafts().unwrap();
     assert!(drafts.iter().any(|d| d.content.body.contains("Typed just now")), "{drafts:?}");
+}
+
+#[gpui::test]
+fn confirming_a_missing_attachment_keeps_the_schedule(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("anna@example.be");
+    let editor = compose_of(&view, cx).unwrap();
+    let at = chrono::Utc::now().timestamp_millis() + 86_400_000;
+    editor.update(cx, |c, cx| c.set_body_for_test("See the attached plan.", cx));
+    editor.update(cx, |c, cx| c.send_at(Some(at), cx));
+    assert!(rec.take().is_empty());
+    cx.simulate_keystrokes("ctrl-enter");
+    match &rec.take()[..] {
+        [Command::Send { draft, .. }] => assert_eq!(draft.send_at, Some(at)),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[gpui::test]
+fn closing_during_send_keeps_the_latest_text(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("anna@example.be");
+    cx.simulate_keystrokes("tab tab tab");
+    cx.simulate_input("Original");
+    cx.simulate_keystrokes("ctrl-enter");
+    cx.simulate_input(" plus my last edits");
+    assert!(view.update(cx, |v, cx| v.keep_drafts_before_closing(cx)));
+    let saved = stored_drafts(&view, cx).remove(0);
+    assert_eq!(saved.content.body, "Original plus my last edits");
+    rec.events.try_send(Event::SendQueued { account: saved.account, id: rustle_domain::OutboxId(1) }).unwrap();
+    cx.run_until_parked();
+    assert!(compose_of(&view, cx).is_some());
+    assert_eq!(stored_drafts(&view, cx)[0].content.body, saved.content.body);
 }

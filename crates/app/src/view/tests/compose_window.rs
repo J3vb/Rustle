@@ -217,3 +217,22 @@ fn an_invitation_answer_waits_while_a_message_is_being_sent(cx: &mut TestAppCont
     cx.simulate_click(accept, Modifiers::none());
     assert!(matches!(&rec.take()[..], [Command::Send { .. }, Command::WriteInviteAnswer { .. }]));
 }
+
+#[gpui::test]
+fn an_answer_only_finishes_the_editor_that_started_the_send(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("anna@example.be");
+    let editor = compose_of(&view, cx).unwrap();
+    editor.update(cx, |c, cx| {
+        assert!(c.save_draft(cx));
+        c.busy = true;
+    });
+    // The global send belongs to another action. A busy flag is not an ownership token.
+    cx.update(|_, cx| crate::view::compose_window::set_sending(true, cx));
+    let account = view.read_with(cx, |v, _| v.state.accounts[0].account.id);
+    rec.events.try_send(Event::SendQueued { account, id: rustle_domain::OutboxId(12) }).unwrap();
+    cx.run_until_parked();
+    assert_eq!(compose_of(&view, cx), Some(editor));
+    assert_eq!(stored_drafts(&view, cx).len(), 1);
+}

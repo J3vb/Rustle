@@ -16,6 +16,7 @@ use std::fmt;
 use std::sync::Mutex;
 
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
+use rustle_domain::{AccountId, DraftContent, DraftId};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 use zeroize::Zeroizing;
@@ -77,6 +78,52 @@ impl DbKey {
     /// password step and opening stays fast.
     pub(crate) fn sql_literal(&self) -> Zeroizing<String> {
         Zeroizing::new(format!("\"x'{}'\"", self.to_hex().as_str()))
+    }
+}
+
+/// An in-memory fallback for a draft that could not be written before locking.
+/// Only ciphertext crosses the lock screen. The database key can still be dropped.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LockedDraft {
+    nonce: [u8; NONCE_LEN],
+    sealed: Vec<u8>,
+}
+
+impl fmt::Debug for LockedDraft {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("LockedDraft(hidden)")
+    }
+}
+
+impl DbKey {
+    fn draft_key(&self) -> Result<LessSafeKey, VaultError> {
+        use aws_lc_rs::hmac;
+        let key = hmac::Key::new(hmac::HMAC_SHA256, self.0.as_ref());
+        let derived = hmac::sign(&key, b"Rustle draft recovery v1");
+        Ok(LessSafeKey::new(UnboundKey::new(&AES_256_GCM, derived.as_ref()).map_err(|_| VaultError::Crypto)?))
+    }
+
+    pub fn lock_draft(
+        &self,
+        id: Option<DraftId>,
+        account: AccountId,
+        draft: &DraftContent,
+    ) -> Result<LockedDraft, VaultError> {
+        let nonce = random()?;
+        let mut data = Zeroizing::new(serde_json::to_vec(&(id, account, draft)).map_err(|_| VaultError::Crypto)?);
+        self.draft_key()?
+            .seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from(b"rustle-draft"), &mut *data)
+            .map_err(|_| VaultError::Crypto)?;
+        Ok(LockedDraft { nonce, sealed: std::mem::take(&mut *data) })
+    }
+
+    pub fn unlock_draft(&self, draft: &LockedDraft) -> Result<(Option<DraftId>, AccountId, DraftContent), VaultError> {
+        let mut data = Zeroizing::new(draft.sealed.clone());
+        let opened = self
+            .draft_key()?
+            .open_in_place(Nonce::assume_unique_for_key(draft.nonce), Aad::from(b"rustle-draft"), &mut data)
+            .map_err(|_| VaultError::Crypto)?;
+        serde_json::from_slice(opened).map_err(|_| VaultError::Crypto)
     }
 }
 
@@ -311,6 +358,15 @@ fn sealing_key(key: &[u8; KEY_LEN]) -> Result<LessSafeKey, VaultError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_same_vault_recovers_unsaved_edits() {
+        let key = DbKey::generate().unwrap();
+        let data = DraftContent { body: "Final edits".into(), ..Default::default() };
+        let backup = key.lock_draft(Some(DraftId(7)), AccountId(1), &data).unwrap();
+        assert_eq!(key.unlock_draft(&backup).unwrap(), (Some(DraftId(7)), AccountId(1), data));
+        assert!(DbKey::generate().unwrap().unlock_draft(&backup).is_err());
+    }
 
     /// A made-up password, different every run (no fixed passwords in the code).
     fn made_up() -> String {

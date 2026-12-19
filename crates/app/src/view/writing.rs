@@ -5,7 +5,7 @@ use super::*;
 impl MailView {
     /// Open the compose screen for a new message, or a reply/forward of the selected one.
     pub fn start_compose(&mut self, kind: ComposeKind, cx: &mut Context<Self>) {
-        self.start_compose_to(kind, None, cx);
+        self.start_seeded(kind, None, cx);
     }
 
     /// Read the saved drafts again after one was added, changed or removed.
@@ -18,6 +18,11 @@ impl MailView {
             self.show_drafts = false;
         }
         self.confirm_draft_delete = None;
+        if let Some(main) = self.main.clone() {
+            cx.defer(move |cx| {
+                let _ = main.update(cx, |main, cx| main.refresh_drafts(cx));
+            });
+        }
         cx.notify();
     }
 
@@ -35,7 +40,10 @@ impl MailView {
         if self.compose.is_some() || self.raise_popped(id, cx) {
             return;
         }
-        let Some(draft) = self.drafts.iter().find(|d| d.id == id).cloned() else { return };
+        let Ok(Some(draft)) = self.state.store().get_draft(id) else {
+            self.refresh_drafts(cx);
+            return;
+        };
         let senders = self.senders();
         if senders.is_empty() {
             return;
@@ -99,6 +107,36 @@ impl MailView {
     }
 
     pub(super) fn start_compose_to(&mut self, kind: ComposeKind, to: Option<String>, cx: &mut Context<Self>) {
+        self.compose_from(kind, to, None, cx);
+    }
+
+    pub(super) fn compose_from(
+        &mut self,
+        kind: ComposeKind,
+        to: Option<String>,
+        from: Option<AccountId>,
+        cx: &mut Context<Self>,
+    ) {
+        let initial = to.map(|to| crate::compose_logic::Seed { to, ..Default::default() });
+        self.open_editor(kind, initial, from, cx);
+    }
+
+    pub(super) fn start_seeded(
+        &mut self,
+        kind: ComposeKind,
+        initial: Option<crate::compose_logic::Seed>,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_editor(kind, initial, None, cx);
+    }
+
+    fn open_editor(
+        &mut self,
+        kind: ComposeKind,
+        initial: Option<crate::compose_logic::Seed>,
+        from: Option<AccountId>,
+        cx: &mut Context<Self>,
+    ) {
         if self.compose.is_some() {
             return;
         }
@@ -108,13 +146,21 @@ impl MailView {
         if kind != ComposeKind::New && message.is_none() {
             return;
         }
-        let account = self.state.sender_account(message.as_ref());
+        let account = from.or_else(|| self.state.sender_account(message.as_ref()));
         let Some(account) = account else {
             self.state.status = Status::Error("Add an account first.".into());
             cx.notify();
             return;
         };
-        let raw = message.as_ref().and_then(|m| self.state.store().get_body(m.id).ok().flatten());
+        let raw = message
+            .as_ref()
+            .filter(|_| kind != ComposeKind::New)
+            .and_then(|m| self.state.store().get_body(m.id).ok().flatten());
+        if kind != ComposeKind::New && raw.as_ref().is_none_or(Vec::is_empty) {
+            self.state.status = Status::Error("Wait for the original message to download, then try again.".into());
+            cx.notify();
+            return;
+        }
         let (text, names) = match &raw {
             Some(r) => {
                 let b = rustle_protocol::mime::parse_body(r);
@@ -138,10 +184,7 @@ impl MailView {
             .flatten();
         // All of the account's addresses stay out of reply-all.
         let mine: Vec<&str> = senders.iter().filter(|s| s.account == account).map(|s| s.email.as_str()).collect();
-        let mut seed = seed(kind, message.as_ref(), &text, &thread, names, &mine);
-        if let Some(to) = to {
-            seed.to = to;
-        }
+        let seed = initial.unwrap_or_else(|| seed(kind, message.as_ref(), &text, &thread, names, &mine));
         tracing::info!(?kind, %account, "compose opened");
         let store = self.state.store().clone();
         let view = cx.new(|cx| {
@@ -163,23 +206,21 @@ impl MailView {
 
     pub(super) fn compose_sees(&mut self, event: &rustle_engine::Event, cx: &mut Context<Self>) {
         use rustle_engine::Event;
-        if matches!(event, Event::SendQueued { .. } | Event::SendFailed { kept: rustle_engine::Kept::No, .. }) {
-            compose_window::set_sending(false, cx);
-        }
-        // The one that was sent: in the main window, or in a window of its own.
-        let Some(view) = self
-            .compose
-            .as_deref()
-            .into_iter()
-            .chain(self.popped.iter().map(|p| &p.compose))
-            .find(|c| c.read(cx).busy)
-            .cloned()
-        else {
+        if !matches!(event, Event::SendQueued { .. } | Event::SendFailed { kept: rustle_engine::Kept::No, .. }) {
             return;
-        };
+        }
+        // The main window receives the same answer before it passes it on to every reader.
+        let Some(view) = self.finish_send(cx) else { return };
         match event {
             Event::SendQueued { .. } => {
-                // It is in the outbox now and goes out from there; the draft has done its job.
+                if view.read(cx).changed_during_send(cx) {
+                    view.update(cx, |v, cx| {
+                        v.set_error("Queued the earlier version. Your later edits are still open.".into(), cx);
+                        v.save_draft(cx);
+                    });
+                    return;
+                }
+                // The outbox now has this version.
                 if let Some(cmd) = view.update(cx, |v, _| v.drop_draft()) {
                     self.engine.send(cmd);
                 }
@@ -226,7 +267,7 @@ impl MailView {
             .text_sm()
             .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).text_color(Theme::bright()).child("Drafts"))
             .child(div().pb_2().text_xs().text_color(Theme::muted()).child(
-                "Messages you started and did not send. Click one to go on writing. They are kept on this computer only.",
+                "Saved on this computer. A copy may also be saved in your account’s Drafts folder.",
             ));
         for (ix, draft) in self.drafts.iter().enumerate() {
             let id = draft.id;

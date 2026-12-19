@@ -19,6 +19,7 @@ pub struct Locked {
     pub not_kept: Option<String>,
     /// Snoozed and shown reminders, so they do not go off again after unlocking.
     pub reminders: crate::reminders::KeptReminders,
+    pub drafts: Vec<rustle_storage::vault::LockedDraft>,
 }
 
 impl EventEmitter<Locked> for MailView {}
@@ -240,18 +241,8 @@ impl MailView {
         self.notice_mail.clear();
         // A mail still being sent after the wait is kept as a draft too: a copy in Drafts is
         // better than a mail that is lost. The unlock screen says so.
-        let mut composes: Vec<_> = self.compose.as_deref().cloned().into_iter().collect();
-        composes.extend(self.popped.iter().map(|p| p.compose.clone()));
-        for (_, w) in &self.readers {
-            if let Ok(Some(c)) = w.read(cx).map(|r| r.compose.as_deref().cloned()) {
-                composes.push(c);
-            }
-        }
-        for compose in composes {
-            compose.update(cx, |c, cx| {
-                c.save_draft(cx);
-            });
-        }
+        let (drafts, lost) = self.keep_locked_drafts(cx);
+        super::compose_window::set_sending(false, cx);
         self.close_readers(cx);
         // Any mail, text, print, or compose window that opened but is not in the list yet closes too.
         let me = cx.entity();
@@ -288,8 +279,16 @@ impl MailView {
             }
         }
         let mut not_kept = self.not_kept();
+        if !drafts.is_empty() {
+            let note = "Unsaved drafts are held in memory. Unlock before quitting to recover them.";
+            not_kept = Some(not_kept.map_or(note.to_string(), |n| format!("{n} {note}")));
+        }
+        if lost {
+            let note = "Some draft changes could not be saved or recovered.";
+            not_kept = Some(not_kept.map_or(note.to_string(), |n| format!("{n} {note}")));
+        }
         if sending {
-            let note = "A mail you were sending is also in Drafts: look in Sent before you send it again.";
+            let note = "Check your Outbox, Sent and Drafts before sending again.";
             not_kept = Some(not_kept.map_or(note.to_string(), |n| format!("{n} {note}")));
         }
         if let Some(what) = &not_kept {
@@ -297,7 +296,50 @@ impl MailView {
         }
         self.away.stopping = self.engine.stop_in_background();
         let reminders = self.reminders.keep_over_lock();
-        cx.emit(Locked { why, not_kept, reminders });
+        cx.emit(Locked { why, not_kept, reminders, drafts });
+    }
+
+    fn keep_locked_drafts(&self, cx: &mut Context<Self>) -> (Vec<rustle_storage::vault::LockedDraft>, bool) {
+        let mut backups = Vec::new();
+        let mut lost = false;
+        for editor in self.draft_editors(cx) {
+            if editor.update(cx, |c, cx| c.can_close(cx)) {
+                continue;
+            }
+            if let Some(security) = &self.security
+                && let Ok(draft) = editor.read(cx).lock_draft(&security.key, cx)
+            {
+                backups.push(draft);
+            } else {
+                tracing::error!("could not keep an encrypted draft during lock");
+                lost = true;
+            }
+        }
+        (backups, lost)
+    }
+
+    pub fn recover_drafts(&mut self, drafts: Vec<rustle_storage::vault::LockedDraft>, cx: &mut Context<Self>) {
+        let Some(key) = self.security.as_ref().map(|s| s.key.clone()) else { return };
+        let store = self.state.store().clone();
+        for draft in drafts {
+            let Ok((id, account, content)) = key.unlock_draft(&draft) else {
+                self.state.status = crate::state::Status::Error("Could not recover a draft after unlock.".into());
+                continue;
+            };
+            if store.save_draft(id, account, &content).is_ok() {
+                continue;
+            }
+            // The disk is still full. Reopen each editor so its latest text remains accessible.
+            if self.compose.is_some() {
+                self.pop_out_compose(cx);
+            }
+            let senders = self.senders();
+            let editor = cx.new(|cx| {
+                crate::compose::ComposeView::recover(id, account, content, senders, cx).with_store(store.clone())
+            });
+            self.show_compose(editor, cx);
+        }
+        self.refresh_drafts(cx);
     }
 
     /// True once a lock has started (or the main window is gone for a one-mail window).

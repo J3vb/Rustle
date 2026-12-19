@@ -32,16 +32,34 @@ impl MailView {
 
     /// The main window closes for good: what is being written in it (or in a window of its
     /// own) is kept as a draft now, not after the next pause in typing that never comes.
-    pub fn keep_drafts_before_closing(&mut self, cx: &mut Context<Self>) {
-        let mut composes: Vec<_> = self.compose.as_deref().cloned().into_iter().collect();
-        composes.extend(self.popped.iter().map(|p| p.compose.clone()));
-        for compose in composes {
-            compose.update(cx, |c, cx| {
-                if !c.busy {
-                    c.save_draft(cx);
-                }
-            });
+    pub fn keep_drafts_before_closing(&mut self, cx: &mut Context<Self>) -> bool {
+        for compose in self.draft_editors(cx) {
+            if !compose.update(cx, |c, cx| c.can_close(cx)) {
+                self.state.status = crate::state::Status::Error("A draft could not be saved. Check its window.".into());
+                cx.notify();
+                return false;
+            }
         }
+        true
+    }
+
+    pub(super) fn draft_editors(&self, cx: &mut Context<Self>) -> Vec<gpui::Entity<crate::compose::ComposeView>> {
+        let mut editors: Vec<_> = self.compose.as_deref().cloned().into_iter().collect();
+        editors.extend(self.popped.iter().map(|p| p.compose.clone()));
+        if !self.reader {
+            // Include readers even between window creation and registration in self.readers.
+            let me = cx.entity();
+            for window in cx.windows() {
+                if let Some(reader) = window.downcast::<MailView>()
+                    && let Ok(view) = reader.entity(cx)
+                    && view != me
+                    && let Some(compose) = view.read(cx).compose.as_deref()
+                {
+                    editors.push(compose.clone());
+                }
+            }
+        }
+        editors
     }
 
     pub(super) fn window_moved(&mut self, place: Option<WindowPlace>) {

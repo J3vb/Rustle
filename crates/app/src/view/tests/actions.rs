@@ -192,9 +192,9 @@ fn the_buttons_do_what_they_did_before(cx: &mut TestAppContext) {
     click(cx, "move");
     assert!(!view.read_with(cx, |v, _| v.move_menu));
 
+    view.read_with(cx, |v, _| v.state.store().save_body(id, RAW_WITH_ATTACHMENT).unwrap());
     click(cx, "forward");
     assert!(view.read_with(cx, |v, _| v.compose.is_some()), "Forward opens the writing window");
-    let _ = id;
 }
 
 #[gpui::test]
@@ -335,6 +335,8 @@ fn the_tip_goes_with_its_button(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(cx.debug_bounds("action-tip").is_some());
 
+    let id = view.read_with(cx, |v, _| v.state.selected().unwrap().id);
+    view.read_with(cx, |v, _| v.state.store().save_body(id, RAW_WITH_ATTACHMENT).unwrap());
     // A key opens the writing window: the row is gone, and no "mouse left" was told.
     cx.simulate_keystrokes("ctrl-r");
     cx.run_until_parked();

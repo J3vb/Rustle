@@ -9,19 +9,19 @@ use super::*;
 
 /// When a message was handed to the engine and its answer has not come yet, in any window.
 /// The answer does not say which message it is about, so one goes at a time.
-struct SendingNow(Option<std::time::Instant>);
+struct SendingNow {
+    pending: bool,
+    editor: Option<gpui::WeakEntity<ComposeView>>,
+}
 
 impl gpui::Global for SendingNow {}
 
-/// No answer within this time: do not block sending any longer.
-const SEND_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
-
 pub(super) fn sending_now(cx: &App) -> bool {
-    cx.try_global::<SendingNow>().and_then(|s| s.0).is_some_and(|at| at.elapsed() < SEND_ANSWER_WAIT)
+    cx.try_global::<SendingNow>().is_some_and(|s| s.pending)
 }
 
 pub(super) fn set_sending(on: bool, cx: &mut App) {
-    cx.set_global(SendingNow(on.then(std::time::Instant::now)));
+    cx.set_global(SendingNow { pending: on, editor: None });
 }
 
 /// The window around a message that is written on its own.
@@ -88,6 +88,22 @@ impl MailView {
         true
     }
 
+    /// A slow attachment check still owns its answer. Only its host window can consume it.
+    pub(super) fn finish_send(&self, cx: &mut App) -> Option<Entity<ComposeView>> {
+        let sending = cx.try_global::<SendingNow>()?;
+        let editor = sending.editor.as_ref().and_then(gpui::WeakEntity::upgrade);
+        if let Some(view) = &editor
+            && self.compose.as_deref() != Some(view)
+            && !self.popped.iter().any(|p| &p.compose == view)
+        {
+            return None;
+        }
+        if sending.pending {
+            set_sending(false, cx);
+        }
+        editor
+    }
+
     /// What a message being written asks for, in the main window or in its own.
     pub(super) fn compose_event(&mut self, from: &Entity<ComposeView>, ev: &ComposeEvent, cx: &mut Context<Self>) {
         match ev {
@@ -107,7 +123,7 @@ impl MailView {
                     from.update(cx, |c, cx| c.set_error(why, cx));
                     return;
                 }
-                set_sending(true, cx);
+                cx.set_global(SendingNow { pending: true, editor: Some(from.downgrade()) });
                 let cmd = self.with_undo_delay((**cmd).clone());
                 self.engine.send(cmd)
             }
@@ -165,7 +181,9 @@ impl MailView {
                         if closing.read(cx).busy {
                             return false;
                         }
-                        let (kept, cmds) = closing.update(cx, |c, cx| c.save_draft_for_close(cx));
+                        let Some((kept, cmds)) = closing.update(cx, |c, cx| c.save_draft_for_close(cx)) else {
+                            return false;
+                        };
                         let _ = main.update(cx, |view, cx| {
                             view.send_all(cmds);
                             view.forget_popped(&closing, cx);
@@ -237,6 +255,17 @@ impl MailView {
 
     /// A draft that is open in its own window comes to the front instead of opening twice.
     pub(super) fn raise_popped(&mut self, draft: DraftId, cx: &mut Context<Self>) -> bool {
+        for (_, reader) in &self.readers {
+            let open = reader.read(cx).is_ok_and(|r| {
+                r.compose.as_deref().is_some_and(|compose| compose.read(cx).draft_id() == Some(draft))
+            });
+            if open {
+                let _ = reader.update(cx, |_, window, _| window.activate_window());
+                self.show_drafts = false;
+                cx.notify();
+                return true;
+            }
+        }
         let Some(p) = self.popped.iter().find(|p| p.compose.read(cx).draft_id() == Some(draft)) else { return false };
         if let Some(window) = p.window {
             let _ = window.update(cx, |_, window, _| window.activate_window());
@@ -270,9 +299,7 @@ impl MailView {
     pub fn close_popped_all(&mut self, cx: &mut Context<Self>) {
         for p in std::mem::take(&mut self.popped) {
             p.compose.update(cx, |c, cx| {
-                if !c.busy {
-                    c.save_draft(cx);
-                }
+                c.save_draft(cx);
             });
             if let Some(window) = p.window {
                 let _ = window.update(cx, |_, window, _| window.remove_window());

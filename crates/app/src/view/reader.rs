@@ -98,7 +98,9 @@ impl MailView {
                     let closing = view.downgrade();
                     window.on_window_should_close(cx, move |_, cx| {
                         let closing = closing.update(cx, |view, cx| {
-                            view.keep_draft(cx);
+                            if !view.keep_draft(cx) {
+                                return false;
+                            }
                             view.close_readers(cx);
                             view.ready_to_close(cx)
                         });
@@ -207,6 +209,10 @@ impl MailView {
         if !self.quit_wanted {
             return;
         }
+        if !self.keep_drafts_before_closing(cx) {
+            self.quit_wanted = false;
+            return;
+        }
         self.close_readers(cx);
         if self.readers.is_empty() && self.print_windows.is_empty() && self.ready_to_close(cx) {
             self.save_before_closing();
@@ -234,9 +240,11 @@ impl MailView {
             self.quit_if_ready(cx);
             return;
         }
+        // The window stayed usable while it waited. Keep what was typed since, too.
+        if !self.away.away.locking && !self.keep_drafts_before_closing(cx) {
+            return;
+        }
         self.close_readers(cx);
-        // The window stayed usable while it waited: what was typed since is kept too.
-        self.keep_draft(cx);
         window.remove_window();
         if self.main.is_none() {
             // The main window: closing it ends the engine, as when it closes at once.
@@ -264,14 +272,13 @@ impl MailView {
         self.readers.clone()
     }
 
-    pub(super) fn keep_draft(&mut self, cx: &mut Context<Self>) {
-        if let Some(compose) = self.compose.as_deref().cloned() {
-            compose.update(cx, |c, cx| {
-                if !c.busy {
-                    c.save_draft(cx);
-                }
-            });
+    pub(super) fn keep_draft(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(compose) = self.compose.as_deref().cloned() else { return true };
+        let saved = compose.update(cx, |c, cx| c.can_close(cx));
+        if saved {
+            self.refresh_drafts(cx);
         }
+        saved && !compose.read(cx).busy
     }
 
     fn reader_sees(&mut self, event: &Event, window: &mut Window, cx: &mut Context<Self>) {
@@ -337,7 +344,8 @@ impl MailView {
         }
         self.state.settle_delete_question();
         let trouble = match &self.state.status {
-            Status::Error(text) => Some(text.clone()),
+            Status::Error(text) => Some((text.clone(), Theme::error())),
+            Status::Ok(text) => Some((text.clone(), Theme::ok())),
             _ => None,
         };
         let name: SharedString = match self.state.selected().map(|m| m.subject.trim()) {
@@ -370,7 +378,7 @@ impl MailView {
             .bg(Theme::bg())
             .child(div().flex().flex_1().min_h_0().child(self.render_reading_pane(cx)))
             .children(self.render_undo_send(cx))
-            .when_some(trouble, |d, text| {
+            .when_some(trouble, |d, (text, color)| {
                 d.child(
                     div()
                         .debug_selector(|| "reader-status".into())
@@ -386,7 +394,7 @@ impl MailView {
                         .font_family(Theme::mono_family())
                         .text_xs()
                         .text_color(Theme::muted())
-                        .child(div().text_color(Theme::error()).child("●"))
+                        .child(div().text_color(color).child("●"))
                         .child(div().truncate().child(text)),
                 )
             });
