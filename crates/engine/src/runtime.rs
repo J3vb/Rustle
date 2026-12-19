@@ -204,6 +204,9 @@ impl Engine {
     #[expect(clippy::too_many_lines, reason = "one match over every command; each arm is short")]
     async fn run(self: Arc<Self>, commands: Receiver<Command>) {
         info!(interval = ?self.cfg.sync_interval, "engine started");
+        if let Err(e) = self.cfg.store.clear_pending_moves() {
+            warn!(error = %e, "could not recover moves interrupted by shutdown");
+        }
         let indexing = self.start_indexing();
         if let Some(updates) = self.cfg.updates.clone() {
             let events = self.events.clone();
@@ -737,10 +740,15 @@ impl Engine {
             // connection are tried once more a little later. Quietly; the next sync shows
             // them anyway.
             let again = match looked {
-                // `report.new_mail` is left alone on purpose: what is new in the folder is
-                // mostly the mail the user just moved there, and that is no news. A mail
-                // that arrived in the same moment is in the list, only without a notice.
-                Ok(report) => report.lost_folders,
+                // Sync already matched moves back to the Inbox. The remaining arrivals
+                // deserve the same rules and notifications as a full sync or IDLE.
+                Ok(mut report) => {
+                    let mail = me.rules_on_new_mail(account, report.take_arrivals()).await;
+                    if !mail.is_empty() {
+                        let _ = me.events.send(Event::NewMail { account, mail }).await;
+                    }
+                    report.lost_folders
+                }
                 Err(e) if e.connection_lost() => {
                     warn!(%account, error = %e, "folder refresh failed");
                     folders
@@ -866,7 +874,7 @@ impl Engine {
                 }
                 match result {
                     Ok(mut report) => {
-                        new_mail = std::mem::take(&mut report.new_mail);
+                        new_mail = report.take_arrivals();
                         Event::SyncFinished { account, report }
                     }
                     Err(e) => {

@@ -5,7 +5,73 @@ use rustle_domain::{Account, Folder, FolderId, FolderRole, MessageHeaders, Messa
 
 use crate::{LOCAL_FLAGS_WIN, Result, Store, StoreError, threads, write_tx};
 
+/// During a network operation the mail is hidden, but its original row, body,
+/// and references remain available until the server confirms the change.
+struct PendingMove {
+    store: Store,
+    ids: Vec<i64>,
+}
+
+impl PendingMove {
+    fn release(&self) -> Result<()> {
+        let mut conn = self.store.conn();
+        let tx = write_tx(&mut conn)?;
+        {
+            let mut clear = tx.prepare("DELETE FROM pending_moves WHERE message_id = ?1")?;
+            for id in &self.ids {
+                clear.execute([id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+impl Drop for PendingMove {
+    fn drop(&mut self) {
+        if let Err(e) = self.release() {
+            tracing::warn!(error = %e, "could not clear the markers for a move");
+        }
+    }
+}
+
 impl Store {
+    /// The engine calls this once on startup, in case the previous run ended mid-move.
+    pub fn clear_pending_moves(&self) -> Result<()> {
+        self.conn().execute("DELETE FROM pending_moves", [])?;
+        Ok(())
+    }
+
+    /// Hide only the selected UIDs in this generation. Dropping the guard restores
+    /// any rows still present, also on cancellation or after a failed first batch.
+    pub fn hide_for_move(&self, folder: FolderId, validity: Option<u32>, uids: &[u32]) -> Result<impl Drop + use<>> {
+        let mut conn = self.conn();
+        let tx = write_tx(&mut conn)?;
+        let mut ids = Vec::with_capacity(uids.len());
+        {
+            let mut hide = tx.prepare(
+                "INSERT INTO pending_moves (message_id)
+                 SELECT m.id FROM messages m JOIN folders f ON m.folder_id = f.id
+                 WHERE f.id = ?1 AND m.uid = ?2 AND f.uid_validity IS ?3 RETURNING message_id",
+            )?;
+            for uid in uids {
+                ids.push(hide.query_row(params![folder.0, uid, validity], |r| r.get(0))?);
+            }
+        }
+        tx.commit()?;
+        Ok(PendingMove { store: self.clone(), ids })
+    }
+
+    /// Used when reconciling the undo timer with rows already excluded from folder counts.
+    pub fn visible_mail_ids(&self, folder: FolderId) -> Result<Vec<(u32, MessageId)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT uid, id FROM messages WHERE folder_id = ?1 AND id NOT IN (SELECT message_id FROM pending_moves)",
+        )?;
+        let rows = stmt.query_map([folder.0], |r| Ok((r.get(0)?, MessageId(r.get(1)?))))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Reject LIST responses from an old host under the same lock as the cache update.
     pub fn apply_folder_listing<'a>(
         &self,
@@ -158,11 +224,17 @@ impl Store {
                     let row = tx.last_insert_rowid();
                     added.push((m.uid, MessageId(row)));
                     threads::join_thread(&tx, account, row, &m.subject, m.message_id_header.as_deref(), &m.references)?;
-                    if let Some(from) = &m.from {
+                    let first =
+                        |sent: bool| crate::contacts::first_scored(&tx, account, m.message_id_header.as_deref(), sent);
+                    if let Some(from) = &m.from
+                        && first(false)?
+                    {
                         person.execute(params![account, from.email, from.name, 1])?;
                     }
-                    for to in m.to.iter().filter(|_| sent) {
-                        person.execute(params![account, to.email, to.name, 3])?;
+                    if sent && first(true)? {
+                        for to in &m.to {
+                            person.execute(params![account, to.email, to.name, 3])?;
+                        }
                     }
                 }
             }

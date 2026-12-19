@@ -69,6 +69,19 @@ fn same_mailbox(expected: Option<u32>, actual: u32) -> Result<(), EngineError> {
     Ok(())
 }
 
+fn check_source(store: &rustle_storage::Store, expected: &rustle_domain::Folder) -> Result<(), EngineError> {
+    let current = store.folder(expected.id)?;
+    if current.account_id != expected.account_id
+        || current.path != expected.path
+        || current.uid_validity != expected.uid_validity
+        || current.role != expected.role
+        || !current.selectable
+    {
+        return Err(EngineError::Invalid("The folder changed while waiting. Sync and try again.".into()));
+    }
+    Ok(())
+}
+
 impl SessionPool {
     /// Delete everything in Trash or Junk for good, also mail that was never
     /// downloaded. Returns the account and how many messages the server held.
@@ -81,11 +94,13 @@ impl SessionPool {
         async {
             let local = self.store.list_uids(folder)?;
             let _leaving = self.leaving.start(folder, &local);
+            let _hidden = self.store.hide_for_move(folder, f.uid_validity, &local)?;
             let count = self
-                .run(f.account_id, |s| {
-                    let path = f.path.clone();
+                .run_once(f.account_id, |s| {
+                    let (store, source) = (self.store.clone(), f.clone());
                     Box::pin(async move {
-                        same_mailbox(f.uid_validity, s.select(&path).await?.uid_validity)?;
+                        check_source(&store, &source)?;
+                        same_mailbox(source.uid_validity, s.select(&source.path).await?.uid_validity)?;
                         let uids = s.all_uids().await?;
                         for chunk in uids.chunks(UIDS_PER_COMMAND) {
                             s.expunge_messages(chunk).await?;
@@ -189,17 +204,19 @@ impl SessionPool {
             let asked = Arc::new(AtomicBool::new(false));
             self.run_alone(f.account_id, |s| {
                 let (from, to, inbox, asked) = (f.path.clone(), path.clone(), inbox.clone(), asked.clone());
+                let (store, source) = (self.store.clone(), f.clone());
                 Box::pin(async move {
+                    check_source(&store, &source)?;
                     // A second try after the rename was sent and its connection lost: it
                     // may have got through. Only then; a first try that never got that far
                     // says nothing about a folder with the new name on the server.
                     if asked.load(Ordering::SeqCst) {
                         let there = s.list_folders().await?;
                         if !there.iter().any(|f| f.path == from) && there.iter().any(|f| f.path == to) {
-                            return same_mailbox(f.uid_validity, s.examine(&to).await?.uid_validity);
+                            return same_mailbox(source.uid_validity, s.examine(&to).await?.uid_validity);
                         }
                     }
-                    same_mailbox(f.uid_validity, s.examine(&from).await?.uid_validity)?;
+                    same_mailbox(source.uid_validity, s.examine(&from).await?.uid_validity)?;
                     // Servers refuse to rename the folder a connection has open.
                     s.examine(&inbox).await?;
                     asked.store(true, Ordering::SeqCst);
@@ -260,8 +277,11 @@ impl SessionPool {
             let job = Arc::new(Removal::new(&f, inbox, trash.cloned()));
             let outcome = self
                 .run_alone(f.account_id, |s| {
-                    let job = job.clone();
-                    Box::pin(async move { job.remove(s).await })
+                    let (job, store) = (job.clone(), self.store.clone());
+                    Box::pin(async move {
+                        check_source(&store, &job.source)?;
+                        job.remove(s).await
+                    })
                 })
                 .await;
             let messages = job.count.load(Ordering::SeqCst);

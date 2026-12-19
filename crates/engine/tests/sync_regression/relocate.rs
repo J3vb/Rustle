@@ -378,3 +378,39 @@ async fn a_lost_copy_answer_is_not_replayed_on_a_fresh_connection() {
     assert_eq!(s.server.uids("Archive"), [1]);
     assert_eq!(s.server.uids("INBOX"), [1]);
 }
+
+#[tokio::test]
+async fn an_inbox_refresh_distinguishes_a_return_from_a_simultaneous_delivery() {
+    let s = with_trash();
+    s.server.deliver("Trash", "restored", "old@example.com", 1);
+    let opts = SyncOptions::default();
+    s.sync_with(&opts).await;
+    let inbox = s.inbox().id;
+    let back = s.store.list_messages(folder_id(&s, "Trash"), 1, 0).unwrap()[0].id;
+    let pool = s.pool().with_leaving(opts.leaving.clone());
+    s.server.deliver("INBOX", "new", "friend@example.com", 2);
+    pool.move_messages(&[back], inbox).await.unwrap();
+    let report = pool.refresh_folders(s.account.id, &[inbox], &opts).await.unwrap();
+    assert_eq!(report.new_messages, 2);
+    assert_eq!(report.new_mail.len(), 1);
+    assert_eq!(report.new_mail[0].subject, "new");
+    assert!(s.sync_with(&opts).await.new_mail.is_empty());
+}
+
+#[tokio::test]
+async fn hiding_mail_for_a_move_preserves_its_body_on_failure_or_restart() {
+    let s = with_trash();
+    s.server.deliver("INBOX", "keep", "x@example.com", 1);
+    s.sync().await;
+    let mail = s.first_inbox_message();
+    let inbox = s.inbox();
+    s.store.save_body(mail.id, b"body").unwrap();
+    let hidden = s.store.hide_for_move(inbox.id, inbox.uid_validity, &[mail.uid]).unwrap();
+    assert_eq!(s.store.count_messages(inbox.id).unwrap(), 0);
+    assert!(s.store.search("keep", 10).unwrap().is_empty());
+    assert!(s.store.get_body(mail.id).unwrap().is_some());
+    s.store.clear_pending_moves().unwrap();
+    assert_eq!(s.first_inbox_message().id, mail.id);
+    drop(hidden);
+    assert_eq!(s.first_inbox_message().id, mail.id);
+}

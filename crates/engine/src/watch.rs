@@ -152,15 +152,20 @@ impl Watcher {
             // Mail found in the Inbox again while the rules' folders were looked at goes
             // through the rules too (a few rounds at most; what is left after that only
             // gets its notice).
-            let mut pending = std::mem::take(&mut report.new_mail);
+            let mut pending = report.take_arrivals();
             let mut rounds = 0;
             while !pending.is_empty() {
                 rounds += 1;
                 let new = std::mem::take(&mut pending);
                 let (keep, done) = if rounds <= RULE_ROUNDS {
-                    crate::rules::on_new_mail(&self.store, &self.rules, account, new).await
+                    crate::rules::on_new_mail(&self.store, &self.rules, account, new.clone()).await
                 } else {
-                    (new, Default::default())
+                    let keep = new
+                        .iter()
+                        .filter(|m| self.store.message_flags(m.message).is_ok_and(|f| !f.seen && !f.deleted))
+                        .cloned()
+                        .collect();
+                    (keep, Default::default())
                 };
                 let mut fatal_err: Option<EngineError> = None;
                 // On the watch's own connection: no extra login. When rules refreshed another
@@ -178,9 +183,12 @@ impl Watcher {
                         left_inbox = true;
                     }
                     match sync_folder(&self.store, session.as_mut(), *folder, &path, &self.sync_options).await {
-                        Ok(refreshed) if *folder == inbox.id => {
+                        Ok(mut refreshed) if *folder == inbox.id => {
                             pending.extend(
-                                refreshed.new_mail.into_iter().filter(|m| !keep.iter().any(|k| k.message == m.message)),
+                                refreshed
+                                    .take_arrivals()
+                                    .into_iter()
+                                    .filter(|m| !keep.iter().any(|k| k.message == m.message)),
                             );
                         }
                         Ok(_) => {}
@@ -193,6 +201,11 @@ impl Watcher {
                             warn!(%folder, error = %e, "refresh after the mail rules failed");
                         }
                     }
+                }
+                // A failed move keeps its original row now. If a new delivery already
+                // requires another rules pass, include definitively refused moves once more.
+                if !pending.is_empty() && rounds < RULE_ROUNDS {
+                    pending.extend(new.into_iter().filter(|n| done.retry.contains(&n.message)));
                 }
                 if done.acted > 0 || !done.refresh.is_empty() {
                     let _ = self.events.send(Event::FoldersRefreshed { account }).await;

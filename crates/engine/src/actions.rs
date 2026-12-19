@@ -779,7 +779,21 @@ impl SessionPool {
     /// Move messages to another folder of the same account.
     pub async fn move_messages(&self, ids: &[MessageId], dest: FolderId) -> Result<AccountId, EngineError> {
         let dest_folder = self.store.folder(dest)?;
-        self.relocate(ids, dest_folder.account_id, |_| Target::Folder(dest_folder.path.clone())).await
+        let inbox = dest_folder.role == Some(FolderRole::Inbox);
+        if inbox {
+            let mut rows = Vec::with_capacity(ids.len());
+            for id in ids {
+                if let Some(row) = self.store.message_summary(*id)? {
+                    rows.push(row);
+                }
+            }
+            self.leaving.returning(&dest_folder, rows);
+        }
+        let result = self.relocate(ids, dest_folder.account_id, |_| Target::Folder(dest_folder.path.clone())).await;
+        if inbox && result.as_ref().is_err_and(|e| !e.connection_lost()) {
+            self.leaving.cancel_returns(ids);
+        }
+        result
     }
 
     /// A normal delete is always reversible. This includes deletes from notifications.
@@ -846,12 +860,15 @@ impl SessionPool {
         }
         let span = info_span!("relocate", %account, count = ids.len());
         async {
-            for (loc, uids) in groups {
+            for (loc, mut uids) in groups {
+                uids.sort_unstable();
+                uids.dedup();
                 let t = target(&loc);
                 if matches!(&t, Target::Folder(p) if *p == loc.folder_path) {
                     continue;
                 }
                 let _leaving = self.leaving.start(loc.folder, &uids);
+                let _hidden = self.store.hide_for_move(loc.folder, loc.uid_validity, &uids)?;
                 self.run_once(account, |s| {
                     let store = self.store.clone();
                     let (loc, uids) = (loc.clone(), uids.clone());

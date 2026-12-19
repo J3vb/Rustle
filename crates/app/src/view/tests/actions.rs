@@ -157,7 +157,7 @@ fn in_the_narrowest_window_more_opens_everything_that_can_be_done(cx: &mut TestA
     click(cx, "delete-question-yes");
     undo_time_passes(cx);
     let sent = moves_and_deletes(&rec);
-    assert_eq!(sent, vec![Command::Delete(vec![next])], "this account has no Trash: it asks first");
+    assert_eq!(sent, vec![Command::Expunge(vec![next])], "this account has no Trash: it asks first");
 }
 
 #[gpui::test]
@@ -264,7 +264,7 @@ fn in_a_tiny_window_the_folded_row_wraps_and_no_button_is_out_of_reach(cx: &mut 
     click(cx, "delete");
     click(cx, "delete-question-yes");
     undo_time_passes(cx);
-    assert_eq!(moves_and_deletes(&rec), vec![Command::Delete(vec![id])], "and the button on that line works");
+    assert_eq!(moves_and_deletes(&rec), vec![Command::Expunge(vec![id])], "and the button on that line works");
 }
 
 /// Review: a tip under the mouse would lie on the mail, where the web view of an HTML

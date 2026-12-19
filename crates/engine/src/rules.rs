@@ -24,8 +24,10 @@ pub struct RulesReport {
     pub read: Vec<MessageId>,
     /// Folders to look at again: where mail landed, and, after a failure, where it came from.
     pub refresh: Vec<FolderId>,
-    /// Mail whose move failed: its local row is gone and comes back with the refresh.
+    /// Mail whose move failed and needs another look.
     pub failed: Vec<MessageId>,
+    /// Failed moves with a definite reply, safe to reconsider during the next rules pass.
+    pub retry: Vec<MessageId>,
     /// First server error while applying the rules, if any.
     pub error: Option<String>,
 }
@@ -53,7 +55,7 @@ async fn run(store: &Store, pool: &SessionPool, account: AccountId, mail: &[Mess
     }
     // A rule never deletes for good: without a Trash folder, "to Trash" does nothing.
     let trash = match store.list_folders(account) {
-        Ok(f) => f.into_iter().find(|f| f.role == Some(FolderRole::Trash)).map(|f| f.id),
+        Ok(f) => f.into_iter().find(|f| f.role == Some(FolderRole::Trash) && f.selectable).map(|f| f.id),
         Err(e) => {
             warn!(%account, error = %e, "could not read the folders for the mail rules");
             return RulesReport { error: Some(e.to_string()), ..Default::default() };
@@ -130,6 +132,9 @@ async fn run(store: &Store, pool: &SessionPool, account: AccountId, mail: &[Mess
             Err(e) => {
                 warn!(%account, folder = %to, error = %e, "a rule could not move mail");
                 report.error.get_or_insert_with(|| e.to_string());
+                if !e.connection_lost() {
+                    report.retry.extend(ids.iter().copied());
+                }
                 report.failed.extend(ids);
                 failed = true;
             }
@@ -147,8 +152,7 @@ async fn run(store: &Store, pool: &SessionPool, account: AccountId, mail: &[Mess
 }
 
 /// Run the rules on mail that just arrived. Returns the new mail that is still worth a
-/// notice: not moved away, not marked read by a rule, and not mail whose move failed
-/// (its row is gone until the refresh, so a notice would point at nothing).
+/// notice after rules run and already-read mail has been filtered out.
 pub async fn on_new_mail(
     store: &Store,
     pool: &SessionPool,
@@ -157,11 +161,14 @@ pub async fn on_new_mail(
 ) -> (Vec<NewMail>, RulesReport) {
     let mail: Vec<MessageSummary> =
         new.iter().filter_map(|n| store.message_summary(n.message).ok().flatten()).collect();
+    let unread: std::collections::HashSet<_> =
+        mail.iter().filter(|m| !m.flags.seen && !m.flags.deleted).map(|m| m.id).collect();
     let report = run(store, pool, account, &mail).await;
     let keep = new
         .into_iter()
         .filter(|n| {
-            !report.moved.contains(&n.message)
+            unread.contains(&n.message)
+                && !report.moved.contains(&n.message)
                 && !report.read.contains(&n.message)
                 && !report.failed.contains(&n.message)
         })

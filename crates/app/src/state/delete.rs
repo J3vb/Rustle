@@ -85,13 +85,16 @@ impl MailState {
     /// UIDVALIDITY can change during the undo period. A replacement with the same UID
     /// has a different, non-reusable message ID.
     fn held_in_store(&self) -> HashSet<HeldPlace> {
-        self.held
-            .iter()
-            .filter_map(|(place, id)| {
-                let at = self.store.message_location(*id).ok()?;
-                ((at.folder, at.uid) == *place).then_some(*place)
-            })
-            .collect()
+        let folders: HashSet<_> = self.held.keys().map(|(folder, _)| *folder).collect();
+        let mut found = HashSet::new();
+        for folder in folders {
+            for (uid, id) in self.store.visible_mail_ids(folder).unwrap_or_default() {
+                if self.held.get(&(folder, uid)) == Some(&id) {
+                    found.insert((folder, uid));
+                }
+            }
+        }
+        found
     }
 
     /// True for a row of held mail: the list leaves it out.

@@ -330,3 +330,35 @@ fn a_server_that_refuses_idle_gets_growing_pauses_between_attempts() {
     assert!(start.elapsed() >= Duration::from_millis(95));
     handle.shutdown();
 }
+
+#[test]
+fn mail_read_on_a_phone_still_runs_rules_without_a_notification() {
+    use rustle_domain::{Rule, RuleAction, RuleField};
+    let s = setup();
+    s.server.add_folder("Bills", None);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(s.sync());
+    let bills = folder_id(&s, "Bills");
+    s.store
+        .save_rule(&Rule {
+            id: None,
+            account: s.account.id,
+            field: RuleField::From,
+            contains: "shop.example".into(),
+            action: RuleAction::Move(bills),
+            enabled: true,
+        })
+        .unwrap();
+    let uid = s.server.deliver("INBOX", "read elsewhere", "news@shop.example", 200);
+    s.server.set_flags("INBOX", uid, Flags { seen: true, ..Default::default() });
+    let handle = watching_engine(&s);
+    handle.send(Command::SyncAccount(s.account.id));
+    wait_until("mail already read was filed", || s.store.count_messages(bills).unwrap() == 1);
+    let receiver = handle.events.clone();
+    handle.shutdown();
+    let mut events = Vec::new();
+    while let Ok(event) = receiver.try_recv() {
+        events.push(event);
+    }
+    assert!(new_mail_subjects(&events).is_empty());
+}

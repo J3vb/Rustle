@@ -93,12 +93,20 @@ pub struct SyncReport {
     pub duration: Duration,
     /// Unread mail that arrived in an Inbox since its last sync. Empty on a folder's first sync.
     pub new_mail: Vec<NewMail>,
+    /// Arrivals read on another device still go through rules, without an unread notice.
+    pub read_arrivals: Vec<NewMail>,
     /// The server did not understand a command for a folder (BAD): what it said. A
     /// connection that keeps doing this is replaced.
     pub not_understood: Option<String>,
 }
 
 impl SyncReport {
+    pub(crate) fn take_arrivals(&mut self) -> Vec<NewMail> {
+        let mut mail = std::mem::take(&mut self.new_mail);
+        mail.append(&mut self.read_arrivals);
+        mail
+    }
+
     /// Add the numbers of another look at some folders.
     pub(crate) fn merge(&mut self, r: SyncReport) {
         self.folders += r.folders;
@@ -107,6 +115,7 @@ impl SyncReport {
         self.flag_changes += r.flag_changes;
         self.removed_messages += r.removed_messages;
         self.new_mail.extend(r.new_mail);
+        self.read_arrivals.extend(r.read_arrivals);
         self.folder_errors.extend(r.folder_errors);
         self.lost_folders.extend(r.lost_folders);
         self.not_understood = self.not_understood.take().or(r.not_understood);
@@ -121,6 +130,7 @@ impl SyncReport {
         self.removed_messages += r.removed_messages;
         if folder.role == Some(rustle_domain::FolderRole::Inbox) {
             self.new_mail.extend(r.new_mail);
+            self.read_arrivals.extend(r.read_arrivals);
         }
     }
 }
@@ -663,19 +673,23 @@ async fn sync_folder_locked(
             // Only mail above everything we had: a gap filled in later is old mail.
             let newest_before = previous.unwrap_or(if known_empty { 0 } else { u32::MAX });
             let added_by_uid: HashMap<u32, rustle_domain::MessageId> = added.into_iter().collect();
-            report.new_mail = headers
-                .iter()
-                .filter(|h| h.uid > newest_before && !h.flags.seen && !h.flags.deleted)
-                .filter_map(|h| {
-                    let message = *added_by_uid.get(&h.uid)?;
-                    Some(NewMail {
-                        message,
-                        folder,
-                        from: h.from.as_ref().map(|a| a.display().to_string()).unwrap_or_default(),
-                        subject: h.subject.clone(),
-                    })
-                })
-                .collect();
+            for h in headers.iter().filter(|h| h.uid > newest_before && !h.flags.deleted) {
+                let Some(&message) = added_by_uid.get(&h.uid) else { continue };
+                if opts.leaving.was_returned(&expected, h) {
+                    continue;
+                }
+                let arrival = NewMail {
+                    message,
+                    folder,
+                    from: h.from.as_ref().map(|a| a.display().to_string()).unwrap_or_default(),
+                    subject: h.subject.clone(),
+                };
+                if h.flags.seen {
+                    report.read_arrivals.push(arrival);
+                } else {
+                    report.new_mail.push(arrival);
+                }
+            }
         }
     }
 

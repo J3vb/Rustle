@@ -127,7 +127,7 @@ fn what_you_do_to_a_closed_conversation_is_done_to_all_its_mail() {
     s.select_message(0);
     assert!(s.delete_selected().is_empty());
     assert_eq!(s.status, Status::Ok("Delete 3 messages for good?".into()));
-    assert_eq!(s.delete_selected(), vec![Command::Delete(plan.clone())]);
+    assert_eq!(s.delete_selected(), vec![Command::Expunge(plan.clone())]);
     assert_eq!(subjects(&s), [("s2", 20), ("s1", 10)]);
     assert_eq!(s.selected_message, Some(0));
 
@@ -143,7 +143,7 @@ fn what_you_do_to_a_closed_conversation_is_done_to_all_its_mail() {
     s.select_message(1);
     assert_eq!(s.selection(), vec![plan[1]]);
     assert!(s.delete_selected().is_empty());
-    assert_eq!(s.delete_selected(), vec![Command::Delete(vec![plan[1]])]);
+    assert_eq!(s.delete_selected(), vec![Command::Expunge(vec![plan[1]])]);
     assert_eq!(subjects(&s), [("Re: Plan", 50), ("Plan", 30), ("s2", 20), ("s1", 10)]);
     assert!(matches!(s.thread_row(0), ThreadRow::Lead { count: 2, open: true, .. }));
 }
