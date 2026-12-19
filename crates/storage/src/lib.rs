@@ -44,7 +44,7 @@ use tracing::{debug, info, instrument};
 pub use listing::{ListOrder, QuickFilter, SortBy};
 
 pub use calendars::DavEndpoint;
-pub use contacts::Person;
+pub use contacts::{ContactLists, Person};
 pub use flags::LOCAL_FLAGS_WIN;
 pub use invites::InviteAnswer;
 pub use migrations::MIGRATIONS;

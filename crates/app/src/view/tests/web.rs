@@ -372,6 +372,27 @@ fn a_text_mail_and_a_window_without_web_views_use_the_clean_view(cx: &mut TestAp
     assert_eq!(drawn(cx, &["body-text", "page-slot"]), vec!["body-text"]);
 }
 
+#[gpui::test]
+fn leaving_html_for_plain_text_clears_the_web_view_once_per_transition(cx: &mut TestAppContext) {
+    let (view, _rec, cx, seen, ..) = open_shop_mail(cx);
+    cache_for_reading(&view, cx, 2);
+    assert_eq!(seen.borrow().clears, 0);
+    for expected in 1..=2 {
+        assert!(seen.borrow().visible);
+        click(cx, "message-2");
+        assert_eq!(drawn(cx, &["body-text", "page-slot"]), ["body-text"]);
+        assert!(!seen.borrow().visible);
+        assert_eq!(seen.borrow().clears, expected);
+        for _ in 0..10 {
+            view.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+        }
+        assert_eq!(seen.borrow().clears, expected, "redrawing plain text must leave the web view alone");
+        click(cx, "message-0");
+        assert_eq!(seen.borrow().clears, expected);
+    }
+}
+
 /// Jeroen let Claude pick how mail is shown: the original look, with the clean view one click away.
 #[gpui::test]
 fn the_switch_on_a_mail_and_the_setting_choose_the_look(cx: &mut TestAppContext) {

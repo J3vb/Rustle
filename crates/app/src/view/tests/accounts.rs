@@ -105,20 +105,91 @@ fn removing_an_account_warns_about_local_mail_before_sending_the_command(cx: &mu
     assert!(rec.take().is_empty());
 }
 
-#[gpui::test]
-fn an_existing_gmail_account_can_switch_from_an_app_password(cx: &mut TestAppContext) {
+fn store_with_gmail_app_password() -> (Store, rustle_domain::AccountId) {
     let store = Store::open_in_memory().unwrap();
     let mut cfg = preset(Provider::Gmail, "me@gmail.com", "Me");
     cfg.auth = rustle_domain::AuthKind::Password;
     let account = store.insert_account(&cfg).unwrap();
     store.upsert_folder(account, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
-    let (_view, rec, cx) = open_with(cx, store);
+    (store, account)
+}
+
+#[gpui::test]
+fn an_existing_gmail_account_can_switch_from_an_app_password(cx: &mut TestAppContext) {
+    let (store, account) = store_with_gmail_app_password();
+    let (view, rec, cx) = open_with(cx, store);
     open_account_dialog(cx);
     let browser = center(cx, "gmail-browser");
     cx.simulate_click(browser, Modifiers::none());
     let submit = center(cx, "form-submit");
     cx.simulate_click(submit, Modifiers::none());
     assert_eq!(rec.take(), vec![Command::UseGoogle(account)]);
+    cx.simulate_keystrokes("escape");
+    assert!(form_of(&view, cx).is_none());
+    assert!(view.read_with(cx, |v, _| v.form_attempt.is_none()));
+}
+
+#[gpui::test]
+fn choosing_an_app_password_cancels_google_and_ignores_late_results(cx: &mut TestAppContext) {
+    let (store, account) = store_with_gmail_app_password();
+    let (view, rec, cx) = open_with(cx, store);
+    open_account_dialog(cx);
+    let browser = center(cx, "gmail-browser");
+    cx.simulate_click(browser, Modifiers::none());
+    let submit = center(cx, "form-submit");
+    cx.simulate_click(submit, Modifiers::none());
+    assert_eq!(rec.take(), vec![Command::UseGoogle(account)]);
+    let google = view.read_with(cx, |v, _| v.form_attempt.clone().unwrap());
+
+    let choice = center(cx, "gmail-app-password");
+    cx.simulate_click(choice, Modifiers::none());
+    assert!(cx.debug_bounds("form-busy").is_none());
+    assert!(view.read_with(cx, |v, _| v.form_attempt.is_none()));
+    assert!(rec.take().is_empty());
+    cx.simulate_input("new app password");
+    cx.simulate_keystrokes("enter");
+    match &rec.take()[..] {
+        [Command::SignIn { account: id, password: Some(p), servers: None }] => {
+            assert_eq!(*id, account);
+            assert_eq!(p.expose(), "newapppassword");
+        }
+        other => panic!("expected a password sign-in, got {other:?}"),
+    }
+    let current = view.read_with(cx, |v, _| v.form_attempt.clone().unwrap());
+    assert_ne!(current, google);
+    for result in [
+        Event::SignedIn { account },
+        Event::AccountSetupFailed { account: Some(account), error: "old browser error".into() },
+    ] {
+        rec.events.try_send(Event::SetupFinished { attempt: google.clone(), result: Box::new(result) }).unwrap();
+    }
+    cx.run_until_parked();
+    form_of(&view, cx).unwrap().read_with(cx, |f, _| assert!(f.app_password && f.busy && f.error.is_none()));
+    let result = Box::new(Event::SignedIn { account });
+    rec.events.try_send(Event::SetupFinished { attempt: current, result }).unwrap();
+    cx.run_until_parked();
+    assert!(form_of(&view, cx).is_none());
+}
+
+#[gpui::test]
+fn switching_providers_cancels_a_pending_browser_add(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    view.update(cx, |v, cx| v.open_form(Mode::Add, cx));
+    cx.run_until_parked();
+    cx.simulate_input("me@gmail.com");
+    cx.simulate_keystrokes("enter");
+    assert!(matches!(&rec.take()[..], [Command::AddAccount { password: None, .. }]));
+    let attempt = view.read_with(cx, |v, _| v.form_attempt.clone().unwrap());
+    let imap = center(cx, "kind-imap");
+    cx.simulate_click(imap, Modifiers::none());
+    assert!(view.read_with(cx, |v, _| v.form_attempt.is_none()));
+    let result = Box::new(Event::AccountSetupFailed { account: None, error: "old browser error".into() });
+    rec.events.try_send(Event::SetupFinished { attempt, result }).unwrap();
+    cx.run_until_parked();
+    form_of(&view, cx).unwrap().read_with(cx, |f, _| {
+        assert_eq!(f.kind, crate::account_form::Kind::Imap);
+        assert!(!f.busy && f.error.is_none());
+    });
 }
 
 #[gpui::test]

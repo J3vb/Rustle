@@ -82,6 +82,33 @@ fn a_closed_conversation_shows_its_newest_mail_and_delete_takes_all_of_it(cx: &m
 }
 
 #[gpui::test]
+fn the_thread_note_counts_my_sent_reply_but_excludes_it_from_actions(cx: &mut TestAppContext) {
+    let store = store_with_conversation();
+    let account = store.list_accounts().unwrap()[0].id;
+    let sent = store.upsert_folder(account, "Sent", Some("/"), Some(FolderRole::Sent)).unwrap();
+    let reply = MessageHeaders {
+        subject: "Re: Plan".into(),
+        from: Some(Address { name: None, email: "me@telenet.be".into() }),
+        date: 1_797_000_134,
+        message_id_header: Some("<me@x>".into()),
+        references: vec!["<a@x>".into(), "<b@x>".into()],
+        ..store_headers(1).pop().unwrap()
+    };
+    let reply_id = store.upsert_messages(sent, &[reply]).unwrap()[0].1;
+    let (view, _rec, cx) = open_with(cx, store);
+    pick(cx, "message-0");
+    let note = "thread-note-This conversation has 4 messages. Delete, Move, Flag and Mark read affect 3 in this list.";
+    assert!(cx.debug_bounds(note).is_some());
+    view.read_with(cx, |v, _| {
+        let targets = v.state.selection();
+        assert_eq!(targets.len(), 3);
+        assert!(!targets.contains(&reply_id));
+    });
+    pick(cx, "thread-show-all");
+    assert!(cx.debug_bounds(note).is_none());
+}
+
+#[gpui::test]
 fn the_setting_one_row_per_mail_turns_conversations_off_and_is_saved(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let file = SettingsFile(Some(dir.path().join("settings.json")));

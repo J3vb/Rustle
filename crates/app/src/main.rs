@@ -76,6 +76,7 @@ use rustle_engine::{Command, Engine, EngineConfig, ImapBackend, SyncOptions};
 use rustle_storage::paths::AppPaths;
 use rustle_storage::{DbKey, KeySlot, Store, StoreError, Vault};
 use rustle_telemetry::{LogBuffer, TelemetryOptions};
+use rustle_winshell::single::{self, Claim};
 
 use crate::layout::{Layout, LayoutFile};
 use crate::lock::{Security, UnlockEvent, UnlockMode, UnlockView};
@@ -120,27 +121,18 @@ fn main() -> Result<()> {
     });
     tracing::info!(demo, db = %paths.db_path().display(), "starting Rustle");
 
-    // Legacy updaters start their replacement without arguments, before shutdown.
-    // Wait before taking the mutex or opening the outbox, even if the mutex is free.
-    #[cfg(windows)]
-    if std::env::args_os().len() == 1 && !installer::previous::wait_for_previous() {
-        return Ok(());
-    }
-
     let slot: Arc<dyn KeySlot> = Arc::new(KeyringKeySlot::for_db(paths.db_path()));
-    // Two copies would fight over the database: a second start shows the first copy and stops.
-    let second_starts = if demo {
-        None
+    let (start, second_starts) = if demo {
+        (Start::Ready(Box::new(demo_setup()?), None), None)
     } else {
-        match rustle_winshell::single::claim(!autostart::started_in_background()) {
-            rustle_winshell::single::Claim::Second => {
-                tracing::info!("Rustle already runs: asked it to show itself");
-                return Ok(());
-            }
-            rustle_winshell::single::Claim::First { asks } => Some(asks),
-        }
+        let instance = start_instance(
+            std::env::args_os().len(),
+            || single::claim(!autostart::started_in_background()),
+            || first_start(&paths, &slot),
+        )?;
+        let Some((start, asks)) = instance else { return Ok(()) };
+        (start, Some(asks))
     };
-    let start = if demo { Start::Ready(Box::new(demo_setup()?), None) } else { first_start(&paths, &slot)? };
     let logs = telemetry.buffer.clone();
 
     gpui_platform::application().run(move |cx: &mut App| {
@@ -206,6 +198,26 @@ fn main() -> Result<()> {
 enum Start {
     Ready(Box<(Store, EngineConfig)>, Option<Security>),
     Locked(UnlockMode),
+}
+
+/// Legacy updaters start their replacement without arguments, before shutdown.
+/// Wait before taking the mutex or opening the outbox, even if the mutex is free.
+fn start_instance(
+    _argc: usize,
+    claim: impl FnOnce() -> Claim,
+    open: impl FnOnce() -> Result<Start>,
+) -> Result<Option<(Start, async_channel::Receiver<()>)>> {
+    #[cfg(windows)]
+    if _argc == 1 && !installer::previous::wait_for_previous() {
+        return Ok(None);
+    }
+    match claim() {
+        Claim::Second => {
+            tracing::info!("Rustle already runs: asked it to show itself");
+            Ok(None)
+        }
+        Claim::First { asks } => Ok(Some((open()?, asks))),
+    }
 }
 
 /// Open the encrypted database straight away when no password is set.

@@ -57,6 +57,7 @@ struct State {
     fail_send: bool,
     /// Sending takes this long.
     slow_send: Option<std::time::Duration>,
+    held_send: Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>,
     slow_open: Option<std::time::Duration>,
     /// Moves and deletes wait for a permit here before they act.
     held_moves: Option<Arc<tokio::sync::Semaphore>>,
@@ -495,6 +496,14 @@ impl FakeBackend {
         self.state.lock().unwrap().after_uid_list = Some(Later(Box::new(f)));
     }
 
+    /// Signal when the next SMTP request arrives and wait for permission to accept it.
+    pub fn hold_next_send(&self) -> (tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>) {
+        let (arrived, started) = tokio::sync::oneshot::channel();
+        let (accept, resume) = tokio::sync::oneshot::channel();
+        self.state.lock().unwrap().held_send = Some((arrived, resume));
+        (started, accept)
+    }
+
     /// Make sending take a while, like a big attachment on a slow line.
     pub fn slow_send(&self, takes: Option<std::time::Duration>) {
         self.state.lock().unwrap().slow_send = takes;
@@ -744,6 +753,11 @@ impl MailBackend for FakeBackend {
         _creds: &Credentials,
         message: OutgoingMessage,
     ) -> Result<(), EngineError> {
+        let held = self.state.lock().unwrap().held_send.take();
+        if let Some((arrived, resume)) = held {
+            let _ = arrived.send(());
+            let _ = resume.await;
+        }
         let slow = self.state.lock().unwrap().slow_send;
         if let Some(takes) = slow {
             tokio::time::sleep(takes).await;

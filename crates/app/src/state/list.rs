@@ -103,6 +103,10 @@ impl MailState {
         if !self.held.is_empty() {
             found.retain(|m| !self.is_held(m));
         }
+        // A held delete can bring the extra row onto the page in its original order.
+        if self.has_more && self.search.is_none() {
+            self.keep_open_mail(&mut found);
+        }
         let selected_uid = self.selected_message.and_then(|i| self.messages.get(i)).map(|m| m.id);
         found.truncate(self.limit as usize);
         self.complete_threads(&mut found);

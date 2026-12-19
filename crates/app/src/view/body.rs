@@ -260,7 +260,11 @@ impl MailView {
         }
         if self.state.pictures_blocked {
             let sender = self.state.blocked_pictures_sender();
-            let junk = self.state.reading_in_junk(id);
+            let note = if self.state.reading_in_junk(id) {
+                "Pictures from the web are not loaded for mail in Junk."
+            } else {
+                "Pictures from the web are not loaded yet."
+            };
             col = col.child(
                 div()
                     .debug_selector(|| "pictures-bar".into())
@@ -271,11 +275,7 @@ impl MailView {
                     .mb_3()
                     .text_xs()
                     .text_color(Theme::muted())
-                    .child(if junk {
-                        "Pictures from the web are not loaded for mail in Junk."
-                    } else {
-                        "Pictures from the web are not loaded yet."
-                    })
+                    .child(div().debug_selector(move || note.into()).child(note))
                     .child(
                         hint_button("show-pictures", "Show pictures", "")
                             .debug_selector(|| "show-pictures".into())

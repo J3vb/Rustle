@@ -18,6 +18,10 @@ fn same_program(exe: &std::path::Path, parent: &str) -> bool {
         .is_some_and(|nonce| nonce.len() == 32 && nonce.bytes().all(|b| b.is_ascii_lowercase()))
 }
 
+#[cfg(test)]
+#[cfg(windows)]
+mod upgrade;
+
 #[cfg(windows)]
 pub use windows_impl::wait_for_previous;
 
@@ -81,6 +85,8 @@ mod windows_impl {
         }
         // SAFETY: this is the only owner of the valid handle from OpenProcess.
         let parent = unsafe { OwnedHandle::from_raw_handle(handle) };
+        #[cfg(test)]
+        super::upgrade::waiting(&parent);
         tracing::info!("waiting for the previous Rustle to finish closing");
         loop {
             // SAFETY: the owned process handle remains open until this function returns.

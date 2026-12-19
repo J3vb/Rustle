@@ -141,6 +141,11 @@ pub enum Mode {
 
 pub enum FormEvent {
     Send(Box<Command>),
+    /// Change methods only after the pending sign-in has been cancelled.
+    SwitchSignIn {
+        kind: Kind,
+        app_password: bool,
+    },
     /// Keep this text as the account's signature.
     SaveSignature {
         account: AccountId,
@@ -457,32 +462,31 @@ impl AccountForm {
 
     fn email_changed(&mut self, cx: &mut Context<Self>) {
         let email = self.email.read(cx).text().to_string();
-        let guessed = kind_for(&email);
-        if guessed != Kind::Imap && self.kind != guessed {
-            self.app_password = false;
-            self.kind = guessed;
-        }
         if !self.servers_touched {
             self.suggested = suggested_servers(&email);
             let (imap, smtp) = self.suggested.clone();
             self.imap_host.update(cx, |i, cx| i.set_text(imap, cx));
             self.smtp_host.update(cx, |i, cx| i.set_text(smtp, cx));
         }
-        self.clear_error();
-        cx.notify();
+        let guessed = kind_for(&email);
+        self.set_kind(if guessed == Kind::Imap { self.kind } else { guessed }, cx);
     }
 
     pub fn set_kind(&mut self, kind: Kind, cx: &mut Context<Self>) {
-        if self.kind != kind {
-            self.app_password = false;
-        }
-        self.kind = kind;
-        self.clear_error();
-        cx.notify();
+        self.set_sign_in(kind, self.kind == kind && self.app_password, cx);
     }
 
     pub fn set_app_password(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.app_password = on;
+        self.set_sign_in(self.kind, on, cx);
+    }
+
+    pub fn set_sign_in(&mut self, kind: Kind, app_password: bool, cx: &mut Context<Self>) {
+        if self.busy && (self.kind, self.app_password) != (kind, app_password) {
+            cx.emit(FormEvent::SwitchSignIn { kind, app_password });
+            return;
+        }
+        self.kind = kind;
+        self.app_password = app_password;
         self.clear_error();
         cx.notify();
     }
@@ -926,7 +930,7 @@ impl Render for AccountForm {
             .px_4()
             .border_t_1()
             .border_color(Theme::border());
-        if matches!(self.mode, Mode::Existing { .. }) && self.confirm_reset.is_none() {
+        if matches!(self.mode, Mode::Existing { .. }) && self.confirm_reset.is_none() && !self.busy {
             footer = footer.child(
                 button(
                     "form-remove",

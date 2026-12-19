@@ -276,6 +276,8 @@ impl MailView {
 
     /// The list of messages that were started and not sent.
     pub(super) fn render_drafts(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let storage = "Saved on this computer. A copy may also be saved in your account’s Drafts folder.";
+        let note = div().debug_selector(move || storage.into()).child(storage);
         let mut pane = div()
             .id("drafts")
             .debug_selector(|| "drafts".into())
@@ -290,13 +292,7 @@ impl MailView {
             .gap_1()
             .text_sm()
             .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).text_color(Theme::bright()).child("Drafts"))
-            .child(
-                div()
-                    .pb_2()
-                    .text_xs()
-                    .text_color(Theme::muted())
-                    .child("Saved on this computer. A copy may also be saved in your account’s Drafts folder."),
-            );
+            .child(note.pb_2().text_xs().text_color(Theme::muted()));
         if !self.local_only_drafts.is_empty() {
             pane = pane.child(
                 div().debug_selector(|| "draft-copy-warning".into()).text_xs().text_color(Theme::error()).child(

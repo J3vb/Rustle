@@ -2,7 +2,7 @@
 //! accounts with their own servers, the servers.
 
 use gpui::prelude::*;
-use gpui::{Context, div, px};
+use gpui::{Context, Focusable, Window, div, px};
 use rustle_domain::{AccountConfig, AuthKind, Provider, ServerConfig};
 use rustle_engine::Command;
 
@@ -11,6 +11,16 @@ use super::{AccountForm, FormEvent, GMAIL_APP_PASSWORDS, Mode};
 use crate::theme::{Theme, scaled};
 
 impl AccountForm {
+    fn choose_gmail_login(&mut self, app_password: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_app_password(app_password, cx);
+        if app_password && self.app_password {
+            window.focus(&self.password.read(cx).focus_handle(cx), cx);
+        } else {
+            // Escape still belongs to the dialog when the password field disappears.
+            window.focus(&self.focus, cx);
+        }
+    }
+
     pub(super) fn gmail_controls(&self, mut body: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
         body = body.child(
             div()
@@ -18,11 +28,11 @@ impl AccountForm {
                 .gap(px(6.))
                 .child(
                     tab("gmail-browser", "Sign in with Google", !self.app_password)
-                        .on_click(cx.listener(|t, _, _, cx| t.set_app_password(false, cx))),
+                        .on_click(cx.listener(|t, _, w, cx| t.choose_gmail_login(false, w, cx))),
                 )
                 .child(
                     tab("gmail-app-password", "Use an app password", self.app_password)
-                        .on_click(cx.listener(|t, _, _, cx| t.set_app_password(true, cx))),
+                        .on_click(cx.listener(|t, _, w, cx| t.choose_gmail_login(true, w, cx))),
                 ),
         );
         if self.app_password {

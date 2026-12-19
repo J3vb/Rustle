@@ -337,12 +337,17 @@ impl MailView {
             })
     }
 
-    /// Under the buttons of a closed conversation: this is its newest mail, and the
-    /// buttons act on all of it.
+    /// A closed conversation can include sent replies outside the current list.
+    /// Show both the full conversation size and the number affected by the buttons.
     pub(super) fn render_thread_note(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let row = self.state.selected_message?;
         let ThreadRow::Lead { count, open: false, .. } = self.state.thread_row(row) else { return None };
         let targets = self.state.selection().len();
+        let note = format!(
+            "This conversation has {count} messages. Delete, Move, Flag and Mark read affect {targets} in this list."
+        );
+        #[cfg(test)]
+        let note = div().child(note.clone()).debug_selector(move || format!("thread-note-{note}"));
         Some(
             div()
                 .debug_selector(|| "thread-note".into())
@@ -352,9 +357,7 @@ impl MailView {
                 .gap_2()
                 .text_xs()
                 .text_color(Theme::muted())
-                .child(format!(
-                    "Newest of {count} messages. Delete, Move, Flag and Mark read apply to {targets} in this list."
-                ))
+                .child(note)
                 .child(
                     hint_button("thread-show-all", "Show all", "→")
                         .debug_selector(|| "thread-show-all".into())

@@ -343,6 +343,19 @@ fn a_reply_draft_keeps_its_thread_bcc_and_signature(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_drafts_list_mentions_a_possible_server_copy(cx: &mut TestAppContext) {
+    use rustle_domain::DraftContent;
+
+    let store = store_with_mail();
+    let account = store.list_accounts().unwrap()[0].id;
+    store.save_draft(None, account, &DraftContent { subject: "Plans".into(), ..Default::default() }).unwrap();
+    let (_view, _rec, cx) = open_with(cx, store);
+    click(cx, "drafts-button");
+    let note = "Saved on this computer. A copy may also be saved in your account’s Drafts folder.";
+    assert_eq!(drawn(cx, &["draft-0", note]), ["draft-0", note]);
+}
+
+#[gpui::test]
 fn a_draft_can_be_deleted_from_the_list_after_asking(cx: &mut TestAppContext) {
     use rustle_domain::DraftContent;
     let store = store_with_mail();

@@ -55,13 +55,11 @@ impl MailState {
     }
 
     /// Apply matching rows that were queried off the UI thread for `filter`.
-    pub fn show_quick_filtered(&mut self, filter: QuickFilter, mut found: Vec<MessageSummary>) {
+    pub fn show_quick_filtered(&mut self, filter: QuickFilter, found: Vec<MessageSummary>) {
         self.quick = filter;
         self.limit = MESSAGE_PAGE;
         self.opened.clear();
         self.clear_marks();
-        let folders = self.active_folder_ids();
-        self.keep_open_mail(&folders, self.limit.saturating_add(1), &mut found);
         self.show_messages(found);
     }
 
@@ -136,40 +134,36 @@ impl MailState {
     /// One page of the open folder, or of every Inbox for "All inboxes", filtered and
     /// in the list's order.
     pub(super) fn load_folders(&self, folders: &[FolderId], ask: u32) -> rustle_storage::Result<Vec<MessageSummary>> {
-        let found = match folders {
+        match folders {
             [folder] => self.store.list_messages_filtered(*folder, &self.quick, self.list_order, ask, 0),
             _ => self.store.list_messages_in(folders, &self.quick, self.list_order, ask),
-        };
-        let mut found = found?;
-        self.keep_open_mail(folders, ask, &mut found);
-        Ok(found)
+        }
     }
 
     /// Sorted on the flag or the read dot, a mail changes place while it is read: once
     /// open it is not unread any more. When its new place lies past the loaded page it
     /// would leave the list and the reading pane would go empty. It stays instead, as
     /// the last row of the page, until more is loaded.
-    fn keep_open_mail(&self, folders: &[FolderId], ask: u32, found: &mut [MessageSummary]) {
-        let page = ask.saturating_sub(1) as usize;
-        if page == 0 || found.len() <= page || !matches!(self.list_order.by, SortBy::Flag | SortBy::Read) {
+    pub(super) fn keep_open_mail(&self, found: &mut Vec<MessageSummary>) {
+        let page = self.limit as usize;
+        if page == 0 || !matches!(self.list_order.by, SortBy::Flag | SortBy::Read) {
             return;
         }
         let Some(open) = self.selected() else { return };
-        if !folders.contains(&open.folder_id) || found[..page].iter().any(|m| m.id == open.id) {
-            return;
-        }
-        // A pending delete may make the extra row visible after this step.
-        // Move it instead of leaving two copies and losing the displaced row.
-        if found[page].id == open.id {
-            found.swap(page - 1, page);
+        if let Some(index) = found.iter().position(|m| m.id == open.id) {
+            if index >= page {
+                found.swap(page - 1, index);
+            }
             return;
         }
         // A read or flag change may also remove the mail from the filter altogether.
-        if let Ok(Some(mail)) = self.store.filtered_message(open.folder_id, open.id, &self.quick)
+        if self.active_folder_ids().contains(&open.folder_id)
+            && let Ok(Some(mail)) = self.store.filtered_message(open.folder_id, open.id, &self.quick)
             && !self.is_held(&mail)
         {
             debug!("the open mail moved past the loaded page: kept as its last row");
-            found[page - 1] = mail;
+            found.truncate(page - 1);
+            found.push(mail);
         }
     }
 

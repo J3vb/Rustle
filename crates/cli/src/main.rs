@@ -184,7 +184,18 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Cmd::Paths | Cmd::Demo => unreachable!(),
-        Cmd::Accounts(cmd) => accounts(cmd, &store, secrets, &paths.oauth_clients()).await?,
+        Cmd::Accounts(cmd) => {
+            let creds = StoredCredentials::new(secrets.clone(), oauth.clone());
+            let authorizer = BrowserAuthorizer::new(oauth);
+            let setup = AccountSetup {
+                store: &store,
+                backend: &ImapBackend,
+                secrets: secrets.as_ref(),
+                authorizer: &authorizer,
+                credentials: &creds,
+            };
+            accounts(cmd, &setup, prompt).await?;
+        }
         Cmd::Sync { account } => {
             let list = select_accounts(&store, account)?;
             // Read oauth_clients.toml only when a selected account needs a token.
@@ -275,20 +286,10 @@ fn select_accounts(store: &Store, account: Option<i64>) -> Result<Vec<rustle_dom
 
 async fn accounts(
     cmd: AccountsCmd,
-    store: &Store,
-    secrets: Arc<dyn SecretStore>,
-    oauth_path: &std::path::Path,
+    setup: &AccountSetup<'_>,
+    prompt: impl FnOnce(&rustle_domain::AccountConfig) -> Result<Option<rustle_domain::Secret>>,
 ) -> Result<()> {
-    let oauth = OAuthSource::File(oauth_path.to_owned());
-    let creds = StoredCredentials::new(secrets.clone(), oauth.clone());
-    let authorizer = BrowserAuthorizer::new(oauth);
-    let setup = AccountSetup {
-        store,
-        backend: &ImapBackend,
-        secrets: secrets.as_ref(),
-        authorizer: &authorizer,
-        credentials: &creds,
-    };
+    let store = setup.store;
     match cmd {
         AccountsCmd::List => {
             for a in store.list_accounts()? {
@@ -362,7 +363,7 @@ async fn accounts(
         AccountsCmd::Remove { id } => {
             let id = AccountId(id);
             let _ = store.get_account(id)?;
-            secrets.delete_all(id)?;
+            setup.secrets.delete_all(id)?;
             store.delete_account(id)?;
             println!("removed");
         }
@@ -401,6 +402,79 @@ fn prompt(cfg: &rustle_domain::AccountConfig) -> Result<Option<rustle_domain::Se
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct AccountCli {
+        store: Store,
+        server: FakeBackend,
+        secrets: Arc<MemorySecrets>,
+    }
+
+    impl AccountCli {
+        fn new() -> Self {
+            Self {
+                store: Store::open_in_memory().unwrap(),
+                server: FakeBackend::new(),
+                secrets: Arc::new(MemorySecrets::default()),
+            }
+        }
+
+        async fn run(&self, args: &[&str], input: Option<&str>) -> Result<()> {
+            let cli = Cli::try_parse_from(["rustle-cli", "accounts"].into_iter().chain(args.iter().copied()))?;
+            let Cmd::Accounts(cmd) = cli.command else { panic!("expected an accounts command") };
+            let creds = StoredCredentials::new(self.secrets.clone(), OAuthClients::default());
+            let setup = AccountSetup {
+                store: &self.store,
+                backend: &self.server,
+                secrets: self.secrets.as_ref(),
+                authorizer: &rustle_accounts::FakeAuthorizer { refuse: true },
+                credentials: &creds,
+            };
+            accounts(cmd, &setup, |cfg| {
+                assert_eq!(cfg.auth, AuthKind::Password);
+                let password = input.expect("invalid settings must be rejected before prompting");
+                Ok(Some(rustle_domain::Secret::new(password)))
+            })
+            .await
+        }
+    }
+
+    #[tokio::test]
+    async fn accounts_add_saves_nothing_for_invalid_settings_or_a_rejected_login() {
+        let cli = AccountCli::new();
+        let bad_port = ["add", "--email", "me@telenet.be", "--imap-port", "0"];
+        let error = cli.run(&bad_port, None).await.unwrap_err();
+        assert!(error.to_string().contains("IMAP"));
+        assert_eq!(cli.server.connect_count(), 0);
+        assert!(cli.store.list_accounts().unwrap().is_empty());
+
+        cli.server.reject_login(true);
+        let error = cli.run(&["add", "--email", "me@telenet.be"], Some("typo")).await.unwrap_err();
+        assert!(error.downcast_ref::<rustle_engine::EngineError>().unwrap().is_auth());
+        assert_eq!(cli.server.connect_count(), 1);
+        assert!(cli.store.list_accounts().unwrap().is_empty());
+        assert_eq!(cli.secrets.get(AccountId(1), SecretKind::Password).unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn accounts_signin_replaces_a_working_password_only_after_server_acceptance() {
+        let cli = AccountCli::new();
+        cli.run(&["add", "--email", "me@telenet.be"], Some("first")).await.unwrap();
+        let account = cli.store.list_accounts().unwrap().remove(0);
+        let saved = || cli.secrets.get(account.id, SecretKind::Password).unwrap();
+        assert_eq!(saved().as_deref(), Some("first"));
+
+        let id = account.id.0.to_string();
+        cli.server.reject_login(true);
+        let error = cli.run(&["signin", &id], Some("typo")).await.unwrap_err();
+        assert!(error.downcast_ref::<rustle_engine::EngineError>().unwrap().is_auth());
+        assert_eq!(cli.server.connect_count(), 2);
+        assert_eq!(saved().as_deref(), Some("first"));
+        assert_eq!(cli.store.get_account(account.id).unwrap().config, account.config);
+
+        cli.server.reject_login(false);
+        cli.run(&["signin", &id], Some("next")).await.unwrap();
+        assert_eq!(saved().as_deref(), Some("next"));
+    }
 
     #[test]
     fn an_account_with_imap_starttls_or_added_twice_is_refused() {

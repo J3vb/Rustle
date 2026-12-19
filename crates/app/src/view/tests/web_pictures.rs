@@ -42,6 +42,36 @@ fn web_pictures_wait_for_a_click_and_a_sender_can_be_trusted(cx: &mut TestAppCon
 }
 
 #[gpui::test]
+fn the_picture_notice_distinguishes_a_missing_sender_from_junk(cx: &mut TestAppContext) {
+    let store = Store::open_in_memory().unwrap();
+    let account = store.insert_account(&preset(Provider::Telenet, "me@telenet.be", "Me")).unwrap();
+    let inbox = store.upsert_folder(account, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+    let junk = store.upsert_folder(account, "Junk", Some("/"), Some(FolderRole::Junk)).unwrap();
+    store.upsert_messages(inbox, &store_headers(1)).unwrap();
+    store.upsert_messages(junk, &store_headers(1)).unwrap();
+    let (view, rec, cx) = open_with(cx, store);
+    let raw = b"Subject: News\r\nMIME-Version: 1.0\r\nContent-Type: text/html\r\n\r\n\
+        <p>Hello</p><img src=\"https://img.example.be/banner.png\">\r\n";
+    let inbox_note = "Pictures from the web are not loaded yet.";
+    let junk_note = "Pictures from the web are not loaded for mail in Junk.";
+
+    open_first_with_body(&view, cx, raw);
+    assert_eq!(drawn(cx, &[inbox_note, junk_note]), [inbox_note]);
+    assert_eq!(drawn(cx, &["show-pictures", "always-show-pictures"]), ["show-pictures"]);
+    assert!(fetches(&rec).is_empty());
+
+    view.update(cx, |v, cx| {
+        v.state.select_folder(junk);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    open_first_with_body(&view, cx, raw);
+    assert_eq!(drawn(cx, &[inbox_note, junk_note]), [junk_note]);
+    assert_eq!(drawn(cx, &["show-pictures", "always-show-pictures"]), ["show-pictures"]);
+    assert!(fetches(&rec).is_empty());
+}
+
+#[gpui::test]
 fn the_setting_always_show_loads_web_pictures_without_asking_and_is_saved(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let file = SettingsFile(Some(dir.path().join("settings.json")));

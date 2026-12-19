@@ -187,6 +187,7 @@ fn the_filtered_extra_row_is_unique_even_with_a_pending_delete() {
     s.select_message(0);
     let message = s.selected().unwrap().id;
     let held = s.messages[1].id;
+    let first_unread = s.messages[2].id;
     s.hold_back(&[held]);
     let flags = Flags { seen: true, ..Default::default() };
     store.set_message_flags(message, flags).unwrap();
@@ -195,6 +196,34 @@ fn the_filtered_extra_row_is_unique_even_with_a_pending_delete() {
     assert_eq!(s.messages.iter().filter(|m| m.id == message).count(), 1);
     assert_eq!(s.messages.len(), MESSAGE_PAGE as usize);
     assert!(s.messages.iter().all(|m| m.id != held));
+    assert_eq!(s.selected_message, Some(MESSAGE_PAGE as usize - 1));
+    assert!(s.messages[..MESSAGE_PAGE as usize - 1].iter().all(|m| !m.flags.seen));
+    assert_eq!(s.select_next_unread(), Some(0), "N wraps after the last visible row");
+    assert_eq!(s.selected().unwrap().id, first_unread);
+}
+
+#[test]
+fn a_mail_beyond_the_filtered_page_stays_last_during_a_pending_delete() {
+    let (store, inbox, _) = store_with_many(MESSAGE_PAGE + 2);
+    let mut s = MailState::new(store.clone());
+    s.sort_by(rustle_storage::SortBy::Read);
+    let held = s.messages[1].id;
+    s.hold_back(&[held]);
+    s.select_message(0);
+    let message = s.selected().unwrap().id;
+    store.set_message_flags(message, Flags { seen: true, ..Default::default() }).unwrap();
+
+    // The background quick filter returns a full page and one extra unread mail.
+    let filter = rustle_storage::QuickFilter { text: "a@b.c".into(), ..Default::default() };
+    let found = store.list_messages_filtered(inbox, &filter, s.list_order(), MESSAGE_PAGE + 1, 0).unwrap();
+    assert!(found.iter().all(|m| !m.flags.seen));
+    let before_last = found[MESSAGE_PAGE as usize - 1].id;
+    s.show_quick_filtered(filter, found);
+    assert_eq!(s.messages.len(), MESSAGE_PAGE as usize);
+    assert!(s.messages.iter().all(|m| m.id != held));
+    assert_eq!(s.messages[MESSAGE_PAGE as usize - 2].id, before_last);
+    assert_eq!(s.selected_message, Some(MESSAGE_PAGE as usize - 1));
+    assert_eq!(s.selected().unwrap().id, message);
 }
 
 #[test]

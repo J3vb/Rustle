@@ -81,4 +81,44 @@ mod tests {
         new.commit().unwrap();
         assert!(!new.cancel());
     }
+
+    #[tokio::test]
+    async fn cancelling_google_after_verification_preserves_the_app_password() {
+        use rustle_accounts::{FakeAuthorizer, MemorySecrets, OAuthClients, SecretKind, SecretStore, StoredCredentials};
+        use rustle_domain::{AuthKind, Provider};
+        use rustle_storage::Store;
+
+        use crate::fake::FakeBackend;
+        use crate::setup::AccountSetup;
+
+        let store = Store::open_in_memory().unwrap();
+        let mut cfg = rustle_accounts::preset(Provider::Gmail, "me@gmail.com", "Me");
+        cfg.auth = AuthKind::Password;
+        let account = store.insert_account(&cfg).unwrap();
+        let secrets = Arc::new(MemorySecrets::default());
+        secrets.set(account, SecretKind::Password, "original").unwrap();
+        let server = FakeBackend::new();
+        let creds = StoredCredentials::new(secrets.clone(), OAuthClients::default());
+        let setup = AccountSetup {
+            store: &store,
+            backend: &server,
+            secrets: secrets.as_ref(),
+            authorizer: &FakeAuthorizer { refuse: false },
+            credentials: &creds,
+        };
+
+        // Let the browser and server succeed, then switch methods just before the final write.
+        let lock = tokio::sync::Mutex::new(());
+        let guard = lock.lock().await;
+        let attempt = SetupAttempt::default();
+        let mut login = std::pin::pin!(setup.sign_in_inner(account, None, None, true, Some(&lock), &attempt));
+        assert!(futures::poll!(&mut login).is_pending());
+        assert_eq!(server.connect_count(), 1);
+        assert!(attempt.cancel());
+        drop(guard);
+        assert!(matches!(login.await, Err(EngineError::Invalid(_))));
+        assert_eq!(store.get_account(account).unwrap().config.auth, AuthKind::Password);
+        assert_eq!(secrets.get(account, SecretKind::Password).unwrap().as_deref(), Some("original"));
+        assert_eq!(secrets.get(account, SecretKind::RefreshToken).unwrap(), None);
+    }
 }

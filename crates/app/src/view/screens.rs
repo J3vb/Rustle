@@ -1,5 +1,7 @@
 //! Switching between the mail, calendar and contacts screens, and the account form.
 
+use rustle_engine::setup::SetupAttempt;
+
 use super::*;
 
 impl MailView {
@@ -15,15 +17,18 @@ impl MailView {
         true
     }
 
+    fn cancel_sign_in(&mut self) -> bool {
+        !self.form_attempt.as_ref().is_some_and(SetupAttempt::is_removal) && self.cancel_setup()
+    }
+
     pub fn open_form(&mut self, mode: Mode, cx: &mut Context<Self>) {
         if !self.cancel_setup() {
             return;
         }
         let form = cx.new(|cx| AccountForm::new(mode, cx));
-        let events = cx.subscribe(&form, |this: &mut Self, _, ev: &FormEvent, cx| match ev {
+        let events = cx.subscribe(&form, |this: &mut Self, form, ev: &FormEvent, cx| match ev {
             FormEvent::Send(cmd) => {
-                use rustle_engine::setup::SetupAttempt;
-                if this.form_attempt.as_ref().is_some_and(SetupAttempt::is_removal) || !this.cancel_setup() {
+                if !this.cancel_sign_in() {
                     return;
                 }
                 let attempt = match **cmd {
@@ -32,8 +37,20 @@ impl MailView {
                 };
                 if this.engine.offer_with_attempt((**cmd).clone(), Some(attempt.clone())) {
                     this.form_attempt = Some(attempt);
-                } else if let Some(form) = &this.form {
+                } else {
                     form.update(cx, |f, cx| f.set_error("Rustle could not start sign-in. Try again.".into(), cx));
+                }
+            }
+            FormEvent::SwitchSignIn { kind, app_password } => {
+                if this.cancel_sign_in() {
+                    form.update(cx, |f, cx| {
+                        f.busy = false;
+                        f.set_sign_in(*kind, *app_password, cx);
+                    });
+                    if *app_password && matches!(form.read(cx).mode, Mode::Existing { .. }) {
+                        this.pending_focus = Some(form.read(cx).first_field(cx));
+                        cx.notify();
+                    }
                 }
             }
             FormEvent::SaveSignature { account, text } => this.save_signature(*account, text, cx),
@@ -44,9 +61,7 @@ impl MailView {
                 if result.is_ok() {
                     this.engine.send(Command::SyncAccount(*account));
                 }
-                if let Some(form) = &this.form {
-                    form.update(cx, |f, cx| f.calendar_address_result(result, cx));
-                }
+                form.update(cx, |f, cx| f.calendar_address_result(result, cx));
             }
             FormEvent::Close => this.close_form(cx),
         });

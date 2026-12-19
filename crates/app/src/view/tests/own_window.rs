@@ -79,6 +79,29 @@ fn a_double_click_opens_the_mail_in_its_own_window(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn source_and_zoom_keys_act_on_the_mail_in_its_own_window(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    open_first_with_body(&view, cx, RAW_WITH_ATTACHMENT);
+    double_click(cx, "message-0");
+    let mut windows = own_windows(&view, cx);
+    let (_, reader, own) = &mut windows[0];
+    cx.simulate_keystrokes("down");
+
+    for (key, percent) in [("ctrl-=", 110), ("ctrl-+", 120), ("ctrl--", 110), ("ctrl-0", 100)] {
+        own.simulate_keystrokes(key);
+        assert_eq!(reader.read_with(own, |r, _| r.zoom.percent()), percent, "{key}");
+        assert_eq!(view.read_with(cx, |v, _| v.zoom.percent()), 100);
+    }
+
+    own.simulate_keystrokes("ctrl-u");
+    own.run_until_parked();
+    let source = reader.read_with(own, |r, _| r.text_windows[0]);
+    let text = source.read_with(own, |t, cx| t.text(cx)).unwrap();
+    assert_eq!(text, crate::view::mail_file::source_text(RAW_WITH_ATTACHMENT));
+    assert!(view.read_with(cx, |v, _| v.text_windows.is_empty()));
+}
+
+#[gpui::test]
 fn delete_in_the_own_window_closes_it_and_the_mail_leaves_the_list(cx: &mut TestAppContext) {
     let (view, rec, cx) = open_with(cx, store_with_mail_and_trash());
     let (first, second) = view.read_with(cx, |v, _| (v.state.messages[0].id, v.state.messages[1].id));

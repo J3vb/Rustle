@@ -6059,6 +6059,7 @@ dependencies = [
 name = "rustle-repo-rules"
 version = "0.3.0"
 dependencies = [
+ "tempfile",
  "toml 1.2.3+spec-1.1.0",
 ]
 

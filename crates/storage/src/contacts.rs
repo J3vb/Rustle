@@ -38,7 +38,7 @@ impl<'a> Scores<'a> {
         let seen = tx.prepare("INSERT OR IGNORE INTO scored_mail (account_id, msg_id, sent) VALUES (?, ?, ?)")?;
         let person = tx.prepare(
             "INSERT INTO known_addresses (account_id, email, name, score)
-             SELECT ?1, lower(?2), NULLIF(trim(?3), ''), ?4 WHERE ?2 LIKE '%@%'
+             SELECT ?1, ?2, NULLIF(trim(?3), ''), ?4 WHERE ?2 LIKE '%@%'
              ON CONFLICT (account_id, email) DO UPDATE SET
                 score = score + excluded.score, name = COALESCE(excluded.name, name)",
         )?;
@@ -56,12 +56,12 @@ impl<'a> Scores<'a> {
         if let Some(from) = from
             && self.seen.execute(params![account, key, false])? > 0
         {
-            self.person.execute(params![account, from.email, from.name, 1])?;
+            self.person.execute(params![account, from.email.to_lowercase(), from.name, 1])?;
         }
         // A Sent copy can arrive after an Inbox or Archive copy.
         if sent && self.seen.execute(params![account, key, true])? > 0 {
             for to in recipients {
-                self.person.execute(params![account, to.email, to.name, 3])?;
+                self.person.execute(params![account, to.email.to_lowercase(), to.name, 3])?;
             }
         }
         Ok(())
@@ -127,7 +127,15 @@ impl Person {
     }
 }
 
+/// The combined list and each account's own list, before applying a search.
+#[derive(Default)]
+pub struct ContactLists {
+    pub all: Vec<Person>,
+    pub books: HashMap<AccountId, Vec<Person>>,
+}
+
 /// One entry of an address book, as stored.
+#[derive(Clone)]
 struct Card {
     /// The account whose address book has it; `None` for a contact made in Rustle.
     account: Option<AccountId>,
@@ -261,6 +269,82 @@ fn join_duplicates(cards: Vec<Card>) -> Vec<Person> {
     people
 }
 
+fn read_cards(conn: &rusqlite::Connection, account: Option<AccountId>) -> Result<Vec<Card>> {
+    let mut cards: Vec<Card> = Vec::new();
+    // Address books first, then the contacts made in Rustle (account NULL).
+    let mut stmt = conn.prepare(
+        "SELECT 0, c.id, c.account_id, c.name, rustle_lower(e.email), e.rowid FROM contacts c
+           JOIN contact_emails e ON e.contact_id = c.id
+          WHERE ?1 IS NULL OR c.account_id = ?1
+         UNION ALL
+         SELECT 1, o.id, NULL, o.name, rustle_lower(e.email), e.rowid FROM own_contacts o
+           JOIN own_contact_emails e ON e.contact_id = o.id
+          WHERE ?1 IS NULL
+         ORDER BY 1, 2, 6",
+    )?;
+    let mut rows = stmt.query([account.map(|id| id.0)])?;
+    let mut last: Option<(i64, i64)> = None;
+    while let Some(r) = rows.next()? {
+        let (kind, id, account, name, email): (i64, i64, Option<i64>, String, String) =
+            (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
+        match cards.last_mut() {
+            Some(card) if last == Some((kind, id)) => {
+                if !card.emails.contains(&email) {
+                    card.emails.push(email);
+                }
+            }
+            _ => cards.push(Card {
+                account: account.map(AccountId),
+                own: (kind == 1).then_some(id),
+                name,
+                emails: vec![email],
+            }),
+        }
+        last = Some((kind, id));
+    }
+    Ok(cards)
+}
+
+fn sorted_people(mut people: Vec<Person>) -> Vec<Person> {
+    people.sort_by_cached_key(|p| (p.label().to_lowercase(), p.emails.first().cloned().unwrap_or_default()));
+    people
+}
+
+fn all_people(conn: &rusqlite::Connection, cards: Vec<Card>) -> Result<Vec<Person>> {
+    let entries = cards.len();
+    let mut people = join_duplicates(cards);
+    debug!(entries, people = people.len(), "address book entries joined into people");
+    // Address → place in `people`, to add the mail score and to skip them below.
+    let mut by_email: HashMap<String, usize> = HashMap::new();
+    for (ix, p) in people.iter().enumerate() {
+        for e in &p.emails {
+            by_email.entry(e.clone()).or_insert(ix);
+        }
+    }
+    let mut stmt = conn.prepare(
+        "SELECT rustle_lower(email), COALESCE(MAX(name), ''), SUM(score) FROM known_addresses
+          WHERE email LIKE '%@%' AND rustle_lower(email) NOT IN (SELECT rustle_lower(email) FROM accounts)
+            AND rustle_lower(email) NOT IN (
+                SELECT rustle_lower(j.value ->> 'email') FROM accounts a,
+                       json_each(CASE WHEN json_valid(a.aliases) THEN a.aliases ELSE '[]' END) j
+                 WHERE j.value ->> 'email' IS NOT NULL)
+          GROUP BY rustle_lower(email)",
+    )?;
+    let known = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (email, name, score) in known {
+        match by_email.get(&email) {
+            Some(ix) => people[*ix].score += score,
+            None => {
+                let emails = vec![email];
+                people.push(Person { name, emails, books: Vec::new(), entries: 0, score, own: None });
+            }
+        }
+    }
+    Ok(sorted_people(people))
+}
+
 /// Most suggestions shown under a recipient field.
 pub const MAX_SUGGESTIONS: usize = 8;
 
@@ -295,7 +379,7 @@ impl Store {
         )?;
         tx.execute("DELETE FROM contact_emails WHERE contact_id = ?1", [id])?;
         for email in emails {
-            let email = email.trim();
+            let email = email.trim().to_lowercase();
             if email.contains('@') {
                 tx.execute("INSERT INTO contact_emails (contact_id, email) VALUES (?1, ?2)", params![id, email])?;
             }
@@ -332,76 +416,29 @@ impl Store {
     /// Select an account before joining cards so a private address cannot enter a work address book.
     pub fn people_in(&self, account: Option<AccountId>) -> Result<Vec<Person>> {
         let conn = self.conn();
-        let mut cards: Vec<Card> = Vec::new();
-        {
-            // Address books first, then the contacts made in Rustle (account NULL).
-            let mut stmt = conn.prepare(
-                "SELECT 0, c.id, c.account_id, c.name, lower(e.email), e.rowid FROM contacts c
-                   JOIN contact_emails e ON e.contact_id = c.id
-                 UNION ALL
-                 SELECT 1, o.id, NULL, o.name, lower(e.email), e.rowid FROM own_contacts o
-                   JOIN own_contact_emails e ON e.contact_id = o.id
-                 ORDER BY 1, 2, 6",
-            )?;
-            let mut rows = stmt.query([])?;
-            let mut last: Option<(i64, i64)> = None;
-            while let Some(r) = rows.next()? {
-                let (kind, id, account, name, email): (i64, i64, Option<i64>, String, String) =
-                    (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?);
-                match cards.last_mut() {
-                    Some(card) if last == Some((kind, id)) => {
-                        if !card.emails.contains(&email) {
-                            card.emails.push(email);
-                        }
-                    }
-                    _ => cards.push(Card {
-                        account: account.map(AccountId),
-                        own: (kind == 1).then_some(id),
-                        name,
-                        emails: vec![email],
-                    }),
-                }
-                last = Some((kind, id));
+        let cards = read_cards(&conn, account)?;
+        if account.is_some() {
+            return Ok(sorted_people(join_duplicates(cards)));
+        }
+        all_people(&conn, cards)
+    }
+
+    /// Build the sidebar counts and the rows they open from one read of the cards.
+    /// A card in another account can join two cards that are separate in this book.
+    #[instrument(skip_all)]
+    pub fn contact_lists(&self) -> Result<ContactLists> {
+        let conn = self.conn();
+        let cards = read_cards(&conn, None)?;
+        let mut by_account: HashMap<AccountId, Vec<Card>> = HashMap::new();
+        for card in &cards {
+            if let Some(id) = card.account {
+                by_account.entry(id).or_default().push(card.clone());
             }
         }
-        if let Some(id) = account {
-            cards.retain(|c| c.account == Some(id));
-            let mut people = join_duplicates(cards);
-            people.sort_by_cached_key(|p| (p.label().to_lowercase(), p.emails.first().cloned().unwrap_or_default()));
-            return Ok(people);
-        }
-        let entries = cards.len();
-        let mut people = join_duplicates(cards);
-        debug!(entries, people = people.len(), "address book entries joined into people");
-        // Address → place in `people`, to add the mail score and to skip them below.
-        let mut by_email: HashMap<String, usize> = HashMap::new();
-        for (ix, p) in people.iter().enumerate() {
-            for e in &p.emails {
-                by_email.entry(e.clone()).or_insert(ix);
-            }
-        }
-        let mut stmt = conn.prepare(
-            "SELECT lower(email), COALESCE(MAX(name), ''), SUM(score) FROM known_addresses
-              WHERE email LIKE '%@%' AND lower(email) NOT IN (SELECT lower(email) FROM accounts)
-                AND lower(email) NOT IN (
-                    SELECT lower(j.value ->> 'email') FROM accounts a,
-                           json_each(CASE WHEN json_valid(a.aliases) THEN a.aliases ELSE '[]' END) j
-                     WHERE j.value ->> 'email' IS NOT NULL)
-              GROUP BY lower(email)",
-        )?;
-        let known = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (email, name, score) in known {
-            match by_email.get(&email) {
-                Some(ix) => people[*ix].score += score,
-                None => {
-                    people.push(Person { name, emails: vec![email], books: Vec::new(), entries: 0, score, own: None })
-                }
-            }
-        }
-        people.sort_by_cached_key(|p| (p.label().to_lowercase(), p.emails.first().cloned().unwrap_or_default()));
-        Ok(people)
+        let all = all_people(&conn, cards)?;
+        drop(conn);
+        let books = by_account.into_iter().map(|(id, cards)| (id, sorted_people(join_duplicates(cards)))).collect();
+        Ok(ContactLists { all, books })
     }
 
     pub fn contact_count(&self, account: AccountId) -> Result<usize> {
@@ -483,6 +520,34 @@ mod tests {
             assert_eq!(found[0].email, shared[0]);
         }
         assert_eq!(store.suggest_addresses("dupont").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn legacy_unicode_addresses_join_mail_scores_and_exclude_accounts_and_aliases() {
+        let store = Store::open_in_memory().unwrap();
+        let account = store.insert_account(&sample_config("me@müller.de")).unwrap();
+        let alias = Address { name: None, email: "alias@müller.de".into() };
+        store.set_aliases(account, &[alias]).unwrap();
+        store.upsert_contact(account, "c1", "e", "Élodie", &["info@müller.de".into()]).unwrap();
+        // Simulate addresses saved before Unicode lowercasing on write.
+        store.conn().execute("UPDATE contact_emails SET email = 'INFO@MÜLLER.DE'", []).unwrap();
+        store
+            .conn()
+            .execute(
+                "INSERT INTO known_addresses (account_id, email, score) VALUES
+                 (?1, 'info@müller.de', 1), (?1, 'info@MÜLLER.de', 3),
+                 (?1, 'me@MÜLLER.de', 1), (?1, 'alias@MÜLLER.de', 1)",
+                [account.0],
+            )
+            .unwrap();
+        let people = store.list_people().unwrap();
+        assert_eq!(people.len(), 1);
+        assert_eq!(people[0].emails, ["info@müller.de"]);
+        assert_eq!(people[0].score, 4);
+        assert_eq!(store.people_in(Some(account)).unwrap()[0].emails, people[0].emails);
+        let found = store.suggest_addresses("MÜLLER").unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].email, "info@müller.de");
     }
 
     #[test]

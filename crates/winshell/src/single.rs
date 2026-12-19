@@ -21,7 +21,8 @@ pub fn claim(wake: bool) -> Claim {
     claim_named(NAME, wake)
 }
 
-fn claim_named(name: &str, wake: bool) -> Claim {
+/// Use a separate Windows mutex and event, e.g. for an isolated test instance.
+pub fn claim_named(name: &str, wake: bool) -> Claim {
     #[cfg(windows)]
     {
         windows_impl::claim(name, wake)

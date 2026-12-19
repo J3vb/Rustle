@@ -11,6 +11,34 @@ fn open_pdf_mail(cx: &mut TestAppContext) -> (Entity<MailView>, &mut VisualTestC
     (view, cx, id)
 }
 
+#[gpui::test]
+fn two_pdf_previews_read_and_parse_the_message_only_once(cx: &mut TestAppContext) {
+    use rustle_domain::{OutgoingAttachment, OutgoingDraft};
+
+    use super::pdf_preview::{PDF_BODY_PARSES, PDF_BODY_READS};
+
+    let pdf = |name: &str, sizes: &[(u32, u32)]| OutgoingAttachment {
+        filename: name.into(),
+        mime: "application/pdf".into(),
+        data: crate::pdf::tests::pdf_with_sizes(sizes),
+    };
+    let files = [pdf("one.pdf", &[(400, 200)]), pdf("two.pdf", &[(400, 200); 2])];
+    let draft = OutgoingDraft::default();
+    let raw = rustle_protocol::smtp::compose_draft("Anna", "anna@example.be", &draft, &files, "plans").unwrap();
+    let (view, cx) = open(cx);
+    let counts = || (PDF_BODY_READS.get(), PDF_BODY_PARSES.get());
+    let (reads, parses) = counts();
+    let id = open_first_with_body(&view, cx, &raw);
+    view.read_with(cx, |v, _| {
+        assert!(matches!(v.pdfs.get(&(id, 0)), Some(PdfView::Ready { total: 1, .. })));
+        assert!(matches!(v.pdfs.get(&(id, 1)), Some(PdfView::Ready { total: 2, .. })));
+    });
+    assert_eq!(counts(), (reads + 1, parses + 1));
+    view.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert_eq!(counts(), (reads + 1, parses + 1), "redrawing reuses the finished previews");
+}
+
 /// Jeroen: "the PDF previews are full size. Can they be a tiny small preview that
 /// if I want to check them out, I can click on them so they show up bigger?"
 #[gpui::test]

@@ -78,9 +78,11 @@ impl Reminder {
 
     /// Short and safe for the system: Windows limits how long a tag may be.
     pub fn tag(&self) -> String {
-        // FNV-1a: the same text gives the same tag every time.
+        // A live Windows notification keeps its tag when Graph supplies iCalUId.
+        // The resource key includes the calendar and occurrence, just like event.
+        let identity = self.previous_event.as_ref().unwrap_or(&self.event);
         let hash =
-            self.event.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3));
+            identity.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3));
         format!("{TAG_PREFIX}{hash:016x}")
     }
 
@@ -309,10 +311,18 @@ impl Reminders {
                 {
                     self.snoozed.entry(r.event.clone()).or_insert(until);
                 }
+                if old != &r.event && self.quiet.get(old) == Some(&r.order_at()) {
+                    self.quiet.remove(old);
+                    self.quiet.insert(r.event.clone(), r.order_at());
+                }
             }
         }
         self.showing.retain_mut(|shown| {
-            let same = |r: &&Reminder| r.event == shown.event && r.at == shown.at && r.at_utc == shown.at_utc;
+            let same = |r: &&Reminder| {
+                let upgraded = shown.previous_event.as_ref() == Some(&shown.event)
+                    && r.previous_event.as_ref() == Some(&shown.event);
+                (r.event == shown.event || upgraded) && r.at == shown.at && r.at_utc == shown.at_utc
+            };
             let Some(updated) = found.iter().find(same) else { return false };
             shown.clone_from(updated);
             true
@@ -670,6 +680,49 @@ pub(crate) mod tests {
         assert_eq!(again.planned.len(), 1);
         assert!(again.tick(restart).is_empty());
         assert_eq!(clean(start + Duration::days(KEEP_DONE_DAYS + 1)).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_visible_graph_notice_keeps_its_actions_when_sync_supplies_an_ical_uid() {
+        let (store, cal, _) = crate::calendar_state::tests::store_with_events();
+        let file = "https://graph.microsoft.com/v1.0/me/events/A+b%2Fc=";
+        let mut appointment = serde_json::json!({
+            "id": "A+b/c=", "subject": "Dentist", "isReminderOn": true, "reminderMinutesBeforeStart": 15,
+            "start": {"dateTime": "2026-12-14T09:00:00", "timeZone": "UTC"},
+            "end": {"dateTime": "2026-12-14T09:30:00", "timeZone": "UTC"}
+        });
+        let save = |event: &serde_json::Value, tag: &str| {
+            let ics = rustle_protocol::graph::event_to_ics(event).unwrap();
+            store.upsert_calendar_object(cal, file, tag, &ics).unwrap();
+        };
+        save(&appointment, "cached");
+        let mut live = Reminders::default();
+        live.plan(find(&store, &BRUSSELS, at(14, 9, 45)));
+        let first = live.tick_at(at(14, 9, 45), Some(utc_at(14, 9, 45)));
+        assert_eq!(titles(&first), ["Dentist"]);
+        let tag = first[0].tag();
+        let mut unlocked = Reminders::default();
+        unlocked.restore(live.keep_over_lock());
+
+        appointment["iCalUId"] = "meeting@example.org".into();
+        appointment["subject"] = "Dentist upstairs".into();
+        save(&appointment, "synced");
+        for reminders in [&mut live, &mut unlocked] {
+            for minute in [46, 47] {
+                reminders.plan(find(&store, &BRUSSELS, at(14, 9, minute)));
+                assert!(reminders.tick_at(at(14, 9, minute), Some(utc_at(14, 9, minute))).is_empty());
+                assert_eq!(titles(&reminders.showing), ["Dentist upstairs"]);
+            }
+            let event = reminders.by_tag(&tag).unwrap().event.clone();
+            assert!(event.contains("|meeting@example.org|"));
+            assert_eq!(reminders.dismiss(&event), [reminders.planned[0].key()]);
+            assert!(reminders.tick(at(14, 9, 48)).is_empty());
+        }
+
+        appointment["reminderMinutesBeforeStart"] = 5.into();
+        save(&appointment, "changed");
+        live.plan(find(&store, &BRUSSELS, at(14, 9, 55)));
+        assert_eq!(titles(&live.tick(at(14, 9, 55))), ["Dentist upstairs"]);
     }
 
     #[test]

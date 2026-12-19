@@ -46,6 +46,24 @@ pub(super) struct PdfShown {
     pub(super) number: usize,
 }
 
+// In tests in_pool runs the preview jobs inline. Count only the work for
+// previews, independently of opening the message and of other test threads.
+#[cfg(test)]
+thread_local! {
+    pub(super) static PDF_BODY_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static PDF_BODY_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn load_pdf_source(store: &Store, id: MessageId) -> Result<rustle_protocol::mime::AttachmentSource, String> {
+    let unavailable = || "message is not available".to_string();
+    #[cfg(test)]
+    PDF_BODY_READS.set(PDF_BODY_READS.get() + 1);
+    let raw = store.get_body(id).map_err(|e| e.to_string())?.ok_or_else(unavailable)?;
+    #[cfg(test)]
+    PDF_BODY_PARSES.set(PDF_BODY_PARSES.get() + 1);
+    rustle_protocol::mime::AttachmentSource::parse(raw).ok_or_else(unavailable)
+}
+
 impl MailView {
     /// Start drawing previews for the PDFs of the open message; forget the others.
     pub(super) fn sync_pdfs(&mut self, cx: &mut Context<Self>) {
@@ -91,11 +109,7 @@ impl MailView {
                 if flag.load(std::sync::atomic::Ordering::Relaxed) {
                     return Err(Drawn::Failed("the preview was no longer needed".into()));
                 }
-                let files = source.get_or_init(|| {
-                    let raw = store.get_body(id).map_err(|e| e.to_string())?;
-                    raw.and_then(rustle_protocol::mime::AttachmentSource::parse)
-                        .ok_or_else(|| "message is not available".to_string())
-                });
+                let files = source.get_or_init(|| load_pdf_source(&store, id));
                 drop(store);
                 let files = files.as_ref().map_err(|e| Drawn::Failed(e.clone()))?;
                 if flag.load(std::sync::atomic::Ordering::Relaxed) {
