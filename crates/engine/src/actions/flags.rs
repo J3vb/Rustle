@@ -177,11 +177,21 @@ impl OnItsWay {
         list.iter().any(|c| c.number != number && change.without(&c.change) != change)
     }
 
-    /// The mails of `folder` with an older change on its way that sets "read" or "unread".
-    fn on_their_way_setting_seen(&self, folder: rustle_domain::FolderId) -> Vec<MessageId> {
+    /// The unread mails of `folder`, plus those with an older change on its way that sets
+    /// "read" or "unread". Both are read under one lock: a change that fails in between
+    /// puts its mail back to unread and leaves the list in the same step, so no mail is missed.
+    fn unread_with_pending(
+        &self,
+        store: &rustle_storage::Store,
+        folder: rustle_domain::FolderId,
+    ) -> rustle_storage::Result<Vec<MessageId>> {
         let all = self.all();
+        let mut ids = store.unread_messages(folder)?;
+        let unread: std::collections::HashSet<MessageId> = ids.iter().copied().collect();
         let older = |c: &InFlight| c.number < self.number && c.folder == folder && c.change.seen.is_some();
-        all.per_mail.iter().filter(|(_, list)| list.iter().any(older)).map(|(id, _)| *id).collect()
+        let pending = all.per_mail.iter().filter(|(_, list)| list.iter().any(older)).map(|(id, _)| *id);
+        ids.extend(pending.filter(|id| !unread.contains(id)));
+        Ok(ids)
     }
 
     /// The server said no: what the mail's flags are now, given what is stored (`now`).
@@ -545,7 +555,14 @@ impl SessionPool {
         let mut groups: Vec<(MessageLocation, Vec<Changed>)> = Vec::new();
         {
             let mut all = on_its_way.all();
-            let fetched = self.store.message_flags_and_locations(messages).unwrap_or_default();
+            let fetched = match self.store.message_flags_and_locations(messages) {
+                Ok(fetched) => fetched,
+                Err(e) => {
+                    warn!(error = %e, "could not read the mails for a bulk flag change");
+                    error.get_or_insert(e.into());
+                    return Vec::new();
+                }
+            };
             for id in messages {
                 let Some((before, loc)) = fetched.get(id) else {
                     // Gone in the meantime (moved or deleted): nothing to change.
@@ -590,15 +607,10 @@ impl SessionPool {
             let mut error = None;
             let messages = match mails {
                 BulkMails::These(ids) => ids,
-                BulkMails::UnreadIn(folder) => match self.store.unread_messages(folder) {
-                    // A mail shown read only because a "read" is still on its way is in it
-                    // too: should that one fail, this one still makes it read.
-                    Ok(mut ids) => {
-                        let unread: std::collections::HashSet<MessageId> = ids.iter().copied().collect();
-                        let pending = on_its_way.on_their_way_setting_seen(folder);
-                        ids.extend(pending.into_iter().filter(|id| !unread.contains(id)));
-                        ids
-                    }
+                // A mail shown read only because a "read" is still on its way is in it
+                // too: should that one fail, this one still makes it read.
+                BulkMails::UnreadIn(folder) => match on_its_way.unread_with_pending(&self.store, folder) {
+                    Ok(ids) => ids,
                     Err(e) => {
                         error = Some(e.into());
                         Vec::new()
@@ -661,7 +673,10 @@ impl SessionPool {
                         report.changed += list.iter().filter(|c| c.2).count();
                         {
                             let mut all = on_its_way.all();
-                            let current = self.store.messages_flags(&ids).unwrap_or_default();
+                            let current = self.store.messages_flags(&ids).unwrap_or_else(|e| {
+                                warn!(error = %e, "could not read flags after the server took them");
+                                Default::default()
+                            });
                             let mut updates = Vec::with_capacity(list.len());
                             for (id, ..) in &list {
                                 if let Some(&now) = current.get(id) {
@@ -669,7 +684,10 @@ impl SessionPool {
                                     updates.push((*id, mine.apply(now)));
                                 }
                             }
-                            let _ = self.store.set_messages_flags(&updates);
+                            if let Err(e) = self.store.set_messages_flags(&updates) {
+                                // The server has them; the next sync brings them here.
+                                warn!(error = %e, "could not store flags the server took");
+                            }
                             OnItsWay::remove_in_flight_locked(&mut all, on_its_way.number, &ids);
                         }
                         let gmail_like = self
@@ -685,7 +703,13 @@ impl SessionPool {
                         warn!(folder = %folder_label(&loc.folder_path), error = %e, "flag change failed, undone locally");
                         {
                             let mut all = on_its_way.all();
-                            let current = self.store.messages_flags(&ids).unwrap_or_default();
+                            let current = match self.store.messages_flags(&ids) {
+                                Ok(current) => current,
+                                Err(e) => {
+                                    warn!(error = %e, "could not read flags to undo them");
+                                    Default::default()
+                                }
+                            };
                             let mut rollbacks = Vec::with_capacity(list.len());
                             for (id, ..) in &list {
                                 if let Some(&now) = current.get(id) {
@@ -695,7 +719,9 @@ impl SessionPool {
                                     ));
                                 }
                             }
-                            let _ = self.store.set_messages_flags(&rollbacks);
+                            if let Err(e) = self.store.set_messages_flags(&rollbacks) {
+                                warn!(error = %e, "could not undo flags here; the next sync puts them right");
+                            }
                             OnItsWay::remove_in_flight_locked(&mut all, on_its_way.number, &ids);
                         }
                         report.error.get_or_insert(e);
