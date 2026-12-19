@@ -917,20 +917,15 @@ impl MoveGroup {
         leaving: &crate::Leaving,
         dest: &rustle_domain::Folder,
     ) -> Result<(), EngineError> {
-        let uidplus = s.can_expunge_some().await?;
         for batch in self.messages.chunks(UIDS_PER_COMMAND) {
             let _guard = leaving.returns.lock(dest.id).await;
-            // Without COPYUID, keep already delivered mail out of the fallback,
-            // even if its headers are identical to the message being returned.
-            let after = if uidplus {
-                0
-            } else {
-                let status = s.examine(&dest.path).await?;
-                if Some(status.uid_validity) != dest.uid_validity {
-                    return Err(EngineError::Invalid("Inbox changed. Sync and try again.".into()));
-                }
-                status.uid_next.unwrap_or(1).saturating_sub(1)
-            };
+            // Even a UIDPLUS server can lose its reply. Never include deliveries
+            // that already reached the Inbox in this command's fallback.
+            let status = s.examine(&dest.path).await?;
+            if Some(status.uid_validity) != dest.uid_validity {
+                return Err(EngineError::Invalid("Inbox changed. Sync and try again.".into()));
+            }
+            let after = status.uid_next.unwrap_or(1).saturating_sub(1);
             self.open_source(s, store, Some(dest)).await?;
             let mut rows = Vec::with_capacity(batch.len());
             for &(_, id) in batch {

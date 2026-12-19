@@ -653,6 +653,27 @@ async fn a_delivery_before_a_move_without_copyuid_still_runs_rules() {
 }
 
 #[tokio::test]
+async fn losing_the_uidplus_reply_does_not_protect_an_earlier_delivery_from_rules() {
+    let s = with_trash();
+    s.server.deliver_without_id("Trash", "Offer", "shop@example.org", 1);
+    s.sync().await;
+    move_offers_to_archive(&s);
+    let back = s.store.list_messages(folder_id(&s, "Trash"), 1, 0).unwrap()[0].id;
+    let fresh = s.server.deliver_without_id("INBOX", "Offer", "shop@example.org", 1);
+    let pool = s.pool();
+    s.server.lose_answer_of_next_copy();
+    assert!(pool.move_messages(&[back], s.inbox().id).await.is_err());
+    let report = s.sync().await;
+    assert_eq!(report.new_mail.len(), 2);
+    let earlier = |m| s.store.message_location(m).unwrap().uid == fresh;
+    let expected = report.new_mail.iter().find(|m| earlier(m.message)).unwrap().message;
+    let (notices, rules) = rustle_engine::rules::on_new_mail(&s.store, &pool, s.account.id, report.new_mail).await;
+    assert_eq!(rules.moved, [expected]);
+    assert_eq!(notices.len(), 1);
+    assert_eq!(s.server.uids("INBOX"), [fresh + 1]);
+}
+
+#[tokio::test]
 async fn a_lost_copy_reply_without_a_message_id_preserves_the_notice_and_blocks_automatic_rules() {
     let s = with_trash();
     s.server.deliver_without_id("Trash", "Offer", "shop@example.org", 1);
