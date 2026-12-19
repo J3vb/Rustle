@@ -187,6 +187,7 @@ async fn main() -> Result<()> {
             let oauth_clients = load_oauth()?;
             let creds = StoredCredentials::new(secrets, oauth_clients);
             let list = select_accounts(&store, account)?;
+            let mut failed = 0usize;
             for acc in list {
                 let r = sync_account(&store, &ImapBackend, &creds, &acc, &SyncOptions::default()).await;
                 match r {
@@ -201,8 +202,20 @@ async fn main() -> Result<()> {
                         r.folder_errors.len(),
                         r.duration.as_secs_f32()
                     )?,
-                    Err(e) => writeln!(std::io::stdout(), "{}: FAILED: {e}", clean_terminal_text(&acc.config.email))?,
+                    Err(e) => {
+                        failed += 1;
+                        // The server's words can hold terminal escape codes.
+                        writeln!(
+                            std::io::stdout(),
+                            "{}: FAILED: {}",
+                            clean_terminal_text(&acc.config.email),
+                            clean_terminal_text(&e.to_string())
+                        )?
+                    }
                 }
+            }
+            if failed > 0 {
+                bail!("{failed} account(s) failed to sync");
             }
         }
         Cmd::Folders { account } => {
@@ -319,6 +332,7 @@ async fn accounts(
             if let Some(s) = smtp_security {
                 cfg.smtp.security = Security::parse(&s).with_context(|| format!("bad security {s}"))?;
             }
+            can_add(store, &cfg)?;
             let placeholder = (cfg.auth == AuthKind::Password).then(|| rustle_domain::Secret::new(cfg.email.clone()));
             rustle_engine::setup::validate(&cfg, placeholder.as_ref()).map_err(|e| anyhow::anyhow!("{e}"))?;
             // Obtain credentials before creating the DB row so a cancelled or failed sign-in
@@ -349,6 +363,18 @@ async fn accounts(
     Ok(())
 }
 
+/// What the app refuses too: IMAP over STARTTLS (never supported) and an address added twice.
+fn can_add(store: &Store, cfg: &rustle_domain::AccountConfig) -> Result<()> {
+    if cfg.imap.security == Security::StartTls {
+        bail!("IMAP with STARTTLS is not supported; use port 993 with TLS");
+    }
+    let wanted = cfg.email.trim().to_lowercase();
+    if store.list_accounts()?.iter().any(|a| a.config.email.trim().to_lowercase() == wanted) {
+        bail!("{} is already added", clean_terminal_text(cfg.email.trim()));
+    }
+    Ok(())
+}
+
 async fn obtain_secret(
     cfg: &rustle_domain::AccountConfig,
     oauth_path: &std::path::Path,
@@ -359,6 +385,9 @@ async fn obtain_secret(
                 Ok(pw) => pw,
                 Err(_) => rpassword::prompt_password(format!("Password for {}: ", cfg.email))?,
             });
+            if pw.trim().is_empty() {
+                bail!("the password is empty");
+            }
             Ok((SecretKind::Password, pw))
         }
         AuthKind::OAuth2 => {
@@ -371,5 +400,28 @@ async fn obtain_secret(
             );
             Ok((SecretKind::RefreshToken, rt))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_account_with_imap_starttls_or_added_twice_is_refused() {
+        let store = Store::open_in_memory().unwrap();
+        let mut cfg = preset(Provider::Custom, "me@example.org", "Me");
+        cfg.imap.security = Security::StartTls;
+        assert!(can_add(&store, &cfg).is_err());
+        cfg.imap.security = Security::Tls;
+        assert!(can_add(&store, &cfg).is_ok());
+        store.insert_account(&cfg).unwrap();
+        cfg.email = " Me@Example.org ".into();
+        assert!(can_add(&store, &cfg).is_err());
+    }
+
+    #[test]
+    fn terminal_text_loses_escape_codes() {
+        assert!(!clean_terminal_text("bad \u{1b}]0;title\u{7} \u{1b}[31mred").contains('\u{1b}'));
     }
 }
