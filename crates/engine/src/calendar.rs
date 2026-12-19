@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use rustle_accounts::CredentialSource;
 use rustle_calendar::{Answer, EventFields, new_event_ics, update_event_ics};
-use rustle_domain::{Account, AccountId, AuthKind, CalendarId, Provider};
+use rustle_domain::{Account, AccountId, AuthKind, CalendarId, Provider, folder_label};
 use rustle_protocol::caldav::{DavClient, DavObject, RemoteCalendar};
 use rustle_protocol::graph::{GRAPH_BASE, GraphClient};
 use rustle_storage::Store;
@@ -493,7 +493,7 @@ async fn sync_calendars_round(
             // One broken calendar must not stop the others; it is tried again next round.
             Err(e) => {
                 report.failed += 1;
-                warn!(calendar = %cal.name, error = %e, "calendar skipped");
+                warn!(calendar = %folder_label(&cal.name), error = %e, "calendar skipped");
             }
         }
     }
@@ -518,7 +518,7 @@ pub(crate) fn is_oauth_sign_in_error(e: &rustle_accounts::AccountsError) -> bool
 
 /// Bring one calendar up to date. Returns `Ok(None)` if the manual address changed mid-sync,
 /// or `Ok(Some((downloaded, removed)))`. The ctag is only stored when everything worked.
-#[instrument(skip_all, fields(calendar = %cal.name))]
+#[instrument(skip_all, fields(calendar = %folder_label(&cal.name)))]
 async fn sync_one_calendar(
     store: &Store,
     dav: &dyn DavSession,
