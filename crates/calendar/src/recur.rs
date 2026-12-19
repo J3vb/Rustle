@@ -190,11 +190,26 @@ fn in_frame(t: &EventTime, frame: Frame) -> DateTime<RTz> {
 fn event_length(ev: &VEvent, start: &EventTime, start_f: DateTime<RTz>, end: &EventTime, frame: Frame) -> Duration {
     if let Some(d) = ev.duration
         && !start.is_date()
-        && d.num_seconds() % 86_400 != 0
+        && d.nominal_days == 0
     {
-        return d.max(Duration::zero());
+        return Duration::seconds(d.exact_secs).max(Duration::zero());
     }
     in_frame(end, frame).signed_duration_since(start_f).max(Duration::zero())
+}
+
+/// End time for one concrete occurrence `s`, applying nominal days in wall-clock time before
+/// exact seconds in UTC per RFC 5545 §3.3.6 so repeating events spanning DST stay exact.
+fn end_for_occurrence(ev: &VEvent, s: DateTime<RTz>, fallback_len: Duration, frame: Frame) -> Option<DateTime<RTz>> {
+    if let Some(d) = ev.duration
+        && d.nominal_days != 0
+        && let Frame::Real(z) = frame
+    {
+        let after_days = s.naive_local().checked_add_signed(Duration::days(d.nominal_days))?;
+        let base = resolve_local_in_zone(after_days, z);
+        let end = base.checked_add_signed(Duration::seconds(d.exact_secs))?;
+        return Some(end.max(s));
+    }
+    s.checked_add_signed(fallback_len)
 }
 
 fn to_display(t: DateTime<RTz>, frame: Frame, zone: &DisplayZone) -> NaiveDateTime {
@@ -468,7 +483,7 @@ pub fn expand(events: &[VEvent], from: NaiveDateTime, to: NaiveDateTime, zone: &
                 (s, length, all_day, ev)
             };
             let shown_start = to_display(eff_s, frame, zone);
-            let Some(end_f) = eff_s.checked_add_signed(eff_len) else { continue };
+            let Some(end_f) = end_for_occurrence(eff_ev, eff_s, eff_len, frame) else { continue };
             let shown_end = to_display(end_f, frame, zone);
             let overlaps = if end_f > eff_s {
                 match frame {
@@ -946,11 +961,30 @@ BEGIN:VALARM\nACTION:DISPLAY\nTRIGGER;RELATED=END:-PT45M\nEND:VALARM\nEND:VEVENT
         let utc_zone = DisplayZone::Zone(chrono_tz::UTC);
         let got_utc = expand(&dst1, at(2026, 10, 25, 0, 0), at(2026, 10, 25, 6, 0), &utc_zone);
         assert_eq!((got_utc[0].start, got_utc[0].end), (at(2026, 10, 25, 0, 30), at(2026, 10, 25, 1, 30)));
-        // Verify the UTC event stored by EventTime::plus itself also keeps 1h when duration is cleared.
+        // Verify the UTC event stored by EventTime::plus_ics itself also keeps 1h when duration is cleared.
         let mut without_dur = dst1.clone();
         without_dur[0].duration = None;
         let got_via_end = expand(&without_dur, at(2026, 10, 25, 2, 45), at(2026, 10, 25, 3, 0), &BRUSSELS);
-        assert_eq!(got_via_end.len(), 1, "EventTime::plus preserves the second-fold UTC instant even without duration");
+        assert_eq!(
+            got_via_end.len(),
+            1,
+            "EventTime::plus_ics preserves the second-fold UTC instant even without duration"
+        );
         assert_eq!(got_via_end[0].reminders, vec![at(2026, 10, 25, 2, 45)]);
+
+        // 3) Mixed nominal-day + hour duration across Europe/Brussels spring-forward (2026-03-29):
+        // RFC 5545 §3.3.6 adds 1 nominal day first (Mar 28 12:00 -> Mar 29 12:00 CEST), then +1 exact hour -> 13:00 CEST.
+        let mixed = cal(
+            "BEGIN:VEVENT\nUID:mix\nSUMMARY:Mixed\nDTSTART;TZID=Europe/Brussels:20260328T120000\nDURATION:P1DT1H\n\
+BEGIN:VALARM\nACTION:DISPLAY\nTRIGGER;RELATED=END:-PT15M\nEND:VALARM\nEND:VEVENT\n\
+BEGIN:VEVENT\nUID:p1d\nSUMMARY:OneDay\nDTSTART;TZID=Europe/Brussels:20260328T120000\nDURATION:P1D\nEND:VEVENT\n\
+BEGIN:VEVENT\nUID:pt24h\nSUMMARY:Exact24h\nDTSTART;TZID=Europe/Brussels:20260328T120000\nDURATION:PT24H\nEND:VEVENT",
+        );
+        let got = expand(&mixed, at(2026, 3, 28, 0, 0), at(2026, 3, 30, 0, 0), &BRUSSELS);
+        let by_name = |n: &str| got.iter().find(|o| o.summary == n).unwrap();
+        assert_eq!(by_name("Mixed").end, at(2026, 3, 29, 13, 0), "P1DT1H ends at 13:00 CEST, not 14:00");
+        assert_eq!(by_name("Mixed").reminders, vec![at(2026, 3, 29, 12, 45)]);
+        assert_eq!(by_name("OneDay").end, at(2026, 3, 29, 12, 0), "P1D ends at nominal 12:00 CEST");
+        assert_eq!(by_name("Exact24h").end, at(2026, 3, 29, 13, 0), "PT24H is 24 exact hours -> 13:00 CEST");
     }
 }
