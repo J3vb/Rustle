@@ -21,6 +21,9 @@ pub fn set_main_window(view: &Entity<MailView>, cx: &mut gpui::App) {
 /// Ctrl+Q, in whatever window: the main window stops the app, so that every web view is
 /// let go before its window.
 pub fn quit_from_anywhere(cx: &mut gpui::App) {
+    if crate::lock::warn_before_quit(cx) {
+        return;
+    }
     let main = cx.try_global::<MainWindow>().and_then(|main| main.0.upgrade());
     match main {
         // After this key press is done with: until then the window it was pressed in
@@ -208,7 +211,7 @@ impl MailView {
     }
 
     fn quit_if_ready(&mut self, cx: &mut Context<Self>) {
-        if !self.quit_wanted {
+        if !self.quit_wanted || self.away.away.locking {
             return;
         }
         if !self.keep_drafts_before_closing(cx) {
@@ -238,7 +241,7 @@ impl MailView {
     /// The web view this window waited for is there (and dropped): now the window closes,
     /// or the whole app when that was asked.
     pub(super) fn close_after_web(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.quit_wanted {
+        if self.quit_wanted && !self.away.away.locking {
             self.quit_if_ready(cx);
             return;
         }

@@ -287,6 +287,10 @@ fn open_unlock(
 ) -> gpui::Task<anyhow::Result<gpui::WindowHandle<UnlockView>>> {
     let appearance = SettingsFile(Some(paths.config_dir.join("settings.json"))).load().appearance;
     theme::use_appearance(appearance, cx.window_appearance());
+    let recovering = after.back.as_ref().is_some_and(|back| !back.drafts.is_empty());
+    if recovering {
+        lock::begin_recovery(cx);
+    }
     cx.open_window(window_options("Rustle", 560., 420., cx), move |window, cx| {
         let db = paths.db_path();
         let view = cx
@@ -295,6 +299,9 @@ fn open_unlock(
         FRONT.set(Some(handle));
         let stopping = Rc::new(RefCell::new(after.stopping));
         let back = after.back;
+        if recovering {
+            lock::guard_recovery(&view, window, cx);
+        }
         cx.subscribe(&view, move |view, ev: &UnlockEvent, cx| {
             let UnlockEvent::Unlocked(key) = ev;
             let (key, slot, paths, logs, back) = (key.clone(), slot.clone(), paths.clone(), logs.clone(), back.clone());
@@ -309,6 +316,9 @@ fn open_unlock(
                         let opened = opening.await;
                         cx.update(|cx| match opened {
                             Ok(_) => {
+                                if recovering {
+                                    lock::finish_recovery(cx);
+                                }
                                 let _ = handle.update(cx, |_, window, _| window.remove_window());
                             }
                             Err(e) => {

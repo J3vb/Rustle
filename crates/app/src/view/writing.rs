@@ -95,11 +95,11 @@ impl MailView {
         let events =
             cx.subscribe(&view, |this: &mut Self, from, ev: &ComposeEvent, cx| this.compose_event(&from, ev, cx));
         let line_px = self.settings.line_spacing.line_px();
-        view.update(cx, |v, cx| v.set_line_px(line_px, cx));
-        if self.reader {
+        view.update(cx, |v, cx| {
+            v.set_line_px(line_px, cx);
             // A one-mail window is a window of its own already.
-            view.update(cx, |v, cx| v.set_popped(cx));
-        }
+            v.set_popped(self.reader, cx);
+        });
         self.pending_focus = Some(view.read(cx).first_field(cx));
         self.check_forwarded(&view, cx);
         self.compose = Some(Open::new(view, events));
@@ -202,6 +202,7 @@ impl MailView {
         self.compose = None;
         self.pending_focus = Some(self.focus.clone());
         self.refresh_drafts(cx);
+        self.show_waiting_compose(cx);
     }
 
     pub(super) fn compose_sees(&mut self, event: &rustle_engine::Event, cx: &mut Context<Self>) {

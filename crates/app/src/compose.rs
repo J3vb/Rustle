@@ -533,9 +533,9 @@ impl ComposeView {
         self.body.update(cx, |b, cx| b.set_line_px(line_px, cx));
     }
 
-    /// It moved to a window of its own.
-    pub fn set_popped(&mut self, cx: &mut Context<Self>) {
-        self.popped = true;
+    /// A failed window open can bring the editor back to the main window.
+    pub fn set_popped(&mut self, popped: bool, cx: &mut Context<Self>) {
+        self.popped = popped;
         cx.notify();
     }
 

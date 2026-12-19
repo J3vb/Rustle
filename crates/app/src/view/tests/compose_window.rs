@@ -236,3 +236,42 @@ fn an_answer_only_finishes_the_editor_that_started_the_send(cx: &mut TestAppCont
     assert_eq!(compose_of(&view, cx), Some(editor));
     assert_eq!(stored_drafts(&view, cx).len(), 1);
 }
+
+#[gpui::test]
+fn failed_windows_keep_every_unsaved_editor_until_it_can_return(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    let mut waiting = Vec::new();
+    for body in ["One", "Two"] {
+        cx.simulate_keystrokes("ctrl-n");
+        let editor = compose_of(&view, cx).unwrap();
+        editor.update(cx, |c, cx| {
+            c.disconnect_store();
+            c.set_body_for_test(body, cx);
+        });
+        let detached = view.update(cx, |v, cx| v.detach_compose(cx)).unwrap();
+        assert_eq!(detached, editor);
+        waiting.push(detached);
+        cx.run_until_parked();
+    }
+    cx.simulate_keystrokes("ctrl-n");
+    let current = compose_of(&view, cx).unwrap();
+    view.update(cx, |v, cx| {
+        for editor in &waiting {
+            v.pop_out_failed(editor, "No window".into(), cx);
+        }
+        assert!(!v.keep_drafts_before_closing(cx));
+        assert_eq!(v.draft_editors(cx).len(), 3);
+    });
+    assert_eq!(compose_of(&view, cx), Some(current));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    for editor in waiting {
+        assert_eq!(compose_of(&view, cx), Some(editor.clone()));
+        assert!(!editor.read_with(cx, |c, _| c.is_popped()));
+        cx.simulate_keystrokes("escape");
+        assert_eq!(compose_of(&view, cx), Some(editor));
+        click(cx, "compose-discard");
+        click(cx, "compose-discard");
+    }
+    assert!(compose_of(&view, cx).is_none());
+}

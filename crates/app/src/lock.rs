@@ -156,6 +156,44 @@ pub enum UnlockEvent {
     Unlocked(DbKey),
 }
 
+/// Failed saves live only in memory until the new mail window takes them back.
+/// Ctrl+Q is global, including while the two windows are changing places.
+enum DraftRecovery {
+    Opening,
+    Locked(gpui::WeakEntity<UnlockView>),
+    Done,
+}
+
+impl gpui::Global for DraftRecovery {}
+
+pub fn begin_recovery(cx: &mut App) {
+    cx.set_global(DraftRecovery::Opening);
+}
+
+pub fn guard_recovery(view: &Entity<UnlockView>, window: &mut Window, cx: &mut App) {
+    cx.set_global(DraftRecovery::Locked(view.downgrade()));
+    window.on_window_should_close(cx, |_, cx| !warn_before_quit(cx));
+}
+
+pub fn finish_recovery(cx: &mut App) {
+    cx.set_global(DraftRecovery::Done);
+}
+
+/// Repeated close requests never confirm a discard. Only the button can do that.
+pub fn warn_before_quit(cx: &mut App) -> bool {
+    let view = match cx.try_global::<DraftRecovery>() {
+        Some(DraftRecovery::Opening) => return true,
+        Some(DraftRecovery::Locked(view)) => view.upgrade(),
+        _ => return false,
+    };
+    let Some(view) = view else { return false };
+    view.update(cx, |view, cx| {
+        view.confirm_quit = true;
+        cx.notify();
+    });
+    true
+}
+
 pub struct UnlockView {
     mode: UnlockMode,
     slot: Arc<dyn KeySlot>,
@@ -167,6 +205,7 @@ pub struct UnlockView {
     busy: bool,
     /// "Start fresh" was clicked once; the second click does it.
     confirm_fresh: bool,
+    confirm_quit: bool,
     /// A line under the text, such as what a lock could not keep.
     note: Option<SharedString>,
     /// Why unlocking takes a moment (the old engine is still finishing).
@@ -194,6 +233,7 @@ impl UnlockView {
             problem: None,
             busy: false,
             confirm_fresh: false,
+            confirm_quit: false,
             note: None,
             waiting: None,
         }
@@ -208,6 +248,30 @@ impl UnlockView {
     pub fn with_note(mut self, note: Option<String>) -> Self {
         self.note = note.map(Into::into);
         self
+    }
+
+    fn recovery_note(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        if !self.confirm_quit {
+            let note = self.note.clone()?;
+            return Some(div().debug_selector(|| "unlock-note".into()).text_color(Theme::muted()).child(note));
+        }
+        let discard = button("unlock-discard", "Discard changes and quit", false);
+        let discard = discard.on_click(cx.listener(|v, _, _, cx| {
+            if v.confirm_quit && matches!(cx.try_global::<DraftRecovery>(), Some(DraftRecovery::Locked(_))) {
+                warn!("user chose to quit without recovering unsaved draft changes");
+                finish_recovery(cx);
+                cx.quit();
+            }
+        }));
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .text_color(Theme::error())
+                .child("Quitting will lose unsaved draft changes. Unlock to recover them.")
+                .child(div().flex().child(discard)),
+        )
     }
 
     fn asks_password(&self) -> bool {
@@ -232,6 +296,7 @@ impl UnlockView {
         if self.busy || self.mode == UnlockMode::KeyLost {
             return;
         }
+        self.confirm_quit = false;
         let typed = Zeroizing::new(self.password.read(cx).text().to_string());
         if typed.is_empty() {
             self.fail("Type your unlock password.", cx);
@@ -328,9 +393,7 @@ impl Render for UnlockView {
                     .text_sm()
                     .child(div().font_weight(FontWeight::SEMIBOLD).text_color(Theme::bright()).child(title))
                     .child(div().child(text))
-                    .when_some(self.note.clone(), |d, note| {
-                        d.child(div().debug_selector(|| "unlock-note".into()).text_color(Theme::muted()).child(note))
-                    })
+                    .children(self.recovery_note(cx))
                     .when_some(self.waiting.clone(), |d, waiting| {
                         d.child(
                             div().debug_selector(|| "unlock-waiting".into()).text_color(Theme::muted()).child(waiting),
@@ -701,5 +764,50 @@ mod tests {
             .any(|e| e.file_name().to_string_lossy().starts_with("rustle.db.unreadable-"));
         assert!(kept, "old file kept aside");
         assert!(rustle_storage::Store::open(&db, &key).is_ok(), "new empty database opens with the new key");
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use gpui::TestAppContext;
+
+    use super::*;
+
+    #[gpui::test]
+    fn closing_or_quitting_requires_a_separate_discard_while_drafts_wait(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.bind_keys(crate::view::key_bindings());
+            cx.on_action(|_: &crate::view::Quit, cx| crate::view::quit_from_anywhere(cx));
+            assert!(!warn_before_quit(cx));
+            begin_recovery(cx);
+            assert!(warn_before_quit(cx), "the unlock window is still opening");
+        });
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            UnlockView::new(
+                UnlockMode::Away,
+                Arc::new(rustle_storage::MemorySlot::default()),
+                Arc::new(rustle_accounts::MemorySecrets::default()),
+                PathBuf::new(),
+                cx,
+            )
+        });
+        cx.update(|window, cx| {
+            guard_recovery(&view, window, cx);
+            window.focus(&view.read(cx).first_field(cx), cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("unlock-discard").is_none());
+        cx.simulate_keystrokes("ctrl-q ctrl-q");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("unlock-discard").is_some());
+        view.update(cx, |v, cx| {
+            v.confirm_quit = false;
+            cx.notify();
+        });
+        assert!(!cx.simulate_close());
+        assert!(!cx.simulate_close());
+        assert!(view.read_with(cx, |v, _| v.confirm_quit));
+        cx.update(|_, cx| finish_recovery(cx));
+        assert!(cx.simulate_close(), "the drafts are back in the mail window");
     }
 }

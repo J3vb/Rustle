@@ -60,6 +60,8 @@ impl Render for ComposeWindow {
 pub(super) struct Popped {
     pub(super) compose: Entity<ComposeView>,
     window: Option<WindowHandle<ComposeWindow>>,
+    /// No new window and no successful save. Stay in the lock and quit checks until shown again.
+    waiting: bool,
     _sub: Subscription,
 }
 
@@ -149,14 +151,21 @@ impl MailView {
         }
     }
 
-    /// Move the message being written to a window of its own.
-    pub(super) fn pop_out_compose(&mut self, cx: &mut Context<Self>) {
-        let Some(compose) = self.compose.take().map(Open::into_view) else { return };
+    pub(super) fn detach_compose(&mut self, cx: &mut Context<Self>) -> Option<Entity<ComposeView>> {
+        let compose = self.compose.take()?.into_view();
         self.pending_focus = Some(self.focus.clone());
-        compose.update(cx, |c, cx| c.set_popped(cx));
+        compose.update(cx, |c, cx| c.set_popped(true, cx));
         let sub =
             cx.subscribe(&compose, |this: &mut Self, from, ev: &ComposeEvent, cx| this.compose_event(&from, ev, cx));
-        self.popped.push(Popped { compose: compose.clone(), window: None, _sub: sub });
+        self.popped.push(Popped { compose: compose.clone(), window: None, waiting: false, _sub: sub });
+        self.show_waiting_compose(cx);
+        cx.notify();
+        Some(compose)
+    }
+
+    /// Move the message being written to a window of its own.
+    pub(super) fn pop_out_compose(&mut self, cx: &mut Context<Self>) {
+        let Some(compose) = self.detach_compose(cx) else { return };
         tracing::info!("message moved to its own window");
 
         let base_px = self.settings.text_size.base_px();
@@ -214,33 +223,42 @@ impl MailView {
                     }
                 }
                 Err(e) => {
-                    let _ = this.update(cx, |view, cx| {
-                        view.popped.retain(|p| p.compose != compose);
-                        if view.away.away.locking {
-                            let _ = compose.update(cx, |c, cx| c.save_draft(cx));
-                            return;
-                        }
-                        // No window: it goes back into the main window, nothing is lost.
-                        tracing::error!(error = %e, "could not open a window for the message");
-                        view.state.status = Status::Error(format!("Could not open the window: {e}"));
-                        if view.compose.is_some() {
-                            // Another message is open there now: this one is kept as a draft.
-                            if compose.update(cx, |c, cx| c.save_draft(cx)) {
-                                view.state.status = Status::Error(format!(
-                                    "Could not open the window: {e}. The message is kept as a draft."
-                                ));
-                            }
-                            view.refresh_drafts(cx);
-                        } else {
-                            view.show_compose(compose, cx);
-                        }
-                        cx.notify();
-                    });
+                    let _ = this.update(cx, |view, cx| view.pop_out_failed(&compose, e.to_string(), cx));
                 }
             }
         })
         .detach();
+    }
+
+    pub(super) fn pop_out_failed(&mut self, compose: &Entity<ComposeView>, error: String, cx: &mut Context<Self>) {
+        // A lock or a completed send may already have taken care of this editor.
+        let Some(at) = self.popped.iter().position(|p| &p.compose == compose) else { return };
+        tracing::error!(%error, "could not open a window for the message");
+        if self.compose.is_some() && compose.update(cx, |c, cx| !c.busy && c.save_draft(cx)) {
+            self.popped.remove(at);
+            self.state.status = Status::Error(format!("Could not open the window: {error}. Saved in Drafts."));
+            self.refresh_drafts(cx);
+            return;
+        }
+        self.popped[at].waiting = true;
+        self.state.status = Status::Error(if self.compose.is_some() {
+            "Another unsaved message will open when you close this one.".into()
+        } else {
+            format!("Could not open the window: {error}")
+        });
+        self.show_waiting_compose(cx);
         cx.notify();
+    }
+
+    /// Several recovered editors may need the same space when a full disk prevents both saves and new windows.
+    pub(super) fn show_waiting_compose(&mut self, cx: &mut Context<Self>) {
+        if self.compose.is_none()
+            && !self.away.away.locking
+            && let Some(at) = self.popped.iter().position(|p| p.waiting)
+        {
+            let editor = self.popped.remove(at).compose;
+            self.show_compose(editor, cx);
+        }
     }
 
     /// The message in its own window is done: let go of it and close its window.
