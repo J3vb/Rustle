@@ -9,6 +9,15 @@ use tracing::{info, warn};
 use super::{Engine, Event};
 use crate::EngineError;
 
+/// Calendar writes can wait behind a sync. Keep the sender that passed validation
+/// with the queued choice, even after the outbox row has been sent.
+struct QueuedReply {
+    id: rustle_domain::OutboxId,
+    key: String,
+    choice: rustle_storage::InviteAnswer,
+    sender: String,
+}
+
 impl Engine {
     /// Per-account lock serializing calendar sync against SaveEvent/DeleteEvent/WriteInviteAnswer.
     pub(super) fn calendar_lock(&self, account: AccountId) -> Arc<tokio::sync::Mutex<()>> {
@@ -143,7 +152,7 @@ impl Engine {
         invite: &str,
         answer: rustle_calendar::Answer,
         mut draft: rustle_domain::OutgoingDraft,
-    ) -> Result<(rustle_domain::OutboxId, String, rustle_storage::InviteAnswer), EngineError> {
+    ) -> Result<QueuedReply, EngineError> {
         let request = rustle_calendar::read_invite(invite)
             .filter(|i| i.method == rustle_calendar::Method::Request)
             .ok_or_else(|| EngineError::Invalid("not a meeting invitation".into()))?;
@@ -152,8 +161,8 @@ impl Engine {
         }
         self.check_sender(account, &draft)?;
         let primary = self.cfg.store.get_account(account)?.config.email;
-        let sender = draft.from.as_ref().map_or(primary.as_str(), |a| a.email.as_str());
-        draft.message_id = Some(rustle_protocol::smtp::message_id_for(sender));
+        let sender = draft.from.as_ref().map_or(primary, |a| a.email.clone());
+        draft.message_id = Some(rustle_protocol::smtp::message_id_for(&sender));
         self.pool.check_outgoing(account, &draft).await?;
         let choice = rustle_storage::InviteAnswer {
             sequence: request.event.sequence,
@@ -165,7 +174,7 @@ impl Engine {
             EngineError::Invalid("another reply is being sent or you already answered a newer invitation".into())
         })?;
         let key = rustle_storage::InviteAnswer::key_for(&key, draft.from.as_ref());
-        Ok((id, key, choice))
+        Ok(QueuedReply { id, key, choice, sender })
     }
 
     /// The attachment-free validation and transaction are local. Finish them in command
@@ -179,10 +188,10 @@ impl Engine {
         busy: &mut tokio::task::JoinSet<()>,
     ) {
         match self.queue_reply(account, &invite, answer, draft).await {
-            Ok((id, key, choice)) => {
-                let _ = self.events.send(Event::SendQueued { account, id }).await;
+            Ok(reply) => {
+                let _ = self.events.send(Event::SendQueued { account, id: reply.id }).await;
                 self.outbox_wake.notify_one();
-                busy.spawn(self.clone().write_invite_answer(account, invite, answer, key, choice));
+                busy.spawn(self.clone().write_invite_answer(account, invite, answer, reply));
             }
             Err(e) => {
                 warn!(%account, error = %e, "invitation reply refused before queueing");
@@ -197,8 +206,7 @@ impl Engine {
         account: AccountId,
         invite: String,
         answer: rustle_calendar::Answer,
-        key: String,
-        choice: rustle_storage::InviteAnswer,
+        reply: QueuedReply,
     ) {
         let cfg = &self.cfg;
         let result = {
@@ -206,17 +214,18 @@ impl Engine {
             let _guard = lock.lock().await;
             // Another choice may have replaced this one during a slow sync.
             // A successful send removes the outbox row, so check the saved choice.
-            match cfg.store.invite_answer(account, &key) {
-                Ok(current) if current.as_ref() != Some(&choice) => return,
+            match cfg.store.invite_answer(account, &reply.key) {
+                Ok(current) if current.as_ref() != Some(&reply.choice) => return,
                 Err(e) => Err(EngineError::from(e)),
                 Ok(_) => {
-                    crate::calendar::write_invite_answer(
+                    crate::calendar::write_invite_answer_as(
                         &cfg.store,
                         cfg.backend.as_ref(),
                         cfg.credentials.as_ref(),
                         account,
                         &invite,
                         answer,
+                        Some(&reply.sender),
                     )
                     .await
                 }

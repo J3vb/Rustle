@@ -719,7 +719,6 @@ pub enum AnswerWritten {
 /// cannot simply reuse the id of a real meeting); one that is not there is added to
 /// the account's first calendar for an accept or maybe. An answer to one day of a
 /// repeating meeting is left to the mail alone.
-#[instrument(skip_all, fields(account = account.0, answer = answer.as_str()))]
 pub async fn write_invite_answer(
     store: &Store,
     backend: &dyn MailBackend,
@@ -727,6 +726,19 @@ pub async fn write_invite_answer(
     account: AccountId,
     invite: &str,
     answer: Answer,
+) -> Result<AnswerWritten, EngineError> {
+    write_invite_answer_as(store, backend, credentials, account, invite, answer, None).await
+}
+
+#[instrument(skip_all, fields(account = account.0, answer = answer.as_str()))]
+pub(crate) async fn write_invite_answer_as(
+    store: &Store,
+    backend: &dyn MailBackend,
+    credentials: &dyn CredentialSource,
+    account: AccountId,
+    invite: &str,
+    answer: Answer,
+    sender: Option<&str>,
 ) -> Result<AnswerWritten, EngineError> {
     let Some(inv) = rustle_calendar::read_invite(invite).filter(|i| i.method == rustle_calendar::Method::Request)
     else {
@@ -755,13 +767,14 @@ pub async fn write_invite_answer(
     if me.contains(&organizer) {
         return Ok(AnswerWritten::Skipped);
     }
-    // Match the card's sender selection. A stored event may include both this
-    // guest and another address of the same account with a different answer.
-    let invited = |email: &String| inv.event.attendees.iter().any(|a| a.who.email.eq_ignore_ascii_case(email));
-    if let Some(selected) = me.iter().position(invited) {
-        me.swap(0, selected);
-        me.truncate(1);
-    }
+    // Two copies can list both addresses. Only the sender chosen for this copy
+    // may change its guest line. Recheck ownership after waiting for a sync.
+    let selected = me.into_iter().find(|email| {
+        sender.is_none_or(|s| email.eq_ignore_ascii_case(s.trim()))
+            && inv.event.attendees.iter().any(|a| a.who.email.eq_ignore_ascii_case(email))
+    });
+    let Some(selected) = selected else { return Ok(AnswerWritten::Skipped) };
+    let me = [selected];
     let uid = inv.event.uid.clone();
     if let Some((calendar, url, etag, ics)) = store.event_by_uid(account, &uid)? {
         // Another mail could reuse the id of a real meeting: only the same organizer's

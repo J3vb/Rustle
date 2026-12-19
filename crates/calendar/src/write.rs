@@ -1,7 +1,9 @@
 //! Write events as iCalendar text: new ones, and changes to existing ones
 //! that keep everything Rustle doesn't edit (alarms, attendees, ...).
 
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
+
+use crate::DisplayZone;
 
 /// What the event form edits.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,8 +111,33 @@ fn alarm_lines(f: &EventFields) -> Vec<String> {
     }
 }
 
+fn moved_trigger(line: &str, fields: &EventFields, zone: Option<DisplayZone>) -> Option<String> {
+    let (prefix, offset) = crate::ics::start_trigger(line)?;
+    let duration = offset.as_chrono_duration()?;
+    // A named-zone day becomes 24 hours after rewriting DTSTART in UTC. Work
+    // out its real length even when moving within the same clock-change day.
+    if let (Some(zone), When::Timed { start, .. }) = (zone, fields.when)
+        && offset.nominal_days < 0
+        && offset.exact_secs == 0
+    {
+        let elapsed = start - zone.shift_days(start, offset.nominal_days)?;
+        if elapsed == -duration {
+            return None;
+        }
+        let minutes = u32::try_from(elapsed.num_minutes()).ok()?;
+        return Some(format!("{prefix}{}", trigger(minutes)));
+    }
+    let ReminderChoice::MoveDay { previous, minutes } = fields.reminder else { return None };
+    (duration == -Duration::minutes(i64::from(previous))).then(|| format!("{prefix}{}", trigger(minutes)))
+}
+
 /// A move must preserve extra reminders, alarm actions and server metadata.
-fn keep_alarm(mut block: Vec<String>, choice: ReminderChoice, change_times: bool) -> Vec<String> {
+fn keep_alarm(
+    mut block: Vec<String>,
+    fields: &EventFields,
+    change_times: bool,
+    zone: Option<DisplayZone>,
+) -> Vec<String> {
     let silent = block.iter().any(|l| {
         crate::ics::name_and_value(l).is_some_and(|(n, v)| {
             let a = v.trim();
@@ -120,11 +147,13 @@ fn keep_alarm(mut block: Vec<String>, choice: ReminderChoice, change_times: bool
     if silent {
         return block;
     }
-    let ReminderChoice::MoveDay { previous, minutes } = choice else { return Vec::new() };
+    if !matches!(fields.reminder, ReminderChoice::Keep | ReminderChoice::MoveDay { .. }) {
+        return Vec::new();
+    }
     if change_times {
         for line in &mut block {
-            if let Some(prefix) = crate::ics::start_trigger_prefix(line, previous) {
-                *line = format!("{prefix}{}", trigger(minutes));
+            if let Some(updated) = moved_trigger(line, fields, zone) {
+                *line = updated;
             }
         }
     }
@@ -240,7 +269,12 @@ pub fn update_event_ics(existing: &str, fields: &EventFields, change_times: bool
         .and_then(|n| n.trim().parse::<u32>().ok())
         .unwrap_or(0);
     // Only lines at the top level of the event, not inside an alarm.
-    let new_reminder = fields.reminder != ReminderChoice::Keep;
+    let zone = if change_times && matches!(fields.when, When::Timed { .. }) {
+        lines[b + 1..e].iter().find_map(|l| crate::ics::start_zone(l))
+    } else {
+        None
+    };
+    let edit_alarms = fields.reminder != ReminderChoice::Keep || zone.is_some();
     let mut depth = 0usize;
     let mut kept: Vec<String> = Vec::new();
     // The lines of the alarm being read, until its end says if it stays.
@@ -249,7 +283,7 @@ pub fn update_event_ics(existing: &str, fields: &EventFields, change_times: bool
         let name = name_of(l);
         if name == "BEGIN" {
             depth = depth.saturating_add(1);
-            if depth == 1 && new_reminder && is_tag(l, "BEGIN", "VALARM") {
+            if depth == 1 && edit_alarms && is_tag(l, "BEGIN", "VALARM") {
                 alarm = Some(Vec::new());
             }
         } else if name == "END" {
@@ -262,7 +296,7 @@ pub fn update_event_ics(existing: &str, fields: &EventFields, change_times: bool
                 block.push(l.clone());
                 if depth == 0 {
                     let block = alarm.take().unwrap_or_default();
-                    kept.extend(keep_alarm(block, fields.reminder, change_times));
+                    kept.extend(keep_alarm(block, fields, change_times, zone));
                 }
             }
             None => kept.push(l.clone()),

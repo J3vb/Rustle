@@ -406,22 +406,23 @@ fn parse_trigger(value: &str, params: &Params) -> Option<Alarm> {
     }
 }
 
-/// Match a relative alarm while retaining its parameters, even if a calendar
-/// server has rewritten the duration in hours instead of minutes.
-pub(crate) fn start_trigger_prefix(line: &str, minutes: u32) -> Option<&str> {
+/// The named zone that will be lost when a timed event is rewritten in UTC.
+pub(crate) fn start_zone(line: &str) -> Option<crate::DisplayZone> {
     let (name, params, value) = split_line(line)?;
-    if name != "TRIGGER" {
+    if name != "DTSTART" {
         return None;
     }
-    let offset = match parse_trigger(value, &params)? {
-        Alarm::FromStart(d) => d,
-        Alarm::CalendarDays { offset, from_end: false } => offset.as_chrono_duration()?,
-        _ => return None,
-    };
-    if offset != -Duration::minutes(i64::from(minutes)) {
+    let EventTime::Zoned { tzid, .. } = parse_time(value, &params)? else { return None };
+    crate::recur::known_zone(&tzid).map(crate::DisplayZone::Zone)
+}
+
+/// Keep the parameters and distinguish calendar days from exact hours.
+pub(crate) fn start_trigger(line: &str) -> Option<(&str, IcsDuration)> {
+    let (name, params, value) = split_line(line)?;
+    if name != "TRIGGER" || param(&params, "RELATED").is_some_and(|r| r.eq_ignore_ascii_case("END")) {
         return None;
     }
-    line.strip_suffix(value)
+    Some((line.strip_suffix(value)?, parse_duration_parts(value)?))
 }
 
 /// `;CN=Ann Peeters:mailto:ann@example.org`. `None` without a mail address.

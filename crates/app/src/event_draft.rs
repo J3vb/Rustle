@@ -21,7 +21,7 @@ pub struct FormValues {
     /// What the event had when the form opened. `None` for a new event.
     /// A day before can require a new elapsed time after moving an event.
     pub reminder_was: Option<Option<u32>>,
-    /// Preserve seconds and the original side of a repeated hour for unchanged endpoints.
+    /// Preserve seconds on untouched endpoints and the UTC offset within a repeated hour.
     pub original_utc: Option<(DateTime<Utc>, DateTime<Utc>)>,
 }
 
@@ -157,9 +157,17 @@ impl FormValues {
                 parse_time(&self.end_time).ok_or("End time not understood: use hours:minutes, like 15:30.")?;
             let utc = |t: NaiveDateTime, original: Option<DateTime<Utc>>| {
                 original
-                    .filter(|old| {
-                        let shown = zone.show(*old);
-                        shown.date() == t.date() && show_time(shown.time()) == show_time(t.time())
+                    .and_then(|old| {
+                        let shown = zone.show(old);
+                        if shown.date() != t.date() {
+                            return None;
+                        }
+                        if show_time(shown.time()) == show_time(t.time()) {
+                            return Some(old);
+                        }
+                        // Try the same offset first. Crossing a clock change can invalidate
+                        // it, in which case resolve the new wall time normally.
+                        old.checked_add_signed(t - shown).filter(|candidate| zone.show(*candidate) == t)
                     })
                     .or_else(|| zone.to_utc(t))
                     .ok_or("That time doesn't exist (the clocks change then).")
@@ -344,6 +352,35 @@ mod tests {
     }
 
     #[test]
+    fn editing_a_zoned_day_alarm_keeps_its_clock_time_when_saved_as_utc() {
+        for (day, minutes) in [(d(2026, 3, 29), 1380), (d(2026, 10, 25), 1500)] {
+            let date = day.format("%Y%m%d");
+            let ics = format!(
+                "BEGIN:VCALENDAR\nPRODID:-//Other//Calendar//EN\nBEGIN:VEVENT\nUID:u\nSUMMARY:Late\n\
+                 DTSTART;TZID=Europe/Brussels:{date}T100000\nDTEND;TZID=Europe/Brussels:{date}T120000\n\
+                 BEGIN:VALARM\nACTION:DISPLAY\nDESCRIPTION:Custom\nTRIGGER;RELATED=START:-P1D\nEND:VALARM\n\
+                 BEGIN:VALARM\nACTION:EMAIL\nTRIGGER:-P1D\nEND:VALARM\nEND:VEVENT\nEND:VCALENDAR"
+            );
+            let from = day.and_time(NaiveTime::MIN);
+            let read = |s: &str| {
+                let events = rustle_calendar::parse(s);
+                rustle_calendar::expand(&events, from, from + Duration::days(1), &BRUSSELS).remove(0)
+            };
+            let mut values = FormValues::for_event(&read(&ics));
+            assert_eq!(values.reminder, Some(1440));
+            values.start_time = "11:00".into();
+            let moved = values.to_fields(&BRUSSELS, day).unwrap();
+            let saved = rustle_calendar::update_event_ics(&ics, &moved, true, Utc::now());
+            assert!(saved.contains(&format!("DTSTART:{date}T")));
+            assert!(saved.contains(&format!("DESCRIPTION:Custom\r\nTRIGGER;RELATED=START:-PT{minutes}M")));
+            assert!(saved.contains("ACTION:EMAIL\r\nTRIGGER:-P1D"));
+            let prior = day.pred_opt().unwrap().and_hms_opt(11, 0, 0).unwrap();
+            assert_eq!(read(&saved).reminders, [prior]);
+            assert_eq!(read(&saved).reminder_utc, [BRUSSELS.to_utc(prior)]);
+        }
+    }
+
+    #[test]
     fn all_day_events_include_their_last_day() {
         let v = FormValues {
             title: "Holiday".into(),
@@ -368,6 +405,24 @@ mod tests {
         let start = Utc.with_ymd_and_hms(2026, 10, 25, 1, 30, 23).unwrap();
         let end = Utc.with_ymd_and_hms(2026, 10, 25, 1, 45, 24).unwrap();
         assert_eq!(values.to_fields(&BRUSSELS, day).unwrap().when, When::Timed { start, end });
+    }
+
+    #[test]
+    fn editing_either_endpoint_keeps_the_second_pass_of_the_autumn_hour() {
+        let events = rustle_calendar::parse(
+            "BEGIN:VEVENT\nUID:a\nSUMMARY:Late\nDTSTART:20261025T013000Z\nDTEND:20261025T014500Z\nEND:VEVENT",
+        );
+        let day = d(2026, 10, 25);
+        let from = day.and_time(NaiveTime::MIN);
+        let found = rustle_calendar::expand(&events, from, from + Duration::days(1), &BRUSSELS);
+        let utc = |m| Utc.with_ymd_and_hms(2026, 10, 25, 1, m, 0).unwrap();
+        for (start, end) in [(35, 45), (30, 50)] {
+            let mut values = FormValues::for_event(&found[0]);
+            values.start_time = format!("02:{start}");
+            values.end_time = format!("02:{end}");
+            let when = values.to_fields(&BRUSSELS, day).unwrap().when;
+            assert_eq!(when, When::Timed { start: utc(start), end: utc(end) });
+        }
     }
 
     #[test]

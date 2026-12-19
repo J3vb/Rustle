@@ -28,7 +28,7 @@ pub const ACTION_DISMISS: &str = "dismiss";
 pub struct Reminder {
     /// Calendar, event and start. The same for every reminder of that one time.
     pub event: String,
-    /// The matching occurrence under the old Graph ID, if the UID changed.
+    /// The matching Graph resource ID, also used before the first sync after an upgrade.
     previous_event: Option<String>,
     pub calendar: CalendarId,
     pub title: String,
@@ -191,7 +191,7 @@ pub fn find(store: &Store, zone: &DisplayZone, now: NaiveDateTime) -> Vec<Remind
         for (file, ics) in &files {
             for event in rustle_calendar::parse(ics) {
                 // Graph expands each occurrence into a separate resource.
-                let old = rustle_protocol::graph::previous_uid(file, ics).filter(|id| id != &event.uid);
+                let old = rustle_protocol::graph::previous_uid(file, ics);
                 series.entry((event.uid.clone(), old)).or_default().push(event);
             }
         }
@@ -289,13 +289,15 @@ impl Reminders {
         for r in &found {
             if let Some(old) = &r.previous_event {
                 // 0.3.0 used the Graph resource ID and neither timestamp carried
-                // a second-hour suffix. Never relax the current iCalUId key.
+                // a second-hour suffix. Offline, the UID can still be that ID.
                 let legacy_event = old.strip_suffix("#2").unwrap_or(old);
                 let legacy_key = format!("{legacy_event}|{}", r.at.format("%Y%m%dT%H%M"));
                 if self.done.contains(&r.key_for(old)) || self.done.contains(&legacy_key) {
                     self.done.insert(r.key());
                 }
-                if let Some(until) = self.snoozed.remove(old) {
+                if old != &r.event
+                    && let Some(until) = self.snoozed.remove(old)
+                {
                     self.snoozed.entry(r.event.clone()).or_insert(until);
                 }
             }
@@ -724,6 +726,35 @@ pub(crate) mod tests {
         let mut current = Reminders::with_done(HashSet::from([key("meeting")]));
         current.plan(found);
         assert_eq!(titles(&current.tick_at(now, Some(second))), vec!["Late"]);
+    }
+
+    #[test]
+    fn a_cached_graph_dismissal_survives_the_second_autumn_hour_before_sync() {
+        use chrono::TimeZone;
+        let (store, cal, _) = crate::calendar_state::tests::store_with_events();
+        let file = "https://graph.microsoft.com/v1.0/me/events/old";
+        let mut appointment = serde_json::json!({
+            "id": "old", "subject": "Late", "isReminderOn": true, "reminderMinutesBeforeStart": 15,
+            "start": {"dateTime": "2026-10-25T01:30:00", "timeZone": "UTC"},
+            "end": {"dateTime": "2026-10-25T01:45:00", "timeZone": "UTC"}
+        });
+        let cached = rustle_protocol::graph::event_to_ics(&appointment).unwrap();
+        store.upsert_calendar_object(cal, file, "1", &cached).unwrap();
+        let second = Utc.with_ymd_and_hms(2026, 10, 25, 1, 15, 0).unwrap();
+        let now = BRUSSELS.show(second);
+        let key = format!("{}|old|20261025T0230|20261025T0215", cal.0);
+        store.reminders_mark_done(&[key], second.timestamp()).unwrap();
+        let mut upgraded = Reminders::with_done(store.reminders_done().unwrap());
+        upgraded.plan(find(&store, &BRUSSELS, now));
+        assert_eq!(upgraded.planned[0].key(), format!("{}|old|20261025T0230#2|20261025T0215#2", cal.0));
+        assert!(upgraded.tick_at(now, Some(second)).is_empty());
+
+        appointment["reminderMinutesBeforeStart"] = 5.into();
+        let changed = rustle_protocol::graph::event_to_ics(&appointment).unwrap();
+        store.upsert_calendar_object(cal, file, "2", &changed).unwrap();
+        let later = second + Duration::minutes(10);
+        upgraded.plan(find(&store, &BRUSSELS, BRUSSELS.show(later)));
+        assert_eq!(titles(&upgraded.tick_at(BRUSSELS.show(later), Some(later))), vec!["Late"]);
     }
 
     #[test]
