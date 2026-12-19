@@ -18,7 +18,7 @@ use crate::theme::Theme;
 
 /// Mail files bigger than this are not opened: no real mail is that big.
 pub const MAX_MAIL_FILE: u64 = 100 * 1024 * 1024;
-/// The source window shows at most this much of a mail; the rest is cut off.
+/// Bytes per source page and maximum text preview of a local file.
 pub const MAX_SOURCE: usize = 2 * 1024 * 1024;
 
 /// A window with text to read and copy from. Esc closes it.
@@ -26,13 +26,24 @@ pub struct TextWindow {
     title: SharedString,
     text: Entity<TextArea>,
     focus: FocusHandle,
+    source: Option<SourcePages>,
 }
 
 impl TextWindow {
     pub fn new(title: SharedString, text: String, cx: &mut Context<Self>) -> Self {
         let area = cx.new(|cx| TextArea::new("", 0, cx).named(title.clone()).read_only());
         area.update(cx, |a, cx| a.set_text(text, 0, cx));
-        Self { title, text: area, focus: cx.focus_handle() }
+        Self { title, text: area, focus: cx.focus_handle(), source: None }
+    }
+
+    fn change_page(&mut self, step: isize, cx: &mut Context<Self>) {
+        let Some(source) = &mut self.source else { return };
+        let Some(page) = source.page.checked_add_signed(step).filter(|p| *p < source.starts.len()) else { return };
+        source.page = page;
+        source.escaped = binary(source.bytes());
+        let text = source_text(source.bytes());
+        self.text.update(cx, |a, cx| a.set_text(text, 0, cx));
+        cx.notify();
     }
 
     #[cfg(test)]
@@ -48,51 +59,126 @@ impl Focusable for TextWindow {
 }
 
 impl Render for TextWindow {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pages = self.source.as_ref().map(|s| (s.page, s.starts.len(), s.escaped));
         div()
+            .flex()
+            .flex_col()
             .id("text-window")
             .role(gpui::Role::Document)
             .aria_label(self.title.clone())
             .track_focus(&self.focus)
-            .on_key_down(|ev: &gpui::KeyDownEvent, window, _| {
-                if ev.keystroke.key == "escape" {
-                    window.remove_window();
+            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
+                match ev.keystroke.key.as_str() {
+                    "escape" => window.remove_window(),
+                    "pageup" if ev.keystroke.modifiers.control => this.change_page(-1, cx),
+                    "pagedown" if ev.keystroke.modifiers.control => this.change_page(1, cx),
+                    _ => {}
                 }
-            })
+            }))
             .size_full()
-            .overflow_y_scroll()
             .p(px(16.))
             .bg(Theme::bg())
             .text_sm()
             .font_family(Theme::mono_family())
             .text_color(Theme::text())
-            .child(self.text.clone())
+            .when_some(pages, |d, (page, count, escaped)| {
+                d.child(
+                    div().flex().gap_3().pb_2().items_center()
+                        .child(format!("Source page {} of {count}", page + 1))
+                        .when(escaped, |row| row.child("Byte escapes"))
+                        .when(page > 0, |row| row.child(
+                            div().id("previous-source").cursor_pointer().child("← Previous")
+                                .on_click(cx.listener(|this, _, _, cx| this.change_page(-1, cx))),
+                        ))
+                        .when(page + 1 < count, |row| row.child(
+                            div().id("next-source").cursor_pointer().child("Next →")
+                                .on_click(cx.listener(|this, _, _, cx| this.change_page(1, cx))),
+                        )),
+                )
+            })
+            .child(
+                div()
+                    .id(("source-page", pages.map_or(0, |p| p.0)))
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(self.text.clone()),
+            )
     }
 }
 
-/// The source of a mail as text: lossy for bytes that are no UTF-8, cut off when very big.
-pub fn source_text(raw: &[u8]) -> String {
-    let cut = raw.len() > MAX_SOURCE;
-    let mut text = String::from_utf8_lossy(&raw[..raw.len().min(MAX_SOURCE)]).replace("\r\n", "\n");
-    if cut {
-        text.push_str(&format!("\n\n[Cut off here: the mail is {} MB.]", raw.len() / 1_048_576));
+/// Keep a bounded amount of text in the editor without losing the remainder.
+struct SourcePages {
+    raw: Vec<u8>,
+    starts: Vec<usize>,
+    page: usize,
+    escaped: bool,
+}
+
+impl SourcePages {
+    fn new(raw: Vec<u8>) -> Self {
+        let mut starts = vec![0];
+        let mut offset = 0;
+        while raw.len() - offset > MAX_SOURCE {
+            let end = offset + MAX_SOURCE;
+            let mut next = end;
+            // Do not divide a valid UTF-8 character or a CRLF between windows.
+            while end - next < 3 && raw[next] & 0xc0 == 0x80 {
+                next -= 1;
+            }
+            if raw[next] == b'\n' && raw[next - 1] == b'\r' {
+                next -= 1;
+            }
+            starts.push(next);
+            offset = next;
+        }
+        let escaped = binary(&raw[..starts.get(1).copied().unwrap_or(raw.len())]);
+        Self { raw, starts, page: 0, escaped }
     }
-    text
+
+    fn bytes(&self) -> &[u8] {
+        let end = self.starts.get(self.page + 1).copied().unwrap_or(self.raw.len());
+        &self.raw[self.starts[self.page]..end]
+    }
+}
+
+/// Preserve line endings. On a binary page, encode invalid bytes explicitly and
+/// double literal backslashes to distinguish them from byte escapes.
+pub fn source_text(raw: &[u8]) -> String {
+    if let Ok(text) = std::str::from_utf8(raw)
+        && !text.contains('\0')
+    {
+        return text.to_owned();
+    }
+    const DIGITS: &[u8] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(raw.len());
+    for chunk in raw.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            match c {
+                '\\' => out.push_str("\\\\"),
+                '\0' => out.push_str("\\x00"),
+                _ => out.push(c),
+            }
+        }
+        for &b in chunk.invalid() {
+            out.push_str("\\x");
+            out.push(DIGITS[(b >> 4) as usize] as char);
+            out.push(DIGITS[(b & 15) as usize] as char);
+        }
+    }
+    out
+}
+
+fn binary(raw: &[u8]) -> bool {
+    std::str::from_utf8(raw).is_err() || raw.contains(&0)
 }
 
 fn source_title(subject: &str, raw: &[u8]) -> String {
-    let shown = &raw[..raw.len().min(MAX_SOURCE)];
-    let mut notes = Vec::new();
-    if std::str::from_utf8(shown).is_err() {
-        notes.push("invalid UTF-8 replaced");
-    }
-    if shown.windows(2).any(|s| s == b"\r\n") {
-        notes.push("line endings normalized");
-    }
-    if notes.is_empty() {
-        format!("Source: {} - Rustle", subject.trim())
+    if binary(raw) {
+        format!("Source (binary pages use byte escapes, save .eml for original bytes): {} - Rustle", subject.trim())
     } else {
-        format!("Source ({}, save .eml for original bytes): {} - Rustle", notes.join(", "), subject.trim())
+        format!("Source: {} - Rustle", subject.trim())
     }
 }
 
@@ -227,7 +313,10 @@ impl MailView {
         let Some(raw) = self.raw_of(id) else { return cx.notify() };
         let subject = self.state.store().message_summary(id).ok().flatten().map(|m| m.subject).unwrap_or_default();
         tracing::info!(mail = id.0, "source shown");
-        self.open_text_window(source_title(&subject, &raw), source_text(&raw), cx);
+        let title = source_title(&subject, &raw);
+        let source = SourcePages::new(raw);
+        let text = source_text(source.bytes());
+        self.open_text_window(title, text, (source.starts.len() > 1).then_some(source), cx);
     }
 
     /// Ctrl+O: pick `.eml` files to read.
@@ -261,7 +350,7 @@ impl MailView {
                 let _ = this.update(cx, |view, cx| match read {
                     Ok(text) if view.store_if_unlocked(cx).is_some() => {
                         tracing::info!("mail file opened");
-                        view.open_text_window(format!("{name} - Rustle"), text, cx);
+                        view.open_text_window(format!("{name} - Rustle"), text, None, cx);
                     }
                     Ok(_) => {}
                     Err(e) => {
@@ -277,7 +366,7 @@ impl MailView {
         any
     }
 
-    fn open_text_window(&mut self, title: String, text: String, cx: &mut Context<Self>) {
+    fn open_text_window(&mut self, title: String, text: String, source: Option<SourcePages>, cx: &mut Context<Self>) {
         let title: SharedString = title.into();
         let bounds = Bounds::centered(None, size(px(860.), px(700.)), cx);
         cx.spawn(async move |this, cx| {
@@ -288,7 +377,11 @@ impl MailView {
                     ..Default::default()
                 },
                 move |window, cx| {
-                    let view = cx.new(|cx| TextWindow::new(title, text, cx));
+                    let view = cx.new(|cx| {
+                        let mut view = TextWindow::new(title, text, cx);
+                        view.source = source;
+                        view
+                    });
                     window.focus(&view.read(cx).focus_handle(cx), cx);
                     view
                 },
@@ -326,13 +419,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn source_pages_keep_every_byte_and_preserve_character_boundaries() {
+        for end in ["é and text", "\r\nmore"] {
+            let mut mail = vec![b'a'; MAX_SOURCE - 1];
+            mail.extend_from_slice(end.as_bytes());
+            let mut pages = SourcePages::new(mail.clone());
+            assert_eq!(pages.starts.len(), 2);
+            let mut text = source_text(pages.bytes());
+            pages.page = 1;
+            assert_eq!(source_text(pages.bytes()), end);
+            text.push_str(&source_text(pages.bytes()));
+            assert_eq!(text.as_bytes(), mail);
+        }
+    }
+
+    #[test]
     fn source_and_file_names() {
         let title = source_title("test", b"Hi\r\n\xff");
-        assert!(title.contains("invalid UTF-8") && title.contains("line endings") && title.contains(".eml"));
+        assert!(title.contains("byte escapes") && title.contains(".eml"));
         assert_eq!(source_title("test", b"hello"), "Source: test - Rustle");
-        assert_eq!(source_text(b"Subject: hi\r\n\r\nHello \xff"), "Subject: hi\n\nHello \u{fffd}");
-        let big = vec![b'a'; MAX_SOURCE + 10];
-        assert!(source_text(&big).ends_with("[Cut off here: the mail is 2 MB.]"));
+        assert_eq!(source_text(b"Subject: hi\r\n\r\nHello \xff"), "Subject: hi\r\n\r\nHello \\xFF");
+        assert_eq!(source_text(b"hello\r\nworld\n"), "hello\r\nworld\n");
+        assert_eq!(source_text(b"\\x00\0\xff"), r"\\x00\x00\xFF");
         assert_eq!(eml_name("Re: plan / budget?"), "Re_ plan _ budget_.eml");
         assert_eq!(eml_name("  "), "mail.eml");
         let long = cut_text("é".repeat(MAX_SOURCE));
