@@ -311,8 +311,10 @@ fn send_error(e: lettre::transport::smtp::Error, delivery_started: bool) -> Prot
 }
 
 /// A missing reply to QUIT cannot undo a confirmed delivery.
-async fn finish(mut conn: AsyncSmtpConnection) {
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), conn.quit()).await;
+fn finish(mut conn: AsyncSmtpConnection) {
+    tokio::spawn(async move {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), conn.quit()).await;
+    });
 }
 
 /// Sign in to the outgoing server without sending anything, to check the server and the login.
@@ -322,7 +324,7 @@ pub async fn check(server: &ServerConfig, username: &str, creds: &Credentials) -
         let mut conn = login(server, username, creds).await?;
         let connected = conn.test_connected().await;
         if connected {
-            finish(conn).await;
+            finish(conn);
         }
         Ok::<_, lettre::transport::smtp::Error>(connected)
     })
@@ -354,11 +356,14 @@ pub async fn send(
     // Once delivery starts, silence is ambiguous. Only an explicit refusal
     // or a local validation error gives us permission to try again.
     let bytes = message.formatted();
+    if tokio::time::Instant::now() >= deadline {
+        return Err(ProtocolError::Timeout(SMTP_SEND_TIMEOUT.as_secs()));
+    }
     let resp = tokio::time::timeout_at(deadline, conn.send(message.envelope(), &bytes))
         .await
         .map_err(|_| ProtocolError::SendUncertain(format!("timed out after {}s", SMTP_SEND_TIMEOUT.as_secs())))?
         .map_err(|e| send_error(e, true))?;
-    finish(conn).await;
+    finish(conn);
     info!(code = %resp.code(), "message sent");
     Ok(())
 }
