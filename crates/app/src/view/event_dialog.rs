@@ -33,19 +33,18 @@ impl MailView {
     pub(super) fn calendar_sees(&mut self, event: &rustle_engine::Event, cx: &mut Context<Self>) {
         use rustle_engine::Event;
         match event {
-            Event::CalendarSynced { account, changed } => {
-                let prefix = format!("{}:", self.state.account_email(*account));
-                self.calendar.update(cx, |c, cx| {
-                    c.problems.retain(|p| !p.starts_with(&prefix));
-                    if *changed || !c.state.has_calendars() {
-                        c.reload(cx);
-                    }
-                    cx.notify();
-                });
-            }
-            Event::AccountRemoved { .. } | Event::InviteAnswerWritten { .. } => {
-                self.calendar.update(cx, |c, cx| c.reload(cx));
-            }
+            Event::CalendarSynced { account, changed } => self.calendar.update(cx, |c, cx| {
+                c.problems.remove(account);
+                if *changed || !c.state.has_calendars() {
+                    c.reload(cx);
+                }
+                cx.notify();
+            }),
+            Event::AccountRemoved { account } => self.calendar.update(cx, |c, cx| {
+                c.problems.remove(account);
+                c.reload(cx);
+            }),
+            Event::InviteAnswerWritten { .. } => self.calendar.update(cx, |c, cx| c.reload(cx)),
             Event::EventSaved { request, .. } => {
                 self.calendar.update(cx, |c, cx| c.reload(cx));
                 if self.event_form.as_ref().is_some_and(|form| form.read(cx).request == Some(*request)) {
@@ -74,8 +73,7 @@ impl MailView {
                     format!("{email}: {error}")
                 };
                 self.calendar.update(cx, |c, cx| {
-                    c.problems.retain(|p| !p.starts_with(&format!("{email}:")));
-                    c.problems.push(text);
+                    c.problems.insert(*account, text);
                     // Other calendars and web subscriptions may already have changed.
                     c.reload(cx);
                 });

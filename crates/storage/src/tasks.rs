@@ -5,8 +5,6 @@ use rusqlite::params;
 
 use crate::{Result, Store};
 
-/// Longest title accepted. Reject a longer one so the input remains editable.
-pub const MAX_TITLE: usize = 300;
 /// How many done tasks the list keeps showing (newest first).
 pub const DONE_SHOWN: usize = 20;
 
@@ -19,6 +17,11 @@ pub struct Task {
     pub done_at: Option<i64>,
 }
 
+impl Task {
+    /// Longest title accepted. Reject a longer one so the input remains editable.
+    pub const MAX_TITLE: usize = 300;
+}
+
 /// Turn control characters into spaces and trim the title before checking its length.
 pub fn clean_task_title(title: &str) -> String {
     let kept: String = title.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
@@ -29,8 +32,9 @@ impl Store {
     /// Add a task. Titles that are empty after `clean_task_title` are refused by the caller.
     pub fn add_task(&self, title: &str, due: Option<NaiveDate>, now: i64) -> Result<i64> {
         let title = clean_task_title(title);
-        if title.chars().count() > MAX_TITLE {
-            return Err(crate::StoreError::Io(format!("Shorten the task to {MAX_TITLE} characters or fewer.")));
+        if title.chars().count() > Task::MAX_TITLE {
+            let max = Task::MAX_TITLE;
+            return Err(crate::StoreError::Io(format!("Shorten the task to {max} characters or fewer.")));
         }
         let conn = self.conn();
         conn.execute(
@@ -132,9 +136,9 @@ mod tests {
     #[test]
     fn long_titles_are_rejected_without_writing_a_partial_task() {
         let s = Store::open_in_memory().unwrap();
-        assert!(s.add_task(&"x".repeat(MAX_TITLE + 50), None, 1).is_err());
+        assert!(s.add_task(&"x".repeat(Task::MAX_TITLE + 50), None, 1).is_err());
         assert!(s.tasks().unwrap().is_empty());
-        s.add_task(&"é".repeat(MAX_TITLE), None, 1).unwrap();
-        assert_eq!(s.tasks().unwrap()[0].title.chars().count(), MAX_TITLE);
+        s.add_task(&"é".repeat(Task::MAX_TITLE), None, 1).unwrap();
+        assert_eq!(s.tasks().unwrap()[0].title.chars().count(), Task::MAX_TITLE);
     }
 }

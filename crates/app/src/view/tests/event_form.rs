@@ -325,7 +325,8 @@ fn calendar_reloads_after_sync_and_shows_sign_in_problems(cx: &mut TestAppContex
     rec.events.try_send(Event::CalendarFailed { account, error: "403".into(), needs_sign_in: true }).unwrap();
     cx.run_until_parked();
     let problems = view.read_with(cx, |v, cx| v.calendar.read(cx).problems.clone());
-    assert_eq!(problems, vec!["me@example.org: sign in again to allow calendar access.".to_string()]);
+    assert_eq!(problems.len(), 1);
+    assert_eq!(problems[&account], "me@example.org: sign in again to allow calendar access.");
 
     let second = store.insert_account(&preset(Provider::Custom, "other@example.org", "Other")).unwrap();
     rec.events.try_send(Event::CalendarSynced { account: second, changed: false }).unwrap();
@@ -339,6 +340,9 @@ fn calendar_reloads_after_sync_and_shows_sign_in_problems(cx: &mut TestAppContex
     rec.events.try_send(failed).unwrap();
     cx.run_until_parked();
     assert_eq!(day_titles(&view, cx, 2026, 12, 16), vec!["Web"]);
+    rec.events.try_send(Event::CalendarSynced { account, changed: false }).unwrap();
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |v, cx| v.calendar.read(cx).problems.is_empty()));
 }
 
 /// A switched-off Google API was reported as "sign in again", which cannot fix it.
@@ -352,9 +356,9 @@ fn a_calendar_or_contacts_error_about_a_switched_off_api_says_what_to_switch_on(
     cx.run_until_parked();
     let problems = view.read_with(cx, |v, cx| v.calendar.read(cx).problems.clone());
     assert_eq!(problems.len(), 1);
-    assert!(problems[0].starts_with("me@gmail.com: An API that Rustle needs is switched off"), "{problems:?}");
-    assert!(problems[0].contains("CalDAV API") && problems[0].contains("APIs & Services"), "{problems:?}");
-    assert!(!problems[0].contains("403"), "no raw error: {problems:?}");
+    assert!(problems[&gmail].starts_with("me@gmail.com: An API that Rustle needs is switched off"), "{problems:?}");
+    assert!(problems[&gmail].contains("CalDAV API") && problems[&gmail].contains("APIs & Services"), "{problems:?}");
+    assert!(!problems[&gmail].contains("403"), "no raw error: {problems:?}");
 
     let error = "login failed: Google contacts said 403: a permission is missing".to_string();
     rec.events.try_send(Event::ContactsFailed { account: gmail, error, needs_sign_in: true }).unwrap();

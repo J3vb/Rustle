@@ -87,8 +87,13 @@ impl TaskList {
 
 impl CalendarView {
     pub(crate) fn add_task(&mut self, cx: &mut Context<Self>) {
-        let title = self.tasks.input.read(cx).text().to_string();
-        if rustle_storage::clean_task_title(&title).is_empty() {
+        let title = rustle_storage::clean_task_title(self.tasks.input.read(cx).text());
+        if title.is_empty() {
+            return;
+        }
+        if title.chars().count() > Task::MAX_TITLE {
+            self.tasks.error = Some(format!("Shorten the task to {} characters or fewer.", Task::MAX_TITLE));
+            cx.notify();
             return;
         }
         let due = self.tasks.due.day(self.state.today);

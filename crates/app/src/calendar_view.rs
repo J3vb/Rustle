@@ -1,6 +1,8 @@
 //! The calendar screen: calendars on the left, the month or the week in the
 //! middle, the chosen day's events on the right.
 
+use std::collections::BTreeMap;
+
 use chrono::{Datelike, NaiveDate};
 use gpui::{
     App, Context, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement, KeyBinding,
@@ -8,7 +10,7 @@ use gpui::{
     Window, actions, div, point, prelude::FluentBuilder, px, relative, rgb,
 };
 use rustle_calendar::DisplayZone;
-use rustle_domain::{Calendar, CalendarId};
+use rustle_domain::{AccountId, Calendar, CalendarId};
 use rustle_storage::Store;
 
 use crate::calendar_state::{CalendarMode, CalendarState, DayEvent};
@@ -63,7 +65,7 @@ const FIRST_HOUR_SHOWN: f32 = 7.;
 pub struct CalendarView {
     pub state: CalendarState,
     /// Accounts whose calendar sync failed, with what to tell the user.
-    pub problems: Vec<String>,
+    pub problems: BTreeMap<AccountId, String>,
     /// Show week numbers (a setting).
     pub week_numbers: bool,
     focus: FocusHandle,
@@ -86,7 +88,7 @@ impl CalendarView {
         let tasks = crate::tasks_view::TaskList::new(store.clone(), cx);
         Self {
             state: CalendarState::new(store, today, DisplayZone::Local),
-            problems: Vec::new(),
+            problems: BTreeMap::new(),
             week_numbers: true,
             focus: cx.focus_handle(),
             week_scroll: ScrollHandle::new(),
@@ -322,7 +324,7 @@ impl CalendarView {
                 .child("+ Subscribe to a web calendar…")
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(WebCalendarRequest::Subscribe))),
         );
-        for p in &self.problems {
+        for p in self.problems.values() {
             col = col.child(div().pt_2().text_xs().text_color(Theme::warn()).child(p.clone()));
         }
         col.child(self.render_tasks(cx))

@@ -131,6 +131,8 @@ fn a_long_task_stays_in_the_box_until_shortened(cx: &mut TestAppContext) {
     cx.simulate_input(&"x".repeat(301));
     cx.simulate_keystrokes("enter");
     assert!(store.tasks().unwrap().is_empty());
+    assert!(cx.debug_bounds("task-error").is_some());
     cx.simulate_keystrokes("backspace enter");
     assert_eq!(store.tasks().unwrap()[0].title, "x".repeat(300));
+    assert!(cx.debug_bounds("task-error").is_none());
 }
