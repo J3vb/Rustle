@@ -39,6 +39,23 @@ fn walking_down_past_the_last_row_shows_the_next_page() {
 }
 
 #[test]
+fn arrows_stop_if_paging_reloads_an_empty_folder() {
+    let count = MESSAGE_PAGE + 1;
+    let (store, inbox, _) = store_with_many(count);
+    let mut shift = MailState::new(store.clone());
+    let mut plain = MailState::new(store.clone());
+    shift.select_last();
+    plain.select_last();
+    assert_eq!(shift.footer(), ListFooter::MoreHere);
+
+    store.delete_uids(inbox, &(1..=count).collect::<Vec<_>>()).unwrap();
+    assert_eq!(shift.extend_selection(1), None);
+    assert!(shift.messages.is_empty());
+    assert!(shift.selection().is_empty());
+    assert_eq!(plain.move_selection(1), None);
+}
+
+#[test]
 fn a_grown_list_survives_a_sync_and_shrinks_again_in_another_folder() {
     let (store, inbox, sent) = store_with_many(MESSAGE_PAGE + 10);
     let mut s = MailState::new(store);

@@ -51,13 +51,11 @@ impl MailState {
 
     /// Shift+arrow: grow or shrink the selection by `delta` rows. Returns the row now under the cursor.
     pub fn extend_selection(&mut self, delta: isize) -> Option<usize> {
-        if self.messages.is_empty() {
-            return None;
-        }
         if delta > 0 && self.selected_message.is_some_and(|i| i + 1 == self.messages.len()) {
             self.show_more();
         }
-        let last = self.messages.len() as isize - 1;
+        // Paging may have reloaded an empty folder.
+        let last = self.messages.len().checked_sub(1)? as isize;
         let mut next = match self.selected_message {
             Some(i) => (i as isize + delta).clamp(0, last) as usize,
             None => 0,
@@ -155,14 +153,12 @@ impl MailState {
 
     /// Move the message selection by `delta` rows (negative is up). Returns the new index.
     pub fn move_selection(&mut self, delta: isize) -> Option<usize> {
-        if self.messages.is_empty() {
-            return None;
-        }
         // Walking past the last row pulls in the next page.
         if delta > 0 && self.selected_message.is_some_and(|i| i + 1 == self.messages.len()) {
             self.show_more();
         }
-        let last = self.messages.len() as isize - 1;
+        // Paging may have reloaded an empty folder.
+        let last = self.messages.len().checked_sub(1)? as isize;
         let next = match self.selected_message {
             Some(i) => (i as isize + delta).clamp(0, last),
             None if delta >= 0 => 0,
