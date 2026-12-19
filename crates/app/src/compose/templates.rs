@@ -24,16 +24,32 @@ pub struct Menu {
 /// The part of the body the user wrote: without the quoted mail it started
 /// with and without the signature above that.
 pub fn own_text<'a>(body: &'a str, tail: &str, signature: &str) -> &'a str {
-    // If someone edited inside or after a quote, its opening line still marks the boundary.
-    // If even that line changed, there is no safe way to infer where private mail starts.
-    let typed = if tail.is_empty() {
-        body
+    // Prefer the entire known quote. A heading mentioned in the user's
+    // own text is not the start of an intact forward.
+    let typed = if let Some(before) = body.strip_suffix(tail) {
+        if !tail.is_empty() && before.contains(tail) {
+            return "";
+        }
+        before
     } else {
-        let header = tail.trim_start().lines().next().unwrap_or(tail);
-        // A nested forward repeats the same heading. If the outer one was
-        // edited, the inner heading would include private mail in the template.
-        let boundary = if tail.matches(header).nth(1).is_some() { tail } else { header };
-        body.split_once(boundary).map_or("", |(before, _)| before)
+        // An edited quote is only identifiable by a unique opening line.
+        // In particular a nested forward must never expose the outer one.
+        let Some(header) = tail.trim_start().lines().next() else { return "" };
+        if tail.matches(header).nth(1).is_some() {
+            return "";
+        }
+        let mut boundary = None;
+        let mut offset = 0;
+        for line in body.split_inclusive('\n') {
+            if line.trim_end_matches(['\r', '\n']) == header {
+                if boundary.is_some() {
+                    return "";
+                }
+                boundary = Some(offset);
+            }
+            offset += line.len();
+        }
+        &body[..boundary.unwrap_or(0)]
     };
     let block = signature_block(signature);
     let typed = match (block.is_empty(), typed.rfind(&block)) {
@@ -275,6 +291,19 @@ mod tests {
         assert_eq!(own_text(&body, &tail, ""), "Thanks!");
         let edited = body.replacen(header, "Edited header", 1);
         assert_eq!(own_text(&edited, &tail, ""), "");
+    }
+
+    #[test]
+    fn a_forward_heading_in_my_own_sentence_does_not_cut_the_template_short() {
+        let header = "---------- Forwarded message ----------";
+        let tail = format!("\n\n{header}\nFrom: Anna\nPrivate");
+        let text = format!("Use {header} here.\nMy second line.");
+        assert_eq!(own_text(&format!("{text}{tail}"), &tail, ""), text);
+        assert_eq!(own_text(&format!("{text}{tail}{tail}"), &tail, ""), "");
+        let edited = format!("{text}\n\n{header}\nFrom: Anna\nPrivate edit");
+        assert_eq!(own_text(&edited, &tail, ""), text);
+        let ambiguous = format!("My note\n{header}\n{edited}");
+        assert_eq!(own_text(&ambiguous, &tail, ""), "");
     }
 
     #[test]

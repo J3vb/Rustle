@@ -58,17 +58,32 @@ pub fn parse_emails(text: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// Accept delimiters inside a single quoted name without swallowing
+/// another recipient before or after it.
+fn member_name(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if let Some(quoted) = raw.strip_prefix('"') {
+        let mut chars = quoted.strip_suffix('"')?.chars();
+        let mut name = String::new();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => return None,
+                '\\' => name.push(chars.next()?),
+                _ => name.push(c),
+            }
+        }
+        return Some(name.trim().to_string());
+    }
+    (!raw.contains(['<', '>', '@', ';', '"'])).then(|| raw.to_string())
+}
+
 /// A member typed as `Name <address>` or only an address.
 pub fn parse_member(text: &str) -> Option<(String, String)> {
     let text = text.trim();
     match (text.rfind('<'), text.ends_with('>')) {
         (Some(open), true) => {
-            // A second address must never disappear into the display name.
-            if text[..open].contains(['<', '>', '@', ';']) {
-                return None;
-            }
+            let name = member_name(&text[..open])?;
             let email = clean_email(&text[open + 1..text.len() - 1])?;
-            let name = text[..open].trim().trim_matches('"').trim().to_string();
             Some((name, email))
         }
         _ => clean_email(text).map(|e| (String::new(), e)),
@@ -798,6 +813,17 @@ mod tests {
         );
         assert_eq!(parse_emails("  "), Ok(vec![]));
         assert_eq!(parse_emails("ann@example.org, Ann <x@example.org>"), Err("Ann".into()));
+    }
+
+    #[test]
+    fn a_quoted_group_member_can_include_an_at_sign_or_semicolon() {
+        for name in ["Shop @ Work", "Peeters; Bob", "Sales @ Work; East"] {
+            let text = recipient(name, "shop@example.org");
+            assert_eq!(parse_member(&text), Some((name.to_string(), "shop@example.org".into())));
+        }
+        assert_eq!(parse_member(r#""Shop @ Work" <a@example.org>, "Bob" <b@example.org>"#), None);
+        assert_eq!(parse_member(r#""Shop @ Work" a@example.org; "Bob" <b@example.org>"#), None);
+        assert_eq!(parse_member(r#""Unclosed @ name <b@example.org>"#), None);
     }
 
     #[test]

@@ -222,8 +222,8 @@ impl Store {
         Ok(())
     }
 
-    /// Puts an address in a group (again: the name is updated). `false` when it is
-    /// not a mail address or the group is full.
+    /// A repeated address updates an independent name. A linked member must
+    /// be removed explicitly before the same address can be used independently.
     pub fn add_to_group(&self, group: i64, name: &str, email: &str) -> Result<bool> {
         self.put_member(group, None, name, email)
     }
@@ -238,12 +238,21 @@ impl Store {
         let tx = crate::write_tx(&mut conn)?;
         let count: i64 =
             tx.query_row("SELECT COUNT(*) FROM contact_group_members WHERE group_id = ?1", [group], |r| r.get(0))?;
-        let there: bool = tx.query_row(
-            "SELECT EXISTS (SELECT 1 FROM contact_group_members WHERE group_id = ?1 AND email = ?2)",
-            params![group, email],
-            |r| r.get(0),
-        )?;
-        if !there && count as usize >= MAX_MEMBERS {
+        let existing: Option<Option<i64>> = tx
+            .query_row(
+                "SELECT contact_id FROM contact_group_members WHERE group_id = ?1 AND email = ?2",
+                params![group, email],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(Some(owner)) = existing
+            && contact != Some(owner)
+        {
+            return Err(crate::StoreError::InvalidInput(
+                "This address follows a contact. Remove it from the group first to change the link.",
+            ));
+        }
+        if existing.is_none() && count as usize >= MAX_MEMBERS {
             return Ok(false);
         }
         let name = match contact {
@@ -406,6 +415,20 @@ mod tests {
         let groups = s.groups().unwrap();
         assert!(groups[0].members.is_empty());
         assert_eq!(groups[1].members.len(), 1);
+    }
+
+    #[test]
+    fn retyping_a_group_address_cannot_detach_an_existing_contact() {
+        let s = Store::open_in_memory().unwrap();
+        let card = s.save_own_contact(None, "Ann", &["old@example.org".into()], 1).unwrap();
+        let group = s.add_group("Family").unwrap().unwrap();
+        assert!(s.add_contact_to_group(group, card, "old@example.org").unwrap());
+        assert!(s.add_to_group(group, "Different name", "OLD@example.org").is_err());
+        assert_eq!(s.groups().unwrap()[0].members[0].0, "Ann");
+        s.save_own_contact(Some(card), "Ann", &["new@example.org".into()], 2).unwrap();
+        assert_eq!(s.groups().unwrap()[0].members[0].1, "new@example.org");
+        s.delete_own_contact(card).unwrap();
+        assert!(s.groups().unwrap()[0].members.is_empty());
     }
 
     #[test]
