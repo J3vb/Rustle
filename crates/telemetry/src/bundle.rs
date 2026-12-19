@@ -98,35 +98,26 @@ pub fn file_name(now: chrono::DateTime<chrono::Local>) -> String {
 /// Make the bundle at `dest`. It is written to a fresh temporary file next to it
 /// first and only then gets its name, so a half-made bundle never sits there looking whole.
 pub fn write(parts: &BundleParts, dest: &Path) -> std::io::Result<Summary> {
-    static NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    save(parts, dest, true)
+}
+
+/// For a name changed after the file picker closed, no replacement was authorized.
+pub fn write_new(parts: &BundleParts, dest: &Path) -> std::io::Result<Summary> {
+    save(parts, dest, false)
+}
+
+fn save(parts: &BundleParts, dest: &Path, replace: bool) -> std::io::Result<Summary> {
     let _span = tracing::info_span!("support_bundle").entered();
-    let pid = std::process::id();
-    let (part, file) = loop {
-        let n = NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut candidate = dest.as_os_str().to_owned();
-        candidate.push(format!(".{pid}-{n}.part"));
-        let candidate = PathBuf::from(candidate);
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
-            Ok(f) => break (candidate, f),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    };
-    let result = write_zip(parts, file).and_then(|summary| {
-        std::fs::rename(&part, dest)?;
-        Ok(summary)
-    });
-    match result {
-        Ok(summary) => {
-            tracing::info!(files = summary.files.len(), bytes = summary.bytes, "support bundle made");
-            Ok(summary)
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&part);
-            tracing::warn!(error = %e, "support bundle not made");
-            Err(e)
-        }
+    let temp = tempfile::NamedTempFile::new_in(dest.parent().unwrap_or(Path::new(".")))?;
+    let (file, path) = temp.into_parts();
+    let summary = write_zip(parts, file)?;
+    if replace {
+        path.persist(dest).map_err(|e| e.error)?;
+    } else {
+        path.persist_noclobber(dest).map_err(|e| e.error)?;
     }
+    tracing::info!(files = summary.files.len(), bytes = summary.bytes, "support bundle made");
+    Ok(summary)
 }
 
 fn write_zip(parts: &BundleParts, file: std::fs::File) -> std::io::Result<Summary> {

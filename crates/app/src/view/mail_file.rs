@@ -80,6 +80,22 @@ pub fn source_text(raw: &[u8]) -> String {
     text
 }
 
+fn source_title(subject: &str, raw: &[u8]) -> String {
+    let shown = &raw[..raw.len().min(MAX_SOURCE)];
+    let mut notes = Vec::new();
+    if std::str::from_utf8(shown).is_err() {
+        notes.push("invalid UTF-8 replaced");
+    }
+    if shown.windows(2).any(|s| s == b"\r\n") {
+        notes.push("line endings normalized");
+    }
+    if notes.is_empty() {
+        format!("Source: {} - Rustle", subject.trim())
+    } else {
+        format!("Source ({}, save .eml for original bytes): {} - Rustle", notes.join(", "), subject.trim())
+    }
+}
+
 /// An `.eml` file as text to read. At most `MAX_MAIL_FILE` is read, and the text shown is cut like a source.
 pub fn read_mail_file(path: &std::path::Path) -> std::io::Result<String> {
     use std::io::Read;
@@ -171,8 +187,7 @@ impl MailView {
                         if locked.load(std::sync::atomic::Ordering::SeqCst) {
                             return Err(std::io::Error::other("Rustle locked before the mail was saved"));
                         }
-                        std::fs::write(&path, &raw)?;
-                        crate::attachments::mark_as_downloaded(&path);
+                        crate::attachments::replace_download(&path, &raw, Some(&locked))?;
                         Ok((path, checked))
                     })
                     .await
@@ -212,7 +227,7 @@ impl MailView {
         let Some(raw) = self.raw_of(id) else { return cx.notify() };
         let subject = self.state.store().message_summary(id).ok().flatten().map(|m| m.subject).unwrap_or_default();
         tracing::info!(mail = id.0, "source shown");
-        self.open_text_window(format!("Source: {} - Rustle", subject.trim()), source_text(&raw), cx);
+        self.open_text_window(source_title(&subject, &raw), source_text(&raw), cx);
     }
 
     /// Ctrl+O: pick `.eml` files to read.
@@ -312,6 +327,9 @@ mod tests {
 
     #[test]
     fn source_and_file_names() {
+        let title = source_title("test", b"Hi\r\n\xff");
+        assert!(title.contains("invalid UTF-8") && title.contains("line endings") && title.contains(".eml"));
+        assert_eq!(source_title("test", b"hello"), "Source: test - Rustle");
         assert_eq!(source_text(b"Subject: hi\r\n\r\nHello \xff"), "Subject: hi\n\nHello \u{fffd}");
         let big = vec![b'a'; MAX_SOURCE + 10];
         assert!(source_text(&big).ends_with("[Cut off here: the mail is 2 MB.]"));

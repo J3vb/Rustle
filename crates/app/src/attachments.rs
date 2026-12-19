@@ -193,15 +193,51 @@ pub fn save_bytes_to(
     if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst)) {
         return Err(anyhow!("Rustle locked before the file was saved"));
     }
-    std::fs::write(path, &bytes).with_context(|| format!("writing {}", path.display()))?;
-    mark_as_downloaded(path);
+    replace_download(path, &bytes, cancel).with_context(|| format!("writing {}", path.display()))?;
     info!(message_id = message.0, index, bytes = bytes.len(), checked, "attachment saved to a chosen place");
     Ok(checked)
+}
+
+/// Publish a scanned file only after the complete download has reached disk.
+/// A sibling temp file keeps the rename on one volume and takes the Windows
+/// Zone.Identifier stream with it. Dropping it cleans up any failed write.
+pub fn replace_download(
+    path: &Path,
+    bytes: &[u8],
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    mark_as_downloaded(temp.path());
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst)) {
+        return Err(std::io::Error::other("Rustle locked before the file was saved"));
+    }
+    temp.persist(path).map_err(|e| e.error)?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_and_failed_saves_keep_the_old_file_and_leave_no_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mail.eml");
+        std::fs::write(&path, b"old").unwrap();
+        let locked = std::sync::atomic::AtomicBool::new(true);
+        assert!(replace_download(&path, b"partial", Some(&locked)).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        let folder = dir.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        assert!(replace_download(&folder, b"new", None).is_err());
+        assert!(folder.is_dir());
+        replace_download(&path, b"complete", None).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"complete");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
 
     #[test]
     fn names_cannot_escape_the_folder() {
