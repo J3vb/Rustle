@@ -89,20 +89,6 @@ pub fn open_mail(raw: &[u8], preview_limit: usize) -> OpenedMail {
     for src in body.lines.iter().filter_map(|l| l.image.as_ref()).map(|i| i.src.as_str()) {
         collect_inline(src);
     }
-    // Previews of attached pictures: a few, within a total, and each part found in one pass.
-    let parts: Vec<_> = file_parts(&msg).collect();
-    let mut attached_total = 0usize;
-    let attached = body
-        .attachments
-        .iter()
-        .filter(|a| a.mime.starts_with("image/") && a.size <= preview_limit)
-        .filter_map(|a| {
-            let data = parts.get(a.index)?.decoded();
-            attached_total = attached_total.saturating_add(data.len());
-            (attached_total <= MAX_PREVIEW_TOTAL_BYTES).then(|| (a.index, a.mime.clone(), data.into_owned()))
-        })
-        .take(MAX_PREVIEWS)
-        .collect();
     let original = html.map(|html| {
         let (html, pictures, links) = crate::original::safe_page_with_links(&html);
         OriginalPage { html, pictures, links }
@@ -114,6 +100,29 @@ pub fn open_mail(raw: &[u8], preview_limit: usize) -> OpenedMail {
     for src in original.iter().flat_map(|page| &page.pictures) {
         collect_inline(src);
     }
+    // Previews of attached pictures: a few, within a total, and each part found in one pass.
+    let parts: Vec<_> = file_parts(&msg).collect();
+    let mut attached_total = 0usize;
+    let attached = body
+        .attachments
+        .iter()
+        .filter(|a| a.mime.starts_with("image/") && a.size <= preview_limit)
+        .filter_map(|a| {
+            let part = parts.get(a.index)?;
+            // A mixed message can carry the same photo inline and as an attachment.
+            // Keep the downloadable file but don't spend a second preview slot on it.
+            if let Some(cid) = part.content_id() {
+                let key = cid.trim().trim_matches(['<', '>']).trim().to_ascii_lowercase();
+                if alias_counts.get(&key).is_some_and(|count| *count > 0) {
+                    return None;
+                }
+            }
+            let data = part.decoded();
+            attached_total = attached_total.saturating_add(data.len());
+            (attached_total <= MAX_PREVIEW_TOTAL_BYTES).then(|| (a.index, a.mime.clone(), data.into_owned()))
+        })
+        .take(MAX_PREVIEWS)
+        .collect();
     OpenedMail { body, inline, attached, original }
 }
 
