@@ -20,7 +20,7 @@ use crate::EngineError;
 use crate::backend::{MailBackend, MailSession};
 
 mod flags;
-mod folders;
+pub(crate) mod folders;
 
 use flags::FlagQueue;
 pub use flags::{BulkFlagReport, FlagChange, StartedBulkFlags, StartedFlags};

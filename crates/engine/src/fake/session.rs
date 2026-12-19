@@ -357,6 +357,10 @@ impl MailSession for FakeSession {
             let folder = st.folders.remove(&old).expect("listed above");
             st.folders.insert(format!("{to}{}", &old[from.len()..]), folder);
         }
+        if let Some(offline) = st.disconnect_after_rename.take() {
+            st.lose_on.push((to.to_string(), 1));
+            st.unreachable = offline;
+        }
         Ok(())
     }
 

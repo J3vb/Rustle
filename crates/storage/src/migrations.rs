@@ -692,4 +692,15 @@ pub const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (draft_id, position)
     ) WITHOUT ROWID;
     "#,
+    // 44: Recover a folder deletion interrupted between RENAME and DELETE.
+    r#"
+    CREATE TABLE pending_folder_renames (
+        folder_id INTEGER PRIMARY KEY REFERENCES folders(id) ON DELETE CASCADE,
+        temporary TEXT NOT NULL
+    );
+    CREATE TRIGGER folders_drop_stale_rename AFTER UPDATE OF path, uid_validity ON folders
+    WHEN OLD.path IS NOT NEW.path OR OLD.uid_validity IS NOT NEW.uid_validity BEGIN
+        DELETE FROM pending_folder_renames WHERE folder_id = OLD.id;
+    END;
+    "#,
 ];

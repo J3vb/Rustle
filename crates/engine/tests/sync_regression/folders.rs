@@ -415,3 +415,83 @@ async fn a_refused_folder_delete_reports_mail_already_in_trash() {
     assert!(s.server.has_folder("Work"));
     assert_eq!(s.server.uids("Trash"), [1]);
 }
+
+#[tokio::test]
+async fn losing_the_connection_after_rename_restores_the_original_folder_and_rules() {
+    use rustle_domain::{Rule, RuleAction, RuleField};
+    for offline in [false, true] {
+        let s = setup();
+        s.server.add_folder("Work", None);
+        s.server.deliver("Work", "keep", "x@example.com", 1);
+        s.sync().await;
+        let work = folder_id(&s, "Work");
+        let rule = Rule {
+            id: None,
+            account: s.account.id,
+            field: RuleField::Subject,
+            contains: "plan".into(),
+            action: RuleAction::Move(work),
+            enabled: true,
+        };
+        let saved = s.store.save_rule(&rule).unwrap();
+        let pool = s.pool();
+        if !offline {
+            pool.refresh_folders(s.account.id, &[work], &SyncOptions::default()).await.unwrap();
+        }
+        s.server.disconnect_after_rename(offline);
+        assert!(pool.delete_folder_confirmed(work, true).await.is_err());
+        if offline {
+            assert!(!s.server.has_folder("Work"));
+            let pending = s.store.pending_folder_renames(s.account.id).unwrap();
+            assert_eq!(pending.len(), 1);
+            s.server.deliver(&pending[0].1, "late", "x@example.com", 2);
+            s.server.unreachable(false);
+        } else {
+            assert!(s.server.has_folder("Work"), "restored on reconnect");
+        }
+        drop(pool);
+        s.sync().await;
+        assert_eq!(folder_paths(&s), ["INBOX", "Sent", "Work"]);
+        assert_eq!(folder_id(&s, "Work"), work);
+        assert_eq!(s.server.uids("Work").len(), if offline { 2 } else { 1 });
+        assert_eq!(s.store.rules(s.account.id).unwrap()[0].id, Some(saved));
+        assert!(s.store.pending_folder_renames(s.account.id).unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn recovery_keeps_a_reused_name_separate_from_the_original_mailbox() {
+    let s = setup();
+    s.server.add_folder("Work", None);
+    s.server.deliver("Work", "original", "x@example.com", 1);
+    s.sync().await;
+    let work = folder_id(&s, "Work");
+    s.server.disconnect_after_rename(true);
+    assert!(s.pool().delete_folder_confirmed(work, true).await.is_err());
+    let temporary = s.store.pending_folder_renames(s.account.id).unwrap().remove(0).1;
+    s.server.add_folder("Work", None);
+    s.server.deliver("Work", "replacement", "x@example.com", 2);
+    s.server.unreachable(false);
+    s.sync().await;
+    assert_ne!(folder_id(&s, "Work"), work);
+    assert_eq!(folder_id(&s, &temporary), work);
+    assert_eq!(s.server.uids("Work"), [1]);
+    assert_eq!(s.server.uids(&temporary), [1]);
+}
+
+#[tokio::test]
+async fn recovery_never_renames_a_replacement_at_the_temporary_path() {
+    let s = setup();
+    s.server.add_folder("Work", None);
+    s.sync().await;
+    let work = folder_id(&s, "Work");
+    s.server.disconnect_after_rename(true);
+    assert!(s.pool().delete_folder_confirmed(work, true).await.is_err());
+    let temporary = s.store.pending_folder_renames(s.account.id).unwrap().remove(0).1;
+    s.server.reset_uid_validity(&temporary);
+    s.server.deliver(&temporary, "replacement", "x@example.com", 1);
+    s.server.unreachable(false);
+    s.sync().await;
+    assert!(!s.server.has_folder("Work"));
+    assert_eq!(s.server.uids(&temporary), [1]);
+}

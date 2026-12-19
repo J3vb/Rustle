@@ -379,7 +379,7 @@ async fn sync_folders(
     opts: &SyncOptions,
 ) -> Result<(SyncReport, bool), EngineError> {
     let mut report = SyncReport::default();
-    let seen = opts.leaving.folder_edits_seen(account.id);
+    let seen = crate::actions::folders::recover_folder_renames(session.as_mut(), store, account, &opts.leaving).await?;
     let remote = session.list_folders().await?;
 
     let applied = opts.leaving.apply_folder_list(account.id, seen, || {

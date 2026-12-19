@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use rustle_domain::{AccountId, Folder, FolderId, FolderRole, folder_label};
-use tracing::{Instrument, info, info_span};
+use rustle_storage::Store;
+use tracing::{Instrument, info, info_span, warn};
 
 use super::{SessionPool, UIDS_PER_COMMAND};
 use crate::{EngineError, MailSession};
@@ -302,15 +303,39 @@ impl SessionPool {
         let span = info_span!("delete_folder", account = %f.account_id, %folder);
         async {
             let job = Arc::new(Removal::new(&f, inbox, trash.cloned()));
-            let outcome = self
+            let mut outcome = self
                 .run_alone(f.account_id, |s| {
                     let (job, store) = (job.clone(), self.store.clone());
                     Box::pin(async move {
                         check_source(&store, &job.source)?;
-                        job.remove(s).await
+                        job.remove(s, &store).await
                     })
                 })
                 .await;
+            // A fresh connection is not retried by the pool. Recover on either
+            // kind of connection, without issuing another move or delete.
+            if outcome.is_err() && job.renaming.load(Ordering::SeqCst) {
+                let recovered = self
+                    .run_alone(f.account_id, |s| {
+                        let (job, store) = (job.clone(), self.store.clone());
+                        Box::pin(async move { recover_rename(s, &store, &job.source, &job.temporary).await })
+                    })
+                    .await;
+                match recovered {
+                    Ok(Recovery::Missing) if job.asked.load(Ordering::SeqCst) => outcome = Ok(()),
+                    Ok(Recovery::Restored) => {
+                        outcome = Err(EngineError::Invalid("Deletion interrupted. The folder was restored.".into()));
+                    }
+                    Ok(Recovery::Kept) => {
+                        outcome = Err(EngineError::Invalid("The folder kept its temporary Rustle name.".into()));
+                    }
+                    Ok(Recovery::Missing | Recovery::Changed) => {}
+                    Err(e) => {
+                        warn!(error = %e, "folder recovery will resume on the next sync");
+                        outcome = Err(EngineError::Invalid("Deletion interrupted. Sync to recover the folder.".into()));
+                    }
+                }
+            }
             let messages = job.count.load(Ordering::SeqCst);
             if let Err(e) = outcome {
                 if trash.is_some() && (messages > 0 || job.moving.load(Ordering::SeqCst)) {
@@ -338,6 +363,7 @@ struct Removal {
     temporary: String,
     count: AtomicUsize,
     moving: AtomicBool,
+    renaming: AtomicBool,
     asked: AtomicBool,
 }
 
@@ -353,17 +379,15 @@ impl Removal {
             temporary,
             count: AtomicUsize::new(0),
             moving: AtomicBool::new(false),
+            renaming: AtomicBool::new(false),
             asked: AtomicBool::new(false),
         }
     }
 
-    async fn remove(&self, s: &mut dyn MailSession) -> Result<(), EngineError> {
+    async fn remove(&self, s: &mut dyn MailSession, store: &Store) -> Result<(), EngineError> {
         let path = &self.source.path;
-        if self.asked.load(Ordering::SeqCst) {
-            // The DELETE reply was lost. Never delete a replacement by the old name.
-            if !s.list_folders().await?.iter().any(|f| f.path == self.temporary) {
-                return Ok(());
-            }
+        if self.renaming.load(Ordering::SeqCst) {
+            // The old path may already belong to another mailbox.
             return Err(EngineError::Invalid("Could not confirm folder deletion. Sync and check the folder.".into()));
         }
         if self.moving.load(Ordering::SeqCst) {
@@ -388,28 +412,34 @@ impl Removal {
             if !s.all_uids().await?.is_empty() {
                 return Err(EngineError::Invalid("New mail arrived. The folder was kept.".into()));
             }
-            self.remove_checked(s, &[]).await
+            self.remove_checked(s, store, &[]).await
         } else {
             // Only reached after explicit confirmation of permanent deletion.
             self.count.store(uids.len(), Ordering::SeqCst);
-            self.remove_checked(s, &uids).await
+            self.remove_checked(s, store, &uids).await
         }
     }
 
     /// IMAP has no conditional DELETE. Take the old name out of service and
     /// recheck the mailbox and its contents before deleting the temporary path.
-    async fn remove_checked(&self, s: &mut dyn MailSession, expected: &[u32]) -> Result<(), EngineError> {
+    async fn remove_checked(
+        &self,
+        s: &mut dyn MailSession,
+        store: &Store,
+        expected: &[u32],
+    ) -> Result<(), EngineError> {
+        same_mailbox(self.source.uid_validity, s.examine(&self.source.path).await?.uid_validity)?;
         s.examine(&self.inbox).await?;
-        s.rename_folder(&self.source.path, &self.temporary).await?;
-        let result = self.delete_temporary(s, expected).await;
-        if let Err(e) = &result
-            && !e.connection_lost()
-            && let Err(restore) = s.rename_folder(&self.temporary, &self.source.path).await
-        {
-            tracing::warn!(error = %restore, "could not restore the folder name after deletion failed");
-            return Err(EngineError::Invalid("Sync to see the folder with its temporary Rustle name.".into()));
+        store.begin_folder_rename(&self.source, &self.temporary)?;
+        self.renaming.store(true, Ordering::SeqCst);
+        if let Err(e) = s.rename_folder(&self.source.path, &self.temporary).await {
+            if !e.connection_lost() {
+                self.renaming.store(false, Ordering::SeqCst);
+                store.finish_folder_rename(self.source.id, &self.temporary, false)?;
+            }
+            return Err(e);
         }
-        result
+        self.delete_temporary(s, expected).await
     }
 
     async fn delete_temporary(&self, s: &mut dyn MailSession, expected: &[u32]) -> Result<(), EngineError> {
@@ -426,4 +456,77 @@ impl Removal {
         self.asked.store(true, Ordering::SeqCst);
         s.delete_folder(&self.temporary).await
     }
+}
+
+enum Recovery {
+    Missing,
+    Restored,
+    Kept,
+    Changed,
+}
+
+/// After a disconnect, never replay the deletion or guess from a name suffix.
+/// A mailbox may have received new mail, or either path may have been reused.
+async fn recover_rename(
+    s: &mut dyn MailSession,
+    store: &Store,
+    source: &Folder,
+    temporary: &str,
+) -> Result<Recovery, EngineError> {
+    check_source(store, source)?;
+    let folders = s.list_folders().await?;
+    let Some(candidate) = folders.iter().find(|f| f.path == temporary) else {
+        store.finish_folder_rename(source.id, temporary, false)?;
+        return Ok(Recovery::Missing);
+    };
+    if !candidate.selectable
+        || candidate.role.is_some()
+        || same_mailbox(source.uid_validity, s.examine(temporary).await?.uid_validity).is_err()
+    {
+        warn!(folder = %source.id, "temporary mailbox changed, leaving it untouched");
+        store.finish_folder_rename(source.id, temporary, false)?;
+        return Ok(Recovery::Changed);
+    }
+    let mut keep = folders.iter().any(|f| f.path == source.path);
+    if !keep {
+        let inbox = folders.iter().find(|f| f.role == Some(FolderRole::Inbox)).map_or("INBOX", |f| f.path.as_str());
+        s.examine(inbox).await?;
+        check_source(store, source)?;
+        match s.rename_folder(temporary, &source.path).await {
+            Ok(()) => info!(folder = %source.id, "restored interrupted folder removal"),
+            Err(e) if e.connection_lost() || e.is_auth() => return Err(e),
+            Err(e) => {
+                warn!(error = %e, "server refused to restore the name, following the temporary mailbox");
+                keep = true;
+            }
+        }
+    }
+    store.finish_folder_rename(source.id, temporary, keep)?;
+    Ok(if keep { Recovery::Kept } else { Recovery::Restored })
+}
+
+/// Run before LIST can drop the old folder and cascade into its mail and rules.
+pub(crate) async fn recover_folder_renames(
+    s: &mut dyn MailSession,
+    store: &Store,
+    account: &rustle_domain::Account,
+    leaving: &Arc<crate::Leaving>,
+) -> Result<u64, EngineError> {
+    let seen = leaving.folder_edits_seen(account.id);
+    let Some(pending) = leaving.apply_folder_list(account.id, seen, || store.pending_folder_renames(account.id)) else {
+        return Ok(seen);
+    };
+    let pending = pending?;
+    if pending.is_empty() {
+        return Ok(seen);
+    }
+    for (folder, temporary) in pending {
+        let _edit = leaving.folder_edit(account.id);
+        let source = store.folder(folder)?;
+        if source.account_id != account.id || store.get_account(account.id)?.config.imap != account.config.imap {
+            return Err(EngineError::Invalid("Incoming server changed during recovery.".into()));
+        }
+        recover_rename(s, store, &source, &temporary).await?;
+    }
+    Ok(leaving.folder_edits_seen(account.id))
 }

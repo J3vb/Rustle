@@ -68,6 +68,7 @@ struct State {
     slow_changed_since: Option<std::time::Duration>,
     /// The next folder delete is done, but its connection is lost before the answer.
     lose_delete_answer: bool,
+    disconnect_after_rename: Option<bool>,
     lose_append_answer: bool,
     lose_copy_answer: bool,
     refuse_delete: bool,
@@ -539,6 +540,11 @@ impl FakeBackend {
     /// The next folder delete gets through, but the connection is lost before the answer.
     pub fn lose_answer_of_next_folder_delete(&self) {
         self.state.lock().unwrap().lose_delete_answer = true;
+    }
+
+    /// Cut the line right before the next EXAMINE after a successful RENAME.
+    pub fn disconnect_after_rename(&self, stay_offline: bool) {
+        self.state.lock().unwrap().disconnect_after_rename = Some(stay_offline);
     }
 
     pub fn lose_answer_of_next_append(&self) {

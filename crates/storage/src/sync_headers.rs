@@ -72,6 +72,45 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Record the exact temporary name before sending RENAME. The marker belongs
+    /// to this path and generation only, and is dropped if either changes.
+    pub fn begin_folder_rename(&self, source: &Folder, temporary: &str) -> Result<()> {
+        let added = self.conn().execute(
+            "INSERT INTO pending_folder_renames (folder_id, temporary)
+             SELECT id, ?1 FROM folders WHERE id = ?2 AND account_id = ?3 AND path = ?4
+               AND uid_validity = ?5 AND selectable AND role IS NULL
+             ON CONFLICT(folder_id) DO NOTHING",
+            params![temporary, source.id.0, source.account_id.0, source.path, source.uid_validity],
+        )?;
+        if added == 0 {
+            return Err(StoreError::InvalidInput("Folder changed or awaiting recovery. Sync and try again."));
+        }
+        Ok(())
+    }
+
+    pub fn pending_folder_renames(&self, account: AccountId) -> Result<Vec<(FolderId, String)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT f.id, p.temporary FROM pending_folder_renames p
+             JOIN folders f ON f.id = p.folder_id WHERE f.account_id = ?1",
+        )?;
+        let rows = stmt.query_map([account.0], |r| Ok((FolderId(r.get(0)?), r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// If another mailbox now owns the original name, follow the verified
+    /// mailbox locally. Changing its path also clears the marker via trigger.
+    pub fn finish_folder_rename(&self, id: FolderId, temporary: &str, keep_temporary: bool) -> Result<()> {
+        let sql = if keep_temporary {
+            "UPDATE folders SET path = ?2 WHERE id = ?1 AND EXISTS
+             (SELECT 1 FROM pending_folder_renames WHERE folder_id = ?1 AND temporary = ?2)"
+        } else {
+            "DELETE FROM pending_folder_renames WHERE folder_id = ?1 AND temporary = ?2"
+        };
+        self.conn().execute(sql, params![id.0, temporary])?;
+        Ok(())
+    }
+
     /// Reject LIST responses from an old host under the same lock as the cache update.
     pub fn apply_folder_listing<'a>(
         &self,
@@ -89,6 +128,16 @@ impl Store {
             |r| r.get::<_, bool>(0),
         )? {
             return Err(StoreError::NotFound("incoming server changed during sync".into()));
+        }
+        // A different session may still be between RENAME and DELETE. Applying
+        // LIST at that point would discard the original id and its rules.
+        if tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pending_folder_renames p
+             JOIN folders f ON f.id = p.folder_id WHERE f.account_id = ?1)",
+            [id],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(0);
         }
         let mut old = tx
             .prepare("SELECT path, id FROM folders WHERE account_id = ?1")?
