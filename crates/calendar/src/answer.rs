@@ -381,10 +381,7 @@ mod tests {
             let out = invite_to_store(&smuggled, &me(), Answer::Accept);
             assert!(out.as_deref().is_none_or(|o| !o.contains("VALARM") && !o.contains("everyone@")), "{out:?}");
         }
-        let task = INVITE.replace(
-            "END:VEVENT\r\n",
-            "END:VEVENT\r\nBEGIN\x07:VTODO\r\nUID:t\r\nEND\x07:VTODO\r\n",
-        );
+        let task = INVITE.replace("END:VEVENT\r\n", "END:VEVENT\r\nBEGIN\x07:VTODO\r\nUID:t\r\nEND\x07:VTODO\r\n");
         let out = invite_to_store(&task, &me(), Answer::Accept);
         assert!(out.as_deref().is_none_or(|o| !o.contains("VTODO")), "{out:?}");
         let method = INVITE.replace("METHOD:REQUEST", "METHOD\x07:REQUEST");

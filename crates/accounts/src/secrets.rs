@@ -267,7 +267,16 @@ fn migrate_legacy_profile_with(
     let mut migrated = false;
     let mut chosen_index: Option<usize> = None;
 
-    if scoped_slot.load()?.is_none() {
+    let scoped_key = scoped_slot.load()?.map(zeroize::Zeroizing::new);
+    if let Some(scoped_key) = &scoped_key {
+        // The profile has its key already: only a legacy service holding that same key is ours.
+        for (idx, candidate) in candidates.iter().enumerate() {
+            if candidate.slot.load()?.map(zeroize::Zeroizing::new).as_deref() == Some(scoped_key) {
+                chosen_index = Some(idx);
+                break;
+            }
+        }
+    } else {
         for (idx, candidate) in candidates.iter().enumerate() {
             let Some(legacy_key) = candidate.slot.load()?.map(zeroize::Zeroizing::new) else {
                 continue;
@@ -294,9 +303,20 @@ fn migrate_legacy_profile_with(
     }
 
     if !already_migrated {
+        // Without a key that proves it, only a service with no key of its own can hold this
+        // profile's secrets (from before the database was encrypted). A service with another
+        // key is another profile, whose passwords must never come here.
         let source_indices: Vec<usize> = match chosen_index {
             Some(idx) => vec![idx],
-            None => (0..candidates.len()).collect(),
+            None => {
+                let mut keyless = Vec::new();
+                for (idx, candidate) in candidates.iter().enumerate() {
+                    if candidate.slot.load()?.is_none() {
+                        keyless.push(idx);
+                    }
+                }
+                keyless
+            }
         };
         for idx in source_indices {
             let candidate = &candidates[idx];
@@ -608,5 +628,30 @@ mod tests {
             load_key_with_legacy(&scoped_slot, &slots, true, |_| rustle_storage::encrypt::KeyProbe::WrongKey).unwrap();
         assert_eq!(got, legacy_slot.raw(), "password-locked legacy slot prompts unlock");
         assert!(scoped_slot.raw().is_none(), "scoped slot stays empty until password unlocks the DB");
+    }
+
+    #[test]
+    fn an_already_scoped_profile_never_takes_secrets_from_another_profiles_service() {
+        // The default profile ("rustle") has its own key and its own passwords.
+        let default_slot = MemorySlot::default();
+        let _default_key = Vault::new(&default_slot).open_without_password().unwrap().unwrap();
+        let default_secrets = MemorySecrets::default();
+        default_secrets.set(AccountId(1), SecretKind::Password, "personal-pw").unwrap();
+        default_secrets.set(AccountId(1), SecretKind::RefreshToken, "personal-rt").unwrap();
+        // This RUSTLE_HOME profile was scoped already, with a key of its own.
+        let scoped_slot = MemorySlot::default();
+        let _work_key = Vault::new(&scoped_slot).open_without_password().unwrap().unwrap();
+        let scoped_secrets = MemorySecrets::default();
+        scoped_secrets.set(AccountId(1), SecretKind::Password, "work-pw").unwrap();
+
+        let candidates = [LegacyCandidate { slot: &default_slot, secrets: &default_secrets }];
+        let moved =
+            migrate_legacy_profile_with(&scoped_slot, &scoped_secrets, &candidates, &[AccountId(1)], false, |_| {
+                rustle_storage::encrypt::KeyProbe::WrongKey
+            })
+            .unwrap();
+        assert!(!moved);
+        assert_eq!(scoped_secrets.get(AccountId(1), SecretKind::RefreshToken).unwrap(), None);
+        assert_eq!(scoped_secrets.get(AccountId(1), SecretKind::Password).unwrap().as_deref(), Some("work-pw"));
     }
 }
