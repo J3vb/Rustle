@@ -37,11 +37,16 @@ fn a_web_calendar_link_is_checked_then_sent_and_the_dialog_closes_when_added(cx:
         vec![Command::SubscribeCalendar { account, url: "https://holidays.example.org/be.ics".into(), request }]
     );
     assert!(cx.debug_bounds("webcal-busy").is_some());
+    assert!(cx.debug_bounds("webcal-link").is_none());
+    assert!(cx.debug_bounds("webcal-subscribe").is_none());
+    assert!(cx.debug_bounds("webcal-cancel").is_some());
 
     let error = "the link did not give a calendar".into();
     rec.events.try_send(Event::WebCalendarFailed { error, request: Some(request) }).unwrap();
     cx.run_until_parked();
     assert!(cx.debug_bounds("webcal-error").is_some());
+    assert!(cx.debug_bounds("webcal-link").is_some());
+    assert!(cx.debug_bounds("webcal-subscribe").is_some());
     assert!(view.read_with(cx, |v, _| v.web_form.is_some()), "stays open to fix the link");
 
     form.update(cx, |f, cx| f.subscribe(cx));

@@ -44,6 +44,10 @@ fn new_event_from_the_day_pane(cx: &mut TestAppContext) {
         other => panic!("{other:?}"),
     }
     assert!(cx.debug_bounds("event-busy").is_some());
+    assert!(cx.debug_bounds("event-reminder-30").is_none());
+    assert!(cx.debug_bounds("event-all-day").is_none());
+    assert!(cx.debug_bounds("event-save").is_none());
+    assert!(cx.debug_bounds("event-cancel").is_some());
 
     let account = view.read_with(cx, |v, _| v.state.store().list_accounts().unwrap()[0].id);
     let request = event_form_of(&view, cx).unwrap().read_with(cx, |f, _| f.request.unwrap());
@@ -251,6 +255,9 @@ fn edit_and_delete_an_event(cx: &mut TestAppContext) {
     assert!(event_form_of(&view, cx).is_some(), "stays open to retry");
     assert!(cx.debug_bounds("event-error").is_some());
     assert!(cx.debug_bounds("event-busy").is_none());
+    assert!(cx.debug_bounds("event-save").is_some());
+    assert!(cx.debug_bounds("event-all-day").is_some());
+    assert_eq!(form.read_with(cx, |f, cx| f.values(cx).title), "Holiday");
 }
 
 #[gpui::test]

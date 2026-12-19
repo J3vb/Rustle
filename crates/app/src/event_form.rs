@@ -419,16 +419,35 @@ impl Focusable for EventForm {
     }
 }
 
-impl Render for EventForm {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let heading: SharedString = if self.is_new() { "New event".into() } else { "Edit event".into() };
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .px(px(20.))
-            .py(px(18.))
-            .text_sm()
+impl EventForm {
+    fn render_body(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let mut body = div().flex().flex_col().gap_3().px(px(20.)).py(px(18.)).text_sm();
+        // Keep the submitted values visible without accepting edits that a successful write would discard.
+        if self.busy {
+            let v = self.values(cx);
+            let when = if v.all_day {
+                format!("{} – {} (all day)", v.start_date, v.end_date)
+            } else {
+                format!("{} {} – {} {}", v.start_date, v.start_time, v.end_date, v.end_time)
+            };
+            let reminder = if self.custom_reminder {
+                "Custom reminder (kept)".into()
+            } else {
+                v.reminder.map(reminder_label).unwrap_or_else(|| "None".into())
+            };
+            let value = |text: String| div().truncate().text_color(Theme::text()).child(text);
+            if let Some(cal) = self.calendars.iter().find(|c| c.id == self.calendar) {
+                body = body.child(label("Calendar", value(cal.name.clone())));
+            }
+            return body
+                .child(label("Title", value(v.title)))
+                .child(label("When", value(when)))
+                .child(label("Reminder", value(reminder)))
+                .child(label("Location", value(v.location)))
+                .child(label("Notes", value(v.notes)))
+                .child(div().debug_selector(|| "event-busy".into()).text_xs().child("Sending to the calendar server…"));
+        }
+        body = body
             .child(label("Title", self.title.clone()))
             .child(self.render_times(cx))
             .child(label("Reminder", self.render_reminder(cx)))
@@ -449,24 +468,28 @@ impl Render for EventForm {
             body = body.child(label("Calendar", chips));
         }
 
-        if self.busy {
-            body = body.child(
-                div()
-                    .debug_selector(|| "event-busy".into())
-                    .text_xs()
-                    .text_color(Theme::muted())
-                    .child("Sending to the calendar server…"),
-            );
-        }
         if let Some(err) = &self.error {
             body = body.child(
                 div().debug_selector(|| "event-error".into()).text_xs().text_color(Theme::error()).child(err.clone()),
             );
         }
 
+        body
+    }
+}
+
+impl Render for EventForm {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let heading: SharedString = if self.is_new() { "New event".into() } else { "Edit event".into() };
+        if self.busy && !self.focus.is_focused(window) {
+            window.focus(&self.focus, cx);
+        } else if !self.busy && self.focus.is_focused(window) {
+            window.focus(&self.first_field(cx), cx);
+        }
+        let body = self.render_body(cx);
         let mut buttons =
             div().flex().items_center().gap_2().px(px(20.)).py(px(14.)).border_t_1().border_color(Theme::border());
-        if !self.is_new() && !self.exception() {
+        if !self.busy && !self.is_new() && !self.exception() {
             let text = match (self.repeats, self.confirm_delete) {
                 (true, false) => "Delete series",
                 (true, true) => "Delete all dates?",
@@ -476,13 +499,15 @@ impl Render for EventForm {
             buttons =
                 buttons.child(button("event-delete", text, false).on_click(cx.listener(|t, _, _, cx| t.delete(cx))));
         }
-        buttons = buttons
-            .child(div().flex_1())
-            .child(
-                button("event-cancel", "Cancel", false)
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(EventFormEvent::Close))),
-            )
-            .child(button("event-save", "Save", true).on_click(cx.listener(|t, _, _, cx| t.save(cx))));
+        let close = if self.busy { "Close" } else { "Cancel" };
+        let cancel = button("event-cancel", close, false).on_click(cx.listener(|_, _, _, cx| {
+            cx.emit(EventFormEvent::Close);
+        }));
+        buttons = buttons.child(div().flex_1()).child(cancel);
+        if !self.busy {
+            let save = button("event-save", "Save", true).on_click(cx.listener(|t, _, _, cx| t.save(cx)));
+            buttons = buttons.child(save);
+        }
 
         div()
             .id("event-form")
