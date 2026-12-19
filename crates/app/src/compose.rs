@@ -177,11 +177,12 @@ impl ComposeView {
             attachment_names: c.attachment_names.clone(),
         };
         let from = c.from.as_ref().map(|a| a.email.as_str());
-        let sender_ix = senders
+        let matched = senders
             .iter()
             .position(|s| s.account == draft.account && from.is_none_or(|e| s.alias && s.email.eq_ignore_ascii_case(e)))
-            .or_else(|| senders.iter().position(|s| s.account == draft.account))
-            .unwrap_or(0);
+            .or_else(|| senders.iter().position(|s| s.account == draft.account));
+        let account_missing = matched.is_none();
+        let sender_ix = matched.unwrap_or(0);
         let mut view = Self::build(ComposeKind::from_name(&c.kind), seed, c.tail.clone(), senders, sender_ix, cx);
         let marks = Spans::from_saved(&c.marks, &c.body);
         view.body.update(cx, |a, cx| a.set_spans(marks, cx));
@@ -189,11 +190,29 @@ impl ComposeView {
         view.scheduled = c.send_at;
         view.server_token = c.server_token.clone();
         view.server_account = c.server_token.as_ref().map(|_| c.server_account.unwrap_or(draft.account));
+        let mut missing_files = Vec::new();
         for path in &c.files {
             match std::fs::metadata(path) {
                 Ok(meta) if meta.is_file() => view.files.push((path.clone(), meta.len())),
-                _ => warn!("a file attached to the draft is gone"),
+                _ => {
+                    warn!("a file attached to the draft is gone");
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    missing_files.push(if name.is_empty() { "an attached file".into() } else { name });
+                }
             }
+        }
+        let mut warnings = Vec::new();
+        if account_missing {
+            warnings.push("The original account for this draft was removed; check From before sending.".to_string());
+        }
+        if !missing_files.is_empty() {
+            warnings.push(format!(
+                "Could not re-attach missing file(s): {}. Attach them again before sending.",
+                missing_files.join(", ")
+            ));
+        }
+        if !warnings.is_empty() {
+            view.error = Some(warnings.join(" "));
         }
         view
     }
@@ -630,6 +649,22 @@ impl ComposeView {
             && mentions_attachment(subject, &typed.body, &self.tail)
     }
 
+    /// Save the draft locally and return `(kept, server_commands)` so closing via Esc
+    /// or via the window's X both sync the draft to the server's Drafts folder.
+    pub fn save_draft_for_close(&mut self, cx: &mut Context<Self>) -> (bool, Vec<Command>) {
+        self.server_token.get_or_insert_with(rustle_protocol::smtp::draft_token);
+        // Where the copy goes is decided first, so the draft here remembers that account.
+        let (before, copy) = (self.server_account, self.server_copy(cx));
+        let kept = self.save_draft(cx);
+        self.save_round += 1;
+        if kept {
+            (true, copy)
+        } else {
+            self.server_account = before;
+            (false, Vec::new())
+        }
+    }
+
     /// Esc: close the screen. What was typed is kept as a draft.
     pub fn close(&mut self, _: &CloseCompose, _: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
@@ -638,17 +673,9 @@ impl ComposeView {
         if !self.suggestions.is_empty() {
             return self.hide_suggestions(cx);
         }
-        self.server_token.get_or_insert_with(rustle_protocol::smtp::draft_token);
-        // Where the copy goes is decided first, so the draft here remembers that account.
-        let (before, copy) = (self.server_account, self.server_copy(cx));
-        let kept = self.save_draft(cx);
-        self.save_round += 1;
-        if kept {
-            for cmd in copy {
-                cx.emit(ComposeEvent::Engine(Box::new(cmd)));
-            }
-        } else {
-            self.server_account = before;
+        let (kept, copy) = self.save_draft_for_close(cx);
+        for cmd in copy {
+            cx.emit(ComposeEvent::Engine(Box::new(cmd)));
         }
         cx.emit(ComposeEvent::Close { kept });
     }

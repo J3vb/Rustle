@@ -492,7 +492,8 @@ impl AccountForm {
             return;
         }
         let v = self.values(cx);
-        let strip_spaces = self.kind == Kind::Gmail && self.app_password;
+        let strip_spaces = (self.kind == Kind::Gmail && self.app_password)
+            || self.current.as_ref().is_some_and(|c| c.provider == Provider::Gmail && c.auth == AuthKind::Password);
         let typed = if strip_spaces { v.password.replace(' ', "") } else { v.password.clone() };
         let password = self.uses_password().then(|| Secret::new(typed));
         let cmd = match &self.mode {

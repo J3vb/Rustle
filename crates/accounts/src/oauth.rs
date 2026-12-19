@@ -30,6 +30,8 @@ pub enum OAuthError {
     NotOAuth(Provider),
     #[error("local redirect listener: {0}")]
     Listener(#[from] std::io::Error),
+    #[error("could not open the browser for sign-in: {0}")]
+    Browser(String),
     #[error("sign-in timed out")]
     Timeout,
     #[error("bad redirect: {0}")]
@@ -86,7 +88,10 @@ impl OAuthClients {
     /// Missing file means "nothing configured", not an error.
     pub fn load(path: &Path) -> Result<Self, OAuthError> {
         match std::fs::read_to_string(path) {
-            Ok(text) => Self::parse(&text),
+            Ok(text) => {
+                let text = zeroize::Zeroizing::new(text);
+                Self::parse(&text)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(OAuthError::Config(e.to_string())),
         }
@@ -101,7 +106,7 @@ impl OAuthClients {
     pub fn save(&self, path: &Path) -> Result<(), OAuthError> {
         use std::io::Write;
         static NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let text = toml::to_string(self).map_err(|e| OAuthError::Config(e.to_string()))?;
+        let text = zeroize::Zeroizing::new(toml::to_string(self).map_err(|e| OAuthError::Config(e.to_string()))?);
         let io = |e: std::io::Error| OAuthError::Config(e.to_string());
         if let Some(dir) = path.parent()
             && !dir.as_os_str().is_empty()
@@ -127,7 +132,8 @@ impl OAuthClients {
                 Err(e) => return Err(io(e)),
             }
         };
-        let write_result = file.write_all(format!("{FILE_HEADER}{text}").as_bytes()).and_then(|()| file.sync_all());
+        let payload = zeroize::Zeroizing::new(format!("{FILE_HEADER}{}", text.as_str()));
+        let write_result = file.write_all(payload.as_bytes()).and_then(|()| file.sync_all());
         drop(file);
         if let Err(e) = write_result {
             let _ = std::fs::remove_file(&part);
@@ -316,17 +322,31 @@ fn to_token_set<T: TokenResponse>(t: &T) -> TokenSet {
     }
 }
 
+/// Bind IPv4 loopback on an ephemeral port and (when `dual_stack` is true) IPv6 loopback on
+/// the same port, retrying if another process holds the IPv6 side of that ephemeral port.
+async fn bind_redirect_listeners(dual_stack: bool) -> std::io::Result<(TcpListener, Option<TcpListener>, u16)> {
+    for attempt in 0..8 {
+        let listener_v4 = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener_v4.local_addr()?.port();
+        if !dual_stack {
+            return Ok((listener_v4, None, port));
+        }
+        match TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, port)).await {
+            Ok(listener_v6) => return Ok((listener_v4, Some(listener_v6), port)),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && attempt < 7 => continue,
+            Err(_) => return Ok((listener_v4, None, port)),
+        }
+    }
+    let listener_v4 = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener_v4.local_addr()?.port();
+    Ok((listener_v4, None, port))
+}
+
 /// Run the full browser sign-in. `login_hint` pre-fills the email on the provider's page.
 #[instrument(skip_all, fields(provider = p.name))]
 pub async fn authorize_interactive(p: &OAuthProvider, login_hint: &str) -> Result<TokenSet, OAuthError> {
-    let listener_v4 = TcpListener::bind("127.0.0.1:0").await?;
-    let port = listener_v4.local_addr()?.port();
     // When `redirect_host` is `localhost`, some browsers resolve `::1` before `127.0.0.1`.
-    let listener_v6 = if p.redirect_host == "localhost" {
-        TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, port)).await.ok()
-    } else {
-        None
-    };
+    let (listener_v4, listener_v6, port) = bind_redirect_listeners(p.redirect_host == "localhost").await?;
     let redirect = format!("http://{}:{}", p.redirect_host, port);
     debug!(%redirect, ipv6 = listener_v6.is_some(), "listening for OAuth redirect");
 
@@ -354,6 +374,7 @@ pub async fn authorize_interactive(p: &OAuthProvider, login_hint: &str) -> Resul
     // for that next to rustle.exe first (often Downloads, where attachments land).
     if let Err(e) = open::that_detached(url.as_str()) {
         warn!(error = %e, provider = p.name, "could not open browser for sign-in");
+        return Err(OAuthError::Browser(e.to_string()));
     }
 
     let (code, _) = tokio::time::timeout(
@@ -362,8 +383,9 @@ pub async fn authorize_interactive(p: &OAuthProvider, login_hint: &str) -> Resul
     )
     .await
     .map_err(|_| OAuthError::Timeout)??;
+    let code = zeroize::Zeroizing::new(code);
 
-    let mut exchange = client.exchange_code(AuthorizationCode::new(code)).set_pkce_verifier(verifier);
+    let mut exchange = client.exchange_code(AuthorizationCode::new(code.to_string())).set_pkce_verifier(verifier);
     if !p.mail_scopes.is_empty() {
         // Microsoft hands out one token per service: ask for the mail one.
         exchange = exchange.add_extra_param("scope", p.mail_scopes.join(" "));
@@ -422,6 +444,9 @@ fn describe_token_error<E: std::error::Error>(e: &E) -> String {
 const REQUEST_LINE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Longest request line read from a connection.
 const MAX_REQUEST_LINE: u64 = 8 * 1024;
+/// Maximum concurrent loopback sockets handled while waiting for the real OAuth redirect
+/// (so browser speculative preconnects never block the actual callback).
+const MAX_CONCURRENT_REDIRECTS: usize = 8;
 
 #[cfg(test)]
 async fn wait_for_redirect_with(
@@ -442,81 +467,108 @@ async fn accept_either(v4: &TcpListener, v6: Option<&TcpListener>) -> std::io::R
     }
 }
 
+async fn handle_redirect_stream(
+    mut stream: tokio::net::TcpStream,
+    state: String,
+    per_connection: Duration,
+) -> Option<Result<(String, String), OAuthError>> {
+    let deadline = tokio::time::Instant::now() + per_connection;
+    let mut reader = BufReader::new(&mut stream);
+    let mut line = String::new();
+    let mut limited = tokio::io::AsyncReadExt::take(&mut reader, MAX_REQUEST_LINE);
+    match tokio::time::timeout_at(deadline, limited.read_line(&mut line)).await {
+        Ok(Ok(0)) => {
+            debug!("redirect connection closed without data; waiting for the next one");
+            return None;
+        }
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => {
+            debug!(error = %e, "redirect connection dropped; waiting for the next one");
+            return None;
+        }
+        Err(_) => {
+            debug!("redirect connection sent nothing; waiting for the next one");
+            return None;
+        }
+    }
+    let mut header_bytes = 0usize;
+    for _ in 0..64 {
+        let mut hdr = String::new();
+        let mut hdr_reader = tokio::io::AsyncReadExt::take(&mut reader, 4096);
+        match tokio::time::timeout_at(deadline, hdr_reader.read_line(&mut hdr)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => {
+                header_bytes += n;
+                if hdr == "\r\n" || hdr == "\n" || header_bytes >= 16 * 1024 {
+                    break;
+                }
+            }
+            Ok(Err(_)) | Err(_) => break,
+        }
+    }
+
+    let result = match parse_redirect(&line) {
+        Err(OAuthError::BadRedirect(why)) => Err(OAuthError::BadRedirect(why)),
+        _ if redirect_state(&line).as_deref() != Some(state.as_str()) => {
+            debug!("redirect without our state; waiting for the real one");
+            Err(OAuthError::BadRedirect("state mismatch".into()))
+        }
+        other => other,
+    };
+    let body = match &result {
+        Ok(_) => "Signed in. You can close this tab and go back to Rustle.",
+        Err(OAuthError::BadRedirect(_)) => "Waiting for sign-in...",
+        Err(_) => "Sign-in did not work. Go back to Rustle: it says what went wrong and what to change.",
+    };
+    let response = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\ncache-control: no-store\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let _ = tokio::time::timeout_at(deadline, async {
+        let _ = stream.write_all(response.as_bytes()).await;
+        let _ = stream.flush().await;
+        let _ = stream.shutdown().await;
+    })
+    .await;
+    match result {
+        Err(OAuthError::BadRedirect(_)) => None,
+        other => Some(other),
+    }
+}
+
 /// Wait for the browser to come back with our `state`. Requests without it (a
 /// favicon, or a web page or program on this computer guessing the port) get
 /// "waiting" and are otherwise ignored, so they cannot end or spoil the sign-in.
+/// Accepts up to [`MAX_CONCURRENT_REDIRECTS`] sockets concurrently so a browser
+/// speculative preconnect cannot stall the real callback.
 async fn wait_for_redirect_listeners(
     listener_v4: &TcpListener,
     listener_v6: Option<&TcpListener>,
     state: &str,
     per_connection: Duration,
 ) -> Result<(String, String), OAuthError> {
+    let mut in_flight: tokio::task::JoinSet<Option<Result<(String, String), OAuthError>>> = tokio::task::JoinSet::new();
     loop {
-        let mut stream = accept_either(listener_v4, listener_v6).await?;
-        let deadline = tokio::time::Instant::now() + per_connection;
-        let mut reader = BufReader::new(&mut stream);
-        let mut line = String::new();
-        // Browsers open spare connections and send nothing on them. Waiting on one
-        // would keep the real redirect, on the next connection, from being read.
-        let mut limited = tokio::io::AsyncReadExt::take(&mut reader, MAX_REQUEST_LINE);
-        match tokio::time::timeout_at(deadline, limited.read_line(&mut line)).await {
-            Ok(Ok(0)) => {
-                debug!("redirect connection closed without data; waiting for the next one");
-                continue;
+        if in_flight.len() >= MAX_CONCURRENT_REDIRECTS {
+            if let Some(Ok(Some(done))) = in_flight.join_next().await {
+                in_flight.abort_all();
+                return done;
             }
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => {
-                debug!(error = %e, "redirect connection dropped; waiting for the next one");
-                continue;
-            }
-            Err(_) => {
-                debug!("redirect connection sent nothing; waiting for the next one");
-                continue;
-            }
+            continue;
         }
-        let mut header_bytes = 0usize;
-        for _ in 0..64 {
-            let mut hdr = String::new();
-            let mut hdr_reader = tokio::io::AsyncReadExt::take(&mut reader, 4096);
-            match tokio::time::timeout_at(deadline, hdr_reader.read_line(&mut hdr)).await {
-                Ok(Ok(0)) => break,
-                Ok(Ok(n)) => {
-                    header_bytes += n;
-                    if hdr == "\r\n" || hdr == "\n" || header_bytes >= 16 * 1024 {
-                        break;
-                    }
+        tokio::select! {
+            accepted = accept_either(listener_v4, listener_v6) => {
+                let stream = accepted?;
+                let state = state.to_string();
+                in_flight.spawn(handle_redirect_stream(stream, state, per_connection));
+            }
+            Some(joined) = in_flight.join_next(), if !in_flight.is_empty() => {
+                if let Ok(Some(done)) = joined {
+                    in_flight.abort_all();
+                    return done;
                 }
-                Ok(Err(_)) | Err(_) => break,
             }
-        }
-
-        let result = match parse_redirect(&line) {
-            Err(OAuthError::BadRedirect(why)) => Err(OAuthError::BadRedirect(why)),
-            _ if redirect_state(&line).as_deref() != Some(state) => {
-                debug!("redirect without our state; waiting for the real one");
-                Err(OAuthError::BadRedirect("state mismatch".into()))
-            }
-            other => other,
-        };
-        let body = match &result {
-            Ok(_) => "Signed in. You can close this tab and go back to Rustle.",
-            Err(OAuthError::BadRedirect(_)) => "Waiting for sign-in...",
-            Err(_) => "Sign-in did not work. Go back to Rustle: it says what went wrong and what to change.",
-        };
-        let response = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\ncache-control: no-store\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-            body.len(),
-            body
-        );
-        let _ = tokio::time::timeout_at(deadline, async {
-            let _ = stream.write_all(response.as_bytes()).await;
-            let _ = stream.flush().await;
-            let _ = stream.shutdown().await;
-        })
-        .await;
-        match result {
-            Err(OAuthError::BadRedirect(_)) => continue,
-            other => return other,
         }
     }
 }
@@ -550,8 +602,8 @@ pub fn parse_redirect(request_line: &str) -> Result<(String, String), OAuthError
 }
 
 /// The SASL XOAUTH2 string used by both IMAP and SMTP (before base64).
-pub fn xoauth2_string(user: &str, access_token: &str) -> String {
-    format!("user={user}\x01auth=Bearer {access_token}\x01\x01")
+pub fn xoauth2_string(user: &str, access_token: &str) -> zeroize::Zeroizing<String> {
+    zeroize::Zeroizing::new(format!("user={user}\x01auth=Bearer {access_token}\x01\x01"))
 }
 
 #[cfg(test)]
@@ -710,7 +762,24 @@ mod tests {
 
     #[test]
     fn xoauth2_format() {
-        assert_eq!(xoauth2_string("a@b.c", "tok"), "user=a@b.c\x01auth=Bearer tok\x01\x01");
+        assert_eq!(xoauth2_string("a@b.c", "tok").as_str(), "user=a@b.c\x01auth=Bearer tok\x01\x01");
+    }
+
+    #[tokio::test]
+    async fn concurrent_preconnect_does_not_stall_real_redirect() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let wait = tokio::spawn(async move {
+            // Long per-connection timeout: if handled serially, the idle socket would stall the test.
+            wait_for_redirect_with(&listener, "okstate", Duration::from_secs(10)).await
+        });
+        // Hold an idle preconnect socket open without sending any bytes.
+        let _idle = tokio::net::TcpStream::connect(addr).await.unwrap();
+        // Send the real redirect on a second socket right away.
+        let mut real = tokio::net::TcpStream::connect(addr).await.unwrap();
+        real.write_all(b"GET /?code=abc123&state=okstate HTTP/1.1\r\nHost: localhost\r\n\r\n").await.unwrap();
+        let res = tokio::time::timeout(Duration::from_secs(2), wait).await.unwrap().unwrap().unwrap();
+        assert_eq!(res, ("abc123".into(), "okstate".into()));
     }
 
     #[test]

@@ -32,10 +32,14 @@ fn typed_words_filter_and_ctrl_shift_k_goes_to_the_box(cx: &mut TestAppContext) 
     cx.simulate_keystrokes("ctrl-shift-k");
     cx.simulate_input("Subject 2");
     cx.run_until_parked();
+    assert_eq!(subjects(&view, cx).len(), 30, "typing is debounced instead of querying on every keystroke");
+    cx.executor().advance_clock(crate::view::quick_filter::QUICK_FILTER_DELAY);
+    cx.run_until_parked();
     let found = subjects(&view, cx);
     // Every word must be there, anywhere: "Subject 12" has a 2 too.
     assert!(found.len() == 12 && found.iter().all(|s| s.contains('2')), "{found:?}");
     cx.simulate_input("9");
+    cx.executor().advance_clock(crate::view::quick_filter::QUICK_FILTER_DELAY);
     cx.run_until_parked();
     assert_eq!(subjects(&view, cx), ["Subject 29"]);
 }
@@ -129,4 +133,26 @@ fn the_bar_filters_all_inboxes_too(cx: &mut TestAppContext) {
     assert!(view.read_with(cx, |v, _| v.state.all_inboxes), "still All inboxes");
     click(cx, "quick-clear");
     assert_eq!(subjects(&view, cx).len(), 4);
+}
+
+#[gpui::test]
+fn switching_folders_during_debounce_preserves_pending_filter_text(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_folder_tree());
+    cx.simulate_keystrokes("ctrl-shift-k");
+    cx.simulate_input("Deleted 1");
+    cx.run_until_parked();
+    // Switch folders BEFORE the 150ms debounce fires.
+    click(cx, "all-inboxes");
+    cx.executor().advance_clock(crate::view::quick_filter::QUICK_FILTER_DELAY);
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.state.quick_filter().text, "Deleted 1");
+        assert_eq!(
+            v.state.messages.len(),
+            2,
+            "All inboxes must filter to the 2 matching mails instead of showing all 4: {:?}",
+            v.state.messages.iter().map(|m| &m.subject).collect::<Vec<_>>()
+        );
+        assert!(v.state.messages.iter().all(|m| m.subject == "Deleted 1"));
+    });
 }

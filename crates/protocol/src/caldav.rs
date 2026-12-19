@@ -298,13 +298,8 @@ impl DavClient {
     pub async fn fetch_events(&self, calendar: &str, urls: &[String]) -> Result<Vec<DavObject>, ProtocolError> {
         let mut out = Vec::new();
         for chunk in urls.chunks(MULTIGET_BATCH) {
-            let hrefs: String = chunk
-                .iter()
-                .map(|u| {
-                    let path = Url::parse(u).map(|u| u.path().to_string()).unwrap_or_else(|_| u.clone());
-                    format!("<d:href>{}</d:href>", xml_escape(&path))
-                })
-                .collect();
+            let hrefs: String =
+                chunk.iter().map(|u| format!("<d:href>{}</d:href>", xml_escape(&href_from_url(u)))).collect();
             let body = format!(
                 r#"<?xml version="1.0" encoding="utf-8"?>
 <c:calendar-multiget xmlns:d="DAV:" xmlns:c="{CALDAV}">
@@ -362,13 +357,8 @@ impl DavClient {
     pub async fn fetch_cards(&self, book: &str, urls: &[String]) -> Result<Vec<DavObject>, ProtocolError> {
         let mut out = Vec::new();
         for chunk in urls.chunks(MULTIGET_BATCH) {
-            let hrefs: String = chunk
-                .iter()
-                .map(|u| {
-                    let path = Url::parse(u).map(|u| u.path().to_string()).unwrap_or_else(|_| u.clone());
-                    format!("<d:href>{}</d:href>", xml_escape(&path))
-                })
-                .collect();
+            let hrefs: String =
+                chunk.iter().map(|u| format!("<d:href>{}</d:href>", xml_escape(&href_from_url(u)))).collect();
             let body = format!(
                 r#"<?xml version="1.0" encoding="utf-8"?>
 <card:addressbook-multiget xmlns:d="DAV:" xmlns:card="{CARDDAV}">
@@ -384,6 +374,17 @@ impl DavClient {
             );
         }
         Ok(out)
+    }
+}
+
+/// Relative `<d:href>` for a multiget request: preserves path and query string, drops fragment.
+fn href_from_url(raw: &str) -> String {
+    match Url::parse(raw) {
+        Ok(u) => match u.query() {
+            Some(q) => format!("{}?{q}", u.path()),
+            None => u.path().to_string(),
+        },
+        Err(_) => raw.to_string(),
     }
 }
 
@@ -421,8 +422,13 @@ struct DavResponse {
     address_data: Option<String>,
 }
 
+/// Cap XML DOM nodes in a single DAV multistatus reply to prevent CPU/memory bombs.
+const MAX_DAV_XML_NODES: u32 = 50_000;
+
 fn parse_multistatus(xml: &str, base: &Url) -> Result<Vec<DavResponse>, ProtocolError> {
-    let doc = roxmltree::Document::parse(xml).map_err(|e| ProtocolError::Http(format!("bad server reply: {e}")))?;
+    let opts = roxmltree::ParsingOptions { nodes_limit: MAX_DAV_XML_NODES, ..Default::default() };
+    let doc = roxmltree::Document::parse_with_options(xml, opts)
+        .map_err(|e| ProtocolError::Http(format!("bad server reply: {e}")))?;
     let is = |n: &roxmltree::Node, ns: &str, name: &str| {
         n.is_element() && n.tag_name().name() == name && n.tag_name().namespace() == Some(ns)
     };
@@ -581,5 +587,20 @@ END:VCARD</card:address-data></d:prop></d:propstat></d:response></d:multistatus>
         assert!(dav.check_url(&Url::parse("http://dav.example.org/cal/").unwrap()).is_err());
         let local = DavClient::new("me", Credentials::Password(String::new()), vec!["127.0.0.1".into()]).unwrap();
         assert!(local.check_url(&Url::parse("http://127.0.0.1:5232/cal/").unwrap()).is_ok());
+    }
+
+    #[test]
+    fn href_preserves_query_and_xml_node_limit_is_enforced() {
+        assert_eq!(
+            href_from_url("https://dav.example.org/cal/item.ics?rev=42&fmt=ics"),
+            "/cal/item.ics?rev=42&fmt=ics"
+        );
+        assert_eq!(href_from_url("/plain/path?x=1"), "/plain/path?x=1");
+        let mut huge = String::from(r#"<d:multistatus xmlns:d="DAV:">"#);
+        for _ in 0..50_010 {
+            huge.push_str("<x/>");
+        }
+        huge.push_str("</d:multistatus>");
+        assert!(parse_multistatus(&huge, &base()).is_err(), "oversized XML node tree must be rejected");
     }
 }

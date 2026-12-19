@@ -17,6 +17,22 @@ pub enum EventTime {
     },
 }
 
+/// An iCalendar `DURATION` keeping nominal weeks/days separate from exact hours/minutes/seconds
+/// per RFC 5545 §3.3.6 (nominal days advance wall-clock dates before exact time advances in UTC).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct IcsDuration {
+    pub nominal_days: i64,
+    pub exact_secs: i64,
+}
+
+impl IcsDuration {
+    /// Total length as a flat `chrono::Duration` (used for alarms and non-zoned times).
+    pub(crate) fn as_chrono_duration(self) -> Option<Duration> {
+        let total = self.nominal_days.checked_mul(86_400)?.checked_add(self.exact_secs)?;
+        Some(Duration::seconds(total))
+    }
+}
+
 impl EventTime {
     pub fn is_date(&self) -> bool {
         matches!(self, EventTime::Date(_))
@@ -32,13 +48,44 @@ impl EventTime {
         }
     }
 
-    fn plus(&self, d: Duration) -> Option<EventTime> {
+    fn plus_ics(&self, d: IcsDuration) -> Option<EventTime> {
+        let flat = d.as_chrono_duration()?;
         match self {
-            EventTime::Date(x) => x.checked_add_signed(d).map(EventTime::Date),
-            EventTime::Floating(x) => x.checked_add_signed(d).map(EventTime::Floating),
-            EventTime::Utc(x) => x.checked_add_signed(d).map(EventTime::Utc),
+            EventTime::Date(x) => x.checked_add_signed(flat).map(EventTime::Date),
+            EventTime::Floating(x) => x.checked_add_signed(flat).map(EventTime::Floating),
+            EventTime::Utc(x) => x.checked_add_signed(flat).map(EventTime::Utc),
             EventTime::Zoned { local, tzid } => {
-                local.checked_add_signed(d).map(|local| EventTime::Zoned { local, tzid: tzid.clone() })
+                // RFC 5545 §3.3.6: apply nominal days/weeks in wall-clock time first, then
+                // apply exact hours/minutes/seconds in real elapsed time across DST transitions.
+                let after_days = local.checked_add_signed(Duration::days(d.nominal_days))?;
+                if d.exact_secs == 0 {
+                    return Some(EventTime::Zoned { local: after_days, tzid: tzid.clone() });
+                }
+                if let Some(z) = crate::recur::known_zone(tzid) {
+                    let base = z.from_local_datetime(&after_days).earliest().or_else(|| {
+                        after_days
+                            .checked_add_signed(Duration::hours(1))
+                            .and_then(|t| z.from_local_datetime(&t).earliest())
+                    });
+                    if let Some(base) = base {
+                        return base.with_timezone(&Utc).checked_add_signed(Duration::seconds(d.exact_secs)).map(
+                            |end| {
+                                let in_zone = end.with_timezone(&z);
+                                let end_local = in_zone.naive_local();
+                                // If `end_local` falls in the second pass of a repeated DST hour,
+                                // `.earliest()` would snap it back an hour; keep the exact UTC instant.
+                                if z.from_local_datetime(&end_local).earliest() == Some(in_zone) {
+                                    EventTime::Zoned { local: end_local, tzid: tzid.clone() }
+                                } else {
+                                    EventTime::Utc(end)
+                                }
+                            },
+                        );
+                    }
+                }
+                after_days
+                    .checked_add_signed(Duration::seconds(d.exact_secs))
+                    .map(|local| EventTime::Zoned { local, tzid: tzid.clone() })
             }
         }
     }
@@ -105,11 +152,15 @@ pub struct Attendee {
 pub struct VEvent {
     pub uid: String,
     pub recurrence_id: Option<EventTime>,
+    /// True when `RECURRENCE-ID;RANGE=THISANDFUTURE` is set on this override.
+    pub recurrence_this_and_future: bool,
     pub summary: String,
     pub location: String,
     pub description: String,
     pub start: Option<EventTime>,
     pub end: Option<EventTime>,
+    /// Explicit `DURATION` when `DTEND` was not given, keeping nominal days and exact time separate.
+    pub duration: Option<IcsDuration>,
     /// RRULE value, like `FREQ=WEEKLY;BYDAY=MO`.
     pub rrule: Option<String>,
     pub exdates: Vec<EventTime>,
@@ -130,7 +181,9 @@ impl VEvent {
         let start = self.start.as_ref()?;
         Some(match &self.end {
             Some(e) => e.clone(),
-            None if start.is_date() => start.plus(Duration::days(1)).unwrap_or_else(|| start.clone()),
+            None if start.is_date() => {
+                start.plus_ics(IcsDuration { nominal_days: 1, exact_secs: 0 }).unwrap_or_else(|| start.clone())
+            }
             None => start.clone(),
         })
     }
@@ -140,7 +193,7 @@ impl VEvent {
 pub fn parse(text: &str) -> Vec<VEvent> {
     let mut events = Vec::new();
     let mut current: Option<VEvent> = None;
-    let mut duration: Option<Duration> = None;
+    let mut duration: Option<IcsDuration> = None;
     // Blocks inside a VEVENT. Only a VALARM is read; anything else is skipped.
     let mut nested = 0usize;
     let mut alarm: Option<AlarmDraft> = None;
@@ -158,9 +211,10 @@ pub fn parse(text: &str) -> Vec<VEvent> {
                     if ev.end.is_none()
                         && let (Some(start), Some(d)) = (&ev.start, duration)
                     {
-                        ev.end = start.plus(d);
+                        ev.duration = Some(d);
+                        ev.end = start.plus_ics(d);
                     }
-                    if ev.start.is_some() {
+                    if ev.start.is_some() || (ev.cancelled && ev.recurrence_id.is_some()) {
                         events.push(ev);
                     }
                 }
@@ -204,8 +258,12 @@ pub fn parse(text: &str) -> Vec<VEvent> {
                     "STATUS" => ev.cancelled = value.eq_ignore_ascii_case("CANCELLED"),
                     "DTSTART" => ev.start = parse_time(value, &params),
                     "DTEND" => ev.end = parse_time(value, &params),
-                    "DURATION" => duration = parse_duration(value),
-                    "RECURRENCE-ID" => ev.recurrence_id = parse_time(value, &params),
+                    "DURATION" => duration = parse_duration_parts(value),
+                    "RECURRENCE-ID" => {
+                        ev.recurrence_id = parse_time(value, &params);
+                        ev.recurrence_this_and_future =
+                            param(&params, "RANGE").is_some_and(|r| r.eq_ignore_ascii_case("THISANDFUTURE"));
+                    }
                     "RRULE" => ev.rrule = Some(value.to_string()),
                     "EXDATE" => ev.exdates.extend(value.split(',').filter_map(|v| parse_time(v, &params))),
                     "RDATE" => ev.rdates.extend(value.split(',').filter_map(|v| parse_time(v, &params))),
@@ -295,10 +353,11 @@ pub fn name_and_value(line: &str) -> Option<(String, &str)> {
 }
 
 /// Join folded lines (a line that starts with a space or tab continues the one before).
+/// Treats `\r\n`, `\n`, and bare `\r` as line breaks so bare `\r` cannot smuggle properties.
 pub(crate) fn unfold(text: &str) -> Vec<String> {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     let mut lines: Vec<String> = Vec::new();
-    for raw in text.split('\n') {
-        let raw = raw.strip_suffix('\r').unwrap_or(raw);
+    for raw in normalized.split('\n') {
         if let (Some(rest), Some(last)) = (raw.strip_prefix([' ', '\t']), lines.last_mut()) {
             last.push_str(rest);
         } else if !raw.is_empty() {
@@ -382,8 +441,9 @@ fn parse_time(value: &str, params: &Params) -> Option<EventTime> {
     })
 }
 
-/// `P1D`, `PT1H30M`, `P2W`, `-PT15M`.
-fn parse_duration(value: &str) -> Option<Duration> {
+/// `P1D`, `P1DT1H`, `PT1H30M`, `P2W`, `-PT15M`, keeping nominal weeks/days separate
+/// from exact hours/minutes/seconds per RFC 5545 §3.3.6.
+fn parse_duration_parts(value: &str) -> Option<IcsDuration> {
     const MAX_SECONDS: i64 = 10_000 * 366 * 86_400;
     let value = value.trim();
     let (negative, rest) = match value.strip_prefix('-') {
@@ -391,7 +451,8 @@ fn parse_duration(value: &str) -> Option<Duration> {
         None => (false, value.strip_prefix('+').unwrap_or(value)),
     };
     let rest = rest.strip_prefix('P')?;
-    let mut total_secs = 0i64;
+    let mut days = 0i64;
+    let mut exact_secs = 0i64;
     let mut number = String::new();
     let mut in_time = false;
     let mut parts = 0usize;
@@ -415,16 +476,15 @@ fn parse_duration(value: &str) -> Option<Duration> {
                 }
                 let n: i64 = number.parse().ok()?;
                 number.clear();
-                let mult = match (unit, in_time) {
-                    ('W', false) => 7 * 86_400,
-                    ('D', false) => 86_400,
-                    ('H', true) => 3600,
-                    ('M', true) => 60,
-                    ('S', true) => 1,
+                match (unit, in_time) {
+                    ('W', false) => days = days.checked_add(n.checked_mul(7)?)?,
+                    ('D', false) => days = days.checked_add(n)?,
+                    ('H', true) => exact_secs = exact_secs.checked_add(n.checked_mul(3600)?)?,
+                    ('M', true) => exact_secs = exact_secs.checked_add(n.checked_mul(60)?)?,
+                    ('S', true) => exact_secs = exact_secs.checked_add(n)?,
                     _ => return None,
-                };
-                let secs = n.checked_mul(mult)?;
-                total_secs = total_secs.checked_add(secs)?;
+                }
+                let total_secs = days.checked_mul(86_400)?.checked_add(exact_secs)?;
                 if total_secs > MAX_SECONDS {
                     return None;
                 }
@@ -435,8 +495,14 @@ fn parse_duration(value: &str) -> Option<Duration> {
     if !number.is_empty() || parts == 0 {
         return None;
     }
-    let signed = if negative { total_secs.checked_neg()? } else { total_secs };
-    Some(Duration::seconds(signed))
+    let (nominal_days, exact_secs) =
+        if negative { (days.checked_neg()?, exact_secs.checked_neg()?) } else { (days, exact_secs) };
+    Some(IcsDuration { nominal_days, exact_secs })
+}
+
+/// `P1D`, `PT1H30M`, `P2W`, `-PT15M` as a flat `chrono::Duration` (for alarms).
+fn parse_duration(value: &str) -> Option<Duration> {
+    parse_duration_parts(value).and_then(IcsDuration::as_chrono_duration)
 }
 
 #[cfg(test)]

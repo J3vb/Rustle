@@ -124,10 +124,11 @@ impl Store {
     }
 
     pub fn upsert_calendar_object(&self, id: CalendarId, url: &str, etag: &str, ics: &str) -> Result<()> {
+        let uid = crate::invites::extract_ics_uid(ics);
         self.conn().execute(
-            "INSERT INTO calendar_objects (calendar_id, url, etag, ics) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (calendar_id, url) DO UPDATE SET etag = excluded.etag, ics = excluded.ics",
-            params![id.0, url, etag, ics],
+            "INSERT INTO calendar_objects (calendar_id, url, etag, ics, uid) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (calendar_id, url) DO UPDATE SET etag = excluded.etag, ics = excluded.ics, uid = excluded.uid",
+            params![id.0, url, etag, ics, uid],
         )?;
         Ok(())
     }
@@ -226,10 +227,11 @@ impl Store {
         let tx = crate::write_tx(&mut conn)?;
         let url: String =
             tx.query_row("SELECT url FROM calendars WHERE id = ?1 AND source = 'web'", [id.0], |r| r.get(0))?;
+        let uid = crate::invites::extract_ics_uid(ics);
         tx.execute("DELETE FROM calendar_objects WHERE calendar_id = ?1", [id.0])?;
         tx.execute(
-            "INSERT INTO calendar_objects (calendar_id, url, etag, ics) VALUES (?1, ?2, '', ?3)",
-            params![id.0, url, ics],
+            "INSERT INTO calendar_objects (calendar_id, url, etag, ics, uid) VALUES (?1, ?2, '', ?3, ?4)",
+            params![id.0, url, ics, uid],
         )?;
         tx.execute("UPDATE calendars SET ctag = ?2 WHERE id = ?1", params![id.0, fetched_at.to_string()])?;
         tx.commit()?;

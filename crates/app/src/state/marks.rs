@@ -17,6 +17,7 @@ impl MailState {
             for id in &ids {
                 self.set_seen_locally(*id, seen);
             }
+            self.keep_unread(&ids, seen);
             info!(count = ids.len(), seen, "bulk read change requested");
             return vec![Command::SetFlagsMany {
                 messages: ids,

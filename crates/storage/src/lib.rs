@@ -137,6 +137,7 @@ impl Store {
     fn init(mut conn: Connection) -> Result<Self> {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         migrate(&mut conn)?;
+        invites::backfill_calendar_uids(&mut conn)?;
         Ok(Self { conn: Arc::new(Mutex::new(conn)) })
     }
 
@@ -362,9 +363,14 @@ impl Store {
         let reset = matches!(old, Some(v) if v as u32 != uid_validity);
         if reset {
             let n = tx.execute("DELETE FROM messages WHERE folder_id = ?1", [folder.0])?;
+            tx.execute(
+                "UPDATE folders SET uid_validity = ?2, last_synced = NULL, sync_mark = NULL, older_on_server = 0 WHERE id = ?1",
+                params![folder.0, uid_validity as i64],
+            )?;
             info!(old = ?old, new = uid_validity, dropped = n, "UIDVALIDITY changed, folder cache reset");
+        } else {
+            tx.execute("UPDATE folders SET uid_validity = ?2 WHERE id = ?1", params![folder.0, uid_validity as i64])?;
         }
-        tx.execute("UPDATE folders SET uid_validity = ?2 WHERE id = ?1", params![folder.0, uid_validity as i64])?;
         tx.commit()?;
         Ok(reset)
     }

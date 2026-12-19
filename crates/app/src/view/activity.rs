@@ -63,6 +63,9 @@ impl MailView {
 
     /// The user clicked a "new mail" notice: show that mail.
     pub fn open_from_notice(&mut self, tag: &str, action: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_locked(cx) {
+            return;
+        }
         if self.reminder_notice_clicked(tag, action, cx) || self.mail_notice_button(tag, action, cx) {
             return;
         }
@@ -90,10 +93,9 @@ impl MailView {
     }
 
     pub(super) fn render_activity(&self) -> impl IntoElement {
-        let entries = self.logs.snapshot();
-        let start = entries.len().saturating_sub(ACTIVITY_ROWS);
+        let (entries, total) = self.logs.tail(ACTIVITY_ROWS);
         let mut list = div().id("activity-list").flex().flex_col().flex_1().overflow_y_scroll().px_3().py_1();
-        for e in entries[start..].iter().rev() {
+        for e in entries.iter().rev() {
             list = list.child(log_row(e));
         }
         div()
@@ -108,7 +110,7 @@ impl MailView {
                     .py_1()
                     .text_xs()
                     .text_color(Theme::muted())
-                    .child(format!("Activity · newest first · {} lines kept", entries.len())),
+                    .child(format!("Activity · newest first · {total} lines kept")),
             )
             .child(list)
     }
@@ -195,45 +197,13 @@ impl MailView {
                                 return;
                             }
                         };
-                        // Binary swap succeeded: now close child windows/web views and stop the
-                        // engine so rustle.db is released before single::release() and relaunch.
-                        let stopped = this
-                            .update(cx, |view, cx| {
-                                view.before_quit(cx);
-                                view.engine.stop_in_background()
-                            })
-                            .ok()
-                            .flatten();
-                        if let Some(stopped) = stopped {
-                            let (done_tx, done_rx) = async_channel::bounded::<()>(1);
-                            let wait_tx = done_tx.clone();
-                            cx.background_spawn(async move {
-                                let _ = stopped.recv().await;
-                                let _ = wait_tx.try_send(());
-                            })
-                            .detach();
-                            let timer = cx.background_executor().timer(Duration::from_secs(3));
-                            cx.background_spawn(async move {
-                                timer.await;
-                                let _ = done_tx.try_send(());
-                            })
-                            .detach();
-                            let _ = done_rx.recv().await;
+                        // Binary swap succeeded: schedule restart to run in `main.rs` only after
+                        // GPUI drops every window/Store/WebView2, tray/badge/COM workers stop, and
+                        // stopping engines finish releasing `rustle.db`.
+                        crate::installer::schedule_restart(exe, version);
+                        if this.update(cx, |view, cx| view.quit_app(cx)).is_err() {
+                            cx.update(|cx| cx.quit());
                         }
-                        let launched = cx
-                            .background_spawn(async move {
-                                crate::installer::launch_restarted(&exe, &version).map_err(|e| e.to_string())
-                            })
-                            .await;
-                        if let Err(e) = launched {
-                            // The new binary is already on disk and the engine is stopped:
-                            // exit cleanly rather than leaving an engine-less window open.
-                            tracing::error!(
-                                error = %e,
-                                "update installed, but could not start the new version; exiting"
-                            );
-                        }
-                        cx.update(|cx| cx.quit());
                     })
                     .detach();
                 }
@@ -266,7 +236,16 @@ impl MailView {
                 view.state.notices.mark_seen();
                 cx.notify();
             }));
-        Some(chip.when(self.notices_open, |chip| chip.child(gpui::deferred(self.render_notices_list(cx)))))
+        Some(chip.when(self.notices_open, |chip| {
+            chip.child(
+                div().absolute().left_0().bottom(scaled(STATUS_BAR_H)).child(gpui::deferred(
+                    gpui::anchored()
+                        .anchor(gpui::Anchor::BottomLeft)
+                        .snap_to_window_with_margin(px(8.))
+                        .child(self.render_notices_list(cx)),
+                )),
+            )
+        }))
     }
 
     pub(super) fn render_notices_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -281,9 +260,7 @@ impl MailView {
         div()
             .id("notices-list")
             .debug_selector(|| "notices-list".into())
-            .absolute()
-            .bottom(scaled(STATUS_BAR_H))
-            .left_0()
+            .occlude()
             .w(px(460.))
             .max_h(px(320.))
             .overflow_y_scroll()

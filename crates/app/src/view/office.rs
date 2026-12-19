@@ -2,6 +2,9 @@
 //! a sheet (see `office.rs` for how they are read, safely and without Office). The
 //! virus check runs first, as for PDFs; a flagged file gets the red warning instead.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, div, px};
 use rustle_domain::{AttachmentInfo, MessageId};
@@ -10,6 +13,19 @@ use super::{MailView, hint_button};
 use crate::office::{Kind, Preview, kind};
 use crate::state::BodyView;
 use crate::theme::Theme;
+
+/// Running Office-preview worker for one message; dropping it cancels in-flight scans.
+pub(super) struct OfficeTask {
+    id: MessageId,
+    cancel: Arc<AtomicBool>,
+    _task: gpui::Task<()>,
+}
+
+impl Drop for OfficeTask {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
+    }
+}
 
 pub(super) enum OfficeView {
     Loading,
@@ -34,6 +50,11 @@ impl MailView {
     /// Start reading the Word and Excel files of the open message; forget the others.
     /// Nothing for mail in Junk.
     pub(super) fn sync_office(&mut self, cx: &mut Context<Self>) {
+        if self.is_locked(cx) {
+            self.office.clear();
+            self.office_task = None;
+            return;
+        }
         let BodyView::Ready(id, body) = &self.state.body else {
             self.office.clear();
             self.office_task = None;
@@ -41,7 +62,7 @@ impl MailView {
         };
         let id = *id;
         self.office.retain(|(m, _), _| *m == id);
-        if self.office_task.as_ref().is_some_and(|(m, _)| *m != id) {
+        if self.office_task.as_ref().is_some_and(|t| t.id != id) {
             self.office_task = None;
         }
         // Mail in Junk is not read by itself (as with its pictures); the file can still be opened.
@@ -64,54 +85,77 @@ impl MailView {
         }
         let store = self.state.store().clone();
         let span = self.attachment_span("office_preview", id, None);
-        // Load the raw mail once and scan/parse attachments sequentially so a mail with
-        // many Office files neither re-reads the raw BLOB N times nor floods the thread pool.
-        let (tx, rx) = async_channel::bounded::<(usize, Result<(Preview, bool), NoPreview>)>(1);
-        let worker = cx.background_spawn(async move {
-            let _span = span.enter();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        // Load the raw mail once and scan/parse attachments sequentially on a dedicated thread so
+        // blocking virus checks/ZIP reads never starve GPUI's shared background executor or hold a
+        // tracing Span guard across `.await`.
+        let (tx, rx) = async_channel::bounded::<(usize, Result<(Preview, bool), NoPreview>)>(wanted.len().max(1));
+        let run = move || {
+            let _span = span.entered();
             let failed = |e: &str| NoPreview::Failed(e.to_string());
             let raw = match store.get_body(id) {
                 Ok(Some(raw)) => raw,
                 Ok(None) => {
+                    drop(store);
                     for (index, _, _) in wanted {
-                        if tx.send((index, Err(failed("message is not downloaded")))).await.is_err() {
+                        if tx.send_blocking((index, Err(failed("message is not downloaded")))).is_err() {
                             break;
                         }
                     }
                     return;
                 }
                 Err(e) => {
+                    drop(store);
                     let msg = e.to_string();
                     for (index, _, _) in wanted {
-                        if tx.send((index, Err(failed(&msg)))).await.is_err() {
+                        if tx.send_blocking((index, Err(failed(&msg)))).is_err() {
                             break;
                         }
                     }
                     return;
                 }
             };
+            // Drop the Store before scanning/parsing so locking releases the DB connection promptly.
+            drop(store);
             for (index, kind, name) in wanted {
+                if worker_cancel.load(Ordering::SeqCst) {
+                    break;
+                }
                 let result = match rustle_protocol::mime::attachment_bytes(&raw, index) {
                     None => Err(failed("attachment not found")),
                     Some(data) => {
                         let limit = crate::scan::limit_for(data.len());
-                        match crate::scan::scan_in_time(data, name, limit) {
+                        match crate::scan::scan_in_time_cancelable(data, name, limit, Some(&worker_cancel)) {
                             Err(e) => Err(failed(e)),
                             Ok((_, crate::scan::Verdict::Flagged { by })) => Err(NoPreview::Flagged(by)),
                             Ok((data, verdict)) => {
+                                if worker_cancel.load(Ordering::SeqCst) {
+                                    break;
+                                }
                                 let checked = matches!(verdict, crate::scan::Verdict::Clean);
                                 crate::office::preview(&data, kind).map(|p| (p, checked)).map_err(NoPreview::Failed)
                             }
                         }
                     }
                 };
-                if tx.send((index, result)).await.is_err() {
+                if tx.send_blocking((index, result)).is_err() {
                     break;
                 }
             }
-        });
+        };
+        if cfg!(test) {
+            run();
+        } else if let Err(e) = std::thread::Builder::new().name("office-preview".into()).spawn(run) {
+            tracing::warn!(error = %e, "could not start office preview worker");
+            for ((m, _), slot) in &mut self.office {
+                if *m == id && matches!(slot, OfficeView::Loading) {
+                    *slot = OfficeView::Failed("could not start the preview".into());
+                }
+            }
+            return;
+        }
         let task = cx.spawn(async move |this, cx| {
-            let _worker = worker;
             while let Ok((index, result)) = rx.recv().await {
                 let alive = this.update(cx, |view, cx| {
                     let Some(slot) = view.office.get_mut(&(id, index)) else { return };
@@ -130,7 +174,7 @@ impl MailView {
                 }
             }
         });
-        self.office_task = Some((id, task));
+        self.office_task = Some(OfficeTask { id, cancel, _task: task });
     }
 
     /// A Word or Excel attachment: a bar with its name and Open, then its text or rows.

@@ -99,6 +99,7 @@ impl MailView {
                     window.on_window_should_close(cx, move |_, cx| {
                         let closing = closing.update(cx, |view, cx| {
                             view.keep_draft(cx);
+                            view.close_readers(cx);
                             view.ready_to_close(cx)
                         });
                         closing.unwrap_or(true)
@@ -169,16 +170,20 @@ impl MailView {
         for w in self.text_windows.drain(..) {
             let _ = w.update(cx, |_, window, _| window.remove_window());
         }
-        for w in self.print_windows.drain(..) {
-            let _ = w.update(cx, |view, window, cx| {
-                if view.ready_to_close(cx) {
+        self.print_windows.retain(|w| {
+            let waits = w.update(cx, |view, window, cx| {
+                let ready = view.ready_to_close(cx);
+                if ready {
                     window.remove_window();
                 }
+                !ready
             });
-        }
+            waits.unwrap_or(false)
+        });
         self.readers.retain(|(_, w)| {
             let waits = w.update(cx, |reader, window, cx| {
                 reader.keep_draft(cx);
+                reader.close_readers(cx);
                 let ready = reader.ready_to_close(cx);
                 if ready {
                     window.remove_window();
@@ -203,7 +208,10 @@ impl MailView {
             return;
         }
         self.close_readers(cx);
-        if self.readers.is_empty() && self.ready_to_close(cx) {
+        if self.readers.is_empty() && self.print_windows.is_empty() && self.ready_to_close(cx) {
+            self.save_before_closing();
+            super::remove_taskbar_badge();
+            self.stop_engine_in_background();
             #[cfg(test)]
             {
                 self.has_quit = true;
@@ -212,9 +220,10 @@ impl MailView {
         }
     }
 
-    /// A one-mail window that waited for its web view has closed now.
+    /// A one-mail or print window that waited for its web view has closed now.
     pub(super) fn a_reader_closed(&mut self, cx: &mut Context<Self>) {
         self.readers.retain(|(_, w)| w.update(cx, |_, _, _| ()).is_ok());
+        self.print_windows.retain(|w| w.is_active(cx).is_some());
         self.quit_if_ready(cx);
     }
 
@@ -231,6 +240,7 @@ impl MailView {
         window.remove_window();
         if self.main.is_none() {
             // The main window: closing it ends the engine, as when it closes at once.
+            super::remove_taskbar_badge();
             self.stop_engine_in_background();
         }
         if let Some(main) = self.main.clone() {
@@ -309,7 +319,11 @@ impl MailView {
             self.close_link_warning(false, cx);
         } else if self.unsubscribe_ask.is_some() {
             self.close_unsubscribe(false, cx);
-        } else if self.menu.take().is_some() || std::mem::take(&mut self.move_menu) || self.text_sel.take().is_some() {
+        } else if self.menu.take().is_some()
+            || std::mem::take(&mut self.move_menu)
+            || std::mem::take(&mut self.snooze_menu)
+            || self.text_sel.take().is_some()
+        {
             cx.notify();
         } else if self.compose.is_none() && self.ready_to_close(cx) {
             window.remove_window();
@@ -354,6 +368,7 @@ impl MailView {
             .size_full()
             .bg(Theme::bg())
             .child(div().flex().flex_1().min_h_0().child(self.render_reading_pane(cx)))
+            .children(self.render_undo_send(cx))
             .when_some(trouble, |d, text| {
                 d.child(
                     div()

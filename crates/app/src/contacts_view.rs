@@ -6,8 +6,8 @@
 
 use gpui::prelude::*;
 use gpui::{
-    ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyBinding, KeyDownEvent,
-    ScrollStrategy, SharedString, Subscription, UniformListScrollHandle, Window, actions, div, px, uniform_list,
+    Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyBinding, KeyDownEvent, ScrollStrategy,
+    SharedString, Subscription, UniformListScrollHandle, Window, actions, div, px, uniform_list,
 };
 use rustle_domain::AccountId;
 use rustle_storage::{Person, Store};
@@ -257,7 +257,7 @@ impl ContactsView {
 
     fn copy(&mut self, email: String, window: &mut Window, cx: &mut Context<Self>) {
         self.keep_typing(window, cx);
-        cx.write_to_clipboard(ClipboardItem::new_string(email.clone()));
+        crate::view::write_clipboard(email.clone(), cx);
         self.copied = Some(email);
         cx.notify();
     }

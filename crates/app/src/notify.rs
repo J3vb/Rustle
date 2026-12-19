@@ -123,6 +123,11 @@ pub fn open_on_click(window: &Window, view: &Entity<MailView>, cx: &mut App) {
     let handle = window.window_handle();
     let view = view.downgrade();
     cx.on_system_notification_response(move |response, cx| {
+        let Some(view) = view.upgrade() else { return };
+        if view.read(cx).is_locked(cx) {
+            tracing::debug!(tag = %response.tag, "ignoring notice click while locked");
+            return;
+        }
         let action = response.action_id.as_ref().map(|a| a.to_string());
         tracing::info!(tag = %response.tag, button = action.as_deref().unwrap_or("none"), "notice clicked");
         // A button on the notice (snooze, dismiss) is handled where the user is:
@@ -131,14 +136,11 @@ pub fn open_on_click(window: &Window, view: &Entity<MailView>, cx: &mut App) {
         if to_front {
             cx.activate(true);
         }
-        let view = view.clone();
         let result = handle.update(cx, |_, window, cx| {
             if to_front {
                 crate::tray::bring_back(window);
             }
-            if let Some(view) = view.upgrade() {
-                view.update(cx, |v, cx| v.open_from_notice(&response.tag, action.as_deref(), window, cx));
-            }
+            view.update(cx, |v, cx| v.open_from_notice(&response.tag, action.as_deref(), window, cx));
         });
         if let Err(e) = result {
             tracing::debug!(error = %e, "notice clicked, but the window is gone");

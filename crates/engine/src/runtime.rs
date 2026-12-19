@@ -122,6 +122,12 @@ pub struct Engine {
     pub(super) reading: Mutex<tokio::task::JoinSet<()>>,
     /// Look for a newer Rustle by itself every day (Settings › About).
     update_check_on: Arc<std::sync::atomic::AtomicBool>,
+    /// True while an update download is in progress so duplicate clicks coalesce.
+    downloading_update: Arc<std::sync::atomic::AtomicBool>,
+    /// Per-account mutex serializing calendar sync and calendar writes (Save/Delete/InviteAnswer).
+    pub(super) calendar_locks: Mutex<HashMap<AccountId, Arc<tokio::sync::Mutex<()>>>>,
+    /// Serializes `AccountSetup::sign_in` commit against `RemoveAccount` so secrets never orphan.
+    setup_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// The answer to an update check or download in a build without updates (debug, not Windows).
@@ -168,6 +174,9 @@ impl Engine {
                     setup_attempt: std::sync::atomic::AtomicU64::new(0),
                     update_check_on: Arc::new(std::sync::atomic::AtomicBool::new(cfg_check_by_itself)),
                     reading: Mutex::new(tokio::task::JoinSet::new()),
+                    downloading_update: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    calendar_locks: Mutex::new(HashMap::new()),
+                    setup_lock: Arc::new(tokio::sync::Mutex::new(())),
                 });
                 rt.block_on(engine.run(cmd_rx));
                 rt.shutdown_timeout(Duration::from_secs(5));
@@ -265,8 +274,22 @@ impl Engine {
                     self.update_check_on.store(on, std::sync::atomic::Ordering::SeqCst);
                 }
                 Command::DownloadUpdate => {
+                    if self
+                        .downloading_update
+                        .compare_exchange(
+                            false,
+                            true,
+                            std::sync::atomic::Ordering::SeqCst,
+                            std::sync::atomic::Ordering::SeqCst,
+                        )
+                        .is_err()
+                    {
+                        debug!("update download already in progress; skipped duplicate request");
+                        continue;
+                    }
                     let me = self.clone();
                     self.spawn_reading(async move {
+                        let _slot = DownloadSlot { flag: me.downloading_update.clone() };
                         let ev = match &me.cfg.updates {
                             None => Event::UpdateFailed { error: UPDATES_OFF.into() },
                             Some(cfg) => match crate::update::download(&crate::update::WebGet, cfg).await {
@@ -307,7 +330,7 @@ impl Engine {
                     let me = self.clone();
                     let attempt = self.next_setup_attempt();
                     self.spawn_reading(async move {
-                        let result = me.setup().sign_in(account, password, servers).await;
+                        let result = me.setup().sign_in_serialized(account, password, servers, &me.setup_lock).await;
                         match result {
                             Ok(()) => {
                                 me.forget_connections(account).await;
@@ -315,7 +338,9 @@ impl Engine {
                                 me.stop_watching(account);
                                 let _ = me.events.send(Event::SignedIn { account }).await;
                                 me.hurry_outbox(account, true);
-                                me.clone().spawn_sync(account);
+                                // Ensure a fresh sync runs AFTER the new credentials are saved even if an
+                                // earlier sync with stale credentials is currently finishing.
+                                me.clone().sync_after_now(account);
                             }
                             Err(e) if !me.is_newest_setup_attempt(attempt) => {
                                 info!(%account, error = %e, "an older sign-in attempt ended; a newer one is running");
@@ -334,9 +359,13 @@ impl Engine {
                     self.stop_watching(account);
                     let sessions = self.pool.evict(account).await;
                     self.outlook_calendar_at.lock().unwrap_or_else(PoisonError::into_inner).remove(&account);
-                    let ev = match self.setup().remove(account) {
-                        Ok(()) => Event::AccountRemoved { account },
-                        Err(e) => Event::AccountSetupFailed { account: Some(account), error: e.to_string() },
+                    self.calendar_locks.lock().unwrap_or_else(PoisonError::into_inner).remove(&account);
+                    let ev = {
+                        let _setup_guard = self.setup_lock.lock().await;
+                        match self.setup().remove(account) {
+                            Ok(()) => Event::AccountRemoved { account },
+                            Err(e) => Event::AccountSetupFailed { account: Some(account), error: e.to_string() },
+                        }
                     };
                     // Stop any watcher started by an in-flight sync right before `remove` deleted the account.
                     self.stop_watching(account);
@@ -349,7 +378,7 @@ impl Engine {
                     }
                     let _ = self.events.send(ev).await;
                 }
-                Command::Send { account, draft, source } => {
+                Command::Send { account, mut draft, source } => {
                     let me = self.clone();
                     busy.spawn(async move {
                         let queued = match me.check_sender(account, &draft) {
@@ -357,7 +386,20 @@ impl Engine {
                             Ok(()) => me.pool.check_outgoing(account, &draft).await,
                         };
                         let queued = match queued {
-                            Ok(()) => me.cfg.store.outbox_add(account, &draft, source.as_deref()).map_err(Into::into),
+                            Ok(()) => {
+                                if draft.message_id.is_none() {
+                                    let sender_email = draft
+                                        .from
+                                        .as_ref()
+                                        .map(|a| a.email.trim())
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string)
+                                        .or_else(|| me.cfg.store.get_account(account).ok().map(|a| a.config.email))
+                                        .unwrap_or_else(|| "x@rustle.invalid".into());
+                                    draft.message_id = Some(rustle_protocol::smtp::message_id_for(&sender_email));
+                                }
+                                me.cfg.store.outbox_add(account, &draft, source.as_deref()).map_err(Into::into)
+                            }
                             Err(e) => Err(e),
                         };
                         match queued {
@@ -447,13 +489,21 @@ impl Engine {
                     let me = self.clone();
                     busy.spawn(async move {
                         let cfg = &me.cfg;
-                        let result = crate::calendar::save_event(
-                            &cfg.store,
-                            cfg.backend.as_ref(),
-                            cfg.credentials.as_ref(),
-                            &draft,
-                        )
-                        .await;
+                        let cal_lock =
+                            cfg.store.calendar(draft.calendar).ok().flatten().map(|c| me.calendar_lock(c.account_id));
+                        let result = {
+                            let _guard = match &cal_lock {
+                                Some(lock) => Some(lock.lock().await),
+                                None => None,
+                            };
+                            crate::calendar::save_event(
+                                &cfg.store,
+                                cfg.backend.as_ref(),
+                                cfg.credentials.as_ref(),
+                                &draft,
+                            )
+                            .await
+                        };
                         me.after_event_write(result, false).await;
                     });
                 }
@@ -461,14 +511,22 @@ impl Engine {
                     let me = self.clone();
                     busy.spawn(async move {
                         let cfg = &me.cfg;
-                        let result = crate::calendar::delete_event(
-                            &cfg.store,
-                            cfg.backend.as_ref(),
-                            cfg.credentials.as_ref(),
-                            calendar,
-                            &url,
-                        )
-                        .await;
+                        let cal_lock =
+                            cfg.store.calendar(calendar).ok().flatten().map(|c| me.calendar_lock(c.account_id));
+                        let result = {
+                            let _guard = match &cal_lock {
+                                Some(lock) => Some(lock.lock().await),
+                                None => None,
+                            };
+                            crate::calendar::delete_event(
+                                &cfg.store,
+                                cfg.backend.as_ref(),
+                                cfg.credentials.as_ref(),
+                                calendar,
+                                &url,
+                            )
+                            .await
+                        };
                         me.after_event_write(result, true).await;
                     });
                 }
@@ -846,5 +904,16 @@ struct SyncSlot<'a> {
 impl Drop for SyncSlot<'_> {
     fn drop(&mut self) {
         self.running.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.account);
+    }
+}
+
+/// Clears `downloading_update` whenever the download task completes, fails, or is aborted.
+struct DownloadSlot {
+    flag: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for DownloadSlot {
+    fn drop(&mut self) {
+        self.flag.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 }

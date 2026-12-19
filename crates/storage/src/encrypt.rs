@@ -48,17 +48,57 @@ pub fn is_encrypted_database(path: &Path) -> bool {
     path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) && !is_plain_database(path)
 }
 
-/// Read-only check that `key` cryptographically opens an existing encrypted SQLCipher database.
-pub fn key_opens(path: &Path, key: &DbKey) -> bool {
+/// Outcome of testing whether a candidate key opens an encrypted SQLCipher database.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyProbe {
+    /// The key cryptographically opened the database.
+    Opens,
+    /// The file is not an encrypted database or SQLCipher rejected the key (`NotADatabase`).
+    WrongKey,
+    /// The database could not be probed cleanly right now (busy, locked, or IO error).
+    Unavailable(String),
+}
+
+/// Check whether `key` cryptographically opens an existing encrypted SQLCipher database,
+/// distinguishing a wrong key from transient busy/WAL-recovery/IO errors.
+pub fn probe_key(path: &Path, key: &DbKey) -> KeyProbe {
     if !is_encrypted_database(path) {
-        return false;
+        return KeyProbe::WrongKey;
     }
-    let Ok(conn) = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else {
-        return false;
+    // Open read-write (without CREATE) first so SQLite can recover an uncheckpointed -wal
+    // file; fall back to read-only only if the file itself is read-only.
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .or_else(|_| Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY));
+    let conn = match conn {
+        Ok(c) => c,
+        Err(e) => return KeyProbe::Unavailable(e.to_string()),
     };
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
     let sql = zeroize::Zeroizing::new(format!("PRAGMA key = {};", key.sql_literal().as_str()));
-    conn.execute_batch(&sql).is_ok()
-        && conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0)).is_ok()
+    if let Err(e) = conn.execute_batch(&sql) {
+        return KeyProbe::Unavailable(e.to_string());
+    }
+    match conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0)) {
+        Ok(_) => KeyProbe::Opens,
+        Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::NotADatabase => KeyProbe::WrongKey,
+        Err(e) => KeyProbe::Unavailable(e.to_string()),
+    }
+}
+
+/// Convenience wrapper returning true only when [`probe_key`] confirms the key opens `path`.
+pub fn key_opens(path: &Path, key: &DbKey) -> bool {
+    matches!(probe_key(path, key), KeyProbe::Opens)
+}
+
+impl StoreError {
+    /// True when the error is a transient SQLite busy/locked contention failure.
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self,
+            StoreError::Sqlite(rusqlite::Error::SqliteFailure(e, _))
+                if matches!(e.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+        )
+    }
 }
 
 /// Overwrite a file with zeros, flush it to disk, then delete it. A missing file is fine.

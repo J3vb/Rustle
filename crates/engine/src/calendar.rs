@@ -405,8 +405,11 @@ async fn sync_calendars_round(
     let oauth = account.config.auth == AuthKind::OAuth2;
     let creds = match credentials.calendar_credentials(account).await {
         Ok(c) => c,
-        // A token that can't be had for the calendar means: sign in again (and agree to calendar access).
-        Err(e) if oauth => return Err(EngineError::Auth(format!("no calendar access: {e}"))),
+        // Only missing/expired OAuth credentials require signing in again; transient network
+        // errors propagate as ordinary failures without falsely prompting re-sign-in.
+        Err(e) if oauth && is_oauth_sign_in_error(&e) => {
+            return Err(EngineError::Auth(format!("no calendar access: {e}")));
+        }
         Err(e) => return Err(e.into()),
     };
     let dav = backend.dav(account, creds, trusted_hosts_with(account, manual.as_deref())).await?;
@@ -476,8 +479,9 @@ async fn sync_calendars_round(
         if address_changed()? {
             return Ok(Round::AddressChanged);
         }
-        match sync_one_calendar(store, dav.as_ref(), account.id, cal).await {
-            Ok((fetched, removed)) => {
+        match sync_one_calendar(store, dav.as_ref(), account.id, cal, &address_changed).await {
+            Ok(None) => return Ok(Round::AddressChanged),
+            Ok(Some((fetched, removed))) => {
                 report.fetched += fetched;
                 report.removed += removed;
             }
@@ -503,29 +507,48 @@ async fn sync_calendars_round(
     Ok(Round::Done(Some(report)))
 }
 
-/// Bring one calendar up to date. Returns (downloaded, removed). The ctag is
-/// only stored when everything worked, so a calendar cut off halfway is
-/// looked at again in full next time.
+/// True when an OAuth credential error means the user must sign in again (not a temporary network error).
+pub(crate) fn is_oauth_sign_in_error(e: &rustle_accounts::AccountsError) -> bool {
+    matches!(
+        e,
+        rustle_accounts::AccountsError::MissingSecret { .. }
+            | rustle_accounts::AccountsError::OAuth(rustle_accounts::oauth::OAuthError::Expired(_))
+    )
+}
+
+/// Bring one calendar up to date. Returns `Ok(None)` if the manual address changed mid-sync,
+/// or `Ok(Some((downloaded, removed)))`. The ctag is only stored when everything worked.
 #[instrument(skip_all, fields(calendar = %cal.name))]
 async fn sync_one_calendar(
     store: &Store,
     dav: &dyn DavSession,
     account: AccountId,
     cal: &RemoteCalendar,
-) -> Result<(usize, usize), EngineError> {
+    address_changed: &(dyn Fn() -> Result<bool, EngineError> + Sync),
+) -> Result<Option<(usize, usize)>, EngineError> {
+    if address_changed()? {
+        return Ok(None);
+    }
     let id = store.upsert_calendar(account, &cal.url, &cal.name, cal.color.as_deref())?;
     if cal.ctag.is_some() && store.calendar_ctag(id)? == cal.ctag {
-        return Ok((0, 0));
+        return Ok(Some((0, 0)));
     }
     let local = store.calendar_etags(id)?;
     let listed = dav.list_events(&cal.url).await?;
+    if address_changed()? {
+        return Ok(None);
+    }
     let changed: Vec<String> =
         listed.iter().filter(|o| local.get(&o.url) != Some(&o.etag)).map(|o| o.url.clone()).collect();
     let listed_urls: std::collections::HashSet<&str> = listed.iter().map(|o| o.url.as_str()).collect();
     let gone: Vec<String> = local.keys().filter(|url| !listed_urls.contains(url.as_str())).cloned().collect();
     let mut fetched = 0;
     if !changed.is_empty() {
-        for obj in dav.fetch_events(&cal.url, &changed).await? {
+        let events = dav.fetch_events(&cal.url, &changed).await?;
+        if address_changed()? {
+            return Ok(None);
+        }
+        for obj in events {
             match &obj.ics {
                 Some(ics) => {
                     store.upsert_calendar_object(id, &obj.url, &obj.etag, ics)?;
@@ -535,6 +558,9 @@ async fn sync_one_calendar(
             }
         }
     }
+    if address_changed()? {
+        return Ok(None);
+    }
     let removed = store.delete_calendar_objects(id, &gone)?;
     // Only advance ctag when every requested event actually came back with content.
     if fetched == changed.len() {
@@ -543,7 +569,7 @@ async fn sync_one_calendar(
         store.set_calendar_ctag(id, None)?;
     }
     debug!(fetched, wanted = changed.len(), removed = gone.len(), "calendar synced");
-    Ok((fetched, removed))
+    Ok(Some((fetched, removed)))
 }
 
 /// A new or changed event, as the event form sends it.
@@ -572,7 +598,7 @@ async fn open_calendar(
     let account = store.get_account(cal.account_id)?;
     let creds = match credentials.calendar_credentials(&account).await {
         Ok(c) => c,
-        Err(e) if account.config.auth == AuthKind::OAuth2 => {
+        Err(e) if account.config.auth == AuthKind::OAuth2 && is_oauth_sign_in_error(&e) => {
             return Err(EngineError::Auth(format!("no calendar access: {e}")));
         }
         Err(e) => return Err(e.into()),

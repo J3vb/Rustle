@@ -8,9 +8,8 @@ use std::time::Instant;
 
 use gpui::prelude::*;
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, EventEmitter, FocusHandle, Focusable, KeyBinding, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Window, WrappedLine, actions, div,
-    point, px,
+    App, Bounds, Context, CursorStyle, EventEmitter, FocusHandle, Focusable, KeyBinding, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Window, WrappedLine, actions, div, point, px,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -135,6 +134,8 @@ pub struct TextArea {
     pub(super) marked_range: Option<Range<usize>>,
     /// Wrapped lines from the last paint, with the top y of each.
     pub(super) last_lines: Vec<(WrappedLine, Pixels)>,
+    /// The text `last_lines` was shaped for, so stale pre-repaint layouts never index into edited UTF-8.
+    pub(super) last_layout_text: SharedString,
     pub(super) last_bounds: Option<Bounds<Pixels>>,
     /// Column to keep when moving up and down.
     pub(super) goal_x: Option<Pixels>,
@@ -172,6 +173,7 @@ impl TextArea {
             selection_reversed: false,
             marked_range: None,
             last_lines: Vec::new(),
+            last_layout_text: SharedString::default(),
             last_bounds: None,
             goal_x: None,
             is_selecting: false,
@@ -626,7 +628,7 @@ impl TextArea {
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         if !self.selected_range.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(self.content[self.selected_range.clone()].to_string()));
+            crate::view::write_clipboard(self.content[self.selected_range.clone()].to_string(), cx);
         }
     }
 
@@ -635,7 +637,7 @@ impl TextArea {
             return;
         }
         if !self.selected_range.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(self.content[self.selected_range.clone()].to_string()));
+            crate::view::write_clipboard(self.content[self.selected_range.clone()].to_string(), cx);
             self.edit(self.selected_range.clone(), "", Edit::Other, window, cx);
         }
     }
@@ -656,6 +658,7 @@ impl TextArea {
     fn select_range(&mut self, range: Range<usize>, window: &Window, cx: &mut Context<Self>) {
         self.selected_range = range;
         self.selection_reversed = false;
+        self.marked_range = None;
         self.typing = None;
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify()
@@ -675,6 +678,7 @@ impl TextArea {
     fn move_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
         self.selected_range = offset..offset;
         self.selection_reversed = false;
+        self.marked_range = None;
         self.goal_x = None;
         self.typing = None;
         window.notify_text_selection_changed(&self.focus_handle);
@@ -691,6 +695,7 @@ impl TextArea {
             self.selection_reversed = !self.selection_reversed;
             self.selected_range = self.selected_range.end..self.selected_range.start;
         }
+        self.marked_range = None;
         self.typing = None;
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify()
@@ -698,6 +703,9 @@ impl TextArea {
 
     /// Where a byte offset is drawn, relative to the editor's top-left.
     pub(super) fn position_for(&self, offset: usize) -> Option<Point<Pixels>> {
+        if self.last_layout_text != self.content {
+            return None;
+        }
         let lh = self.last_lh;
         let ranges = line_ranges(&self.content);
         for (range, (line, top)) in ranges.iter().zip(&self.last_lines) {
@@ -711,10 +719,13 @@ impl TextArea {
 
     /// The byte offset nearest to a point relative to the editor's top-left.
     pub(super) fn offset_for(&self, p: Point<Pixels>) -> usize {
+        if p.y < px(0.) {
+            return 0;
+        }
         let lh = self.last_lh;
         let ranges = line_ranges(&self.content);
-        if self.last_lines.len() != ranges.len() || p.y < px(0.) {
-            return 0;
+        if self.last_layout_text != self.content || self.last_lines.len() != ranges.len() {
+            return self.cursor_offset().min(self.content.len());
         }
         for (range, (line, top)) in ranges.iter().zip(&self.last_lines) {
             let h = line.size(lh).height.max(lh);
@@ -723,7 +734,8 @@ impl TextArea {
                 let ix = match line.closest_index_for_position(local, lh) {
                     Ok(i) | Err(i) => i,
                 };
-                return range.start + ix.min(range.end - range.start);
+                let raw = range.start + ix.min(range.end - range.start);
+                return self.content.floor_char_boundary(raw.min(self.content.len()));
             }
         }
         self.content.len()

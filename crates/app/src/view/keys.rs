@@ -130,9 +130,11 @@ impl MailView {
             .debug_selector(|| "key-list".into())
             .absolute()
             .inset_0()
+            .occlude()
             .flex()
             .items_center()
             .justify_center()
+            .p_4()
             .bg(gpui::black().opacity(0.4))
             .on_click(cx.listener(|view, _, _, cx| {
                 view.keys_open = false;
@@ -140,7 +142,11 @@ impl MailView {
             }))
             .child(
                 div()
+                    .id("key-list-card")
                     .w(px(820.))
+                    .max_w_full()
+                    .max_h_full()
+                    .overflow_y_scroll()
                     .p_4()
                     .bg(Theme::bar())
                     .border_1()

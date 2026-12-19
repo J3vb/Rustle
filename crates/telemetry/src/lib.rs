@@ -178,6 +178,15 @@ impl LogBuffer {
         q.iter().cloned().collect()
     }
 
+    /// Return the newest `max` entries (oldest-to-newest) plus the total buffered count,
+    /// avoiding cloning the full ring buffer on every UI redraw.
+    pub fn tail(&self, max: usize) -> (Vec<LogEntry>, usize) {
+        let q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let total = q.len();
+        let skip = total.saturating_sub(max);
+        (q.iter().skip(skip).cloned().collect(), total)
+    }
+
     pub fn len(&self) -> usize {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
@@ -208,6 +217,8 @@ impl Visit for FieldCollector {
     fn record_str(&mut self, field: &Field, value: &str) {
         if field.name() == "message" {
             self.message.push_str(value);
+        } else if value.is_empty() || value.chars().any(|c| c.is_whitespace() || matches!(c, '"' | '}' | ',' | '=')) {
+            let _ = write!(self.fields, "{}={value:?} ", field.name());
         } else {
             let _ = write!(self.fields, "{}={} ", field.name(), value);
         }
@@ -608,5 +619,45 @@ mod tests {
         assert_eq!(snap.len(), 1);
         assert!(snap[0].spans.contains("count=42"), "{}", snap[0].spans);
         assert!(snap[0].spans.contains("j***@example.com") && !snap[0].spans.contains("peeters"), "{}", snap[0].spans);
+    }
+
+    #[test]
+    fn multi_word_buffer_fields_are_quoted_and_fully_scrubbed() {
+        let buf = LogBuffer::new(10);
+        let subscriber = tracing_subscriber::registry().with(BufferLayer::new(buf.clone()));
+        with_default(subscriber, || {
+            tracing::info!(subject = "Top Secret Invoice 42", calendar = "Family Holidays", "loaded");
+        });
+        let snap = buf.snapshot();
+        assert_eq!(snap.len(), 1);
+        let line = format!("{} {}", snap[0].message, snap[0].fields);
+        let scrubbed = crate::scrub::Scrubber::new().scrub(&line);
+        assert!(
+            !scrubbed.contains("Secret") && !scrubbed.contains("Invoice") && !scrubbed.contains("Holidays"),
+            "multi-word sensitive values must not leak: raw={line} scrubbed={scrubbed}"
+        );
+    }
+
+    #[test]
+    fn tail_returns_newest_entries_and_total_count() {
+        let buf = LogBuffer::new(10);
+        for i in 0..7 {
+            buf.push(LogEntry {
+                seq: 0,
+                time: chrono::Local::now(),
+                level: Level::INFO,
+                target: "test".into(),
+                spans: String::new(),
+                message: format!("msg {i}"),
+                fields: String::new(),
+            });
+        }
+        let (tail, total) = buf.tail(3);
+        assert_eq!(total, 7);
+        let msgs: Vec<&str> = tail.iter().map(|e| e.message.as_str()).collect();
+        assert_eq!(msgs, vec!["msg 4", "msg 5", "msg 6"]);
+        let (all, total_all) = buf.tail(20);
+        assert_eq!(total_all, 7);
+        assert_eq!(all.len(), 7);
     }
 }

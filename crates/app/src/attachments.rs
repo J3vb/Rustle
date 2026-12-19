@@ -130,6 +130,7 @@ fn create_unique_file(dir: &Path, name: &str, bytes: &[u8]) -> anyhow::Result<Pa
 
 /// Write attachment `index` of a cached message into `dir`. Returns the file written,
 /// and whether a virus scanner looked at it.
+#[cfg_attr(not(test), expect(dead_code, reason = "production callers extract bytes first and call save_bytes"))]
 pub fn save(
     store: &Store,
     message: MessageId,
@@ -139,7 +140,25 @@ pub fn save(
 ) -> anyhow::Result<(PathBuf, bool)> {
     let raw = store.get_body(message)?.ok_or_else(|| anyhow!("message is not downloaded yet"))?;
     let bytes = rustle_protocol::mime::attachment_bytes(&raw, index).ok_or_else(|| anyhow!("attachment not found"))?;
-    let (bytes, checked) = crate::scan::attachment_in_time(bytes, filename.to_string())?;
+    save_bytes(bytes, message, index, filename, dir, None)
+}
+
+/// Scan pre-extracted attachment bytes and write them into `dir`, aborting if `cancel` is set.
+pub fn save_bytes(
+    bytes: Vec<u8>,
+    message: MessageId,
+    index: usize,
+    filename: &str,
+    dir: &Path,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> anyhow::Result<(PathBuf, bool)> {
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst)) {
+        return Err(anyhow!("Rustle locked before the file was saved"));
+    }
+    let (bytes, checked) = crate::scan::attachment_in_time_cancelable(bytes, filename.to_string(), cancel)?;
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst)) {
+        return Err(anyhow!("Rustle locked before the file was saved"));
+    }
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let path = create_unique_file(dir, &safe_file_name(filename), &bytes)?;
     mark_as_downloaded(&path);
@@ -150,11 +169,30 @@ pub fn save(
 /// Write attachment `index` of a cached message to the exact file the user chose.
 /// An existing file is replaced: the system's save window already asked about that.
 /// Returns whether a virus scanner looked at it.
+#[cfg_attr(not(test), expect(dead_code, reason = "production callers extract bytes first and call save_bytes_to"))]
 pub fn save_to(store: &Store, message: MessageId, index: usize, filename: &str, path: &Path) -> anyhow::Result<bool> {
     let raw = store.get_body(message)?.ok_or_else(|| anyhow!("message is not downloaded yet"))?;
     let bytes = rustle_protocol::mime::attachment_bytes(&raw, index).ok_or_else(|| anyhow!("attachment not found"))?;
+    save_bytes_to(bytes, message, index, filename, path, None)
+}
+
+/// Scan pre-extracted attachment bytes and write them to `path`, aborting if `cancel` is set.
+pub fn save_bytes_to(
+    bytes: Vec<u8>,
+    message: MessageId,
+    index: usize,
+    filename: &str,
+    path: &Path,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> anyhow::Result<bool> {
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst)) {
+        return Err(anyhow!("Rustle locked before the file was saved"));
+    }
     // The scanner and the warning get the attachment's own name, not the one typed in the save window.
-    let (bytes, checked) = crate::scan::attachment_in_time(bytes, filename.to_string())?;
+    let (bytes, checked) = crate::scan::attachment_in_time_cancelable(bytes, filename.to_string(), cancel)?;
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst)) {
+        return Err(anyhow!("Rustle locked before the file was saved"));
+    }
     std::fs::write(path, &bytes).with_context(|| format!("writing {}", path.display()))?;
     mark_as_downloaded(path);
     info!(message_id = message.0, index, bytes = bytes.len(), checked, "attachment saved to a chosen place");
@@ -352,5 +390,16 @@ mod tests {
         assert_eq!(p2, dir.path().join("note (2).txt"));
         assert_eq!(std::fs::read(&p1).unwrap(), b"one");
         assert_eq!(std::fs::read(&p2).unwrap(), b"two");
+    }
+
+    #[test]
+    fn save_bytes_aborts_when_cancelled_on_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        assert!(save_bytes(b"secret".to_vec(), MessageId(1), 0, "note.txt", dir.path(), Some(&cancel)).is_err());
+        assert!(!dir.path().join("note.txt").exists());
+        let chosen = dir.path().join("chosen.txt");
+        assert!(save_bytes_to(b"secret".to_vec(), MessageId(1), 0, "note.txt", &chosen, Some(&cancel)).is_err());
+        assert!(!chosen.exists());
     }
 }

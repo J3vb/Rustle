@@ -140,8 +140,8 @@ impl MailView {
         self.answer_delete_question(false, cx);
     }
 
-    /// Which keys work now. While the question before a delete for good is on screen,
-    /// only its own two keys do: no key reaches the mail behind it. The keys that write,
+    /// Which keys work now. While the question before a delete for good or a modal dialog is
+    /// on screen, main-window shortcuts do not reach the mail behind it. The keys that write,
     /// delete or move mail need the mail itself on screen (`MailScreen`).
     pub(super) fn key_context(&self) -> KeyContext {
         let mut keys = KeyContext::default();
@@ -149,20 +149,29 @@ impl MailView {
             keys.add("DeleteQuestion");
             return keys;
         }
-        keys.add("MailView");
-        // Not with something lying over the mail either (settings, the key list, a dialog,
-        // a menu). The drafts, outbox and problems lists leave the mail list in use.
-        let covered = self.folder_dialog.is_some()
-            || self.link_warning.is_some()
-            || self.unsubscribe_ask.is_some()
+        // Blocking dialogs handle their own keys and Esc.
+        let modal = self.folder_dialog.is_some()
             || self.settings_view.is_some()
             || self.event_form.is_some()
             || self.form.is_some()
             || self.password_dialog.is_some()
-            || self.pdf_big.is_some()
-            || self.menu.is_some()
-            || self.keys_open;
-        if self.screen == Screen::Mail && !covered {
+            || self.rules_dialog.is_some()
+            || self.web_form.is_some()
+            || self.pdf_big.is_some();
+        if modal {
+            return keys;
+        }
+        // MailView-owned overlays: only Esc (and ?/F1 for the key list) work until dismissed.
+        if self.link_warning.is_some() || self.unsubscribe_ask.is_some() {
+            keys.add("MailOverlay");
+            return keys;
+        }
+        if self.keys_open {
+            keys.add("KeyList");
+            return keys;
+        }
+        keys.add("MailView");
+        if self.screen == Screen::Mail && self.menu.is_none() {
             keys.add("MailScreen");
         }
         keys

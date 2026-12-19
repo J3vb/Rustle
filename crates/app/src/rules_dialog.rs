@@ -186,8 +186,15 @@ impl RulesDialog {
 
     fn toggle(&mut self, rule: &Rule, cx: &mut Context<Self>) {
         let flipped = Rule { enabled: !rule.enabled, ..rule.clone() };
-        if let Err(e) = self.store.save_rule(&flipped) {
-            self.problem = Some(format!("Could not change the rule: {e}"));
+        match self.store.save_rule(&flipped) {
+            Ok(_) => {
+                if let Some(d) = &mut self.draft
+                    && d.id == rule.id
+                {
+                    d.enabled = flipped.enabled;
+                }
+            }
+            Err(e) => self.problem = Some(format!("Could not change the rule: {e}")),
         }
         self.reload();
         cx.notify();

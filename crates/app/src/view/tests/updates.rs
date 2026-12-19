@@ -180,4 +180,38 @@ fn searching_settings_for_update_finds_the_about_tab(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(cx.debug_bounds("settings-group-about").is_some());
     assert!(cx.debug_bounds("about-update-button").is_some());
+
+    // PR #151 regression: Links and License entries must also appear in Settings search.
+    dialog.update(cx, |d, cx| d.search_for("github", cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("about-source").is_some());
+    dialog.update(cx, |d, cx| d.search_for("license", cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("about-version").is_none());
+    assert!(cx.debug_bounds("settings-group-about").is_some());
+}
+
+#[gpui::test]
+fn update_card_does_not_cover_undo_send_bar(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    rec.events.try_send(Event::UpdateAvailable { version: "0.9.0".into() }).unwrap();
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("update-card").is_some());
+
+    // Simulate an active Undo Send countdown: the floating update card must yield so Undo stays clickable.
+    view.update(cx, |v, _| v.settings.undo_send_seconds = 10);
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("bob@example.com");
+    let compose = view.read_with(cx, |v, _| v.compose.as_deref().cloned().unwrap());
+    compose.update(cx, |c, cx| c.set_body_for_test("Hello", cx));
+    cx.simulate_keystrokes("ctrl-enter");
+    cx.run_until_parked();
+    let send_cmd = rec.take();
+    assert!(!send_cmd.is_empty());
+    rec.events
+        .try_send(Event::SendQueued { account: rustle_domain::AccountId(1), id: rustle_domain::OutboxId(1) })
+        .unwrap();
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("undo-send-button").is_some(), "Undo Send bar is visible");
+    assert!(cx.debug_bounds("update-card").is_none(), "update card yields while Undo Send is active");
 }

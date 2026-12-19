@@ -68,9 +68,14 @@ impl SearchQuery {
                 },
                 None => (None, word),
             };
-            // Keep letters and digits only; punctuation splits words just like the index does.
-            let cleaned: String = term.chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
+            // Keep letters, digits, and Unicode combining marks (NFD accents) so FTS5's
+            // `unicode61 remove_diacritics 2` matches decomposed input without splitting words.
+            let cleaned: String =
+                term.chars().map(|c| if c.is_alphanumeric() || is_combining_mark(c) { c } else { ' ' }).collect();
             for token in cleaned.split_whitespace() {
+                if parts.len() >= MAX_SEARCH_TOKENS {
+                    break;
+                }
                 let phrase = format!("\"{token}\"*");
                 parts.push(match column {
                     Some(c) => format!("{c}:{phrase}"),
@@ -107,6 +112,17 @@ impl SearchQuery {
         }
         true
     }
+}
+
+/// Cap FTS5 query clauses so pasting a huge text block cannot stall SQLite.
+const MAX_SEARCH_TOKENS: usize = 32;
+
+/// True for Unicode combining diacritical marks (used in NFD text such as `e\u{0301}`).
+fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F
+    )
 }
 
 /// The start of a day in local time, as Unix seconds. Takes `2026-12-01`,
@@ -414,5 +430,17 @@ mod tests {
             );
         }
         assert_eq!(store.search_in("anna", &SearchScope::All, SearchOrder::Newest, 50).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn nfd_combining_marks_stay_inside_words_and_token_count_is_capped() {
+        // NFD "cafe\u{0301}" should stay a single search token instead of splitting into "cafe" + "".
+        let nfd = "cafe\u{0301}";
+        assert_eq!(search_query(nfd), Some(format!(r#""{nfd}"*"#)));
+
+        // Over 32 words should be capped cleanly so FTS5 never hits expression-depth limits.
+        let many: String = (0..60).map(|i| format!("w{i}")).collect::<Vec<_>>().join(" ");
+        let parsed = search_query(&many).unwrap();
+        assert_eq!(parsed.split(" AND ").count(), 32);
     }
 }

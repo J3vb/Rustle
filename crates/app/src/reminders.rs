@@ -146,8 +146,12 @@ pub fn find(store: &Store, zone: &DisplayZone, now: NaiveDateTime) -> Vec<Remind
                 continue;
             }
         };
-        let events: Vec<_> =
-            files.iter().flat_map(|(_, ics)| rustle_calendar::parse(ics)).filter(|e| !e.alarms.is_empty()).collect();
+        let all_events: Vec<_> = files.iter().flat_map(|(_, ics)| rustle_calendar::parse(ics)).collect();
+        // Keep all VEvents for any UID that has at least one alarm so STATUS:CANCELLED
+        // and alarm-less RECURRENCE-ID overrides still suppress the master series's reminders.
+        let alarmed_uids: HashSet<String> =
+            all_events.iter().filter(|e| !e.alarms.is_empty()).map(|e| e.uid.clone()).collect();
+        let events: Vec<_> = all_events.into_iter().filter(|e| alarmed_uids.contains(&e.uid)).collect();
         for occ in rustle_calendar::expand(&events, from, to, zone) {
             let event = format!("{}|{}|{}", cal.id.0, occ.uid, occ.start.format("%Y%m%dT%H%M"));
             for at in &occ.reminders {
@@ -217,12 +221,25 @@ impl Reminders {
     pub fn plan(&mut self, found: Vec<Reminder>) {
         let events: HashSet<&str> = found.iter().map(|r| r.event.as_str()).collect();
         self.showing.retain(|r| events.contains(r.event.as_str()));
+        // Refresh shown reminder details when an event's title, location, or end time changed.
+        for shown in &mut self.showing {
+            if let Some(updated) = found.iter().find(|r| r.event == shown.event) {
+                shown.title = updated.title.clone();
+                shown.location = updated.location.clone();
+                shown.start = updated.start;
+                shown.end = updated.end;
+                shown.all_day = updated.all_day;
+            }
+        }
         self.snoozed.retain(|event, _| events.contains(event.as_str()));
         self.planned = found;
     }
 
     /// Put what became due on screen and return it, so a notice can be shown for each.
     pub fn tick(&mut self, now: NaiveDateTime) -> Vec<Reminder> {
+        // Drop reminders whose events have ended without waiting for the next calendar reload.
+        self.showing.retain(|r| !r.over(now));
+        self.snoozed.retain(|event, _| self.planned.iter().any(|r| r.event == *event && !r.over(now)));
         // Several reminders of one event can be due together (a day before and
         // a quarter before, after a weekend): only the latest one is shown.
         let mut due: Vec<&Reminder> = Vec::new();
@@ -512,5 +529,45 @@ pub(crate) mod tests {
         let buttons: Vec<&str> = notice.actions.iter().map(|a| a.label.as_ref()).collect();
         assert_eq!(buttons, vec!["Snooze 10 min", "Dismiss"]);
         assert!(notice.tag.starts_with(TAG_PREFIX) && notice.tag.len() <= 32, "{}", notice.tag);
+    }
+
+    #[test]
+    fn cancelled_recurrence_override_suppresses_reminder_and_edits_and_end_prune_promptly() {
+        let (store, ..) = crate::calendar_state::tests::store_with_events();
+        let cal = store.all_calendars().unwrap()[0].id;
+        // Daily standup on Dec 14, 15, 16 with a 15-min alarm, where Dec 15 is cancelled (no VALARM on override).
+        let ics = format!(
+            "BEGIN:VCALENDAR\r\n\
+             BEGIN:VEVENT\r\nUID:series1\r\nSUMMARY:Daily Sync\r\n\
+             DTSTART:20261214T100000\r\nDTEND:20261214T103000\r\nRRULE:FREQ=DAILY;COUNT=3\r\n\
+             {ALARM_15}END:VEVENT\r\n\
+             BEGIN:VEVENT\r\nUID:series1\r\nRECURRENCE-ID:20261215T100000\r\nSTATUS:CANCELLED\r\n\
+             SUMMARY:Daily Sync\r\nDTSTART:20261215T100000\r\nDTEND:20261215T103000\r\n\
+             END:VEVENT\r\n\
+             END:VCALENDAR\r\n"
+        );
+        store.upsert_calendar_object(cal, "https://x/work/series1.ics", "e1", &ics).unwrap();
+        let found = find(&store, &BRUSSELS, at(14, 8, 0));
+        let days: Vec<NaiveDate> = found.iter().map(|r| r.start.date()).collect();
+        assert_eq!(
+            days,
+            vec![NaiveDate::from_ymd_opt(2026, 12, 14).unwrap(), NaiveDate::from_ymd_opt(2026, 12, 16).unwrap()],
+            "cancelled Dec 15 occurrence must not produce a phantom reminder"
+        );
+
+        // Shown reminder updates title/location on plan(), and prunes on tick() once the event ends.
+        let mut r = Reminders::default();
+        r.plan(found);
+        assert_eq!(r.tick(at(14, 9, 45)).len(), 1);
+        assert_eq!(r.showing[0].title, "Daily Sync");
+
+        let renamed = ics.replace("SUMMARY:Daily Sync", "SUMMARY:Daily Standup Room B");
+        store.upsert_calendar_object(cal, "https://x/work/series1.ics", "e2", &renamed).unwrap();
+        r.plan(find(&store, &BRUSSELS, at(14, 9, 50)));
+        assert_eq!(r.showing[0].title, "Daily Standup Room B");
+
+        // At 10:30 the Dec 14 event is over: tick() must remove it without waiting for plan().
+        assert!(r.tick(at(14, 10, 30)).is_empty());
+        assert!(r.showing.is_empty(), "ended reminder must be pruned immediately in tick()");
     }
 }

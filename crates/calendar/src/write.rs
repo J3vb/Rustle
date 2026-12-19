@@ -48,7 +48,7 @@ pub(crate) fn escape(s: &str) -> String {
 pub(crate) fn fold(line: &str) -> String {
     let mut out = String::new();
     let mut width = 0;
-    for c in line.chars() {
+    for c in line.chars().filter(|c| !c.is_control() || *c == '\t') {
         let len = c.len_utf8();
         if width + len > 75 {
             out.push_str("\r\n ");

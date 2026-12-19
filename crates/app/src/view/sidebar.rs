@@ -337,7 +337,6 @@ impl MailView {
             let closed = self.state.collapsed.account_closed(email);
             let tint = self.account_tint(account_id);
             let syncing = self.state.is_syncing(account_id);
-            let (unread, total) = account_counts(email, &tree.folders, &self.state.hidden);
             col = col.child(
                 div()
                     .id(("account", account_id.0 as u64))
@@ -411,7 +410,10 @@ impl MailView {
                                 .child("sign in"),
                         )
                     })
-                    .when(closed, |d| d.child(counts(format!("account-unread-{}", account_id.0), unread, total)))
+                    .when(closed, |d| {
+                        let (unread, total) = account_counts(email, &tree.folders, &self.state.hidden);
+                        d.child(counts(format!("account-unread-{}", account_id.0), unread, total))
+                    })
                     .child(
                         div()
                             .id(("account-settings", account_id.0 as u64))

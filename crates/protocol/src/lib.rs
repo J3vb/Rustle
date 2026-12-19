@@ -38,6 +38,10 @@ pub enum ProtocolError {
     /// big, not allowed): sending it again as it is will not help.
     #[error("the mail server refused the message: {0}")]
     Rejected(String),
+    /// Sending timed out or dropped after handing the mail to the server: it may already
+    /// have gone out, so automatic retries stop to prevent duplicate delivery.
+    #[error("delivery could not be confirmed ({0}); check Sent before trying again")]
+    SendUncertain(String),
     #[error("not supported: {0}")]
     Unsupported(&'static str),
     #[error("calendar server: {0}")]

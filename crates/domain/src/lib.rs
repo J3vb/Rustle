@@ -750,6 +750,8 @@ pub struct OutgoingDraft {
     pub send_at: Option<i64>,
     /// Send as another address of the account (an alias). `None`: the account's own address.
     pub from: Option<Address>,
+    /// Stable Message-ID persisted when queued in the outbox so retries never mint duplicates.
+    pub message_id: Option<String>,
 }
 
 /// Calendar text inside a mail, with what the receiver should do with it.

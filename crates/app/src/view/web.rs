@@ -66,6 +66,7 @@ impl MailView {
         self.web = Web::Closed;
         self.web_shows = None;
         self.web_page_cache = None;
+        self.dark_page = None;
         cx.notify();
     }
 
@@ -155,6 +156,7 @@ impl MailView {
             || self.settings_view.is_some()
             || self.password_dialog.is_some()
             || self.event_form.is_some()
+            || self.web_form.is_some()
             || self.form.is_some()
             || self.compose.is_some()
             || self.show_drafts
@@ -186,7 +188,7 @@ impl MailView {
         let Web::Ready(pane) = &self.web else { return };
         let pane = pane.clone();
         let Some((id, html)) = wanted else {
-            pane.borrow_mut().hide();
+            pane.borrow_mut().clear();
             return;
         };
         // The page reloads when its pictures change: while checks run it keeps
@@ -406,27 +408,35 @@ impl MailView {
             Web::Ready(pane) if !self.page_is_covered(id) => Some(pane.clone()),
             _ => None,
         };
-        // The web view is a window of its own that GPUI cannot draw over: it stops short
-        // of the update card in the corner, so the card's buttons stay visible.
-        let bottom =
-            if self.state.update_card().is_some() { scaled(super::update_card::CARD_ROOM + 16.) } else { scaled(16.) };
-        div().flex().flex_1().min_h(px(80.)).px(px(16.)).pb(bottom).child(
-            div().debug_selector(|| "page-slot".into()).flex().flex_1().bg(gpui::white()).child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds: Bounds<Pixels>, _, _, _| {
-                        if let Some(pane) = pane {
-                            pane.borrow_mut().place(
-                                f32::from(bounds.origin.x),
-                                f32::from(bounds.origin.y),
-                                f32::from(bounds.size.width),
-                                f32::from(bounds.size.height),
-                            );
-                        }
-                    },
-                )
-                .size_full(),
-            ),
-        )
+        // The web view is a window of its own that GPUI cannot draw over: reserve a
+        // shrinkable spacer below `#page-slot` when the update card overlaps the pane,
+        // while guaranteeing `#page-slot` keeps at least 80px in short windows.
+        let card_room = self.update_card_room();
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(80.))
+            .px(px(16.))
+            .pb(scaled(16.))
+            .child(
+                div().debug_selector(|| "page-slot".into()).flex().flex_1().min_h(px(80.)).bg(gpui::white()).child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds: Bounds<Pixels>, _, _, _| {
+                            if let Some(pane) = pane {
+                                pane.borrow_mut().place(
+                                    f32::from(bounds.origin.x),
+                                    f32::from(bounds.origin.y),
+                                    f32::from(bounds.size.width),
+                                    f32::from(bounds.size.height),
+                                );
+                            }
+                        },
+                    )
+                    .size_full(),
+                ),
+            )
+            .when(card_room > 0., |d| d.child(div().h(px(card_room)).min_h(px(0.)).flex_shrink(1.)))
     }
 }

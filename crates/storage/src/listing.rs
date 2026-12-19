@@ -86,8 +86,8 @@ impl ListOrder {
     fn sql(&self) -> String {
         let dir = if self.ascending { "ASC" } else { "DESC" };
         if self.by == SortBy::Date {
-            // Avoid redundant `date DESC, date DESC` so SQLite uses `messages_folder_date_uid_id` directly.
-            return format!("date {dir}, uid DESC, id DESC");
+            // Match `messages_folder_date_uid_id` (both DESC and reverse ASC) without a temp sort.
+            return format!("date {dir}, uid {dir}, id {dir}");
         }
         let column = match self.by {
             SortBy::Date => unreachable!(),

@@ -126,7 +126,9 @@ pub fn invite_to_store(invite: &str, emails: &[String], answer: Answer) -> Optio
     let mut stack: Vec<String> = Vec::new();
     let mut skipping: Option<usize> = None;
     let (mut uids, mut organizers): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
-    let (mut events, mut rdates) = (0, 0);
+    let (mut calendars, mut events, mut rdates) = (0usize, 0usize, 0usize);
+    let mut event_organizers = 0usize;
+    let mut organizer_lines = 0usize;
     for line in unfold(invite) {
         let (name, raw_value) = crate::ics::name_and_value(&line)?;
         let value = raw_value.trim().to_string();
@@ -134,7 +136,14 @@ pub fn invite_to_store(invite: &str, emails: &[String], answer: Answer) -> Optio
         if name == "BEGIN" {
             stack.push(upper.clone());
             let wanted = match stack.len() {
-                1 => upper == "VCALENDAR",
+                1 => {
+                    if upper == "VCALENDAR" {
+                        calendars += 1;
+                        calendars == 1
+                    } else {
+                        false
+                    }
+                }
                 2 => stack[0] == "VCALENDAR" && (upper == "VEVENT" || upper == "VTIMEZONE"),
                 // A time zone holds only its STANDARD and DAYLIGHT parts; no nested parts inside VEVENT.
                 3 if stack[0] == "VCALENDAR" && stack[1] == "VTIMEZONE" => upper == "STANDARD" || upper == "DAYLIGHT",
@@ -143,8 +152,9 @@ pub fn invite_to_store(invite: &str, emails: &[String], answer: Answer) -> Optio
             if skipping.is_none() && !wanted {
                 skipping = Some(stack.len());
             }
-            if upper == "VEVENT" && stack.len() == 2 && stack[0] == "VCALENDAR" {
+            if upper == "VEVENT" && stack.len() == 2 && stack[0] == "VCALENDAR" && skipping.is_none() {
                 events += 1;
+                event_organizers = 0;
             }
         }
         if skipping.is_none() {
@@ -163,6 +173,14 @@ pub fn invite_to_store(invite: &str, emails: &[String], answer: Answer) -> Optio
                     uids.push(value.clone());
                     kept.push(line.clone());
                 }
+                "ORGANIZER" if in_event => {
+                    event_organizers += 1;
+                    organizer_lines += 1;
+                    if event_organizers > 1 {
+                        return None;
+                    }
+                    kept.push(line.clone());
+                }
                 _ => kept.push(line.clone()),
             }
         }
@@ -176,7 +194,7 @@ pub fn invite_to_store(invite: &str, emails: &[String], answer: Answer) -> Optio
             stack.pop();
         }
     }
-    if !stack.is_empty() {
+    if !stack.is_empty() || calendars != 1 || organizer_lines != events {
         return None;
     }
     let text: String = kept.iter().map(|l| fold(l)).collect();
@@ -314,5 +332,27 @@ mod tests {
             BEGIN:VALARM\r\nACTION:EMAIL\r\nATTENDEE:mailto:jo@example.org\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\n\
             END:VEVENT\r\nEND:VCALENDAR\r\n";
         assert!(with_my_answer(only_alarm, &me(), Answer::Accept).is_none());
+    }
+
+    #[test]
+    fn bare_cr_duplicate_organizer_and_second_vcalendar_are_rejected() {
+        // Bare CR line endings unfold cleanly without smuggling a second line.
+        let cr_invite = INVITE.replace("\r\n", "\r");
+        let out = invite_to_store(&cr_invite, &me(), Answer::Accept).unwrap();
+        assert!(!out.contains("VALARM") && !out.contains("METHOD"));
+
+        // Duplicate ORGANIZER in one VEVENT is rejected.
+        let dup_org = INVITE.replace(
+            "ORGANIZER;CN=Ann:mailto:ann@example.org\r\n",
+            "ORGANIZER;CN=Ann:mailto:ann@example.org\r\nORGANIZER:mailto:evil@example.org\r\n",
+        );
+        assert!(invite_to_store(&dup_org, &me(), Answer::Accept).is_none());
+
+        // Second VCALENDAR in one payload is rejected.
+        let two_cals = format!(
+            "{INVITE}BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:m-1@example.org\r\nDTSTART:20261216T090000Z\r\n\
+             ORGANIZER:mailto:ann@example.org\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        assert!(invite_to_store(&two_cals, &me(), Answer::Accept).is_none());
     }
 }

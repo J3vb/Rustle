@@ -127,13 +127,51 @@ fn read_pages(r: &mut Reader) -> Result<PdfPreview, String> {
         last = number;
         let size = imagesize::blob_size(&png).map_err(|_| "bad reply: not a picture")?;
         if !matches!(imagesize::image_type(&png), Ok(imagesize::ImageType::Png))
+            || size.width == 0
+            || size.height == 0
+            || png.len() > MAX_PAGE_PNG_BYTES
             || (size.width as f64) * (size.height as f64) > MAX_PAGE_PIXELS as f64 * 1.02
+            || !safe_png_chunks(&png)
         {
             return Err("bad reply: picture too big".into());
         }
         pages.push(PdfPage { png, width, height, number });
     }
     Ok(PdfPreview { pages, total_pages })
+}
+
+/// Hard cap on a single rendered page PNG from the sandboxed PDF worker.
+const MAX_PAGE_PNG_BYTES: usize = 24 * 1024 * 1024;
+
+/// Walk PNG chunks to reject truncated/malformed containers, animated PNGs (`acTL`/`fcTL`/`fdAT`),
+/// and compressed metadata bomb chunks (`zTXt`/`iCCP`/`iTXt`) before parent-process decode.
+fn safe_png_chunks(png: &[u8]) -> bool {
+    const SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if png.get(..8) != Some(SIG.as_slice()) {
+        return false;
+    }
+    let mut at = 8usize;
+    let mut saw_ihdr = false;
+    while at < png.len() {
+        let Some(len_bytes) = png.get(at..at + 4) else { return false };
+        let Some(kind) = png.get(at + 4..at + 8) else { return false };
+        let len = u32::from_be_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]) as usize;
+        let Some(next) = at.checked_add(12).and_then(|n| n.checked_add(len)) else { return false };
+        if next > png.len() {
+            return false;
+        }
+        if matches!(kind, b"acTL" | b"fcTL" | b"fdAT" | b"zTXt" | b"iCCP" | b"iTXt") {
+            return false;
+        }
+        if kind == b"IHDR" {
+            saw_ihdr = true;
+        }
+        if kind == b"IEND" {
+            return saw_ihdr && next == png.len();
+        }
+        at = next;
+    }
+    false
 }
 
 fn put_u32(out: &mut Vec<u8>, v: u32) {
@@ -243,5 +281,38 @@ mod tests {
         let preview =
             PdfPreview { pages: vec![PdfPage { png, width: 640.0, height: 640.0, number: 1 }], total_pages: 1 };
         assert!(decode_reply(&encode_reply(Rights::Low, &Ok(preview))).is_err());
+
+        // Helper to wrap raw PNG chunks with minimal signature + IHDR + extra chunk + IEND.
+        let make_png = |w: u32, h: u32, extra: Option<&[u8; 4]>| {
+            let mut p = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+            p.extend_from_slice(&13u32.to_be_bytes());
+            p.extend_from_slice(b"IHDR");
+            p.extend_from_slice(&w.to_be_bytes());
+            p.extend_from_slice(&h.to_be_bytes());
+            p.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+            if let Some(chunk) = extra {
+                p.extend_from_slice(&0u32.to_be_bytes());
+                p.extend_from_slice(chunk);
+                p.extend_from_slice(&[0; 4]);
+            }
+            p.extend_from_slice(&0u32.to_be_bytes());
+            p.extend_from_slice(b"IEND");
+            p.extend_from_slice(&[0; 4]);
+            p
+        };
+        for bad in [
+            make_png(0, 100, None),
+            make_png(100, 0, None),
+            make_png(100, 100, Some(b"acTL")),
+            make_png(100, 100, Some(b"zTXt")),
+            make_png(100, 100, Some(b"iCCP")),
+            make_png(100, 100, Some(b"iTXt")),
+        ] {
+            let preview = PdfPreview {
+                pages: vec![PdfPage { png: bad, width: 100.0, height: 100.0, number: 1 }],
+                total_pages: 1,
+            };
+            assert!(decode_reply(&encode_reply(Rights::Low, &Ok(preview))).is_err());
+        }
     }
 }

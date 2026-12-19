@@ -31,7 +31,7 @@ pub fn start(view: &Entity<MailView>, show: fn(&mut App), cx: &mut App) {
             tracing::debug!(?event, "tray icon used");
             cx.update(|cx| match event {
                 TrayEvent::Show => show(cx),
-                TrayEvent::Quit => cx.quit(),
+                TrayEvent::Quit => crate::view::quit_from_anywhere(cx),
             });
         }
     })

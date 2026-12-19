@@ -246,7 +246,10 @@ impl UnlockView {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |view, cx| match result {
-                Ok(key) => cx.emit(UnlockEvent::Unlocked(key)),
+                Ok(key) => {
+                    view.password.update(cx, |p, cx| p.set_text("", cx));
+                    cx.emit(UnlockEvent::Unlocked(key));
+                }
                 Err(VaultError::WrongPassword) => {
                     view.password.update(cx, |p, cx| p.set_text("", cx));
                     view.fail("That password is not right. Try again.", cx);

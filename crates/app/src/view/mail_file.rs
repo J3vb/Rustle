@@ -148,7 +148,11 @@ impl MailView {
         cx.spawn(async move |this, cx| {
             let result = match chosen.await {
                 Ok(Ok(Some(path))) => {
-                    let Some(store) = this.update(cx, |view, cx| view.store_if_unlocked(cx)).ok().flatten() else {
+                    let Some((store, locked)) = this
+                        .update(cx, |view, cx| view.store_if_unlocked(cx).map(|s| (s, view.lock_flag(cx))))
+                        .ok()
+                        .flatten()
+                    else {
                         return;
                     };
                     crate::scan::on_own_thread(move || {
@@ -157,8 +161,16 @@ impl MailView {
                             .get_body(id)
                             .map_err(std::io::Error::other)?
                             .ok_or_else(|| std::io::Error::other("Open the mail first, so Rustle downloads it."))?;
+                        drop(store);
+                        if locked.load(std::sync::atomic::Ordering::SeqCst) {
+                            return Err(std::io::Error::other("Rustle locked before the mail was saved"));
+                        }
                         // A flagged attachment must not reach the disk inside the mail either.
-                        let (raw, checked) = crate::scan::whole_mail_in_time(raw).map_err(std::io::Error::other)?;
+                        let (raw, checked) = crate::scan::whole_mail_in_time_cancelable(raw, Some(&locked))
+                            .map_err(std::io::Error::other)?;
+                        if locked.load(std::sync::atomic::Ordering::SeqCst) {
+                            return Err(std::io::Error::other("Rustle locked before the mail was saved"));
+                        }
                         std::fs::write(&path, &raw)?;
                         crate::attachments::mark_as_downloaded(&path);
                         Ok((path, checked))

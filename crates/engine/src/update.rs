@@ -58,29 +58,40 @@ pub trait HttpGet: Send + Sync {
 
 pub struct WebGet;
 
+fn update_client() -> Result<&'static reqwest::Client, EngineError> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c);
+    }
+    let built = reqwest::Client::builder()
+        .timeout(Duration::from_secs(300))
+        .no_proxy()
+        .dns_resolver(std::sync::Arc::new(rustle_protocol::net::PublicOnly))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 {
+                attempt.error("too many update redirects")
+            } else if !rustle_protocol::net::is_public_url(attempt.url(), true) {
+                attempt.error("update redirect left public https")
+            } else {
+                attempt.follow()
+            }
+        }))
+        .user_agent("Rustle-updater")
+        .build()
+        .map_err(|e| EngineError::Server(e.to_string()))?;
+    Ok(CLIENT.get_or_init(|| built))
+}
+
 #[async_trait]
 impl HttpGet for WebGet {
     async fn get(&self, url: &str, limit: usize) -> Result<Vec<u8>, EngineError> {
-        if !url.starts_with("https://") {
-            return Err(EngineError::Invalid("update URL must use https".into()));
+        let parsed = reqwest::Url::parse(url).map_err(|_| EngineError::Invalid("bad update URL".into()))?;
+        if !rustle_protocol::net::is_public_url(&parsed, true) {
+            return Err(EngineError::Invalid("update URL must use public https".into()));
         }
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(300))
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                if attempt.previous().len() >= 10 {
-                    attempt.error("too many update redirects")
-                } else if attempt.url().scheme() != "https" {
-                    attempt.error("update redirect left https")
-                } else {
-                    attempt.follow()
-                }
-            }))
-            .user_agent("Rustle-updater")
-            .build()
-            .map_err(|e| EngineError::Server(e.to_string()))?;
+        let client = update_client()?;
         let mut resp = client
-            .get(url)
+            .get(parsed)
             .header(reqwest::header::ACCEPT, "application/vnd.github+json, application/octet-stream")
             .send()
             .await
@@ -148,16 +159,19 @@ pub fn pick_offer(release_json: &[u8], current: &str) -> Result<Option<Offer>, E
         warn!(tag = %release.tag_name, "release tag is not a version, ignored");
         return Ok(None);
     };
-    if new <= now {
+    if !new.pre.is_empty() || new <= now {
         return Ok(None);
     }
     let url = |name: &str| release.assets.iter().find(|a| a.name == name).map(|a| a.browser_download_url.clone());
     match (url(EXE_ASSET), url(SIG_ASSET)) {
-        (Some(exe_url), Some(sig_url)) if exe_url.starts_with("https://") && sig_url.starts_with("https://") => {
+        (Some(exe_url), Some(sig_url))
+            if reqwest::Url::parse(&exe_url).is_ok_and(|u| rustle_protocol::net::is_public_url(&u, true))
+                && reqwest::Url::parse(&sig_url).is_ok_and(|u| rustle_protocol::net::is_public_url(&u, true)) =>
+        {
             Ok(Some(Offer { version, exe_url, sig_url }))
         }
         (Some(_), Some(_)) => {
-            warn!(%version, "release asset URL does not use https, ignored");
+            warn!(%version, "release asset URL is not public https, ignored");
             Ok(None)
         }
         _ => {
@@ -297,12 +311,16 @@ fn write_atomic(dir: &std::path::Path, dest: &std::path::Path, bytes: &[u8]) -> 
 
 fn remove_old_downloads(dir: &std::path::Path, keep_exe: &std::path::Path, keep_sig: &std::path::Path) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let own_part_prefix = format!(".rustle-{}-", std::process::id());
     for e in entries.flatten() {
         let p = e.path();
         if p == keep_exe || p == keep_sig {
             continue;
         }
         let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.starts_with(&own_part_prefix) && name.ends_with(".part") {
+            continue;
+        }
         if (name.starts_with("rustle-") || name.starts_with(".rustle-"))
             && (name.ends_with(".exe") || name.ends_with(".exe.minisig") || name.ends_with(".part"))
         {
@@ -344,9 +362,9 @@ mod tests {
             "draft": false,
             "prerelease": prerelease,
             "assets": [
-                {"name": "rustle.exe", "browser_download_url": "https://x/rustle.exe"},
-                {"name": "rustle.exe.sha256", "browser_download_url": "https://x/rustle.exe.sha256"},
-                {"name": "rustle.exe.minisig", "browser_download_url": "https://x/rustle.exe.minisig"},
+                {"name": "rustle.exe", "browser_download_url": "https://releases.example.com/rustle.exe"},
+                {"name": "rustle.exe.sha256", "browser_download_url": "https://releases.example.com/rustle.exe.sha256"},
+                {"name": "rustle.exe.minisig", "browser_download_url": "https://releases.example.com/rustle.exe.minisig"},
             ]
         })
         .to_string()
@@ -369,16 +387,16 @@ mod tests {
     /// GitHub with one release: `exe` and a signature of `signed` with `comment`.
     fn web(tag: &str, exe: &[u8], keys: &KeyPair, signed: &[u8], comment: &str) -> FakeWeb {
         let mut files = HashMap::new();
-        files.insert("https://api/latest".to_string(), release(tag, false));
-        files.insert("https://x/rustle.exe".to_string(), exe.to_vec());
-        files.insert("https://x/rustle.exe.minisig".to_string(), sign(keys, signed, comment));
+        files.insert("https://api.example.com/latest".to_string(), release(tag, false));
+        files.insert("https://releases.example.com/rustle.exe".to_string(), exe.to_vec());
+        files.insert("https://releases.example.com/rustle.exe.minisig".to_string(), sign(keys, signed, comment));
         FakeWeb { files, ..Default::default() }
     }
 
     fn cfg(dir: &std::path::Path, current: &str, keys: &KeyPair) -> UpdateConfig {
         UpdateConfig {
             current_version: current.into(),
-            releases_url: "https://api/latest".into(),
+            releases_url: "https://api.example.com/latest".into(),
             dir: dir.to_path_buf(),
             interval: Duration::from_secs(86_400),
             check_by_itself: true,
@@ -391,14 +409,15 @@ mod tests {
         assert!(pick_offer(&release("v0.2.0", false), "0.1.0").unwrap().is_some());
         assert!(pick_offer(&release("v0.1.0", false), "0.1.0").unwrap().is_none(), "same version");
         assert!(pick_offer(&release("v0.0.9", false), "0.1.0").unwrap().is_none(), "older");
-        assert!(pick_offer(&release("v0.3.0", true), "0.1.0").unwrap().is_none(), "pre-release");
+        assert!(pick_offer(&release("v0.3.0", true), "0.1.0").unwrap().is_none(), "pre-release flag");
+        assert!(pick_offer(&release("v0.3.0-beta.1", false), "0.1.0").unwrap().is_none(), "semver pre-release tag");
         assert!(pick_offer(&release("nightly", false), "0.1.0").unwrap().is_none(), "not a version");
         assert_eq!(pick_offer(&release("v0.10.0", false), "0.9.0").unwrap().unwrap().version, "0.10.0", "10 > 9");
         let no_assets = br#"{"tag_name":"v9.0.0","assets":[]}"#;
         assert!(pick_offer(no_assets, "0.1.0").unwrap().is_none());
         let unsigned = br#"{"tag_name":"v9.0.0","assets":[
-            {"name":"rustle.exe","browser_download_url":"https://x/rustle.exe"},
-            {"name":"rustle.exe.sha256","browser_download_url":"https://x/rustle.exe.sha256"}]}"#;
+            {"name":"rustle.exe","browser_download_url":"https://releases.example.com/rustle.exe"},
+            {"name":"rustle.exe.sha256","browser_download_url":"https://releases.example.com/rustle.exe.sha256"}]}"#;
         assert!(pick_offer(unsigned, "0.1.0").unwrap().is_none(), "a release without a signature is never offered");
     }
 
@@ -443,30 +462,48 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("rustle-0.1.5.exe"), b"old").unwrap();
         std::fs::write(dir.path().join("rustle-0.1.5.exe.minisig"), b"oldsig").unwrap();
+        let own_part = dir.path().join(format!(".rustle-{}-99.part", std::process::id()));
+        let foreign_part = dir.path().join(".rustle-0-1.part");
+        std::fs::write(&own_part, b"in-flight").unwrap();
+        std::fs::write(&foreign_part, b"stale").unwrap();
         let keys = key(KeyAlgorithm::Ed25519);
         let w = web("v0.2.0", b"new exe", &keys, b"new exe", "rustle 0.2.0");
         let offer = find(&w, &cfg(dir.path(), "0.1.0", &keys)).await.unwrap().unwrap();
         assert_eq!(offer.version, "0.2.0");
-        assert_eq!(*w.asked.lock().unwrap(), ["https://api/latest"], "finding downloads nothing else");
+        assert_eq!(*w.asked.lock().unwrap(), ["https://api.example.com/latest"], "finding downloads nothing else");
         let ready = download(&w, &cfg(dir.path(), "0.1.0", &keys)).await.unwrap();
         assert_eq!(ready.version, "0.2.0");
         assert_eq!(std::fs::read(&ready.path).unwrap(), b"new exe");
         assert!(sig_path_for(&ready.path).exists(), "sidecar signature saved for install-time verification");
         assert!(!dir.path().join("rustle-0.1.5.exe").exists(), "older downloads are cleaned up");
         assert!(!dir.path().join("rustle-0.1.5.exe.minisig").exists(), "older signatures are cleaned up");
+        assert!(own_part.exists(), "in-flight .part files from this process are preserved");
+        assert!(!foreign_part.exists(), "stale .part files from older processes are cleaned up");
         w.asked.lock().unwrap().clear();
         let again = download(&w, &cfg(dir.path(), "0.1.0", &keys)).await.unwrap();
         assert_eq!(again, ready);
-        assert!(!w.asked.lock().unwrap().contains(&"https://x/rustle.exe".to_string()), "not downloaded twice");
+        assert!(
+            !w.asked.lock().unwrap().contains(&"https://releases.example.com/rustle.exe".to_string()),
+            "not downloaded twice"
+        );
     }
 
     #[tokio::test]
-    async fn non_https_urls_are_refused() {
+    async fn non_https_and_private_urls_are_refused() {
         let http_asset = br#"{"tag_name":"v9.0.0","assets":[
-            {"name":"rustle.exe","browser_download_url":"http://x/rustle.exe"},
-            {"name":"rustle.exe.minisig","browser_download_url":"https://x/rustle.exe.minisig"}]}"#;
+            {"name":"rustle.exe","browser_download_url":"http://releases.example.com/rustle.exe"},
+            {"name":"rustle.exe.minisig","browser_download_url":"https://releases.example.com/rustle.exe.minisig"}]}"#;
         assert!(pick_offer(http_asset, "0.1.0").unwrap().is_none());
+        let local_asset = br#"{"tag_name":"v9.0.0","assets":[
+            {"name":"rustle.exe","browser_download_url":"https://127.0.0.1/rustle.exe"},
+            {"name":"rustle.exe.minisig","browser_download_url":"https://releases.example.com/rustle.exe.minisig"}]}"#;
+        assert!(pick_offer(local_asset, "0.1.0").unwrap().is_none(), "loopback asset URL is refused");
+        let single_label = br#"{"tag_name":"v9.0.0","assets":[
+            {"name":"rustle.exe","browser_download_url":"https://intranet/rustle.exe"},
+            {"name":"rustle.exe.minisig","browser_download_url":"https://intranet/rustle.exe.minisig"}]}"#;
+        assert!(pick_offer(single_label, "0.1.0").unwrap().is_none(), "single-label asset URL is refused");
         assert!(WebGet.get("http://127.0.0.1/latest", 1024).await.is_err());
+        assert!(WebGet.get("https://127.0.0.1/latest", 1024).await.is_err());
     }
 
     #[tokio::test]
@@ -495,7 +532,7 @@ mod tests {
         let keys = key(KeyAlgorithm::Ed25519);
         let w = web("v0.1.0", b"x", &keys, b"x", "rustle 0.1.0");
         assert!(find(&w, &cfg(dir.path(), "0.1.0", &keys)).await.unwrap().is_none());
-        assert_eq!(*w.asked.lock().unwrap(), ["https://api/latest"]);
+        assert_eq!(*w.asked.lock().unwrap(), ["https://api.example.com/latest"]);
     }
 
     #[tokio::test]
@@ -513,6 +550,9 @@ mod tests {
             check(&offline, &cfg(dir.path(), "0.1.0", &keys)).await,
             crate::Event::UpdateCheckFailed { error: EngineError::Server("HTTP 404".into()).to_string() }
         );
-        assert!(w.asked.lock().unwrap().iter().all(|u| u == "https://api/latest"), "a check downloads no exe");
+        assert!(
+            w.asked.lock().unwrap().iter().all(|u| u == "https://api.example.com/latest"),
+            "a check downloads no exe"
+        );
     }
 }

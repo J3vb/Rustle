@@ -545,12 +545,13 @@ impl SessionPool {
         let mut groups: Vec<(MessageLocation, Vec<Changed>)> = Vec::new();
         {
             let mut all = on_its_way.all();
+            let fetched = self.store.message_flags_and_locations(messages).unwrap_or_default();
             for id in messages {
-                let (before, loc) = match (self.store.message_flags(*id), self.store.message_location(*id)) {
-                    (Ok(f), Ok(l)) => (f, l),
+                let Some((before, loc)) = fetched.get(id) else {
                     // Gone in the meantime (moved or deleted): nothing to change.
-                    _ => continue,
+                    continue;
                 };
+                let (before, loc) = (*before, loc.clone());
                 let after = change.apply(before);
                 let differs = after != before;
                 if !differs && !OnItsWay::same_flag_on_its_way_locked(&all, number, *id, change) {
@@ -660,9 +661,10 @@ impl SessionPool {
                         report.changed += list.iter().filter(|c| c.2).count();
                         {
                             let mut all = on_its_way.all();
+                            let current = self.store.messages_flags(&ids).unwrap_or_default();
                             let mut updates = Vec::with_capacity(list.len());
                             for (id, ..) in &list {
-                                if let Ok(now) = self.store.message_flags(*id) {
+                                if let Some(&now) = current.get(id) {
                                     let mine = OnItsWay::mine_alone_locked(&all, on_its_way.number, *id, change);
                                     updates.push((*id, mine.apply(now)));
                                 }
@@ -683,9 +685,10 @@ impl SessionPool {
                         warn!(folder = %folder_label(&loc.folder_path), error = %e, "flag change failed, undone locally");
                         {
                             let mut all = on_its_way.all();
+                            let current = self.store.messages_flags(&ids).unwrap_or_default();
                             let mut rollbacks = Vec::with_capacity(list.len());
                             for (id, ..) in &list {
-                                if let Ok(now) = self.store.message_flags(*id) {
+                                if let Some(&now) = current.get(id) {
                                     rollbacks.push((
                                         *id,
                                         OnItsWay::take_back_locked(&mut all, on_its_way.number, change, *id, now),

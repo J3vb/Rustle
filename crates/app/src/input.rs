@@ -7,10 +7,10 @@ use std::time::Instant;
 
 use gpui::prelude::*;
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity, EntityInputHandler,
-    EventEmitter, FocusHandle, Focusable, GlobalElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, TextRun, UTF16Selection,
-    UnderlineStyle, Window, actions, div, fill, point, px, relative, size,
+    App, Bounds, Context, CursorStyle, ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter,
+    FocusHandle, Focusable, GlobalElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle,
+    Window, actions, div, fill, point, px, relative, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -146,6 +146,7 @@ impl TextInput {
     pub fn select_everything(&mut self, cx: &mut Context<Self>) {
         self.selected_range = 0..self.content.len();
         self.selection_reversed = false;
+        self.marked_range = None;
         cx.notify();
     }
 
@@ -167,13 +168,15 @@ impl TextInput {
             return;
         }
         let cursor = self.cursor_offset();
-        self.history.record(
-            (self.content.clone(), self.selected_range.clone()),
-            Edit::Other,
-            cursor,
-            0,
-            Instant::now(),
-        );
+        if !self.masked {
+            self.history.record(
+                (self.content.clone(), self.selected_range.clone()),
+                Edit::Other,
+                cursor,
+                0,
+                Instant::now(),
+            );
+        }
         self.content = SharedString::default();
         self.selected_range = 0..0;
         self.selection_reversed = false;
@@ -195,13 +198,15 @@ impl TextInput {
     /// Replace `range` with `text` as one change the user made, so Ctrl+Z can take it back.
     fn edit(&mut self, range: Range<usize>, text: &str, edit: Edit, window: &mut Window, cx: &mut Context<Self>) {
         let after = range.start + text.len();
-        self.history.record(
-            (self.content.clone(), self.selected_range.clone()),
-            edit,
-            self.cursor_offset(),
-            after,
-            Instant::now(),
-        );
+        if !self.masked {
+            self.history.record(
+                (self.content.clone(), self.selected_range.clone()),
+                edit,
+                self.cursor_offset(),
+                after,
+                Instant::now(),
+            );
+        }
         self.content = (self.content[..range.start].to_owned() + text + &self.content[range.end..]).into();
         self.selected_range = after..after;
         self.selection_reversed = false;
@@ -223,6 +228,9 @@ impl TextInput {
     }
 
     fn undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
+        if self.masked {
+            return;
+        }
         let now = (self.content.clone(), self.selected_range.clone());
         if let Some(before) = self.history.undo(now) {
             self.restore(before, window, cx);
@@ -230,6 +238,9 @@ impl TextInput {
     }
 
     fn redo(&mut self, _: &Redo, window: &mut Window, cx: &mut Context<Self>) {
+        if self.masked {
+            return;
+        }
         let now = (self.content.clone(), self.selected_range.clone());
         if let Some(after) = self.history.redo(now) {
             self.restore(after, window, cx);
@@ -364,6 +375,7 @@ impl TextInput {
     fn select_range(&mut self, range: Range<usize>, window: &Window, cx: &mut Context<Self>) {
         self.selected_range = range;
         self.selection_reversed = false;
+        self.marked_range = None;
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify()
     }
@@ -387,13 +399,13 @@ impl TextInput {
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         if !self.masked && !self.selected_range.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(self.content[self.selected_range.clone()].to_string()));
+            crate::view::write_clipboard(self.content[self.selected_range.clone()].to_string(), cx);
         }
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
         if !self.masked && !self.selected_range.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(self.content[self.selected_range.clone()].to_string()));
+            crate::view::write_clipboard(self.content[self.selected_range.clone()].to_string(), cx);
             self.edit(self.selected_range.clone(), "", Edit::Other, window, cx);
         }
     }
@@ -401,6 +413,7 @@ impl TextInput {
     fn move_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
         self.selected_range = offset..offset;
         self.selection_reversed = false;
+        self.marked_range = None;
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify()
     }
@@ -422,7 +435,7 @@ impl TextInput {
     /// Byte offset in the drawn text back to byte offset in the content.
     fn content_offset(&self, offset: usize) -> usize {
         if !self.masked {
-            return offset;
+            return self.content.floor_char_boundary(offset.min(self.content.len()));
         }
         let chars = offset / MASK.len_utf8();
         self.content.char_indices().nth(chars).map(|(i, _)| i).unwrap_or(self.content.len())
@@ -441,6 +454,9 @@ impl TextInput {
         if position.y > bounds.bottom() {
             return self.content.len();
         }
+        if line.text != self.display_text() {
+            return self.cursor_offset().min(self.content.len());
+        }
         self.content_offset(line.closest_index_for_x(position.x - bounds.left()))
     }
 
@@ -454,6 +470,7 @@ impl TextInput {
             self.selection_reversed = !self.selection_reversed;
             self.selected_range = self.selected_range.end..self.selected_range.start;
         }
+        self.marked_range = None;
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify()
     }
@@ -485,11 +502,15 @@ impl TextInput {
     }
 
     fn range_to_utf16(&self, range: &Range<usize>) -> Range<usize> {
-        self.offset_to_utf16(range.start)..self.offset_to_utf16(range.end)
+        let a = self.offset_to_utf16(range.start);
+        let b = self.offset_to_utf16(range.end);
+        a.min(b)..a.max(b)
     }
 
     fn range_from_utf16(&self, range_utf16: &Range<usize>) -> Range<usize> {
-        self.offset_from_utf16(range_utf16.start)..self.offset_from_utf16(range_utf16.end)
+        let a = self.offset_from_utf16(range_utf16.start);
+        let b = self.offset_from_utf16(range_utf16.end);
+        a.min(b)..a.max(b)
     }
 
     fn previous_boundary(&self, offset: usize) -> usize {
@@ -532,6 +553,7 @@ impl EntityInputHandler for TextInput {
     fn set_selected_text_range(&mut self, range_utf16: Range<usize>, window: &mut Window, cx: &mut Context<Self>) {
         self.selected_range = self.range_from_utf16(&range_utf16);
         self.selection_reversed = false;
+        self.marked_range = None;
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify();
     }
@@ -590,7 +612,7 @@ impl EntityInputHandler for TextInput {
             .map(|r| self.range_from_utf16(r))
             .or(self.marked_range.clone())
             .unwrap_or(self.selected_range.clone());
-        if self.marked_range.is_none() {
+        if self.marked_range.is_none() && !self.masked {
             let before = (self.content.clone(), self.selected_range.clone());
             self.history.record(before, Edit::Other, self.cursor_offset(), range.start, Instant::now());
         }

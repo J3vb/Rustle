@@ -17,16 +17,61 @@ fn service_name() -> String {
     service_name_for(std::env::var_os("RUSTLE_HOME").as_deref())
 }
 
-fn service_name_for(home: Option<&std::ffi::OsStr>) -> String {
-    let Some(home) = home.filter(|h| !h.is_empty()) else {
-        return SERVICE.to_string();
-    };
+/// Normalize `RUSTLE_HOME` before hashing so path-spelling differences (trailing slashes,
+/// forward/back slashes, or ASCII case on Windows) resolve to the same keyring service.
+fn normalize_home_path(raw: &str, windows: bool) -> String {
+    let mut s = if windows { raw.replace('\\', "/").to_ascii_lowercase() } else { raw.to_string() };
+    while s.contains("//") {
+        s = s.replace("//", "/");
+    }
+    while s.len() > 1 && s.ends_with('/') && !(windows && s.len() == 3 && s.as_bytes()[1] == b':') {
+        s.pop();
+    }
+    s
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf29ce484222325;
-    for b in home.to_string_lossy().as_bytes() {
+    for b in bytes {
         hash ^= u64::from(*b);
         hash = hash.wrapping_mul(0x100000001b3);
     }
-    format!("{SERVICE}-{hash:016x}")
+    hash
+}
+
+fn service_name_for(home: Option<&std::ffi::OsStr>) -> String {
+    service_name_for_os(home, cfg!(windows))
+}
+
+fn service_name_for_os(home: Option<&std::ffi::OsStr>, windows: bool) -> String {
+    let Some(home) = home.filter(|h| !h.is_empty()) else {
+        return SERVICE.to_string();
+    };
+    let normalized = normalize_home_path(&home.to_string_lossy(), windows);
+    format!("{SERVICE}-{:016x}", fnv1a_64(normalized.as_bytes()))
+}
+
+/// Previous keyring service names to probe and migrate from when `RUSTLE_HOME` is active,
+/// in priority order:
+/// 1. The pre-normalization raw-path hash (`rustle-<raw_hash>`) if normalization changed it
+///    (e.g. `C:\Users\Alice\Rustle` -> `c:/users/alice/rustle` on Windows).
+/// 2. The legacy unscoped `"rustle"` service from before `RUSTLE_HOME` scoping.
+fn legacy_services_for_os(home: Option<&std::ffi::OsStr>, windows: bool) -> Vec<String> {
+    let Some(home) = home.filter(|h| !h.is_empty()) else {
+        return Vec::new();
+    };
+    let scoped = service_name_for_os(Some(home), windows);
+    let raw = format!("{SERVICE}-{:016x}", fnv1a_64(home.to_string_lossy().as_bytes()));
+    let mut out = Vec::with_capacity(2);
+    if raw != scoped {
+        out.push(raw);
+    }
+    out.push(SERVICE.to_string());
+    out
+}
+
+fn legacy_services() -> Vec<String> {
+    legacy_services_for_os(std::env::var_os("RUSTLE_HOME").as_deref(), cfg!(windows))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -74,11 +119,11 @@ impl KeyringSecrets {
     }
 }
 
-struct ServiceSecrets(&'static str);
+struct ServiceSecrets(String);
 
 impl SecretStore for ServiceSecrets {
     fn get(&self, account: AccountId, kind: SecretKind) -> Result<Option<String>, AccountsError> {
-        match KeyringSecrets::entry_in(self.0, account, kind)?.get_password() {
+        match KeyringSecrets::entry_in(&self.0, account, kind)?.get_password() {
             Ok(v) => Ok(Some(v)),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(e) => Err(AccountsError::Secret(e.to_string())),
@@ -86,13 +131,13 @@ impl SecretStore for ServiceSecrets {
     }
 
     fn set(&self, account: AccountId, kind: SecretKind, value: &str) -> Result<(), AccountsError> {
-        KeyringSecrets::entry_in(self.0, account, kind)?
+        KeyringSecrets::entry_in(&self.0, account, kind)?
             .set_password(value)
             .map_err(|e| AccountsError::Secret(e.to_string()))
     }
 
     fn delete(&self, account: AccountId, kind: SecretKind) -> Result<(), AccountsError> {
-        match KeyringSecrets::entry_in(self.0, account, kind)?.delete_credential() {
+        match KeyringSecrets::entry_in(&self.0, account, kind)?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(e) => Err(AccountsError::Secret(e.to_string())),
         }
@@ -158,61 +203,129 @@ impl rustle_storage::KeySlot for ReadOnlySlot<'_> {
 }
 
 /// Load the profile's key slot from `scoped`. When `RUSTLE_HOME` is active and an existing
-/// encrypted database has no scoped slot yet, check `legacy` (`"rustle"`) and accept it only
-/// after verifying a device key opens the database (or returning a password-locked slot so
-/// the unlock screen / CLI verifies it against the database before migration commits).
+/// encrypted database has no scoped slot yet, probe `legacy_slots` in priority order (the
+/// pre-normalization raw-path scoped service first, then unscoped `"rustle"`) and accept a
+/// device key only after verifying it opens the database (or returning a password-locked slot
+/// so the unlock screen / CLI verifies it before migration commits).
+/// Transient busy/IO probe failures are propagated instead of falling through to `Ok(None)`.
 fn load_key_with_legacy(
     scoped: &dyn rustle_storage::KeySlot,
-    legacy: Option<&dyn rustle_storage::KeySlot>,
+    legacy_slots: &[&dyn rustle_storage::KeySlot],
     is_existing_encrypted_db: bool,
-    key_opens_db: impl FnOnce(&rustle_storage::DbKey) -> bool,
+    mut probe_db: impl FnMut(&rustle_storage::DbKey) -> rustle_storage::encrypt::KeyProbe,
 ) -> Result<Option<String>, String> {
+    use rustle_storage::encrypt::KeyProbe;
     if let Some(raw) = scoped.load()? {
         return Ok(Some(raw));
     }
-    let (Some(legacy), true) = (legacy, is_existing_encrypted_db) else {
+    if !is_existing_encrypted_db {
         return Ok(None);
-    };
-    let Some(raw) = legacy.load()? else {
-        return Ok(None);
-    };
-    let probe = ReadOnlySlot(&raw);
-    match rustle_storage::Vault::new(&probe).open_without_password() {
-        Ok(Some(key)) => Ok(key_opens_db(&key).then_some(raw)),
-        Ok(None) => Ok(Some(raw)),
-        Err(_) => Ok(None),
     }
+    for legacy in legacy_slots {
+        let Some(raw) = legacy.load()?.map(zeroize::Zeroizing::new) else {
+            continue;
+        };
+        let probe = ReadOnlySlot(&raw);
+        match rustle_storage::Vault::new(&probe).open_without_password() {
+            Ok(Some(key)) => match probe_db(&key) {
+                KeyProbe::Opens => return Ok(Some(raw.to_string())),
+                KeyProbe::WrongKey => continue,
+                KeyProbe::Unavailable(e) => return Err(format!("could not verify legacy key against database: {e}")),
+            },
+            Ok(None) => return Ok(Some(raw.to_string())),
+            Err(_) => continue,
+        }
+    }
+    Ok(None)
 }
 
-/// After `Store::open` cryptographically succeeded for a `RUSTLE_HOME` profile that still
-/// lacked a scoped `database-key`, copy its account secrets and key slot from the legacy
-/// `"rustle"` service into the scoped service (leaving `"rustle"` untouched for any default profile).
+/// `ui_state` key recording the scoped service name that finished one-time migration of legacy
+/// keyring entries (storing the target service name ensures a profile migrating across a service
+/// hash change re-runs migration against the previous scoped service cleanly).
+pub const LEGACY_KEYRING_MIGRATED_KEY: &str = "legacy_keyring_migrated";
+
+/// A candidate legacy keyring service (its database-key slot and account secrets store).
+struct LegacyCandidate<'a> {
+    slot: &'a dyn rustle_storage::KeySlot,
+    secrets: &'a dyn SecretStore,
+}
+
+/// After `Store::open` succeeded for a `RUSTLE_HOME` profile, copy missing account secrets and
+/// (when absent) the verified `database-key` from the highest-priority matching legacy service
+/// (previous raw-path scoped service first, then unscoped `"rustle"`), leaving legacy entries
+/// untouched. Stopping after the first legacy service that owns data for this profile prevents
+/// copying unrelated secrets from the default `"rustle"` service when a profile was already scoped.
 fn migrate_legacy_profile_with(
     scoped_slot: &dyn rustle_storage::KeySlot,
-    legacy_slot: &dyn rustle_storage::KeySlot,
     scoped_secrets: &dyn SecretStore,
-    legacy_secrets: &dyn SecretStore,
+    candidates: &[LegacyCandidate<'_>],
     accounts: &[AccountId],
+    already_migrated: bool,
+    mut verify_key: impl FnMut(&rustle_storage::DbKey) -> rustle_storage::encrypt::KeyProbe,
 ) -> Result<bool, String> {
-    if scoped_slot.load()?.is_some() {
-        return Ok(false);
-    }
-    let Some(legacy_key) = legacy_slot.load()? else {
-        return Ok(false);
-    };
-    for &account in accounts {
-        for kind in [SecretKind::Password, SecretKind::RefreshToken] {
-            if scoped_secrets.get(account, kind).map_err(|e| e.to_string())?.is_none()
-                && let Some(secret) = legacy_secrets.get(account, kind).map_err(|e| e.to_string())?
-            {
-                scoped_secrets.set(account, kind, &secret).map_err(|e| e.to_string())?;
+    use rustle_storage::encrypt::KeyProbe;
+    let mut migrated = false;
+    let mut chosen_index: Option<usize> = None;
+
+    if scoped_slot.load()?.is_none() {
+        for (idx, candidate) in candidates.iter().enumerate() {
+            let Some(legacy_key) = candidate.slot.load()?.map(zeroize::Zeroizing::new) else {
+                continue;
+            };
+            let probe = ReadOnlySlot(&legacy_key);
+            let accepted = match rustle_storage::Vault::new(&probe).open_without_password() {
+                Ok(Some(key)) => match verify_key(&key) {
+                    KeyProbe::Opens => true,
+                    KeyProbe::WrongKey => false,
+                    KeyProbe::Unavailable(e) => {
+                        return Err(format!("could not verify legacy key during migration: {e}"));
+                    }
+                },
+                Ok(None) => true,
+                Err(_) => false,
+            };
+            if accepted {
+                scoped_slot.save(&legacy_key)?;
+                migrated = true;
+                chosen_index = Some(idx);
+                break;
             }
         }
     }
-    // Write the scoped database key LAST so an interrupted migration retries cleanly on next start.
-    scoped_slot.save(&legacy_key)?;
-    tracing::info!(accounts = accounts.len(), "migrated legacy RUSTLE_HOME keyring entries to scoped service");
-    Ok(true)
+
+    if !already_migrated {
+        let source_indices: Vec<usize> = match chosen_index {
+            Some(idx) => vec![idx],
+            None => (0..candidates.len()).collect(),
+        };
+        for idx in source_indices {
+            let candidate = &candidates[idx];
+            let mut found_in_candidate = false;
+            for &account in accounts {
+                for kind in [SecretKind::Password, SecretKind::RefreshToken] {
+                    if scoped_secrets.get(account, kind).map_err(|e| e.to_string())?.is_none()
+                        && let Some(secret) = candidate
+                            .secrets
+                            .get(account, kind)
+                            .map_err(|e| e.to_string())?
+                            .map(zeroize::Zeroizing::new)
+                    {
+                        scoped_secrets.set(account, kind, &secret).map_err(|e| e.to_string())?;
+                        migrated = true;
+                        found_in_candidate = true;
+                    }
+                }
+            }
+            if found_in_candidate || candidate.slot.load()?.is_some() {
+                break;
+            }
+        }
+    }
+
+    if migrated {
+        tracing::info!(accounts = accounts.len(), "migrated legacy RUSTLE_HOME keyring entries to scoped service");
+    }
+    Ok(migrated)
 }
 
 /// The database key's slot in Windows Credential Manager (`rustle` / `database-key`, or
@@ -223,34 +336,58 @@ pub struct KeyringKeySlot {
 }
 
 impl KeyringKeySlot {
-    /// Tie the slot to `db_path` so an existing `RUSTLE_HOME` profile upgrading from the
-    /// legacy shared `"rustle"` service verifies and migrates its key and account secrets once.
+    /// Tie the slot to `db_path` so an existing `RUSTLE_HOME` profile upgrading from a legacy
+    /// raw-path scoped service or shared `"rustle"` service verifies and migrates its credentials once.
     pub fn for_db(db_path: std::path::PathBuf) -> Self {
         Self { db_path: Some(db_path) }
     }
 
-    /// Commit legacy `"rustle"` -> scoped `rustle-<hash>` migration once `Store::open` has
-    /// verified the database key belongs to this `RUSTLE_HOME` profile.
-    pub fn migrate_legacy_profile(&self, accounts: &[AccountId], secrets: &KeyringSecrets) -> Result<bool, String> {
+    /// Commit legacy -> scoped `rustle-<hash>` migration once `Store::open` has verified the
+    /// database opens. Tracks account-secret migration per target `scoped_service` in
+    /// `store.ui_state` so both pre-scoping upgrades and raw-to-normalized hash upgrades migrate cleanly.
+    pub fn migrate_legacy_profile(
+        &self,
+        store: &rustle_storage::Store,
+        accounts: &[AccountId],
+        secrets: &KeyringSecrets,
+    ) -> Result<bool, String> {
         let scoped_service = service_name();
         if scoped_service == SERVICE {
             return Ok(false);
         }
-        let scoped_slot = ServiceKeySlot(scoped_service);
-        let legacy_slot = ServiceKeySlot(SERVICE.to_string());
-        let legacy_secrets = ServiceSecrets(SERVICE);
-        migrate_legacy_profile_with(&scoped_slot, &legacy_slot, secrets, &legacy_secrets, accounts)
+        let already_migrated = store.ui_state(LEGACY_KEYRING_MIGRATED_KEY).map_err(|e| e.to_string())?.as_deref()
+            == Some(scoped_service.as_str());
+        let scoped_slot = ServiceKeySlot(scoped_service.clone());
+        let legacy_names = legacy_services();
+        let legacy_backing: Vec<(ServiceKeySlot, ServiceSecrets)> =
+            legacy_names.into_iter().map(|svc| (ServiceKeySlot(svc.clone()), ServiceSecrets(svc))).collect();
+        let candidates: Vec<LegacyCandidate<'_>> =
+            legacy_backing.iter().map(|(slot, sec)| LegacyCandidate { slot, secrets: sec }).collect();
+        let migrated =
+            migrate_legacy_profile_with(&scoped_slot, secrets, &candidates, accounts, already_migrated, |key| {
+                self.db_path
+                    .as_deref()
+                    .map_or(rustle_storage::encrypt::KeyProbe::WrongKey, |p| rustle_storage::encrypt::probe_key(p, key))
+            })?;
+        if !already_migrated {
+            store.set_ui_state(LEGACY_KEYRING_MIGRATED_KEY, &scoped_service).map_err(|e| e.to_string())?;
+        }
+        Ok(migrated)
     }
 }
 
 impl rustle_storage::KeySlot for KeyringKeySlot {
     fn load(&self) -> Result<Option<String>, String> {
         let scoped_service = service_name();
-        let scoped = ServiceKeySlot(scoped_service.clone());
-        let legacy = (scoped_service != SERVICE).then(|| ServiceKeySlot(SERVICE.to_string()));
+        let scoped = ServiceKeySlot(scoped_service);
+        let legacy_slots: Vec<ServiceKeySlot> = legacy_services().into_iter().map(ServiceKeySlot).collect();
+        let legacy_refs: Vec<&dyn rustle_storage::KeySlot> =
+            legacy_slots.iter().map(|s| s as &dyn rustle_storage::KeySlot).collect();
         let encrypted = self.db_path.as_deref().is_some_and(rustle_storage::encrypt::is_encrypted_database);
-        load_key_with_legacy(&scoped, legacy.as_ref().map(|l| l as &dyn rustle_storage::KeySlot), encrypted, |key| {
-            self.db_path.as_deref().is_some_and(|p| rustle_storage::encrypt::key_opens(p, key))
+        load_key_with_legacy(&scoped, &legacy_refs, encrypted, |key| {
+            self.db_path
+                .as_deref()
+                .map_or(rustle_storage::encrypt::KeyProbe::WrongKey, |p| rustle_storage::encrypt::probe_key(p, key))
         })
     }
 
@@ -312,10 +449,28 @@ mod tests {
         let b = service_name_for(Some(std::ffi::OsStr::new("/tmp/profile-b")));
         assert!(a.starts_with("rustle-"));
         assert_ne!(a, b);
+        assert_eq!(
+            service_name_for_os(Some(std::ffi::OsStr::new("/tmp/profile-a/")), false),
+            service_name_for_os(Some(std::ffi::OsStr::new("/tmp//profile-a")), false),
+            "trailing and duplicate slashes normalize on Unix"
+        );
+        assert_eq!(
+            service_name_for_os(Some(std::ffi::OsStr::new(r"C:\Users\Alice\Rustle\")), true),
+            service_name_for_os(Some(std::ffi::OsStr::new("c:/users/alice/rustle")), true),
+            "slashes and ASCII case normalize on Windows"
+        );
+        // Existing Windows RUSTLE_HOME path includes its pre-normalization raw hash before "rustle".
+        let legacy_win = legacy_services_for_os(Some(std::ffi::OsStr::new(r"C:\Users\Alice\Rustle")), true);
+        let expected_raw = format!("rustle-{:016x}", fnv1a_64(br"C:\Users\Alice\Rustle"));
+        assert_eq!(legacy_win, vec![expected_raw, "rustle".to_string()]);
+        // Already-normalized path does not duplicate its own hash in legacy candidates.
+        let legacy_norm = legacy_services_for_os(Some(std::ffi::OsStr::new("/tmp/profile-a")), false);
+        assert_eq!(legacy_norm, vec!["rustle".to_string()]);
     }
 
     #[test]
     fn legacy_rustle_home_profile_migrates_only_when_key_matches_existing_db() {
+        use rustle_storage::encrypt::KeyProbe;
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("rustle.db");
         let legacy_slot = MemorySlot::default();
@@ -327,42 +482,116 @@ mod tests {
 
         let scoped_slot = MemorySlot::default();
         let scoped_secrets = MemorySecrets::default();
+        let slots: [&dyn rustle_storage::KeySlot; 1] = [&legacy_slot];
 
         // Brand-new profile (no existing encrypted DB) must NEVER inherit legacy key.
-        let fresh = load_key_with_legacy(&scoped_slot, Some(&legacy_slot), false, |_| true).unwrap();
+        let fresh = load_key_with_legacy(&scoped_slot, &slots, false, |_| KeyProbe::Opens).unwrap();
         assert!(fresh.is_none(), "fresh profile must get its own key");
 
         // Existing DB encrypted with a different key must NOT accept legacy key.
         let wrong_db = dir.path().join("other.db");
         let other_key = rustle_storage::DbKey::generate().unwrap();
         let _other = Store::open(&wrong_db, &other_key).unwrap();
-        let refused = load_key_with_legacy(&scoped_slot, Some(&legacy_slot), true, |k| {
-            rustle_storage::encrypt::key_opens(&wrong_db, k)
-        })
-        .unwrap();
+        let refused =
+            load_key_with_legacy(&scoped_slot, &slots, true, |k| rustle_storage::encrypt::probe_key(&wrong_db, k))
+                .unwrap();
         assert!(refused.is_none(), "unrelated legacy key must be refused");
 
+        // Transient busy/IO errors during probe propagate as Err instead of falling through to None.
+        let busy =
+            load_key_with_legacy(&scoped_slot, &slots, true, |_| KeyProbe::Unavailable("database is locked".into()));
+        assert!(busy.is_err(), "busy/IO probe failure must not be mistaken for missing key");
+
         // Existing DB encrypted with the legacy key loads it, then migrates secrets + key.
-        let matched = load_key_with_legacy(&scoped_slot, Some(&legacy_slot), true, |k| {
-            rustle_storage::encrypt::key_opens(&db, k)
-        })
-        .unwrap();
+        let matched =
+            load_key_with_legacy(&scoped_slot, &slots, true, |k| rustle_storage::encrypt::probe_key(&db, k)).unwrap();
         assert_eq!(matched, legacy_slot.raw());
         assert!(scoped_slot.raw().is_none(), "not committed until Store::open confirms");
 
+        let candidates = [LegacyCandidate { slot: &legacy_slot, secrets: &legacy_secrets }];
         assert!(
-            migrate_legacy_profile_with(&scoped_slot, &legacy_slot, &scoped_secrets, &legacy_secrets, &[AccountId(1)])
-                .unwrap()
+            migrate_legacy_profile_with(&scoped_slot, &scoped_secrets, &candidates, &[AccountId(1)], false, |k| {
+                rustle_storage::encrypt::probe_key(&db, k)
+            })
+            .unwrap()
         );
         assert_eq!(scoped_slot.raw(), legacy_slot.raw());
         assert_eq!(scoped_secrets.get(AccountId(1), SecretKind::Password).unwrap().as_deref(), Some("old-pw"));
         assert_eq!(scoped_secrets.get(AccountId(1), SecretKind::RefreshToken).unwrap().as_deref(), Some("old-rt"));
         // Legacy entries remain intact for any default profile.
         assert_eq!(legacy_secrets.get(AccountId(1), SecretKind::Password).unwrap().as_deref(), Some("old-pw"));
-        // Second call is an idempotent no-op.
+        // Second call after already_migrated=true is an idempotent no-op.
         assert!(
-            !migrate_legacy_profile_with(&scoped_slot, &legacy_slot, &scoped_secrets, &legacy_secrets, &[AccountId(1)])
-                .unwrap()
+            !migrate_legacy_profile_with(&scoped_slot, &scoped_secrets, &candidates, &[AccountId(1)], true, |k| {
+                rustle_storage::encrypt::probe_key(&db, k)
+            })
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn raw_scoped_service_takes_precedence_over_unscoped_default_during_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("alice.db");
+        let raw_slot = MemorySlot::default();
+        let alice_key = Vault::new(&raw_slot).open_without_password().unwrap().unwrap();
+        let _alice_store = Store::open(&db, &alice_key).unwrap();
+        let raw_secrets = MemorySecrets::default();
+        raw_secrets.set(AccountId(1), SecretKind::Password, "alice-pw").unwrap();
+
+        // Unscoped default profile belongs to Bob with a different key and an OAuth refresh token.
+        let default_slot = MemorySlot::default();
+        let _bob_key = Vault::new(&default_slot).open_without_password().unwrap().unwrap();
+        let default_secrets = MemorySecrets::default();
+        default_secrets.set(AccountId(1), SecretKind::Password, "bob-pw").unwrap();
+        default_secrets.set(AccountId(1), SecretKind::RefreshToken, "bob-rt").unwrap();
+
+        let scoped_slot = MemorySlot::default();
+        let scoped_secrets = MemorySecrets::default();
+        let slots: [&dyn rustle_storage::KeySlot; 2] = [&raw_slot, &default_slot];
+
+        let matched =
+            load_key_with_legacy(&scoped_slot, &slots, true, |k| rustle_storage::encrypt::probe_key(&db, k)).unwrap();
+        assert_eq!(matched, raw_slot.raw(), "raw-path scoped key opens Alice's DB");
+
+        let candidates = [
+            LegacyCandidate { slot: &raw_slot, secrets: &raw_secrets },
+            LegacyCandidate { slot: &default_slot, secrets: &default_secrets },
+        ];
+        assert!(
+            migrate_legacy_profile_with(&scoped_slot, &scoped_secrets, &candidates, &[AccountId(1)], false, |k| {
+                rustle_storage::encrypt::probe_key(&db, k)
+            })
+            .unwrap()
+        );
+        assert_eq!(scoped_slot.raw(), raw_slot.raw());
+        assert_eq!(scoped_secrets.get(AccountId(1), SecretKind::Password).unwrap().as_deref(), Some("alice-pw"));
+        assert_eq!(
+            scoped_secrets.get(AccountId(1), SecretKind::RefreshToken).unwrap(),
+            None,
+            "must not pull Bob's unrelated refresh token from default 'rustle' once raw-scoped service matched"
+        );
+    }
+
+    #[test]
+    fn unencrypted_rustle_home_upgrade_still_migrates_account_secrets_when_scoped_key_exists() {
+        let legacy_slot = MemorySlot::default();
+        let scoped_slot = MemorySlot::default();
+        let _new_key = Vault::new(&scoped_slot).open_without_password().unwrap().unwrap();
+        let legacy_secrets = MemorySecrets::default();
+        legacy_secrets.set(AccountId(1), SecretKind::Password, "plain-upgrade-pw").unwrap();
+        let scoped_secrets = MemorySecrets::default();
+
+        let candidates = [LegacyCandidate { slot: &legacy_slot, secrets: &legacy_secrets }];
+        assert!(
+            migrate_legacy_profile_with(&scoped_slot, &scoped_secrets, &candidates, &[AccountId(1)], false, |_| {
+                rustle_storage::encrypt::KeyProbe::WrongKey
+            })
+            .unwrap()
+        );
+        assert_eq!(
+            scoped_secrets.get(AccountId(1), SecretKind::Password).unwrap().as_deref(),
+            Some("plain-upgrade-pw")
         );
     }
 
@@ -373,8 +602,10 @@ mod tests {
         let password = format!("{:?}-made-up", std::time::Instant::now());
         Vault::new(&legacy_slot).set_password(&key, &password).unwrap();
         let scoped_slot = MemorySlot::default();
+        let slots: [&dyn rustle_storage::KeySlot; 1] = [&legacy_slot];
 
-        let got = load_key_with_legacy(&scoped_slot, Some(&legacy_slot), true, |_| false).unwrap();
+        let got =
+            load_key_with_legacy(&scoped_slot, &slots, true, |_| rustle_storage::encrypt::KeyProbe::WrongKey).unwrap();
         assert_eq!(got, legacy_slot.raw(), "password-locked legacy slot prompts unlock");
         assert!(scoped_slot.raw().is_none(), "scoped slot stays empty until password unlocks the DB");
     }

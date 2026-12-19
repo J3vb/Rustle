@@ -72,8 +72,8 @@ pub fn show_in_folder(path: &Path) -> std::io::Result<()> {
             .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
             .join("explorer.exe");
         // Explorer wants the quotes after the comma, which std would put around the whole argument.
-        // It hands the work to the running Explorer and stops at once; its exit code means nothing.
-        std::process::Command::new(explorer).raw_arg(format!("/select,\"{}\"", path.display())).status()?;
+        // Spawn without blocking the UI thread if Explorer is slow to answer.
+        std::process::Command::new(explorer).raw_arg(format!("/select,\"{}\"", path.display())).spawn()?;
         Ok(())
     }
     #[cfg(not(windows))]

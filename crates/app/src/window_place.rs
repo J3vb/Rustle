@@ -51,12 +51,21 @@ impl WindowPlace {
             return None;
         }
         let (ix, screen) = screens.iter().enumerate().find(|(_, s)| self.grip_on(s))?;
-        let max_w = f32::from(screen.size.width).max(MIN_W);
-        let max_h = f32::from(screen.size.height).max(MIN_H);
-        let b = Bounds {
-            origin: point(px(self.x), px(self.y)),
-            size: size(px(self.w.clamp(MIN_W, max_w)), px(self.h.clamp(MIN_H, max_h))),
-        };
+        let (sx, sy) = (f32::from(screen.origin.x), f32::from(screen.origin.y));
+        let (sw, sh) = (f32::from(screen.size.width), f32::from(screen.size.height));
+        let max_w = sw.max(MIN_W);
+        let max_h = sh.max(MIN_H);
+        let w = self.w.clamp(MIN_W, max_w);
+        let h = self.h.clamp(MIN_H, max_h);
+        // After shrinking width to fit a smaller monitor, shift origin back so at least
+        // `GRIP_W` of the title bar still sits on `screen` instead of landing 100% off-screen.
+        let grip = GRIP_W.min(w).min(sw);
+        let min_x = sx + grip - w;
+        let max_x = (sx + sw - grip).max(min_x);
+        let x = self.x.clamp(min_x, max_x);
+        let max_y = (sy + sh - GRIP_H).max(sy);
+        let y = self.y.clamp(sy, max_y);
+        let b = Bounds { origin: point(px(x), px(y)), size: size(px(w), px(h)) };
         Some((ix, if self.maximized { WindowBounds::Maximized(b) } else { WindowBounds::Windowed(b) }))
     }
 
@@ -162,5 +171,18 @@ mod tests {
         let p = WindowPlace { maximized: true, ..place(-1280.0, 40.0, 1100.0, 720.0) };
         let text = serde_json::to_string(&p).unwrap();
         assert_eq!(serde_json::from_str::<WindowPlace>(&text).unwrap(), p);
+    }
+
+    #[test]
+    fn shrinking_wide_window_keeps_titlebar_grip_on_screen() {
+        let s = [screen(0.0, 0.0, 1366.0, 768.0)];
+        // Saved across monitors: x=-1500, w=2000 -> right edge was at +500 on this screen.
+        // After w clamps to 1366, leaving x at -1500 would place right edge at -134 (100% off-screen).
+        let (_, WindowBounds::Windowed(b)) = place(-1500.0, 100.0, 2000.0, 700.0).to_bounds(&s).unwrap() else {
+            panic!()
+        };
+        let left = f32::from(b.origin.x);
+        let right = left + f32::from(b.size.width);
+        assert!(right >= GRIP_W, "clamped window must keep at least {GRIP_W}px on screen, got {left}..{right}");
     }
 }

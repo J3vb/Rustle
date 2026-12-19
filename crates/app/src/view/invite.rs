@@ -174,6 +174,12 @@ impl MailView {
     }
 
     fn show_invite_day(&mut self, day: chrono::NaiveDate, cx: &mut Context<Self>) {
+        if let Some(main) = self.main.clone() {
+            cx.defer(move |cx| {
+                let _ = main.update(cx, |view, cx| view.show_invite_day(day, cx));
+            });
+            return;
+        }
         self.show_screen(Screen::Calendar, cx);
         self.calendar.update(cx, |c, cx| {
             c.state.select(day);

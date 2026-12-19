@@ -152,7 +152,8 @@ fn excel(zip: &mut Zip) -> Result<Preview, String> {
     let book = part(zip, "xl/workbook.xml")?.ok_or("this is not an Excel file")?;
     let book = xml(&book)?;
     let first = book.descendants().find(|n| is(n, "sheet")).ok_or("the workbook has no sheets")?;
-    let name = first.attribute("name").unwrap_or("Sheet 1").to_string();
+    let raw_name = first.attribute("name").unwrap_or("Sheet 1");
+    let name = short(crate::attachments::display_name(raw_name), 100);
     let rel = first
         .attributes()
         .find(|a| a.name() == "id" && a.namespace().is_some_and(|ns| ns.contains("relationships")))
@@ -202,7 +203,12 @@ fn excel(zip: &mut Zip) -> Result<Preview, String> {
     let sheet = xml(&sheet)?;
     let mut rows: Vec<Vec<String>> = Vec::new();
     let (mut more_rows, mut more_cols) = (false, false);
+    let mut outer_row = None;
     for row in sheet.descendants().filter(|n| is(n, "row")) {
+        if within(&row, outer_row.clone()) {
+            continue;
+        }
+        outer_row = Some(row.range());
         let number: usize = row.attribute("r").and_then(|r| r.parse().ok()).unwrap_or(rows.len() + 1);
         if number == 0 {
             continue;
@@ -224,7 +230,16 @@ fn excel(zip: &mut Zip) -> Result<Preview, String> {
             let value = c.children().find(|n| is(n, "v")).and_then(|v| v.text()).unwrap_or("");
             let text = match c.attribute("t") {
                 Some("s") => value.parse::<usize>().ok().and_then(|i| shared.get(i)).cloned().unwrap_or_default(),
-                Some("inlineStr") => c.descendants().filter(|n| is(n, "t")).filter_map(|n| n.text()).collect(),
+                Some("inlineStr") => {
+                    let mut text = String::new();
+                    for t in c.descendants().filter(|n| is(n, "t")).filter_map(|n| n.text()) {
+                        text.push_str(t);
+                        if text.len() > MAX_CELL * 4 {
+                            break;
+                        }
+                    }
+                    text
+                }
                 Some("b") => if value == "1" { "TRUE" } else { "FALSE" }.into(),
                 _ => value.to_string(),
             };
@@ -433,5 +448,31 @@ pub mod tests {
         assert_eq!(kind("Offer.DOCX", ""), Some(Kind::Word));
         assert_eq!(kind("x", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"), Some(Kind::Excel));
         assert_eq!(kind("old.doc", "application/msword"), None);
+    }
+
+    #[test]
+    fn nested_rows_long_inline_str_and_dirty_sheet_name_are_bounded() {
+        // Nested <row> inside <row> must stay O(N) and not clear outer row state prematurely.
+        let nested = format!(
+            "<row r=\"1\"><c t=\"inlineStr\"><is><t>ok</t></is></c>{}{}</row>",
+            "<row>".repeat(5_000),
+            "</row>".repeat(5_000)
+        );
+        let big_inline = format!("<row r=\"2\"><c t=\"inlineStr\"><is><t>{}</t></is></c></row>", "a".repeat(20_000));
+        let data = zip_of(&[
+            (
+                "xl/workbook.xml",
+                &format!(r#"<workbook><sheets><sheet name="{}&#x202E;x"/></sheets></workbook>"#, "S".repeat(200)),
+            ),
+            ("xl/sharedStrings.xml", "<sst/>"),
+            (
+                "xl/worksheets/sheet1.xml",
+                &format!("<worksheet><sheetData>{nested}{big_inline}</sheetData></worksheet>"),
+            ),
+        ]);
+        let Ok(Preview::Sheet { name, rows, .. }) = preview(&data, Kind::Excel) else { panic!() };
+        assert!(name.chars().count() <= 101 && !name.contains('\u{202E}'), "{name}");
+        assert_eq!(rows[0][0], "ok");
+        assert!(rows[1][0].chars().count() <= MAX_CELL + 1);
     }
 }

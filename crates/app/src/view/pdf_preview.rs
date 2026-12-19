@@ -66,6 +66,11 @@ impl MailView {
             .filter(|a| is_pdf(a) && a.size <= crate::pdf::MAX_BYTES && !self.pdfs.contains_key(&(id, a.index)))
             .cloned()
             .collect();
+        if self.is_locked(cx) {
+            self.pdfs.clear();
+            self.pdf_big = None;
+            return;
+        }
         for att in wanted {
             let cancel = crate::pdf::worker::Cancel::new();
             let flag = cancel.0.clone();
@@ -87,9 +92,10 @@ impl MailView {
                     rustle_protocol::mime::attachment_bytes(&raw, index)
                         .ok_or_else(|| Drawn::Failed("attachment not found".into()))?
                 };
+                drop(store);
                 let limit = crate::scan::limit_for(data.len());
-                let (data, verdict) =
-                    crate::scan::scan_in_time(data, name, limit).map_err(|e| Drawn::Failed(e.into()))?;
+                let (data, verdict) = crate::scan::scan_in_time_cancelable(data, name, limit, Some(&flag))
+                    .map_err(|e| Drawn::Failed(e.into()))?;
                 let checked = match verdict {
                     crate::scan::Verdict::Flagged { by } => return Err(Drawn::Flagged(by)),
                     crate::scan::Verdict::Clean => true,

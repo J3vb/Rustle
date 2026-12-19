@@ -75,17 +75,30 @@ impl Answer {
     }
 }
 
-/// A time as one iCalendar line. Zones are written as UTC so the answer needs
-/// no time zone table of its own.
+/// A time as one iCalendar line. Known zones are written as UTC so the answer needs
+/// no time zone table of its own; unknown zones keep their sanitized TZID.
 fn time_line(name: &str, t: &EventTime) -> String {
     match t {
         EventTime::Date(d) => format!("{name};VALUE=DATE:{}", d.format("%Y%m%d")),
         EventTime::Utc(u) => format!("{name}:{}", u.format("%Y%m%dT%H%M%SZ")),
         EventTime::Floating(l) => format!("{name}:{}", l.format("%Y%m%dT%H%M%S")),
         EventTime::Zoned { local, tzid } => {
-            match known_zone(tzid).and_then(|z| z.from_local_datetime(local).earliest()) {
-                Some(real) => format!("{name}:{}", real.with_timezone(&Utc).format("%Y%m%dT%H%M%SZ")),
-                None => format!("{name}:{}", local.format("%Y%m%dT%H%M%S")),
+            if let Some(z) = known_zone(tzid) {
+                let real = z.from_local_datetime(local).earliest().or_else(|| {
+                    local
+                        .checked_add_signed(chrono::Duration::hours(1))
+                        .and_then(|t| z.from_local_datetime(&t).earliest())
+                });
+                if let Some(real) = real {
+                    return format!("{name}:{}", real.with_timezone(&Utc).format("%Y%m%dT%H%M%SZ"));
+                }
+            }
+            let safe_tz: String = tzid.chars().filter(|c| !c.is_control() && !matches!(c, '"' | ';' | ':')).collect();
+            let safe_tz = safe_tz.trim();
+            if safe_tz.is_empty() {
+                format!("{name}:{}", local.format("%Y%m%dT%H%M%S"))
+            } else {
+                format!("{name};TZID={safe_tz}:{}", local.format("%Y%m%dT%H%M%S"))
             }
         }
     }
@@ -220,5 +233,22 @@ BEGIN:VEVENT\nUID:s\nDTSTART:20261214T090000Z\nRRULE:FREQ=WEEKLY\nSUMMARY:Weekly
         assert!(read_invite("BEGIN:VCALENDAR\nMETHOD:REQUEST\nEND:VCALENDAR").is_none(), "no event inside");
         let cancel = "BEGIN:VCALENDAR\nMETHOD:CANCEL\nBEGIN:VEVENT\nUID:x\nDTSTART:20261214T090000Z\nSTATUS:CANCELLED\nEND:VEVENT\nEND:VCALENDAR";
         assert_eq!(read_invite(cancel).unwrap().method, Method::Cancel);
+    }
+
+    #[test]
+    fn dst_gap_and_unknown_tzid_are_preserved_in_reply() {
+        let gap = "BEGIN:VCALENDAR\nMETHOD:REQUEST\nBEGIN:VEVENT\nUID:gap\n\
+DTSTART;TZID=Europe/Brussels:20260329T023000\nDTEND;TZID=Custom/Zone\x07:20260329T033000\n\
+SUMMARY:Gap\nORGANIZER:mailto:ann@example.org\nEND:VEVENT\nEND:VCALENDAR";
+        let inv = read_invite(gap).unwrap();
+        let reply = reply_ics(
+            &inv.event,
+            &Person { email: "jo@example.org".into(), name: String::new() },
+            Answer::Accept,
+            now(),
+        );
+        // 02:30 in Europe/Brussels on 2026-03-29 falls in the spring-forward gap -> shifted to 03:30 CEST (01:30Z).
+        assert!(reply.contains("DTSTART:20260329T013000Z\r\n"), "{reply}");
+        assert!(reply.contains("DTEND;TZID=Custom/Zone:20260329T033000\r\n"), "{reply}");
     }
 }

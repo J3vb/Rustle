@@ -31,17 +31,30 @@ type Answer = (String, Arc<Vec<u8>>, Option<Check>);
 
 /// The view's one picture-check worker: a thread that checks one picture at a
 /// time, in the order they came, so pictures use one of the scanner's few
-/// slots. Dropped (with the view) it ends.
+/// slots. Dropped (with the view or on lock) it cancels in-flight scans and ends.
 pub(super) struct PictureWorker {
     jobs: async_channel::Sender<Job>,
     /// The open mail: the worker skips pictures of a mail that was left.
     open: Arc<std::sync::atomic::AtomicI64>,
+    /// Set on drop so any active scan exits promptly without waiting out the scanner timeout.
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for PictureWorker {
+    fn drop(&mut self) {
+        self.open.store(-1, std::sync::atomic::Ordering::Relaxed);
+        self.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl MailView {
     /// Queue a check for each of the open mail's pictures that has none yet.
     /// Checks for pictures that are gone or changed (another mail) are dropped.
     pub(super) fn sync_picture_checks(&mut self, cx: &mut Context<Self>) {
+        if self.is_locked(cx) {
+            self.picture_worker = None;
+            return;
+        }
         let pictures = &self.state.pictures;
         self.picture_checks.retain(|src, (data, _)| pictures.get(src).is_some_and(|p| Arc::ptr_eq(data, &p.data)));
         let todo: Vec<(String, Arc<Vec<u8>>)> = pictures
@@ -68,7 +81,7 @@ impl MailView {
         for (src, data) in todo {
             self.picture_checks.insert(src.clone(), (data.clone(), Check::Running));
             if cfg!(test) {
-                let check = check_picture(&data);
+                let check = check_picture(&data, None);
                 self.picture_answered((src, data, Some(check)), cx);
                 continue;
             }
@@ -90,14 +103,25 @@ impl MailView {
             let (answers, answered) = async_channel::unbounded::<Answer>();
             let open = Arc::new(std::sync::atomic::AtomicI64::new(mail));
             let now_open = open.clone();
+            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let worker_cancel = cancel.clone();
             let started = std::thread::Builder::new().name("picture-check".into()).spawn(move || {
                 while let Ok((mail, src, data, span)) = queue.recv_blocking() {
+                    if worker_cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
                     let check = if now_open.load(std::sync::atomic::Ordering::Relaxed) != mail {
                         None
                     } else {
                         let _span = span.entered();
                         // A panic in the check must not leave the picture waiting for ever.
-                        Some(std::panic::catch_unwind(|| check_picture(&data)).unwrap_or(Check::Refused(None)))
+                        let cancel_ref = worker_cancel.as_ref();
+                        Some(
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                check_picture(&data, Some(cancel_ref))
+                            }))
+                            .unwrap_or(Check::Refused(None)),
+                        )
                     };
                     if answers.send_blocking((src, data, check)).is_err() {
                         break;
@@ -116,7 +140,7 @@ impl MailView {
                 }
             })
             .detach();
-            self.picture_worker = Some(PictureWorker { jobs, open });
+            self.picture_worker = Some(PictureWorker { jobs, open, cancel });
         }
         self.picture_worker.as_ref()
     }
@@ -196,8 +220,13 @@ impl MailView {
 
 /// The virus check of one picture. A web address may carry tracking parts, so
 /// the log and the scanner only get a plain name.
-fn check_picture(data: &[u8]) -> Check {
-    match crate::scan::scan_in_time(data.to_vec(), "picture".into(), crate::scan::limit_for(data.len())) {
+fn check_picture(data: &[u8], cancel: Option<&std::sync::atomic::AtomicBool>) -> Check {
+    match crate::scan::scan_in_time_cancelable(
+        data.to_vec(),
+        "picture".into(),
+        crate::scan::limit_for(data.len()),
+        cancel,
+    ) {
         Ok((_, Verdict::Flagged { by })) => Check::Refused(Some(by)),
         Ok(_) => Check::Allowed,
         Err(e) => {

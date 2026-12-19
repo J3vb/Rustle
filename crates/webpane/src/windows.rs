@@ -53,6 +53,8 @@ pub struct SystemPane {
     /// Every request the web view made, for the test with the real web view.
     #[cfg(test)]
     asked: Arc<Mutex<Vec<String>>>,
+    /// Parent Win32 window handle, kept to detect DPI changes in `place()`.
+    parent_hwnd: Option<::windows::Win32::Foundation::HWND>,
     /// The box under the mouse for the link it rests on.
     tip: Option<LinkTipWindow>,
     /// COM event registration tokens removed on `Drop`.
@@ -61,14 +63,24 @@ pub struct SystemPane {
     frame_nav_token: Option<i64>,
     new_window_token: Option<i64>,
     resource_token: Option<i64>,
+    download_token: Option<i64>,
+    permission_token: Option<i64>,
     loads: u64,
     visible: bool,
     bounds: (f32, f32, f32, f32),
+    dpi: u32,
     zoom: f64,
 }
 
 fn locked(page: &Mutex<Arc<ServedPage>>) -> std::sync::MutexGuard<'_, Arc<ServedPage>> {
     page.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn window_dpi(hwnd: Option<::windows::Win32::Foundation::HWND>) -> u32 {
+    let Some(hwnd) = hwnd else { return 96 };
+    // SAFETY: `GetDpiForWindow` returns 0 if `hwnd` is invalid and never dereferences Rust memory.
+    let dpi = unsafe { ::windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) };
+    if dpi == 0 { 96 } else { dpi }
 }
 
 impl SystemPane {
@@ -88,7 +100,7 @@ impl SystemPane {
             }
             _ => None,
         };
-        let served = Arc::new(Mutex::new(Arc::new(ServedPage::new(Page::default()))));
+        let served = Arc::new(Mutex::new(Arc::new(ServedPage::with_load_id(Page::default(), 0))));
         let for_requests = served.clone();
         #[cfg(test)]
         let asked = Arc::new(Mutex::new(Vec::new()));
@@ -105,16 +117,22 @@ impl SystemPane {
             .with_devtools(false)
             .with_hotkeys_zoom(false)
             .with_clipboard(false)
+            .with_autoplay(false)
+            .with_back_forward_navigation_gestures(false)
+            .with_general_autofill_enabled(false)
+            .with_download_started_handler(|_, _| false)
+            .with_permission_handler(|_| wry::PermissionResponse::Deny)
             .with_background_color((255, 255, 255, 255))
             .with_browser_accelerator_keys(false)
             .with_default_context_menus(false)
             .with_custom_protocol("rustle".into(), move |_id, request: Request<Vec<u8>>| {
                 let wanted = request.uri().path_and_query().map(|p| p.as_str().to_string()).unwrap_or_default();
+                let referer = request.headers().get("referer").and_then(|v| v.to_str().ok());
                 #[cfg(test)]
                 noted.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(wanted.clone());
                 // Clone only the Arc and release the lock before answering.
                 let page = Arc::clone(&locked(&for_requests));
-                let a = page.answer(&wanted);
+                let a = page.answer_for(&wanted, referer);
                 let mut response = Response::builder()
                     .status(200)
                     .header("Content-Type", a.mime)
@@ -123,13 +141,31 @@ impl SystemPane {
                 if let Some(policy) = a.policy {
                     response = response.header("Content-Security-Policy", policy);
                 }
-                response.body(Cow::Owned(a.body)).unwrap_or_else(|_| Response::new(Cow::Borrowed(&[][..])))
+                response.body(Cow::Owned(a.body)).unwrap_or_else(|_| {
+                    Response::builder()
+                        .status(500)
+                        .header("Content-Type", "text/plain; charset=utf-8")
+                        .header("Cache-Control", "no-store")
+                        .header("X-Content-Type-Options", "nosniff")
+                        .header("Content-Security-Policy", "default-src 'none'")
+                        .body(Cow::Borrowed(&[][..]))
+                        .unwrap_or_else(|_| Response::new(Cow::Borrowed(&[][..])))
+                })
             })
             .with_url(format!("{ORIGIN}{PAGE_PATH}?v=0"))
             .build_as_child(&Parent(window))
             .map_err(|e| e.to_string())?;
+        // Re-check parent liveness after `build_as_child` pumped messages.
+        if let Some(hwnd) = parent_hwnd
+            // SAFETY: `IsWindow` safely checks whether `hwnd` still refers to a live window.
+            && !unsafe { ::windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)).as_bool() }
+        {
+            return Err("the window closed while the web view was starting".into());
+        }
         harden_settings(&view);
         let resource_token = block_external_requests(&view)?;
+        let download_token = block_downloads(&view)?;
+        let permission_token = deny_permissions(&view)?;
         let (nav_token, frame_nav_token, new_window_token) = watch_navigation(&view, clicked, opened)?;
         tracing::info!("web view for the original look is ready");
         let (status_token, tip) = match parent_hwnd {
@@ -142,15 +178,19 @@ impl SystemPane {
             served,
             #[cfg(test)]
             asked,
+            parent_hwnd,
             tip,
             status_token,
             nav_token: Some(nav_token),
             frame_nav_token: Some(frame_nav_token),
             new_window_token: Some(new_window_token),
             resource_token: Some(resource_token),
+            download_token,
+            permission_token: Some(permission_token),
             loads: 0,
             visible: false,
             bounds: (0., 0., 0., 0.),
+            dpi: window_dpi(parent_hwnd),
             zoom: 1.0,
         })
     }
@@ -158,7 +198,7 @@ impl SystemPane {
 
 impl Drop for SystemPane {
     fn drop(&mut self) {
-        use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_12;
+        use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2_4, ICoreWebView2_12};
         use windows_core_wv::Interface;
         use wry::WebViewExtWindows;
 
@@ -182,6 +222,14 @@ impl Drop for SystemPane {
             if let Some(token) = self.resource_token.take() {
                 let _ = core.remove_WebResourceRequested(token);
             }
+            if let Some(token) = self.download_token.take()
+                && let Ok(core4) = core.cast::<ICoreWebView2_4>()
+            {
+                let _ = core4.remove_DownloadStarting(token);
+            }
+            if let Some(token) = self.permission_token.take() {
+                let _ = core.remove_PermissionRequested(token);
+            }
         }
     }
 }
@@ -193,10 +241,10 @@ impl WebPane for SystemPane {
             if !served.page().differs_from(page) {
                 return Ok(());
             }
-            *served = Arc::new(ServedPage::new(page.clone()));
+            self.loads += 1;
+            *served = Arc::new(ServedPage::with_load_id(page.clone(), self.loads));
         }
         self.show_tip(None);
-        self.loads += 1;
         tracing::debug!(page = page.id, files = page.files.len(), "web view loads a page");
         self.view.load_url(&format!("{ORIGIN}{PAGE_PATH}?v={}", self.loads)).map_err(|e| e.to_string())
     }
@@ -206,13 +254,17 @@ impl WebPane for SystemPane {
             return;
         }
         let bounds = (x, y, width.max(0.), height.max(0.));
-        if bounds != self.bounds {
+        let dpi = window_dpi(self.parent_hwnd);
+        if bounds != self.bounds || dpi != self.dpi {
             let rect = Rect {
                 position: LogicalPosition::new(f64::from(bounds.0), f64::from(bounds.1)).into(),
                 size: LogicalSize::new(f64::from(bounds.2), f64::from(bounds.3)).into(),
             };
             match self.view.set_bounds(rect) {
-                Ok(()) => self.bounds = bounds,
+                Ok(()) => {
+                    self.bounds = bounds;
+                    self.dpi = dpi;
+                }
                 Err(e) => tracing::warn!(error = %e, "could not place the web view"),
             }
         }
@@ -232,6 +284,12 @@ impl WebPane for SystemPane {
                 Err(e) => tracing::warn!(error = %e, "could not hide the web view"),
             }
         }
+    }
+
+    fn clear(&mut self) {
+        *locked(&self.served) = Arc::new(ServedPage::with_load_id(Page::default(), 0));
+        self.hide();
+        let _ = self.view.load_url("about:blank");
     }
 
     fn set_zoom(&mut self, factor: f64) {
@@ -261,20 +319,90 @@ impl WebPane for SystemPane {
 }
 
 /// Turn off WebView2 features an offline mail viewer never uses (web messages, host objects,
-/// built-in error pages, script dialogs, and pinch/wheel zoom).
+/// built-in error pages, script dialogs, autofill, password autosave, pinch/wheel zoom,
+/// swipe navigation, and external drag-and-drop).
 fn harden_settings(view: &WebView) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2Controller4, ICoreWebView2Settings4, ICoreWebView2Settings5, ICoreWebView2Settings6,
+    };
+    use windows_core_wv::Interface;
     use wry::WebViewExtWindows;
 
     let core = view.webview();
-    // SAFETY: `core` is a live ICoreWebView2 owned by `view`; all setters take plain bools.
+    // SAFETY: `core` and `controller` are live WebView2 COM objects owned by `view`; all setters take plain bools.
     unsafe {
-        let Ok(settings) = core.Settings() else { return };
-        let _ = settings.SetIsWebMessageEnabled(false);
-        let _ = settings.SetAreHostObjectsAllowed(false);
-        let _ = settings.SetIsBuiltInErrorPageEnabled(false);
-        let _ = settings.SetAreDefaultScriptDialogsEnabled(false);
-        let _ = settings.SetIsZoomControlEnabled(false);
+        if let Ok(settings) = core.Settings() {
+            let _ = settings.SetIsWebMessageEnabled(false);
+            let _ = settings.SetAreHostObjectsAllowed(false);
+            let _ = settings.SetIsBuiltInErrorPageEnabled(false);
+            let _ = settings.SetAreDefaultScriptDialogsEnabled(false);
+            let _ = settings.SetIsZoomControlEnabled(false);
+            if let Ok(s4) = settings.cast::<ICoreWebView2Settings4>() {
+                let _ = s4.SetIsGeneralAutofillEnabled(false);
+                let _ = s4.SetIsPasswordAutosaveEnabled(false);
+            }
+            if let Ok(s5) = settings.cast::<ICoreWebView2Settings5>() {
+                let _ = s5.SetIsPinchZoomEnabled(false);
+            }
+            if let Ok(s6) = settings.cast::<ICoreWebView2Settings6>() {
+                let _ = s6.SetIsSwipeNavigationEnabled(false);
+            }
+        }
+        if let Ok(ctrl4) = view.controller().cast::<ICoreWebView2Controller4>() {
+            let _ = ctrl4.SetAllowExternalDrop(false);
+        }
     }
+}
+
+/// Unconditionally cancel every WebView2 download and suppress the download UI so `<a download>`
+/// links can never drop files into Downloads bypassing AMSI scanning and `safe_file_name`.
+fn block_downloads(view: &WebView) -> Result<Option<i64>, String> {
+    use webview2_com::DownloadStartingEventHandler;
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_4;
+    use windows_core_wv::Interface;
+    use wry::WebViewExtWindows;
+
+    let Ok(core4) = view.webview().cast::<ICoreWebView2_4>() else {
+        tracing::warn!("this WebView2 does not expose ICoreWebView2_4 for DownloadStarting");
+        return Ok(None);
+    };
+    let handler = DownloadStartingEventHandler::create(Box::new(move |_, args| {
+        if let Some(args) = args {
+            // SAFETY: `args` is a live COM event-args pointer for the duration of this callback.
+            unsafe {
+                let _ = args.SetCancel(true);
+                let _ = args.SetHandled(true);
+            }
+        }
+        Ok(())
+    }));
+    let mut token = 0i64;
+    // SAFETY: `handler` is a COM object WebView2 keeps a reference to; `token` lives for the call.
+    unsafe { core4.add_DownloadStarting(&handler, &mut token) }.map_err(|e| e.to_string())?;
+    Ok(Some(token))
+}
+
+/// Unconditionally deny every browser permission request (camera, mic, geolocation, clipboard,
+/// notifications, automatic downloads, etc.) at the WebView2 COM layer.
+fn deny_permissions(view: &WebView) -> Result<i64, String> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_PERMISSION_STATE_DENY;
+    use webview2_com::PermissionRequestedEventHandler;
+    use wry::WebViewExtWindows;
+
+    let core = view.webview();
+    let handler = PermissionRequestedEventHandler::create(Box::new(move |_, args| {
+        if let Some(args) = args {
+            // SAFETY: `args` is a live COM event-args pointer for the duration of this callback.
+            unsafe {
+                let _ = args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
+            }
+        }
+        Ok(())
+    }));
+    let mut token = 0i64;
+    // SAFETY: `handler` is a COM object WebView2 keeps a reference to; `token` lives for the call.
+    unsafe { core.add_PermissionRequested(&handler, &mut token) }.map_err(|e| e.to_string())?;
+    Ok(token)
 }
 
 /// Reject every WebView2 resource request outside our in-memory custom protocol (and safe

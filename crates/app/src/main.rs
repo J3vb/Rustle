@@ -183,10 +183,14 @@ fn main() -> Result<()> {
     // Windows' parts go now, while Windows still answers: at the very end of the program
     // letting go of them can hang it (the process then never ends).
     tray::remove();
+    view::remove_taskbar_badge();
     spellcheck::let_go();
     view::let_go_of_voice();
-    // An engine stopped by a lock may still be finishing a send: let it.
+    // An engine stopped by a lock or quit may still be finishing a send: let it release rustle.db.
     link::wait_for_stopping_engines();
+    // Only now that every window, Store, COM worker, and engine has stopped: release the
+    // single-instance lock and spawn the updated executable if an update restart was scheduled.
+    installer::run_pending_restart();
     tracing::info!("Rustle stopped");
     drop(telemetry);
     Ok(())
@@ -199,9 +203,17 @@ enum Start {
 
 /// Open the encrypted database straight away when no password is set.
 fn first_start(paths: &AppPaths, slot: &Arc<dyn KeySlot>) -> Result<Start> {
-    let Some(key) = Vault::new(&**slot).open_without_password()? else {
-        tracing::info!("unlock password set; asking for it");
-        return Ok(Start::Locked(UnlockMode::Password));
+    let key = match Vault::new(&**slot).open_without_password_for(&paths.db_path()) {
+        Ok(Some(key)) => key,
+        Ok(None) => {
+            tracing::info!("unlock password set; asking for it");
+            return Ok(Start::Locked(UnlockMode::Password));
+        }
+        Err(rustle_storage::VaultError::MissingKey) => {
+            tracing::error!("no database key is saved for the existing encrypted database");
+            return Ok(Start::Locked(UnlockMode::KeyLost));
+        }
+        Err(e) => return Err(e.into()),
     };
     match real_setup(paths, &key) {
         Ok(ready) => Ok(Start::Ready(Box::new(ready), Some(Security { slot: slot.clone(), key }))),
@@ -417,6 +429,7 @@ fn open_main(
                 view.close_readers(cx);
                 let ready = view.ready_to_close(cx);
                 if ready {
+                    view::remove_taskbar_badge();
                     // Closing may wait for a running send or move; the window must not freeze for it.
                     view.stop_engine_in_background();
                 }
@@ -429,6 +442,7 @@ fn open_main(
             cx.subscribe(&view, move |view, locked: &Locked, cx| {
                 tracing::info!(why = ?locked.why, "locked; asking for the unlock password again");
                 tray::remove();
+                view::remove_taskbar_badge();
                 let stopping = view.update(cx, |v, _| v.take_engine_stopper());
                 view.update(cx, |v, _| v.save_layout_now());
                 let back = Some(Back { reminders: locked.reminders.clone() });
@@ -444,10 +458,13 @@ fn open_main(
                             tracing::error!(error = %e, "closing Rustle: the lock could not show the unlock window");
                             cx.quit();
                         }
-                        // A web view being made: the window closes itself as soon as it is there.
+                        // A web view being made: hide the OS window at once so mail never stays visible
+                        // while the window waits for WebView2 startup to finish before closing.
                         let ready = mail.update(cx, |view, cx| view.ready_to_close(cx)).unwrap_or(true);
                         if ready {
                             let _ = handle.update(cx, |_, window, _| window.remove_window());
+                        } else {
+                            let _ = handle.update(cx, |_, window, _| view::hide_deferred_window(window));
                         }
                     })
                 })
@@ -498,7 +515,7 @@ fn real_setup(paths: &AppPaths, key: &DbKey) -> Result<(Store, EngineConfig)> {
     let store = Store::open(paths.db_path(), key)?;
     if let Ok(accounts) = store.list_accounts() {
         let ids: Vec<_> = accounts.into_iter().map(|a| a.id).collect();
-        if let Err(e) = KeyringKeySlot::for_db(paths.db_path()).migrate_legacy_profile(&ids, &KeyringSecrets) {
+        if let Err(e) = KeyringKeySlot::for_db(paths.db_path()).migrate_legacy_profile(&store, &ids, &KeyringSecrets) {
             tracing::warn!(error = %e, "could not migrate legacy keyring entries to scoped RUSTLE_HOME service");
         }
     }

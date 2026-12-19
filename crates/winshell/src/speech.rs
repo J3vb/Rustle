@@ -15,6 +15,10 @@ pub struct Voice {
     /// True while a `speak` request is pending or active; cleared on error, `stop`, or `SPRS_DONE`.
     #[cfg(windows)]
     active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Monotonic generation bumped on every `speak`/`stop` so an earlier failing or completing
+    /// request cannot clear state belonging to a newer `speak`.
+    #[cfg(windows)]
+    epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[cfg_attr(windows, expect(unsafe_code, reason = "SAPI calls into Windows; each block says why it is safe"))]
@@ -35,7 +39,7 @@ impl Voice {
                     }
                 }
             })?;
-            Some(Self { voice, error: Default::default(), active: Default::default() })
+            Some(Self { voice, error: Default::default(), active: Default::default(), epoch: Default::default() })
         }
         #[cfg(not(windows))]
         None
@@ -49,6 +53,11 @@ impl Voice {
             use std::sync::atomic::Ordering;
 
             use windows::Win32::Media::Speech::{SPF_ASYNC, SPF_IS_NOT_XML, SPF_PURGEBEFORESPEAK};
+            if !self.voice.is_alive() {
+                self.active.store(false, Ordering::SeqCst);
+                return Err("the Windows voice stopped".into());
+            }
+            let my_epoch = self.epoch.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
             *self.error.lock().unwrap_or_else(|e| e.into_inner()) = None;
             self.active.store(true, Ordering::SeqCst);
             let text: String = text.chars().filter(|&c| c != '\0').collect();
@@ -57,14 +66,20 @@ impl Voice {
             // speaks anyway. A failure comes back through `take_error`.
             let error = self.error.clone();
             let active = self.active.clone();
+            let epoch = self.epoch.clone();
             self.voice.tell(move |voice| {
+                if epoch.load(Ordering::SeqCst) != my_epoch {
+                    return;
+                }
                 let text = windows::core::HSTRING::from(text);
                 // SAFETY: `text` is a valid wide string for the call; SAPI copies it before it
                 // returns, also with SPF_ASYNC.
                 if let Err(e) = unsafe { voice.Speak(&text, flags, None) } {
                     tracing::warn!(error = %e, "the voice could not read the mail");
-                    *error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.to_string());
-                    active.store(false, Ordering::SeqCst);
+                    if epoch.load(Ordering::SeqCst) == my_epoch {
+                        *error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.to_string());
+                        active.store(false, Ordering::SeqCst);
+                    }
                 }
             });
             Ok(())
@@ -82,6 +97,7 @@ impl Voice {
             use std::sync::atomic::Ordering;
 
             use windows::Win32::Media::Speech::{SPF_ASYNC, SPF_PURGEBEFORESPEAK};
+            self.epoch.fetch_add(1, Ordering::SeqCst);
             *self.error.lock().unwrap_or_else(|e| e.into_inner()) = None;
             self.active.store(false, Ordering::SeqCst);
             let flags = (SPF_ASYNC.0 | SPF_PURGEBEFORESPEAK.0) as u32;
@@ -113,10 +129,12 @@ impl Voice {
             if !self.active.load(Ordering::SeqCst) || !self.voice.is_alive() {
                 return false;
             }
+            let my_epoch = self.epoch.load(Ordering::SeqCst);
             let active = self.active.clone();
+            let epoch = self.epoch.clone();
             // Asked twice a second by the window: a short wait, never behind a slow start.
             let speaking = self.voice.ask_within(std::time::Duration::from_millis(100), move |voice| {
-                if !active.load(Ordering::SeqCst) {
+                if !active.load(Ordering::SeqCst) || epoch.load(Ordering::SeqCst) != my_epoch {
                     return false;
                 }
                 let mut status = SPVOICESTATUS::default();
@@ -124,7 +142,7 @@ impl Voice {
                 let ok = unsafe { voice.GetStatus(&mut status, std::ptr::null_mut()) }.is_ok();
                 // "Not done" counts while active: the first time, the voice takes a moment before it speaks.
                 let still = ok && status.dwRunningState & SPRS_DONE.0 as u32 == 0;
-                if !still {
+                if !still && epoch.load(Ordering::SeqCst) == my_epoch {
                     active.store(false, Ordering::SeqCst);
                 }
                 still

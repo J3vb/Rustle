@@ -40,16 +40,11 @@ pub(crate) fn signs_with(
     if let Some(from) = from {
         let domain = domain_of(&from.email);
         if !domain.is_empty() {
-            let auth_headers = crate::headers::fields_before_received(fields, "Authentication-Results");
-            let auth_headers = if auth_headers.is_empty() {
-                crate::headers::field(fields, "Authentication-Results").into_iter().collect()
-            } else {
-                auth_headers
-            };
-            if auth_failed_any(&auth_headers) {
+            let ascii_domain = ascii_domain_of(&domain);
+            let auth_headers = crate::headers::fields_in_first_hop(fields, "Authentication-Results");
+            if auth_failed_any(&auth_headers, Some(&ascii_domain)) {
                 out.push(ScamSign::SenderNotVerified { domain: domain.clone() });
             }
-            let ascii_domain = ascii_domain_of(&domain);
             if let Some(shown) = from.name.as_deref().and_then(|name| name_shows_other(name, &ascii_domain)) {
                 out.push(ScamSign::NameShowsOther { shown, real: from.email.to_lowercase() });
             }
@@ -83,12 +78,12 @@ fn ascii_domain_of(domain: &str) -> String {
 }
 
 /// True when the receiving server's `Authentication-Results` field(s) say the sender failed:
-/// `dmarc=fail`, or `spf=fail` with no `dkim=pass`.
+/// `dmarc=fail`, or `spf=fail` with no aligned `dkim=pass`.
 pub fn auth_failed(value: &str) -> bool {
-    auth_failed_any(&[value.to_string()])
+    auth_failed_any(&[value.to_string()], None)
 }
 
-fn auth_failed_any(headers: &[String]) -> bool {
+fn auth_failed_any(headers: &[String], from_domain: Option<&str>) -> bool {
     let mut dmarc: Option<String> = None;
     let mut spf: Option<String> = None;
     let mut dkim_pass = false;
@@ -100,7 +95,13 @@ fn auth_failed_any(headers: &[String]) -> bool {
             match method.as_str() {
                 "dmarc" if dmarc.is_none() => dmarc = Some(result),
                 "spf" if spf.is_none() => spf = Some(result),
-                "dkim" => dkim_pass |= result == "pass",
+                "dkim" if result == "pass" => {
+                    let aligned = match (from_domain, dkim_clause_domain(rest)) {
+                        (Some(from), Some(dkim_dom)) => safelink::same_site(&ascii_domain_of(&dkim_dom), from),
+                        _ => true,
+                    };
+                    dkim_pass |= aligned;
+                }
                 _ => {}
             }
         }
@@ -110,6 +111,25 @@ fn auth_failed_any(headers: &[String]) -> bool {
         Some(_) => false,
         None => spf.as_deref() == Some("fail") && !dkim_pass,
     }
+}
+
+/// Extract the signing domain from `header.d=...` or `header.i=...` inside a `dkim=pass ...` clause.
+fn dkim_clause_domain(rest: &str) -> Option<String> {
+    let mut header_i: Option<String> = None;
+    for token in rest.split_whitespace().skip(1) {
+        let Some((k, v)) = token.split_once('=') else { continue };
+        let v = v.trim_matches(['"', '\'', '<', '>']).trim_end_matches('.');
+        if k.eq_ignore_ascii_case("header.d") && !v.is_empty() {
+            return Some(v.to_ascii_lowercase());
+        }
+        if k.eq_ignore_ascii_case("header.i") {
+            let dom = v.rsplit_once('@').map_or(v, |(_, d)| d);
+            if !dom.is_empty() {
+                header_i = Some(dom.to_ascii_lowercase());
+            }
+        }
+    }
+    header_i
 }
 
 /// Split an RFC 8601 `Authentication-Results` header on top-level `;`, skipping RFC 5322
@@ -175,14 +195,41 @@ pub fn name_shows_other(name: &str, domain: &str) -> Option<String> {
         c.is_whitespace()
             || matches!(
                 c,
-                '<' | '>' | '"' | '\'' | '(' | ')' | '[' | ']' | ',' | ';' | '“' | '”' | '‘' | '’' | '«' | '»'
+                '<' | '>'
+                    | '"'
+                    | '\''
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | ','
+                    | ';'
+                    | '|'
+                    | '•'
+                    | '→'
+                    | '—'
+                    | '“'
+                    | '”'
+                    | '‘'
+                    | '’'
+                    | '«'
+                    | '»'
             )
     }) {
         let word = word.trim_end_matches(['.', ':', '!', '?']);
-        if let Some((user, site)) = word.rsplit_once('@') {
+        let email_candidate = if !word.to_ascii_lowercase().starts_with("http://")
+            && !word.to_ascii_lowercase().starts_with("https://")
+            && let Some((_, after_colon)) = word.split_once(':')
+            && after_colon.contains('@')
+        {
+            after_colon
+        } else {
+            word
+        };
+        if let Some((user, site)) = email_candidate.rsplit_once('@') {
             let site = ascii_domain_of(&site.to_lowercase());
             if !user.is_empty() && site.contains('.') && !safelink::same_site(&site, &domain) {
-                return Some(word.to_lowercase());
+                return Some(email_candidate.to_lowercase());
             }
             continue;
         }
@@ -229,7 +276,10 @@ fn link_signs(body: &MessageBody) -> Vec<ScamSign> {
         for (url, text) in pairs {
             let trimmed = text.trim();
             if !links.contains_key(url) {
+                // Only deduplicate plain non-wrapper links without bidi controls so wrapped
+                // image links (Safe Links / Google /url) are always unwrapped and checked individually.
                 if trimmed.is_empty()
+                    && !safelink::is_wrapper_or_bidi(url)
                     && let Ok(parsed) = url::Url::parse(url.trim())
                     && parsed.username().is_empty()
                     && parsed.password().is_none()

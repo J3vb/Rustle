@@ -277,22 +277,27 @@ pub fn lower_own_rights() -> Rights {
 }
 
 fn set_low_integrity() -> windows::core::Result<()> {
-    // SAFETY: the token handle and SID are ours and freed below; the label points
-    // at the SID only during SetTokenInformation.
+    // SAFETY: the token handle and SID are ours and freed below; `buf` holds both
+    // `TOKEN_MANDATORY_LABEL` and the copied SID contiguously with 8-byte alignment
+    // for the full duration of `SetTokenInformation`.
     unsafe {
         let mut token = HANDLE::default();
         OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_DEFAULT | TOKEN_QUERY, &mut token)?;
         let mut sid = PSID::default();
         let made = ConvertStringSidToSidW(w!("S-1-16-4096"), &mut sid);
         let result = made.and_then(|_| {
-            let label =
-                TOKEN_MANDATORY_LABEL { Label: SID_AND_ATTRIBUTES { Sid: sid, Attributes: SE_GROUP_INTEGRITY as u32 } };
-            SetTokenInformation(
-                token,
-                TokenIntegrityLevel,
-                &label as *const _ as *const _,
-                size_of::<TOKEN_MANDATORY_LABEL>() as u32 + GetLengthSid(sid),
-            )
+            let sid_len = GetLengthSid(sid) as usize;
+            let header_len = size_of::<TOKEN_MANDATORY_LABEL>();
+            let total_bytes = header_len + sid_len;
+            let mut buf = vec![0u64; total_bytes.div_ceil(size_of::<u64>())];
+            let base = buf.as_mut_ptr().cast::<u8>();
+            let sid_dest = base.add(header_len);
+            std::ptr::copy_nonoverlapping(sid.0.cast::<u8>(), sid_dest, sid_len);
+            let label = TOKEN_MANDATORY_LABEL {
+                Label: SID_AND_ATTRIBUTES { Sid: PSID(sid_dest.cast()), Attributes: SE_GROUP_INTEGRITY as u32 },
+            };
+            std::ptr::write(base.cast::<TOKEN_MANDATORY_LABEL>(), label);
+            SetTokenInformation(token, TokenIntegrityLevel, base.cast(), total_bytes as u32)
         });
         if !sid.is_invalid() {
             LocalFree(Some(HLOCAL(sid.0)));
