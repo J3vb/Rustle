@@ -88,9 +88,7 @@ impl Engine {
                 let web = self.refresh_web_calendars(account).await;
                 Some(Event::CalendarSynced { account, changed: report.changed() || web })
             }
-            Ok(None) => {
-                self.refresh_web_calendars(account).await.then_some(Event::CalendarSynced { account, changed: true })
-            }
+            Ok(None) => self.refresh_web_calendars(account).await.then_some(Event::WebCalendarsChanged { account }),
             Err(e) => {
                 let needs_sign_in = e.needs_sign_in();
                 warn!(%account, error = %e, needs_sign_in, "calendar sync failed");
@@ -113,10 +111,7 @@ impl Engine {
     pub(super) async fn subscribe_web_calendar(self: Arc<Self>, account: AccountId, url: String, request: u64) {
         let now = chrono::Utc::now().timestamp();
         let ev = match crate::webcal::subscribe(&self.cfg.store, self.cfg.backend.as_ref(), account, &url, now).await {
-            Ok((_, name)) => {
-                let _ = self.events.send(Event::CalendarSynced { account, changed: true }).await;
-                Event::WebCalendarAdded { account, name, request }
-            }
+            Ok((_, name)) => Event::WebCalendarAdded { account, name, request },
             Err(e) => {
                 warn!(%account, error = %e, "web calendar not added");
                 Event::WebCalendarFailed { error: e.to_string(), request: Some(request) }
@@ -131,7 +126,7 @@ impl Engine {
         let ev = match store.calendar(calendar).and_then(|c| Ok((c, store.remove_web_calendar(calendar)?))) {
             Ok((Some(cal), true)) => {
                 info!(calendar = calendar.0, "web calendar removed");
-                Event::CalendarSynced { account: cal.account_id, changed: true }
+                Event::WebCalendarsChanged { account: cal.account_id }
             }
             Ok(_) => Event::WebCalendarFailed { error: "only web calendars can be removed here".into(), request: None },
             Err(e) => {

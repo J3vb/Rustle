@@ -216,6 +216,21 @@ async fn outlook_without_a_calendar_token_asks_to_sign_in_again() {
     assert_eq!(s.store.dav_endpoint(id, CALDAV).unwrap(), None, "not remembered as 'no calendar'");
 }
 
+fn calendar_engine(s: &Setup) -> rustle_engine::EngineHandle {
+    Engine::start(EngineConfig {
+        store: s.store.clone(),
+        backend: Arc::new(s.server.clone()),
+        credentials: s.creds.clone(),
+        secrets: Arc::new(MemorySecrets::default()),
+        authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
+        sync_interval: None,
+        sync_options: SyncOptions::default(),
+        updates: None,
+        outbox: Default::default(),
+        watch: None,
+    })
+}
+
 #[test]
 fn engine_syncs_calendars_after_mail() {
     check_calendar_round(false, false);
@@ -230,18 +245,7 @@ fn check_calendar_round(mail_offline: bool, calendar_broken: bool) {
     s.server.serve_calendars(HOME);
     s.server.add_calendar(WORK, "Work");
     s.server.put_event(WORK, "https://dav.example.org/cal/me/work/1.ics", &ics("1", "Standup"));
-    let handle = Engine::start(EngineConfig {
-        store: s.store.clone(),
-        backend: Arc::new(s.server.clone()),
-        credentials: s.creds.clone(),
-        secrets: Arc::new(MemorySecrets::default()),
-        authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
-        sync_interval: None,
-        sync_options: SyncOptions::default(),
-        updates: None,
-        outbox: Default::default(),
-        watch: None,
-    });
+    let handle = calendar_engine(&s);
     handle.send(Command::SyncAll);
     let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
     let mut seen = Vec::new();
@@ -483,18 +487,7 @@ fn engine_saves_an_event_then_syncs_the_calendar() {
     s.server.add_calendar(WORK, "Work");
     let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
     rt.block_on(s.sync_at(1000));
-    let handle = Engine::start(EngineConfig {
-        store: s.store.clone(),
-        backend: Arc::new(s.server.clone()),
-        credentials: s.creds.clone(),
-        secrets: Arc::new(MemorySecrets::default()),
-        authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
-        sync_interval: None,
-        sync_options: SyncOptions::default(),
-        updates: None,
-        outbox: Default::default(),
-        watch: None,
-    });
+    let handle = calendar_engine(&s);
     let next = || {
         rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), handle.events.recv()).await })
             .expect("event in time")
@@ -552,18 +545,7 @@ fn closing_during_calendar_sync_keeps_the_last_reply_in_the_outbox() {
         started.send(()).unwrap();
         let _ = blocked.recv_timeout(Duration::from_secs(10));
     });
-    let handle = Engine::start(EngineConfig {
-        store: s.store.clone(),
-        backend: Arc::new(s.server.clone()),
-        credentials: s.creds.clone(),
-        secrets: Arc::new(MemorySecrets::default()),
-        authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
-        sync_interval: None,
-        sync_options: SyncOptions::default(),
-        updates: None,
-        outbox: Default::default(),
-        watch: None,
-    });
+    let handle = calendar_engine(&s);
     let account = s.account.id;
     handle.send(Command::SyncAccount(account));
     wait.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -739,6 +721,26 @@ fn feed(summary: &str) -> Vec<u8> {
         "BEGIN:VCALENDAR\r\nX-WR-CALNAME:Feestdagen\r\nBEGIN:VEVENT\r\nUID:h1\r\nSUMMARY:{summary}\r\nDTSTART;VALUE=DATE:20261225\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
     )
     .into_bytes()
+}
+
+#[test]
+fn web_subscriptions_do_not_report_a_successful_server_sync() {
+    let s = setup();
+    s.server.serve_web(FEED, "text/calendar", &feed("Kerstmis"));
+    let account = s.account.id;
+    let handle = calendar_engine(&s);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    let next = || {
+        rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), handle.events.recv()).await })
+            .expect("event in time")
+            .unwrap()
+    };
+    handle.send(Command::SubscribeCalendar { account, url: FEED.into(), request: 1 });
+    assert_eq!(next(), Event::WebCalendarAdded { account, request: 1, name: "Feestdagen".into() });
+    let web = s.store.web_calendars(account).unwrap()[0].0.id;
+    handle.send(Command::RemoveWebCalendar(web));
+    assert_eq!(next(), Event::WebCalendarsChanged { account });
+    handle.shutdown();
 }
 
 #[tokio::test]

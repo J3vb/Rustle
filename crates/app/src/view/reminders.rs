@@ -116,6 +116,8 @@ impl MailView {
         let changed = match event {
             Event::CalendarSynced { changed, .. } => *changed,
             Event::EventSaved { .. }
+            | Event::WebCalendarAdded { .. }
+            | Event::WebCalendarsChanged { .. }
             | Event::InviteAnswerWritten { .. }
             | Event::CalendarFailed { .. }
             | Event::AccountRemoved { .. } => true,

@@ -365,6 +365,10 @@ pub enum Event {
         request: u64,
         name: String,
     },
+    /// A web calendar changed or was removed, independently of server calendar sync.
+    WebCalendarsChanged {
+        account: AccountId,
+    },
     /// Adding or removing a web calendar failed. `error` is for the user.
     WebCalendarFailed {
         error: String,

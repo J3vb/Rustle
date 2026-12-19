@@ -87,6 +87,7 @@ impl MailState {
             Event::CalendarSynced { .. }
             | Event::ContactsSynced { .. }
             | Event::WebCalendarAdded { .. }
+            | Event::WebCalendarsChanged { .. }
             | Event::WebCalendarFailed { .. } => {}
             Event::ContactsFailed { account, error, needs_sign_in } => {
                 let email = self

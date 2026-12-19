@@ -44,7 +44,9 @@ impl MailView {
                 c.problems.remove(account);
                 c.reload(cx);
             }),
-            Event::InviteAnswerWritten { .. } => self.calendar.update(cx, |c, cx| c.reload(cx)),
+            Event::InviteAnswerWritten { .. } | Event::WebCalendarAdded { .. } | Event::WebCalendarsChanged { .. } => {
+                self.calendar.update(cx, |c, cx| c.reload(cx));
+            }
             Event::EventSaved { request, .. } => {
                 self.calendar.update(cx, |c, cx| c.reload(cx));
                 if self.event_form.as_ref().is_some_and(|form| form.read(cx).request == Some(*request)) {

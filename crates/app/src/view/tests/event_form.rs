@@ -343,6 +343,19 @@ fn calendar_reloads_after_sync_and_shows_sign_in_problems(cx: &mut TestAppContex
     let web = store.add_web_calendar(account, "https://x/dates.ics", "Holidays").unwrap();
     let ics = "BEGIN:VEVENT\nUID:w\nSUMMARY:Web\nDTSTART;VALUE=DATE:20261216\nEND:VEVENT";
     store.replace_web_calendar(web, ics, 42).unwrap();
+    rec.events.try_send(Event::WebCalendarAdded { account, name: "Holidays".into(), request: 1 }).unwrap();
+    cx.run_until_parked();
+    assert_eq!(day_titles(&view, cx, 2026, 12, 16), vec!["Web"]);
+    assert_eq!(view.read_with(cx, |v, cx| v.calendar.read(cx).problems.clone()), problems);
+
+    assert!(store.remove_web_calendar(web).unwrap());
+    rec.events.try_send(Event::WebCalendarsChanged { account }).unwrap();
+    cx.run_until_parked();
+    assert!(day_titles(&view, cx, 2026, 12, 16).is_empty());
+    assert_eq!(view.read_with(cx, |v, cx| v.calendar.read(cx).problems.clone()), problems);
+
+    let web = store.add_web_calendar(account, "https://x/dates.ics", "Holidays").unwrap();
+    store.replace_web_calendar(web, ics, 42).unwrap();
     let failed = Event::CalendarFailed { account, error: "503".into(), needs_sign_in: false };
     rec.events.try_send(failed).unwrap();
     cx.run_until_parked();
