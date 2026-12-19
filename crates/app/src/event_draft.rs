@@ -271,9 +271,8 @@ mod tests {
 
     #[test]
     fn a_title_edit_keeps_seconds_and_the_second_pass_of_the_autumn_hour() {
-        let events = rustle_calendar::parse(
-            "BEGIN:VEVENT\nUID:a\nDTSTART:20261025T013023Z\nDTEND:20261025T014524Z\nEND:VEVENT",
-        );
+        let events =
+            rustle_calendar::parse("BEGIN:VEVENT\nUID:a\nDTSTART:20261025T013023Z\nDTEND:20261025T014524Z\nEND:VEVENT");
         let day = d(2026, 10, 25);
         let from = day.and_time(NaiveTime::MIN);
         let found = rustle_calendar::expand(&events, from, from + Duration::days(1), &BRUSSELS);

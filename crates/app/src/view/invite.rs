@@ -153,9 +153,8 @@ impl MailView {
     fn answer_invite(&mut self, id: MessageId, invite: &InviteCard, answer: Answer, cx: &mut Context<Self>) {
         let Some(account) = self.account_of_message(id).cloned() else { return };
         let config = &account.config;
-        let invited = |email: &str| {
-            invite.event.attendees.iter().any(|a| a.who.email.trim().eq_ignore_ascii_case(email.trim()))
-        };
+        let invited =
+            |email: &str| invite.event.attendees.iter().any(|a| a.who.email.trim().eq_ignore_ascii_case(email.trim()));
         let alias = if invited(&config.email) {
             None
         } else {

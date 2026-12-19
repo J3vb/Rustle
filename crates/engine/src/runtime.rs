@@ -902,11 +902,8 @@ impl Engine {
             }
         }
         // IMAP, CalDAV, web feeds and contacts can fail independently.
-        let outlook = self
-            .cfg
-            .store
-            .get_account(account)
-            .is_ok_and(|a| a.config.provider == rustle_domain::Provider::Microsoft);
+        let outlook =
+            self.cfg.store.get_account(account).is_ok_and(|a| a.config.provider == rustle_domain::Provider::Microsoft);
         let last = self.outlook_calendar_at.lock().unwrap_or_else(PoisonError::into_inner).get(&account).copied();
         if calendars::outlook_calendar_due(outlook, last, std::time::Instant::now()) {
             if let Some(ev) = self.sync_calendars(account).await {

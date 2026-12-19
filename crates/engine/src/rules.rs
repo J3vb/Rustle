@@ -4,7 +4,9 @@
 
 use std::collections::BTreeMap;
 
-use rustle_domain::{AccountId, FolderId, FolderRole, MessageId, MessageSummary, NewMail, Rule, RuleAction, actions_for};
+use rustle_domain::{
+    AccountId, FolderId, FolderRole, MessageId, MessageSummary, NewMail, Rule, RuleAction, actions_for,
+};
 use rustle_storage::Store;
 use tracing::{info, warn};
 

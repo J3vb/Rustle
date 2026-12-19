@@ -500,12 +500,8 @@ pub fn expand(events: &[VEvent], from: NaiveDateTime, to: NaiveDateTime, zone: &
         let start_f = in_frame(&start, frame);
         let length = event_length(ev, &start, start_f, &end, frame);
         let all_day = start.is_date();
-        let periods: HashMap<_, _> = ev
-            .periods
-            .iter()
-            .map(|(s, e)| (in_frame(s, frame), in_frame(e, frame)))
-            .filter(|(s, e)| e > s)
-            .collect();
+        let periods: HashMap<_, _> =
+            ev.periods.iter().map(|(s, e)| (in_frame(s, frame), in_frame(e, frame))).filter(|(s, e)| e > s).collect();
 
         let starts: Vec<DateTime<RTz>> = match (&ev.rrule, &ev.recurrence_id) {
             (Some(rule), None) => {
@@ -585,11 +581,8 @@ pub fn expand(events: &[VEvent], from: NaiveDateTime, to: NaiveDateTime, zone: &
             };
             if overlaps {
                 let repeats = ev.rrule.is_some() || !ev.rdates.is_empty();
-                let mut alarms: Vec<_> = eff_ev
-                    .alarms
-                    .iter()
-                    .filter_map(|a| alarm_time(a, eff_s, end_f, frame, zone, repeats))
-                    .collect();
+                let mut alarms: Vec<_> =
+                    eff_ev.alarms.iter().filter_map(|a| alarm_time(a, eff_s, end_f, frame, zone, repeats)).collect();
                 alarms.sort_unstable();
                 alarms.dedup();
                 let (reminders, reminder_utc) = alarms.into_iter().unzip();
