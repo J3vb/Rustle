@@ -245,6 +245,11 @@ struct FutureRule<'a> {
     /// Override duration for shifted instances, if the override has a start/end.
     length: Option<Duration>,
     all_day: Option<bool>,
+    /// The override's own frame, when it is not the master's (an all-day series that
+    /// becomes timed in a zone, a timed one that becomes all-day, another zone).
+    own_frame: Option<Frame>,
+    /// Wall-clock shift from the master's time to the override's own clock, in `own_frame`.
+    own_shift: Duration,
 }
 
 impl FutureRule<'_> {
@@ -256,6 +261,8 @@ impl FutureRule<'_> {
                 utc_shift: Duration::zero(),
                 length: None,
                 all_day: None,
+                own_frame: None,
+                own_shift: Duration::zero(),
             };
         };
         let start_f = in_frame(start, master_frame);
@@ -266,7 +273,27 @@ impl FutureRule<'_> {
             let own_start = in_frame(start, own_frame);
             event_length(ev, start, own_start, &end, own_frame)
         });
-        FutureRule { ev, local_shift, utc_shift, length, all_day: Some(start.is_date()) }
+        let own = frame_of(start);
+        let own_frame = (own != master_frame).then_some(own);
+        let own_shift = in_frame(start, own).naive_local().signed_duration_since(rid_f.naive_local());
+        FutureRule { ev, local_shift, utc_shift, length, all_day: Some(start.is_date()), own_frame, own_shift }
+    }
+
+    /// Where a master time `s` goes, and the frame it is then in.
+    fn shift(&self, s: DateTime<RTz>, frame: Frame) -> Option<(DateTime<RTz>, Frame)> {
+        match self.own_frame {
+            // The master's clock time, moved as the override moved its own, read on the
+            // override's clock (RFC 5545 §3.8.4.4: later times take the override's form).
+            Some(own) => {
+                let local = s.naive_local().checked_add_signed(self.own_shift)?;
+                let zone = match own {
+                    Frame::Clock => chrono_tz::UTC,
+                    Frame::Real(z) => z,
+                };
+                Some((resolve_local_in_zone(local, zone), own))
+            }
+            None => Some((self.shift_start(s, frame)?, frame)),
+        }
     }
 
     fn shift_start(&self, s: DateTime<RTz>, frame: Frame) -> Option<DateTime<RTz>> {
@@ -281,7 +308,12 @@ impl FutureRule<'_> {
     }
 
     fn shift_bounds(&self) -> (Duration, Duration) {
-        (self.local_shift.min(self.utc_shift), self.local_shift.max(self.utc_shift))
+        let (low, high) = (self.local_shift.min(self.utc_shift), self.local_shift.max(self.utc_shift));
+        // Another clock can be up to a day off the master's, on top of its own move.
+        match self.own_frame {
+            Some(_) => (low.min(self.own_shift) - Duration::days(1), high.max(self.own_shift) + Duration::days(1)),
+            None => (low, high),
+        }
     }
 }
 
@@ -479,14 +511,14 @@ pub fn expand(events: &[VEvent], from: NaiveDateTime, to: NaiveDateTime, zone: &
                     fut_clock.and_then(|list| list.iter().rev().find(|(cut, _)| *cut < l).map(|(_, r)| r))
                 }
             };
-            let (eff_s, eff_len, eff_all_day, eff_ev) = if let Some(rule) = active_future {
+            let (eff_s, eff_len, eff_all_day, eff_ev, frame) = if let Some(rule) = active_future {
                 if rule.ev.cancelled {
                     continue;
                 }
-                let Some(shifted) = rule.shift_start(s, frame) else { continue };
-                (shifted, rule.length.unwrap_or(length), rule.all_day.unwrap_or(all_day), rule.ev)
+                let Some((shifted, own)) = rule.shift(s, frame) else { continue };
+                (shifted, rule.length.unwrap_or(length), rule.all_day.unwrap_or(all_day), rule.ev, own)
             } else {
-                (s, length, all_day, ev)
+                (s, length, all_day, ev, frame)
             };
             let shown_start = to_display(eff_s, frame, zone);
             let Some(end_f) = end_for_occurrence(eff_ev, eff_s, eff_len, frame) else { continue };
