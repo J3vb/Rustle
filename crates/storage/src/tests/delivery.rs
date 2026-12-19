@@ -149,3 +149,23 @@ fn interrupted_calendar_indexing_recovers_and_cannot_commit_a_partial_upgrade() 
     let store = Store::init(conn).unwrap();
     assert!(store.calendar_has_uid(AccountId(1), "recover@example.org").unwrap());
 }
+
+#[test]
+fn a_pending_move_hides_the_row_without_deleting_it() {
+    let (store, account, inbox) = setup();
+    let mut message = msg(1, 100, false);
+    message.subject = "Invoice".into();
+    let (_, id) = store.upsert_messages(inbox, &[message]).unwrap()[0];
+    store.conn().execute("INSERT INTO pending_moves (message_id) VALUES (?1)", [id.0]).unwrap();
+    assert!(store.message_location(id).is_ok());
+    assert!(store.search("Invoice", 10).unwrap().is_empty());
+    assert!(store.unread_messages(inbox).unwrap().is_empty());
+    assert_eq!(store.count_messages(inbox).unwrap(), 0);
+    assert_eq!(store.folder(inbox).unwrap().total, 0);
+    assert_eq!(store.list_folders(account).unwrap()[0].unread, 0);
+
+    store.conn().execute("DELETE FROM pending_moves", []).unwrap();
+    assert_eq!(store.search("Invoice", 10).unwrap()[0].id, id);
+    assert_eq!(store.unread_messages(inbox).unwrap(), [id]);
+    assert_eq!(store.count_messages(inbox).unwrap(), 1);
+}

@@ -602,4 +602,14 @@ pub const MIGRATIONS: &[&str] = &[
       SELECT f.account_id, m.message_id_header, 1 FROM messages m JOIN folders f ON m.folder_id = f.id
        WHERE trim(m.message_id_header) <> '' AND f.role = 'sent';
     "#,
+    // 38: Hide a move in progress while preserving the original row until the server confirms.
+    r#"
+    CREATE TABLE pending_moves (
+        message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE
+    );
+    "#,
+    // 39: A reminder can be snoozed across restarts.
+    r#"
+    CREATE TABLE reminder_snooze (event TEXT PRIMARY KEY, until_at INTEGER NOT NULL);
+    "#,
 ];
