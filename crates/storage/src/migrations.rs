@@ -725,4 +725,16 @@ pub const MIGRATIONS: &[&str] = &[
     ) WITHOUT ROWID;
     UPDATE known_addresses SET score = 0;
     "#,
+    // 47: An offline forward may still need the original from IMAP.
+    r#"
+    ALTER TABLE server_draft_jobs ADD COLUMN pending_forward TEXT;
+    CREATE TABLE server_draft_parts (
+        job INTEGER NOT NULL REFERENCES server_draft_jobs(id) ON DELETE CASCADE,
+        position INTEGER NOT NULL,
+        filename TEXT NOT NULL,
+        mime TEXT NOT NULL,
+        data BLOB NOT NULL,
+        PRIMARY KEY (job, position)
+    ) WITHOUT ROWID;
+    "#,
 ];
