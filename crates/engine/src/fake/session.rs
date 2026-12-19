@@ -264,13 +264,14 @@ impl MailSession for FakeSession {
             super::insert_mail(&mut st, "INBOX", &subject, &from, 900, super::plain_mail(&subject, &from));
             return Err(st.failure("simulated move failure"));
         }
-        if st.fail_actions {
+        if st.fail_actions || st.refuse_moves_from.as_ref() == Some(&path) {
             return Err(st.failure("simulated move failure"));
         }
         if !st.folders.contains_key(dest) {
             return Err(EngineError::Server(format!("no folder {dest}")));
         }
-        let copy_only = std::mem::take(&mut st.lose_copy_answer);
+        let arrival = st.arrives_after_copy.take();
+        let copy_only = std::mem::take(&mut st.lose_copy_answer) || arrival.is_some();
         let mut moving = Vec::new();
         {
             let src = st.folders.get_mut(&path).ok_or_else(|| EngineError::Server(format!("folder {path} gone")))?;
@@ -292,6 +293,10 @@ impl MailSession for FakeSession {
                 dst.raw.insert(m.uid, raw);
             }
             dst.messages.insert(m.uid, m);
+        }
+        if let Some((subject, from)) = arrival {
+            super::insert_mail(&mut st, "INBOX", &subject, &from, 900, super::plain_mail(&subject, &from));
+            return Err(rustle_protocol::ProtocolError::Copied("STORE refused".into()).into());
         }
         if copy_only {
             return Err(EngineError::Lost("COPY answer lost".into()));

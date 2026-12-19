@@ -495,3 +495,38 @@ async fn recovery_never_renames_a_replacement_at_the_temporary_path() {
     assert!(!s.server.has_folder("Work"));
     assert_eq!(s.server.uids(&temporary), [1]);
 }
+
+#[test]
+fn a_confirmed_create_survives_losing_the_first_examine_and_is_refreshed() {
+    let s = setup();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    rt.block_on(s.sync());
+    s.server.lose_connection_on("Work", 1);
+    let handle = folder_engine(&s);
+    let account = s.account.id;
+    handle.send(Command::CreateFolder { account, parent: None, name: "Work".into() });
+    let events = events_until(&handle, |e| matches!(e, Event::FoldersRefreshed { .. }));
+    let folder = folder_id(&s, "Work");
+    let edit = rustle_engine::FolderEdit::Created { folder, name: "Work".into() };
+    assert_eq!(events[0], Event::FolderEdited { account, edit });
+    assert!(s.store.folder(folder).unwrap().uid_validity.is_some());
+    assert!(s.server.has_folder("Work"));
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn an_unreadable_new_folder_is_visible_but_has_no_trusted_generation() {
+    let s = setup();
+    s.sync().await;
+    s.server.fail_folder(Some("Work"));
+    let pool = s.pool();
+    let edit = pool.create_folder(s.account.id, None, "Work").await.unwrap();
+    let folder = folder_id(&s, "Work");
+    assert_eq!(edit, rustle_engine::FolderEdit::Created { folder, name: "Work".into() });
+    assert_eq!(s.store.folder(folder).unwrap().uid_validity, None);
+    s.server.fail_folder(None);
+    assert!(pool.delete_folder_confirmed(folder, true).await.is_err());
+    s.sync().await;
+    assert_eq!(folder_id(&s, "Work"), folder);
+    assert!(s.store.folder(folder).unwrap().uid_validity.is_some());
+}

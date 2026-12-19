@@ -433,3 +433,44 @@ async fn external_move_ends_a_snooze_even_when_source_syncs_first() {
     assert_eq!(archived[0].message_id_header, original.message_id_header);
     assert!(s.store.snoozed().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn a_refused_second_group_does_not_cancel_returns_already_in_the_inbox() {
+    let s = with_trash();
+    s.server.deliver("Trash", "restored", "old@example.com", 1);
+    let raw = b"Message-ID: <another@example.com>\r\n\r\ntext";
+    s.server.deliver_with_raw("Archive", "another", "old@example.com", 2, raw.to_vec());
+    let opts = SyncOptions::default();
+    s.sync_with(&opts).await;
+    let inbox = s.inbox().id;
+    let first = s.store.list_messages(folder_id(&s, "Trash"), 1, 0).unwrap()[0].id;
+    let second = s.store.list_messages(folder_id(&s, "Archive"), 1, 0).unwrap()[0].id;
+    let pool = s.pool().with_leaving(opts.leaving.clone());
+    s.server.refuse_moves_from("Archive");
+    assert!(pool.move_messages(&[first, second], inbox).await.is_err());
+    assert_eq!(s.server.uids("INBOX"), [1]);
+    assert_eq!(s.server.uids("Archive"), [1]);
+    // A real delivery matching the refused group must still go through the rules.
+    s.server.deliver_with_raw("INBOX", "another", "old@example.com", 2, raw.to_vec());
+    let report = pool.refresh_folders(s.account.id, &[inbox], &opts).await.unwrap();
+    assert_eq!(report.new_messages, 2);
+    assert_eq!(report.new_mail.len(), 1);
+    assert_eq!(report.new_mail[0].subject, "another");
+}
+
+#[tokio::test]
+async fn a_return_copied_before_a_store_refusal_still_skips_the_rules() {
+    let s = with_trash();
+    s.server.deliver("Trash", "restored", "old@example.com", 1);
+    let opts = SyncOptions::default();
+    s.sync_with(&opts).await;
+    let inbox = s.inbox().id;
+    let back = s.store.list_messages(folder_id(&s, "Trash"), 1, 0).unwrap()[0].id;
+    let pool = s.pool().with_leaving(opts.leaving.clone());
+    s.server.refuse_store_after_copy_as_mail_arrives("new", "friend@example.com");
+    assert!(pool.move_messages(&[back], inbox).await.is_err());
+    let report = pool.refresh_folders(s.account.id, &[inbox], &opts).await.unwrap();
+    assert_eq!(report.new_messages, 2);
+    assert_eq!(report.new_mail.len(), 1);
+    assert_eq!(report.new_mail[0].subject, "new");
+}

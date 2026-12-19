@@ -32,6 +32,9 @@ pub enum ProtocolError {
     Auth(String),
     #[error("IMAP: {0}")]
     Imap(#[from] async_imap::error::Error),
+    /// UID COPY succeeded but removing the source did not. A retry would copy it twice.
+    #[error("Mail copied. Could not remove the original ({0}). Check both folders.")]
+    Copied(String),
     #[error("SMTP: {0}")]
     Smtp(String),
     /// The mail server said no to this message for good (wrong recipient, too

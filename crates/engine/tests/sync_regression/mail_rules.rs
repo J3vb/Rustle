@@ -265,3 +265,26 @@ async fn an_unavailable_trash_does_not_stop_later_rules() {
         assert!(s.server.flags("INBOX", uid).unwrap().flagged);
     }
 }
+
+#[test]
+fn a_new_delivery_does_not_repeat_a_rule_copy_after_store_was_refused() {
+    let s = setup();
+    s.server.add_folder("News", None);
+    let handle = watching_engine(&s);
+    handle.send(Command::SyncAccount(s.account.id));
+    events_until(&handle, |e| matches!(e, Event::SyncFinished { .. }));
+    let news = folder_id(&s, "News");
+    rule(&s, RuleField::From, "shop.example", RuleAction::Move(news));
+    wait_until("the inbox is being watched", || s.server.idle_counts().1 == 1);
+
+    s.server.refuse_store_after_copy_as_mail_arrives("Third", "friend@example.com");
+    s.server.deliver("INBOX", "Sale", "news@shop.example", 200);
+    s.server.deliver("INBOX", "Second", "friend@example.com", 300);
+    events_until(&handle, |e| {
+        matches!(e, Event::NewMail { mail, .. } if mail.iter().any(|m| m.subject == "Third"))
+    });
+    wait_until("the copied mail is shown", || s.store.count_messages(news).unwrap() == 1);
+    assert_eq!(s.server.uids("News"), [1]);
+    assert_eq!(s.server.uids("INBOX").len(), 3);
+    handle.shutdown();
+}

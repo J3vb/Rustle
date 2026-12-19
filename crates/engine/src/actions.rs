@@ -771,8 +771,9 @@ impl SessionPool {
 }
 
 /// Where a delete or move goes on the server.
+#[derive(Clone)]
 enum Target {
-    Folder(String),
+    Folder(rustle_domain::Folder),
     Expunge,
 }
 
@@ -780,21 +781,7 @@ impl SessionPool {
     /// Move messages to another folder of the same account.
     pub async fn move_messages(&self, ids: &[MessageId], dest: FolderId) -> Result<AccountId, EngineError> {
         let dest_folder = self.store.folder(dest)?;
-        let inbox = dest_folder.role == Some(FolderRole::Inbox);
-        if inbox {
-            let mut rows = Vec::with_capacity(ids.len());
-            for id in ids {
-                if let Some(row) = self.store.message_summary(*id)? {
-                    rows.push(row);
-                }
-            }
-            self.leaving.returning(&dest_folder, rows);
-        }
-        let result = self.relocate(ids, dest_folder.account_id, |_| Target::Folder(dest_folder.path.clone())).await;
-        if inbox && result.as_ref().is_err_and(|e| !e.connection_lost()) {
-            self.leaving.cancel_returns(ids);
-        }
-        result
+        self.relocate(ids, dest_folder.account_id, Target::Folder(dest_folder)).await
     }
 
     /// A normal delete is always reversible. This includes deletes from notifications.
@@ -829,9 +816,9 @@ impl SessionPool {
                 }
             }
             if permanent {
-                self.relocate(&group, account, |_| Target::Expunge).await?;
+                self.relocate(&group, account, Target::Expunge).await?;
             } else if let Some(t) = trash {
-                self.relocate(&group, account, |_| Target::Folder(t.path.clone())).await?;
+                self.relocate(&group, account, Target::Folder(t)).await?;
             }
         }
         Ok(first)
@@ -839,54 +826,48 @@ impl SessionPool {
 
     /// Keep the source rows and their identities until the server confirms the change.
     /// The window hides a pending delete immediately.
-    async fn relocate(
-        &self,
-        ids: &[MessageId],
-        account: AccountId,
-        target: impl Fn(&MessageLocation) -> Target,
-    ) -> Result<AccountId, EngineError> {
+    async fn relocate(&self, ids: &[MessageId], account: AccountId, target: Target) -> Result<AccountId, EngineError> {
         self.wait_for_flags(account).await;
-        let mut groups: Vec<(MessageLocation, Vec<u32>)> = Vec::new();
+        let mut groups: Vec<MoveGroup> = Vec::new();
         for id in ids {
             let loc = self.store.message_location(*id)?;
             if loc.account != account {
                 return Err(EngineError::Invalid("messages can only move within one account".into()));
             }
-            match groups.iter_mut().find(|(l, _)| l.folder == loc.folder) {
-                Some((_, uids)) => uids.push(loc.uid),
-                None => {
-                    let uid = loc.uid;
-                    groups.push((loc, vec![uid]));
-                }
+            let message = (loc.uid, *id);
+            match groups.iter_mut().find(|g| g.source.folder == loc.folder) {
+                Some(group) => group.messages.push(message),
+                None => groups.push(MoveGroup { source: loc, messages: vec![message] }),
             }
         }
         let span = info_span!("relocate", %account, count = ids.len());
         async {
-            for (loc, mut uids) in groups {
-                uids.sort_unstable();
-                uids.dedup();
-                let t = target(&loc);
-                if matches!(&t, Target::Folder(p) if *p == loc.folder_path) {
+            for mut group in groups {
+                let loc = &group.source;
+                if matches!(&target, Target::Folder(f) if f.path == loc.folder_path) {
                     continue;
                 }
+                group.messages.sort_unstable_by_key(|m| m.0);
+                group.messages.dedup_by_key(|m| m.0);
+                let uids: Vec<_> = group.messages.iter().map(|m| m.0).collect();
                 let _leaving = self.leaving.start(loc.folder, &uids);
                 let _hidden = self.store.hide_for_move(loc.folder, loc.uid_validity, &uids)?;
                 self.run_once(account, |s| {
-                    let store = self.store.clone();
-                    let (loc, uids) = (loc.clone(), uids.clone());
-                    let t = match &t {
-                        Target::Folder(p) => Target::Folder(p.clone()),
-                        Target::Expunge => Target::Expunge,
-                    };
+                    let (store, leaving) = (self.store.clone(), self.leaving.clone());
+                    let (group, uids, target) = (group.clone(), uids.clone(), target.clone());
                     Box::pin(async move {
+                        let loc = &group.source;
                         let status = s.open_write(&loc.folder_path).await?;
-                        check_validity(&loc, status.uid_validity)?;
+                        check_validity(loc, status.uid_validity)?;
                         let current = store.folder(loc.folder)?;
                         if current.account_id != account || current.path != loc.folder_path {
                             return Err(EngineError::Invalid("Source folder changed. Sync and try again.".into()));
                         }
-                        match t {
-                            Target::Folder(dest) => s.move_messages(&uids, &dest).await,
+                        match target {
+                            Target::Folder(dest) if dest.role == Some(FolderRole::Inbox) => {
+                                group.return_to_inbox(s, &store, &leaving, &dest).await
+                            }
+                            Target::Folder(dest) => s.move_messages(&uids, &dest.path).await,
                             Target::Expunge => s.expunge_messages(&uids).await,
                         }
                     })
@@ -899,6 +880,42 @@ impl SessionPool {
         }
         .instrument(span)
         .await
+    }
+}
+
+#[derive(Clone)]
+struct MoveGroup {
+    source: MessageLocation,
+    messages: Vec<(u32, MessageId)>,
+}
+
+impl MoveGroup {
+    /// Register only the command about to go over the wire. Earlier commands
+    /// may already be visible to IDLE when a later folder or batch fails.
+    async fn return_to_inbox(
+        &self,
+        s: &mut dyn MailSession,
+        store: &Store,
+        leaving: &crate::Leaving,
+        dest: &rustle_domain::Folder,
+    ) -> Result<(), EngineError> {
+        for batch in self.messages.chunks(UIDS_PER_COMMAND) {
+            let (uids, ids): (Vec<_>, Vec<_>) = batch.iter().copied().unzip();
+            let mut rows = Vec::with_capacity(ids.len());
+            for id in &ids {
+                if let Some(row) = store.message_summary(*id)? {
+                    rows.push(row);
+                }
+            }
+            leaving.returning(dest, rows);
+            if let Err(e) = s.move_messages(&uids, &dest.path).await {
+                if !e.move_may_have_applied() {
+                    leaving.cancel_returns(&ids);
+                }
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 }
 

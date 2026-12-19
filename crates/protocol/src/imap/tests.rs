@@ -370,6 +370,10 @@ async fn recording_server_with(
                 "CAPABILITY" => format!("* CAPABILITY {caps}\r\n{tag} OK done\r\n"),
                 "EXAMINE" => format!("{opened}{tag} OK [READ-ONLY] done\r\n"),
                 "SELECT" => format!("{opened}{tag} OK [READ-WRITE] done\r\n"),
+                "UID" if rest.starts_with("UID COPY ") => format!("{tag} OK copied\r\n"),
+                "UID" if rest.starts_with("UID STORE ") && rest.contains("\\Deleted") => {
+                    format!("{tag} NO cannot mark deleted\r\n")
+                }
                 "UID" => {
                     let head = "Subject: Hello\r\nFrom: Ann <ann@example.org>\r\n\r\n";
                     format!(
@@ -755,4 +759,18 @@ async fn without_uidplus_no_copy_or_deletion_is_started() {
     let mut conn = connection_answering_uid_commands_with("{tag} NO unexpected UID command\r\n").await;
     assert!(matches!(conn.expunge_messages(&[1]).await, Err(ProtocolError::Unsupported(_))));
     assert!(matches!(conn.move_messages(&[1], "Trash").await, Err(ProtocolError::Unsupported(_))));
+}
+
+#[tokio::test]
+async fn a_refusal_after_uid_copy_reports_the_copy_already_made() {
+    let (server, seen) = recording_server_with("IMAP4rev1 IDLE UIDPLUS", "").await;
+    let creds = Credentials::Password("pw".into());
+    let mut conn =
+        ImapConnection::connect_with_timeout(&server, "me@example.com", &creds, Duration::from_secs(5)).await.unwrap();
+    conn.select("INBOX").await.unwrap();
+    let error = conn.move_messages(&[7], "Archive").await.unwrap_err();
+    assert!(matches!(error, ProtocolError::Copied(_)), "{error:?}");
+    assert_eq!(recorded(&seen, "UID COPY").await, 1);
+    assert_eq!(recorded(&seen, "UID STORE").await, 1);
+    assert_eq!(recorded(&seen, "UID EXPUNGE").await, 0);
 }

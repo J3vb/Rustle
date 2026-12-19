@@ -71,6 +71,8 @@ struct State {
     disconnect_after_rename: Option<bool>,
     lose_append_answer: bool,
     lose_copy_answer: bool,
+    arrives_after_copy: Option<(String, String)>,
+    refuse_moves_from: Option<String>,
     refuse_delete: bool,
     refuse_flags: bool,
     refuse_idle: bool,
@@ -553,6 +555,15 @@ impl FakeBackend {
 
     pub fn lose_answer_of_next_copy(&self) {
         self.state.lock().unwrap().lose_copy_answer = true;
+    }
+
+    /// UIDPLUS without MOVE: COPY succeeds but STORE is refused during delivery.
+    pub fn refuse_store_after_copy_as_mail_arrives(&self, subject: &str, from: &str) {
+        self.state.lock().unwrap().arrives_after_copy = Some((subject.into(), from.into()));
+    }
+
+    pub fn refuse_moves_from(&self, path: &str) {
+        self.state.lock().unwrap().refuse_moves_from = Some(path.to_string());
     }
 
     pub fn refuse_folder_delete(&self) {

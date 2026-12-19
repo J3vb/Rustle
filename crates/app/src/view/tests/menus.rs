@@ -211,3 +211,19 @@ fn a_message_menu_cannot_delete_a_different_selection(cx: &mut TestAppContext) {
     assert!(moves_and_deletes(&rec).is_empty());
     view.read_with(cx, |v, _| assert!(v.menu.is_none() && v.state.selection_len() > 1));
 }
+
+#[gpui::test]
+fn a_nonselectable_parent_offers_creation_but_no_rename_or_delete(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let account = store.list_accounts().unwrap()[0].id;
+    let parent = store.upsert_folder(account, "Archive", Some("/"), None).unwrap();
+    store.set_folder_selectable(account, "Archive", false).unwrap();
+    let (view, _rec, cx) = open_with(cx, store);
+    view.read_with(cx, |v, _| {
+        let items: Vec<_> = v.menu_items(MenuAbout::Folder(parent)).into_iter().map(|(_, key, _)| key).collect();
+        assert!(items.contains(&"menu-new-folder"));
+        assert!(!items.contains(&"menu-rename-folder"));
+        assert!(!items.contains(&"menu-delete-folder"));
+        assert!(!items.contains(&"menu-mark-all-read"));
+    });
+}

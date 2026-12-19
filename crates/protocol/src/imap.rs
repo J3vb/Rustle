@@ -745,7 +745,13 @@ impl ImapConnection {
             } else {
                 self.reset_budget();
                 self.session.uid_copy(&set, &wire_dest).await?;
-                self.expunge_messages(chunk).await?;
+                if let Err(e) = self.expunge_messages(chunk).await {
+                    // A broken session must still be discarded. Neither failure is safe to replay.
+                    if e.connection_lost() || e.half_read() {
+                        return Err(e);
+                    }
+                    return Err(ProtocolError::Copied(e.to_string()));
+                }
             }
         }
         debug!(has_move, "messages moved");

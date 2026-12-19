@@ -162,17 +162,31 @@ impl SessionPool {
         }
         let span = info_span!("create_folder", %account);
         async {
-            let status = self
+            // CREATE is final once acknowledged. Still propagate an EXAMINE
+            // failure to the pool so it discards a broken connection.
+            let created = Arc::new(AtomicBool::new(false));
+            let result = self
                 .run_once(account, |s| {
-                    let path = path.clone();
+                    let (path, created) = (path.clone(), created.clone());
                     Box::pin(async move {
                         s.create_folder(&path).await?;
+                        created.store(true, Ordering::SeqCst);
                         s.examine(&path).await
                     })
                 })
-                .await?;
+                .await;
+            let status = match result {
+                Ok(status) => Some(status),
+                Err(e) if created.load(Ordering::SeqCst) => {
+                    warn!(error = %e, "folder created, awaiting UIDVALIDITY on refresh");
+                    None
+                }
+                Err(e) => return Err(e),
+            };
             let folder = self.store.upsert_folder(account, &path, Some(&delimiter), None)?;
-            self.store.set_uid_validity(folder, status.uid_validity)?;
+            if let Some(status) = status {
+                self.store.set_uid_validity(folder, status.uid_validity)?;
+            }
             info!(%folder, inside = parent.is_some(), "folder created");
             Ok(FolderEdit::Created { folder, name: name.trim().to_string() })
         }

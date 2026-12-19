@@ -138,7 +138,7 @@ impl MailView {
                 }
                 items.push((MenuItem::NewFolder(f.account_id, Some(id)), "menu-new-folder", "New folder inside…"));
                 // Inbox, Sent, Trash and the like belong to the mail account.
-                if f.role.is_none() {
+                if f.selectable && f.role.is_none() {
                     items.push((MenuItem::RenameFolder(id), "menu-rename-folder", "Rename…"));
                     items.push((MenuItem::DeleteFolder(id), "menu-delete-folder", "Delete…"));
                 }
@@ -221,12 +221,12 @@ impl MailView {
                 self.ask_folder(FolderAsk::New { account, parent }, cx);
             }
             MenuItem::RenameFolder(folder) => {
-                if let Some(f) = self.state.folder(folder) {
+                if let Some(f) = self.state.folder(folder).filter(|f| f.selectable && f.role.is_none()) {
                     self.ask_folder(FolderAsk::Rename { folder: f.clone() }, cx);
                 }
             }
             MenuItem::DeleteFolder(folder) => {
-                if let Some(f) = self.state.folder(folder) {
+                if let Some(f) = self.state.folder(folder).filter(|f| f.selectable && f.role.is_none()) {
                     let ask = FolderAsk::Delete { folder: f.clone(), to_trash: self.goes_to_trash(f) };
                     self.ask_folder(ask, cx);
                 }

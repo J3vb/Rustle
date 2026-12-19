@@ -139,7 +139,9 @@ async fn run(pool: &SessionPool, account: AccountId, rules: &[Rule], mail: &[Mes
             Err(e) => {
                 warn!(%account, folder = %to, error = %e, "a rule could not move mail");
                 report.error.get_or_insert_with(|| e.to_string());
-                if !e.connection_lost() {
+                if e.move_may_have_applied() {
+                    report.look_again(to);
+                } else {
                     report.retry.extend(ids.iter().copied());
                 }
                 report.failed.extend(ids);
