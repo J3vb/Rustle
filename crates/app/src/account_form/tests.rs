@@ -94,10 +94,13 @@ fn password_edits_preserve_explicit_modes_including_a_local_imap_143() {
     cfg.imap.security = Security::Plain;
     cfg.smtp.host = "mail.example.org".into();
     cfg.smtp.security = Security::Tls;
-    let mut v = values("me@example.org", "");
-    v.imap_host = cfg.imap.host.clone();
-    v.imap_port = "143".into();
-    v.smtp_host = cfg.smtp.host.clone();
+    let mut v = Values {
+        imap_host: cfg.imap.host.clone(),
+        imap_port: cfg.imap.port.to_string(),
+        smtp_host: cfg.smtp.host.clone(),
+        smtp_port: cfg.smtp.port.to_string(),
+        ..Default::default()
+    };
     let (imap, smtp) = servers::edited_servers(&v, Some(&cfg)).unwrap();
     assert_eq!(imap, cfg.imap);
     assert_eq!(smtp, cfg.smtp);
