@@ -159,6 +159,26 @@ fn the_open_mail_at_the_extra_row_is_kept() {
 }
 
 #[test]
+fn the_open_mail_past_a_filtered_page_must_still_match_the_filter() {
+    let (store, _, _) = store_with_many(MESSAGE_PAGE + 3);
+    let mut s = MailState::new(store.clone());
+    s.set_quick_filter(rustle_storage::QuickFilter { text: "a@b.c".into(), ..Default::default() });
+    s.sort_by(rustle_storage::SortBy::Read);
+    s.select_message(0);
+    let message = s.selected().unwrap().id;
+    let flags = Flags { seen: true, ..Default::default() };
+    store.set_message_flags(message, flags).unwrap();
+    s.apply_event(&Event::FlagsUpdated { message, flags });
+    assert_eq!(s.selected().unwrap().id, message);
+    assert_eq!(s.selected_message, Some(MESSAGE_PAGE as usize - 1));
+
+    s.set_quick_filter(rustle_storage::QuickFilter { unread: true, text: "a@b.c".into(), ..Default::default() });
+    assert_eq!(s.messages.len(), MESSAGE_PAGE as usize);
+    assert!(s.messages.iter().all(|m| m.id != message));
+    assert!(s.selected().is_none());
+}
+
+#[test]
 fn a_notice_can_reach_beyond_ten_pages_in_its_own_folder() {
     let (store, inbox, _) = store_with_many(MESSAGE_PAGE * 12);
     let wanted = store.list_messages(inbox, 1, 0).unwrap()[0].id;

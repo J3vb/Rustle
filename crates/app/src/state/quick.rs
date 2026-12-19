@@ -151,16 +151,16 @@ impl MailState {
     /// the last row of the page, until more is loaded.
     fn keep_open_mail(&self, folders: &[FolderId], ask: u32, found: &mut [MessageSummary]) {
         let page = ask.saturating_sub(1) as usize;
-        let moves = matches!(self.list_order.by, SortBy::Flag | SortBy::Read) && self.quick.is_empty();
-        let Some(open) = self.selected().map(|m| m.id).filter(|_| moves && page > 0) else { return };
-        // Everything is loaded and it is not there: it left the folder.
-        if found.len() <= page || found[..page].iter().any(|m| m.id == open) {
+        if page == 0 || found.len() <= page || !matches!(self.list_order.by, SortBy::Flag | SortBy::Read) {
             return;
         }
-        let hidden = self.store.snoozed().is_ok_and(|all| all.iter().any(|(m, _)| m.id == open));
-        if let Ok(Some(mail)) = self.store.message_summary(open)
-            && folders.contains(&mail.folder_id)
-            && !hidden
+        let Some(open) = self.selected() else { return };
+        if !folders.contains(&open.folder_id) || found[..page].iter().any(|m| m.id == open.id) {
+            return;
+        }
+        // A read or flag change may also remove the mail from the filter altogether.
+        if let Ok(Some(mail)) = self.store.filtered_message(open.folder_id, open.id, &self.quick)
+            && !self.is_held(&mail)
         {
             debug!("the open mail moved past the loaded page: kept as its last row");
             found[page - 1] = mail;

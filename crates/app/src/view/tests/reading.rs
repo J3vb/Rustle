@@ -205,7 +205,7 @@ fn hiding_to_the_tray_interrupts_reading_even_before_the_next_frame(cx: &mut Tes
     view.read_with(cx, |v, _| assert!(v.state.messages[1].flags.seen));
 }
 
-fn acknowledge_read(view: &Entity<MailView>, rec: &crate::link::Recorder, cx: &mut VisualTestContext) {
+pub(super) fn acknowledge_read(view: &Entity<MailView>, rec: &crate::link::Recorder, cx: &mut VisualTestContext) {
     let message = view.read_with(cx, |v, _| v.state.selected().unwrap().id);
     cx.executor().advance_clock(READ_DELAY);
     cx.run_until_parked();
@@ -240,6 +240,26 @@ fn the_unread_filter_drops_the_row_but_keeps_the_mail_on_screen(cx: &mut TestApp
     assert_eq!(windows[0].0, message);
     click(cx, "message-0");
     view.read_with(cx, |v, _| assert_eq!(v.state.reading().unwrap().id, v.state.messages[0].id));
+}
+
+#[gpui::test]
+fn copy_and_source_follow_the_open_mail_after_the_unread_row_disappears(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    click(cx, "quick-unread");
+    open_first_with_body(&view, cx, RAW_WITH_ATTACHMENT);
+    acknowledge_read(&view, &rec, cx);
+    let from = letter(&view, cx, 0, 6);
+    let to = letter(&view, cx, 2, 3);
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    cx.simulate_keystrokes("ctrl-c");
+    assert_eq!(clipboard(cx).as_deref(), Some("Jeroen,\n\nSee"));
+    cx.simulate_keystrokes("ctrl-u");
+    cx.run_until_parked();
+    let source = view.read_with(cx, |v, _| v.text_windows[0]);
+    let text = source.read_with(cx, |t, cx| t.text(cx)).unwrap();
+    assert_eq!(text, crate::view::mail_file::source_text(RAW_WITH_ATTACHMENT));
 }
 
 #[gpui::test]

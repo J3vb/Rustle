@@ -181,6 +181,21 @@ impl Store {
         )?)
     }
 
+    /// Recheck the open message after sorting moves it beyond the loaded page.
+    pub fn filtered_message(
+        &self,
+        folder: FolderId,
+        id: rustle_domain::MessageId,
+        filter: &QuickFilter,
+    ) -> Result<Option<MessageSummary>> {
+        filter.validate()?;
+        let mut args = Vec::new();
+        let conditions = folder_where(folder, filter, &mut args);
+        args.push(Value::Integer(id.0));
+        let sql = format!("SELECT {SUMMARY_COLUMNS} FROM messages{conditions} AND id = ?");
+        Ok(self.list_rows(&sql, args)?.pop())
+    }
+
     /// The messages of a folder that pass `filter`, in `order`.
     pub fn list_messages_filtered(
         &self,

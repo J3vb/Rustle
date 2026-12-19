@@ -434,6 +434,23 @@ fn the_clean_setting_starts_no_web_view(cx: &mut TestAppContext) {
     assert_eq!(fetches(&rec), vec![Command::FetchImages { message: first, urls: vec![LOGO.into(), SMALL.into()] }]);
 }
 
+#[gpui::test]
+fn a_trusted_sender_still_applies_to_original_images_after_auto_read(cx: &mut TestAppContext) {
+    let store = store_with_mail_from("orders@soup.example");
+    store.allow_pictures_from("orders@soup.example").unwrap();
+    let (view, rec, cx) = open_with(cx, store);
+    let _seen = fake_web(&view, cx);
+    view.update(cx, |v, cx| v.apply_settings(Settings { mail_look: MailLook::Clean, ..Settings::default() }, cx));
+    click(cx, "quick-unread");
+    let message = open_first_with_body(&view, cx, SHOP_MAIL);
+    assert_eq!(fetches(&rec), vec![Command::FetchImages { message, urls: vec![LOGO.into()] }]);
+    super::reading::acknowledge_read(&view, &rec, cx);
+    let _ = fetches(&rec);
+    click(cx, "look-original");
+    assert_eq!(fetches(&rec), vec![Command::FetchImages { message, urls: vec![LOGO.into(), SMALL.into()] }]);
+    assert!(cx.debug_bounds("pictures-bar").is_none());
+}
+
 /// The web view lies on top of everything the window draws. It is taken away while a
 /// menu or a dialog is open, or the mail is not what the window shows.
 #[gpui::test]

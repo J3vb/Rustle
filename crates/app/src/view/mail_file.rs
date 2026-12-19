@@ -313,10 +313,7 @@ impl MailView {
 
     /// Ctrl+U or "View source": the mail as it came from the server.
     pub(super) fn view_source(&mut self, _: &ViewSource, _: &mut Window, cx: &mut Context<Self>) {
-        if self.state.selection_len() != 1 {
-            return;
-        }
-        if let Some(id) = self.state.selected().map(|m| m.id) {
+        if let Some(id) = self.state.reading().map(|m| m.id) {
             self.view_source_of(id, cx);
         }
     }

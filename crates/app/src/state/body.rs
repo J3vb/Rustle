@@ -319,15 +319,12 @@ impl MailState {
             self.pictures_unblocked = Some(id);
         }
         let web_allowed = self.pictures_unblocked == Some(id) || {
-            let m = self.messages.iter().find(|m| m.id == id);
-            // A mail not in the list (moved meanwhile): where it is now decides; unknown is junk.
-            let in_junk = match m {
-                Some(m) => self.in_junk(m),
-                None => self
-                    .store
-                    .message_location(id)
-                    .map_or(true, |loc| self.folder(loc.folder).is_none_or(|f| f.role == Some(FolderRole::Junk))),
-            };
+            // The unread filter can drop a mail while it stays open. Check its current
+            // folder and sender together before allowing another web request.
+            let listed = self.messages.iter().find(|m| m.id == id);
+            let stored = if listed.is_none() { self.store.message_summary(id).ok().flatten() } else { None };
+            let m = listed.or(stored.as_ref());
+            let in_junk = m.is_none_or(|mail| self.in_junk(mail));
             let trusted = || {
                 !sender_unconfirmed
                     && m.and_then(|m| m.from.as_ref())
