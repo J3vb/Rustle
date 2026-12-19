@@ -493,3 +493,69 @@ fn print_honours_a_more_specific_child_rule_that_restores_the_amount() {
         assert!(!printed.contains(hidden), "{printed}");
     }
 }
+
+#[test]
+fn print_counts_the_first_element_before_removing_hidden_siblings() {
+    let html = r#"<style>div > .x{display:none} div > .x:first-child{display:block}</style>
+        <div>Invoice total: <p class="x">€42</p><p class="x">Duplicate</p></div>
+        <div><i hidden>Preview</i><p class="x">Second</p></div>
+        <div><i style="display:none">Preview</i><p class="x">Later</p></div>"#;
+    let (page, _) = safe_page(html);
+    let printed = print_page("Test", &[], Some(&page), "");
+    assert!(printed.contains("Invoice total: <p>€42</p>"), "{printed}");
+    for omitted in ["Duplicate", "Preview", "Second", "Later", ":first-child"] {
+        assert!(!printed.contains(omitted), "{printed}");
+    }
+}
+
+#[test]
+fn print_gives_first_child_class_specificity_even_on_ancestors() {
+    let html = r#"<style>
+        section:FIRST-CHILD > .x{display:block}
+        section > p.x{display:none}
+        #extra{display:none}
+        </style>
+        <div><section><p class="x">Total</p><p class="x" id="extra">Extra</p></section>
+        <section><p class="x">Duplicate</p></section></div>"#;
+    let (page, _) = safe_page(html);
+    let printed = print_page("Test", &[], Some(&page), "");
+    assert!(printed.contains("<p>Total</p>"), "{printed}");
+    assert!(!printed.contains("Extra") && !printed.contains("Duplicate"), "{printed}");
+}
+
+#[test]
+fn print_omits_zero_height_previews_only_when_they_clip_their_contents() {
+    let html = r#"<style>.preview{max-height:0px} .crop{overflow-y:hidden!important}
+        @media print { #total{max-height:none!important} }</style>
+        <div style="max-height:0;overflow:hidden">voorbeeldtekst</div>
+        <div class="preview crop" style="overflow:visible"><strong>Hidden teaser</strong></div>
+        <div id="total" style="max-height:0;overflow:hidden">Print total</div>
+        <div style="max-height:0em!important;max-height:none;overflow:clip">Clipped</div>
+        <div class="preview">No clipping</div><div class="crop">No limit</div>
+        <div style="max-height:10px;overflow:hidden">Short</div>"#;
+    let (page, _) = safe_page(html);
+    let printed = print_page("Test", &[], Some(&page), "");
+    for omitted in ["voorbeeldtekst", "Hidden teaser", "Clipped", "max-height", "overflow-y"] {
+        assert!(!printed.contains(omitted), "{printed}");
+    }
+    for visible in ["Print total", "No clipping", "No limit", "Short"] {
+        assert!(printed.contains(visible), "{printed}");
+    }
+}
+
+#[test]
+fn print_resolves_height_and_overflow_overrides_before_clipping() {
+    for style in [
+        "max-height:0;overflow:hidden;max-height:none",
+        "max-height:0;overflow:hidden;overflow-y:visible",
+        "max-height:0;overflow:hidden;min-height:20px",
+        "max-height:0;overflow:hidden;all:initial",
+        "max-height:0;overflow:visible!important;overflow:hidden",
+        "max-height:0;overflow:hidden visible",
+    ] {
+        let html = format!(r#"<div style="{style}">Total</div>"#);
+        let (page, _) = safe_page(&html);
+        let printed = print_page("Test", &[], Some(&page), "");
+        assert!(printed.contains("<div>Total</div>"), "{style}: {printed}");
+    }
+}

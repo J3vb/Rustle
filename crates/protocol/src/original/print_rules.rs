@@ -5,8 +5,12 @@ use std::collections::{HashMap, HashSet};
 use html5ever::Attribute;
 use markup5ever_rcdom::{NodeData, RcDom};
 
-// display, visibility, opacity. Each declaration records !important and whether it hides.
-type Declarations = [Option<(bool, bool)>; 3];
+const FIRST_CHILD: &str = ":first-child";
+
+// display, visibility, opacity, max-height, overflow-y, min-height.
+// Each declaration records !important and the condition tested in visibility().
+const PROPERTIES: usize = 6;
+type Declarations = [Option<(bool, bool)>; PROPERTIES];
 type Specificity = (usize, usize, usize);
 type Priority = (bool, bool, Specificity, usize);
 type Element = HashSet<String>;
@@ -64,13 +68,19 @@ pub(super) fn prune(dom: &RcDom) {
     while let Some((node, depth, keys, visible)) = todo.pop() {
         ancestors.truncate(depth);
         ancestors.push(keys);
+        let mut first_element = true;
         node.children.borrow_mut().retain(|child| {
             let NodeData::Element { name, attrs, .. } = &child.data else { return visible };
+            // Text does not count for :first-child, but even a hidden element does.
+            let first = std::mem::take(&mut first_element);
             let attrs = attrs.borrow();
             if attr(&attrs, "hidden").is_some() {
                 return false;
             }
             let mut keys = Element::from(["*".to_string(), str::to_ascii_lowercase(&name.local)]);
+            if first {
+                keys.insert(FIRST_CHILD.to_string());
+            }
             if let Some(id) = attr(&attrs, "id") {
                 keys.insert(format!("#{id}"));
             }
@@ -160,7 +170,7 @@ impl PrintRules {
         }
     }
 
-    /// Tags, classes, ids and their combinations, optionally scoped by ancestors.
+    /// Tags, classes, ids and :first-child, optionally scoped by ancestors.
     fn add_selector(&mut self, selector: &str, declarations: Declarations) {
         let mut ancestors = Vec::new();
         let mut parents = Chain::new();
@@ -180,13 +190,19 @@ impl PrintRules {
             child = false;
             let mut names = Vec::new();
             while !part.is_empty() {
-                let prefix = part.starts_with(['.', '#']);
+                let prefix = part.starts_with(['.', '#', ':']);
                 let from = usize::from(prefix);
-                let end = part[from..].find(['.', '#']).map_or(part.len(), |i| from + i);
+                let end = part[from..].find(['.', '#', ':']).map_or(part.len(), |i| from + i);
                 let token = &part[..end];
                 let name = &token[from..];
                 if token == "*" {
                     names.push(token.to_string());
+                } else if token.starts_with(':') {
+                    if !token.eq_ignore_ascii_case(FIRST_CHILD) {
+                        return;
+                    }
+                    specificity.1 += 1;
+                    names.push(FIRST_CHILD.to_string());
                 } else if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
                     || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
                 {
@@ -215,15 +231,15 @@ impl PrintRules {
         self.rules.entry(key).or_default().push(rule);
     }
 
-    /// Display and opacity can hide a whole subtree. Visibility can be restored by a descendant.
+    /// Display, opacity and clipping can hide a whole subtree. A descendant can restore visibility.
     fn visibility(&self, keys: &Element, ancestors: &[Element], inline: Option<&str>, parent: bool) -> Option<bool> {
-        let mut winners: [Option<(Priority, bool)>; 3] = [None; 3];
+        let mut winners: [Option<(Priority, bool)>; PROPERTIES] = [None; PROPERTIES];
         let mut apply = |values: Declarations, inline, specificity, order| {
             for (slot, value) in winners.iter_mut().zip(values) {
-                let Some((important, hide)) = value else { continue };
+                let Some((important, flag)) = value else { continue };
                 let rank = (important, inline, specificity, order);
                 if slot.is_none_or(|(old, _)| rank >= old) {
-                    *slot = Some((rank, hide));
+                    *slot = Some((rank, flag));
                 }
             }
         };
@@ -235,11 +251,14 @@ impl PrintRules {
         if let Some(css) = inline {
             apply(declarations(&mask_values(css)), true, (0, 0, 0), 0);
         }
-        let [display, visibility, opacity] = winners;
-        if matches!(display, Some((_, true))) || matches!(opacity, Some((_, true))) {
+        let chosen = winners.map(|winner| winner.map(|(_, value)| value));
+        let [display, visibility, opacity, zero_max, clips_y, has_min] = chosen;
+        // A minimum height can keep the box open even if its maximum height is zero.
+        let collapsed = zero_max == Some(true) && clips_y == Some(true) && has_min != Some(true);
+        if display == Some(true) || opacity == Some(true) || collapsed {
             return None;
         }
-        Some(visibility.map_or(parent, |(_, hidden)| !hidden))
+        Some(visibility.map_or(parent, |hidden| !hidden))
     }
 }
 
@@ -288,8 +307,15 @@ fn mask_values(css: &str) -> String {
     result
 }
 
+fn zero_length(value: &str) -> bool {
+    let number = value.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let unit = &value[number.len()..];
+    matches!(unit, "" | "px" | "pt" | "em" | "rem" | "ex" | "ch" | "cm" | "mm" | "in" | "pc" | "vw" | "vh")
+        && number.parse::<f64>() == Ok(0.0)
+}
+
 fn declarations(css: &str) -> Declarations {
-    let mut values: Declarations = [None; 3];
+    let mut values: Declarations = [None; PROPERTIES];
     for decl in css.split(';') {
         let Some((name, value)) = decl.split_once(':') else { continue };
         let value = value.trim_ascii().to_ascii_lowercase();
@@ -297,19 +323,28 @@ fn declarations(css: &str) -> Declarations {
             Some((v, flag)) if flag.trim_ascii() == "important" => (v.trim_ascii(), true),
             _ => (value.as_str(), false),
         };
-        let (property, hide) = match name.trim_ascii().to_ascii_lowercase().as_str() {
+        let (property, flag) = match name.trim_ascii().to_ascii_lowercase().as_str() {
             "display" => (Some(0), value == "none"),
             "visibility" => (Some(1), matches!(value, "hidden" | "collapse")),
             "opacity" => {
                 let n = value.strip_suffix('%').unwrap_or(value).parse::<f32>();
                 (Some(2), n.is_ok_and(|v| v.is_finite() && v <= 0.0))
             }
+            "max-height" => (Some(3), zero_length(value)),
+            "overflow" => {
+                let mut axes = value.split_ascii_whitespace();
+                let first = axes.next();
+                let vertical = axes.next().or(first);
+                (Some(4), axes.next().is_none() && matches!(vertical, Some("hidden" | "clip")))
+            }
+            "overflow-y" => (Some(4), matches!(value, "hidden" | "clip")),
+            "min-height" => (Some(5), !matches!(value, "auto" | "initial" | "unset") && !zero_length(value)),
             "all" => (None, false),
             _ => continue,
         };
         for (index, slot) in values.iter_mut().enumerate() {
             if property.is_none_or(|p| p == index) && (important || !matches!(slot, Some((true, _)))) {
-                *slot = Some((important, hide));
+                *slot = Some((important, flag));
             }
         }
     }
