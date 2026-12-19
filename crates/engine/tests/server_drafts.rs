@@ -203,3 +203,34 @@ async fn change_preserves_the_original_copies_for_server_drafts_and_delivery() {
     assert!(s.pool.send(id, edited).await.is_err());
     assert_eq!(s.server.sent().len(), 1);
 }
+
+#[tokio::test]
+async fn closing_with_a_missing_file_invalidates_the_old_upload_but_preserves_a_delete() {
+    use rustle_domain::DraftContent;
+
+    let s = setup(true).await;
+    let account = s.account.id;
+    let token = "offline123";
+    let mut content = DraftContent {
+        subject: "Old".into(),
+        server_account: Some(account),
+        server_token: Some(token.into()),
+        ..Default::default()
+    };
+    let local = s.store.save_draft(None, account, &content).unwrap();
+    let raw = rustle_protocol::smtp::compose_draft("Me", "me@telenet.be", &draft("Old"), &[], token).unwrap();
+    let stale = s.store.queue_server_draft(account, token, Some(&raw)).unwrap().unwrap();
+    s.store.save_draft(Some(local), account, &content).unwrap();
+    assert_eq!(s.store.server_draft_jobs(account).unwrap(), [stale]);
+    content.subject = "Changed".into();
+    content.files.push("unavailable.pdf".into());
+    s.store.save_draft(Some(local), account, &content).unwrap();
+    assert!(!s.pool.apply_draft_job(account, stale).await.unwrap());
+    assert!(subjects(&s).is_empty());
+
+    s.store.delete_draft(local).unwrap();
+    let delete = s.store.server_draft_jobs(account).unwrap()[0];
+    s.store.cancel_server_upload(account, token).unwrap();
+    assert_eq!(s.store.server_draft_jobs(account).unwrap(), [delete]);
+    assert!(s.pool.apply_draft_job(account, delete).await.unwrap());
+}

@@ -5,7 +5,7 @@
 
 use std::sync::{Arc, PoisonError};
 
-use rustle_domain::{AccountId, FolderRole, OutgoingDraft};
+use rustle_domain::{AccountId, FolderRole, OutgoingAttachment, OutgoingDraft};
 use tracing::{Instrument, debug, info, info_span, warn};
 
 use crate::actions::{MAX_ATTACHMENTS, SessionPool, read_files};
@@ -15,6 +15,10 @@ use crate::{Engine, EngineError};
 /// Tokens are made by Rustle itself; anything else never reaches an IMAP command.
 pub fn valid_token(token: &str) -> bool {
     (8..=64).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn attachments_too_big() -> EngineError {
+    EngineError::Invalid("the attachments are too big for a draft on the server".into())
 }
 
 fn search_key(token: &str) -> String {
@@ -56,50 +60,53 @@ impl SessionPool {
                 info!("no Drafts folder on the server; the draft stays on this computer");
                 return Ok(());
             };
-            let raw = self.prepare_draft_copy(account, draft, &token).await?;
+            if let Some(src) = draft.attachments_from {
+                self.fetch_body(src).await?;
+            }
+            let local = self.local_draft_parts(&draft).await?;
+            let raw = self.compose_draft_copy(account, &draft, &token, local)?;
             self.upload_draft_copy(account, path, raw, &token).await
         }
         .instrument(span)
         .await
     }
 
-    async fn prepare_draft_copy(
+    async fn local_draft_parts(&self, draft: &OutgoingDraft) -> Result<Vec<OutgoingAttachment>, EngineError> {
+        let mut attachments = self.store.draft_attachments(&draft.saved_attachments)?;
+        let existing: usize = attachments.iter().map(|a| a.data.len()).sum();
+        let budget = MAX_ATTACHMENTS.checked_sub(existing).ok_or_else(attachments_too_big)?;
+        let files = read_files(&draft.files, budget)
+            .await
+            .map_err(|e| if e.to_string().contains("25 MB") { attachments_too_big() } else { e })?;
+        attachments.extend(files);
+        Ok(attachments)
+    }
+
+    /// Compose using only bytes already here. A queued forward missing the
+    /// original will reach this point once IMAP has supplied that message.
+    fn compose_draft_copy(
         &self,
         account: AccountId,
-        draft: OutgoingDraft,
+        draft: &OutgoingDraft,
         token: &str,
+        local: Vec<OutgoingAttachment>,
     ) -> Result<Vec<u8>, EngineError> {
-        let acc = self.store.get_account(account)?;
-        let mut attachments = match draft.attachments_from {
-            Some(src) => {
-                self.fetch_body(src).await?;
-                // Never a copy on the server without the files the draft says it forwards.
-                let Some(raw) = self.store.get_body(src)? else {
-                    return Err(EngineError::Invalid(
-                        "The original message whose attachments were forwarded is no longer available.".into(),
-                    ));
-                };
-                rustle_protocol::mime::all_attachments(&raw)
+        let mut attachments = Vec::new();
+        if let Some(src) = draft.attachments_from {
+            let raw = self.store.get_body(src)?.ok_or_else(|| {
+                EngineError::Invalid("The original message whose attachments were forwarded is unavailable.".into())
+            })?;
+            attachments = rustle_protocol::mime::all_attachments(&raw);
+            if attachments.is_empty() {
+                return Err(EngineError::Invalid("The original attachments could not be read.".into()));
             }
-            None => Vec::new(),
-        };
-        attachments.extend(self.store.draft_attachments(&draft.saved_attachments)?);
-        let existing: usize = attachments.iter().map(|a| a.data.len()).sum();
-        if existing > MAX_ATTACHMENTS {
-            return Err(EngineError::Invalid("the attachments are too big for a draft on the server".into()));
         }
-        attachments.extend(read_files(&draft.files, MAX_ATTACHMENTS - existing).await.map_err(|e| {
-            if e.to_string().contains("25 MB") {
-                EngineError::Invalid("the attachments are too big for a draft on the server".into())
-            } else {
-                e
-            }
-        })?);
+        attachments.extend(local);
         if attachments.iter().map(|a| a.data.len()).sum::<usize>() > MAX_ATTACHMENTS {
-            return Err(EngineError::Invalid("the attachments are too big for a draft on the server".into()));
+            return Err(attachments_too_big());
         }
-        let config = acc.config;
-        rustle_protocol::smtp::compose_draft(&config.display_name, &config.email, &draft, &attachments, token)
+        let config = self.store.get_account(account)?.config;
+        rustle_protocol::smtp::compose_draft(&config.display_name, &config.email, draft, &attachments, token)
             .map_err(|e| EngineError::Invalid(e.to_string().replace("smtp: ", "")))
     }
 
@@ -162,29 +169,45 @@ impl SessionPool {
         .await
     }
 
-    /// The encrypted queue keeps the complete MIME copy, never a path that
-    /// might refer to a different file by the time the account is online.
+    /// Record the change in command order, before waiting for a connection
+    /// or for any earlier network operation. Never retry from a mutable path.
     async fn queue_draft_change(
         &self,
         account: AccountId,
         token: &str,
         draft: Option<OutgoingDraft>,
-    ) -> Result<bool, EngineError> {
+    ) -> Result<Option<i64>, EngineError> {
         if !valid_token(token) {
             return Err(EngineError::Invalid("bad draft mark".into()));
         }
-        let raw = match draft {
-            Some(draft) => Some(self.prepare_draft_copy(account, draft, token).await?),
-            None => None,
-        };
-        let Some(id) = self.store.queue_server_draft(account, token, raw.as_deref())? else { return Ok(false) };
-        drop(raw);
-        self.apply_draft_job(account, id).await
+        let Some(draft) = draft else { return Ok(self.store.queue_server_draft(account, token, None)?) };
+        self.store.cancel_server_upload(account, token)?;
+        let local = tokio::time::timeout(std::time::Duration::from_secs(5), self.local_draft_parts(&draft))
+            .await
+            .map_err(|_| EngineError::Invalid("Reading the draft attachments timed out.".into()))??;
+        if let Some(src) = draft.attachments_from
+            && !self.store.has_body(src)?
+        {
+            return Ok(self.store.queue_server_forward(account, token, draft, &local)?);
+        }
+        let raw = self.compose_draft_copy(account, &draft, token, local)?;
+        Ok(self.store.queue_server_draft(account, token, Some(&raw))?)
     }
 
     /// No Drafts folder yet (for example during startup): wait for another sync.
     pub async fn apply_draft_job(&self, account: AccountId, id: i64) -> Result<bool, EngineError> {
         let Some(path) = self.drafts_folder(account)? else { return Ok(false) };
+        if let Some((token, draft, local)) = self.store.pending_server_forward(account, id)? {
+            if !valid_token(&token) {
+                return Err(EngineError::Invalid("bad draft mark".into()));
+            }
+            let Some(src) = draft.attachments_from else {
+                return Err(EngineError::Invalid("missing forwarded message".into()));
+            };
+            self.fetch_body(src).await?;
+            let raw = self.compose_draft_copy(account, &draft, &token, local)?;
+            self.store.finish_server_forward(account, id, &raw)?;
+        }
         let Some((token, raw)) = self.store.server_draft_job(account, id)? else { return Ok(false) };
         if !valid_token(&token) {
             return Err(EngineError::Invalid("bad draft mark".into()));
@@ -199,22 +222,29 @@ impl SessionPool {
 }
 
 impl Engine {
-    /// Reserve the turn in command order, before spawning the change.
-    pub(crate) fn change_server_draft(
+    /// Only the IMAP side waits in the account's line. Shutdown can abandon
+    /// that wait without losing a newer close or reviving an older upload.
+    pub(crate) async fn change_server_draft(
         self: Arc<Self>,
         account: AccountId,
         token: String,
         draft: Option<OutgoingDraft>,
-    ) -> impl std::future::Future<Output = ()> + Send + 'static {
+        busy: &mut tokio::task::JoinSet<()>,
+    ) {
+        let id = match self.pool.queue_draft_change(account, &token, draft).await {
+            Ok(Some(id)) => id,
+            Ok(None) => return,
+            Err(e) => return warn!(%account, error = %e, "could not queue the draft change"),
+        };
         let turn = self.pool.draft_line.next(account);
-        async move {
+        busy.spawn(async move {
             let _done = turn.wait().await;
-            match self.pool.queue_draft_change(account, &token, draft).await {
+            match self.pool.apply_draft_job(account, id).await {
                 Ok(true) => self.refresh_server_drafts(account),
                 Ok(false) => {}
                 Err(e) => warn!(%account, error = %e, "could not update the draft on the server"),
             }
-        }
+        });
     }
 
     fn refresh_server_drafts(self: Arc<Self>, account: AccountId) {

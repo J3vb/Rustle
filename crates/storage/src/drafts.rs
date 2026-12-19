@@ -1,7 +1,7 @@
 //! Messages that are still being written. They live on this computer only.
 
 use rusqlite::{OptionalExtension, params};
-use rustle_domain::{AccountId, DraftAttachment, DraftContent, DraftId, OutgoingAttachment, SavedDraft};
+use rustle_domain::{AccountId, DraftAttachment, DraftContent, DraftId, OutgoingAttachment, OutgoingDraft, SavedDraft};
 use tracing::debug;
 
 use crate::{Result, Store, StoreError};
@@ -24,6 +24,16 @@ pub(crate) fn write_draft(
 ) -> Result<DraftId> {
     let data = serde_json::to_string(content)
         .map_err(|e| StoreError::Corrupt { column: "drafts.data", value: e.to_string() })?;
+    // Even when a missing file prevents a new upload, never replay a
+    // superseded version after a restart. Leave offline deletes untouched.
+    if let (Some(previous), Some(token)) = (id, &content.server_token) {
+        conn.execute(
+            "DELETE FROM server_draft_jobs WHERE account_id = ?1 AND token = ?2
+              AND (raw IS NOT NULL OR pending_forward IS NOT NULL)
+              AND EXISTS (SELECT 1 FROM drafts WHERE id = ?3 AND data <> ?4)",
+            params![content.server_account.unwrap_or(account).0, token, previous.0, data],
+        )?;
+    }
     let row = conn.query_row(
         "INSERT INTO drafts (id, account_id, data, updated_at)
          VALUES (coalesce(?1, (SELECT max(coalesce((SELECT max(id) FROM drafts), 0), last) + 1
@@ -41,7 +51,12 @@ impl Store {
     /// Keep a draft. Without an id a new one is made; with an id that one is
     /// replaced (or made again, if it was deleted in the meantime).
     pub fn save_draft(&self, id: Option<DraftId>, account: AccountId, content: &DraftContent) -> Result<DraftId> {
-        let id = self.durable(|conn| write_draft(conn, id, account, content))?;
+        let id = self.durable(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let saved = write_draft(&tx, id, account, content)?;
+            tx.commit()?;
+            Ok(saved)
+        })?;
         debug!(draft = id.0, "draft saved");
         Ok(id)
     }
@@ -108,25 +123,115 @@ impl Store {
     }
 }
 
-/// A pending server copy holds the exact MIME message. A delete needs only its mark.
+type PendingForward = (String, OutgoingDraft, Vec<OutgoingAttachment>);
+
+/// A delete needs only its mark. Uploads require an owner, including a change
+/// of sender. A late save must never revive a draft that was discarded.
+fn queue_job(
+    conn: &rusqlite::Connection,
+    account: AccountId,
+    token: &str,
+    raw: Option<&[u8]>,
+    pending: Option<&str>,
+) -> Result<Option<i64>> {
+    Ok(conn
+        .query_row(
+            "INSERT OR REPLACE INTO server_draft_jobs (account_id, token, raw, pending_forward)
+             SELECT id, ?2, ?3, ?4 FROM accounts WHERE id = ?1 AND ((?3 IS NULL AND ?4 IS NULL) OR EXISTS (
+                SELECT 1 FROM drafts WHERE CASE WHEN json_valid(data) THEN
+                    json_extract(data, '$.server_token') = ?2 AND
+                    coalesce(json_extract(data, '$.server_account'), account_id) = ?1
+                ELSE 0 END
+             )) RETURNING id",
+            params![account.0, token, raw, pending],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
 impl Store {
-    /// A delayed upload must not resurrect a deleted draft. Check ownership in
-    /// the same statement that queues the bytes, including a change of sender.
     pub fn queue_server_draft(&self, account: AccountId, token: &str, raw: Option<&[u8]>) -> Result<Option<i64>> {
+        self.durable(|conn| queue_job(conn, account, token, raw, None))
+    }
+
+    /// The original of an offline forward may still need downloading. Keep
+    /// the editor fields and all other attachment bytes together until then.
+    pub fn queue_server_forward(
+        &self,
+        account: AccountId,
+        token: &str,
+        mut draft: OutgoingDraft,
+        parts: &[OutgoingAttachment],
+    ) -> Result<Option<i64>> {
+        draft.files.clear();
+        draft.saved_attachments.clear();
+        let data =
+            serde_json::to_string(&(draft, parts.len())).map_err(|_| StoreError::InvalidInput("Invalid forward."))?;
         self.durable(|conn| {
-            Ok(conn
-                .query_row(
-                    "INSERT OR REPLACE INTO server_draft_jobs (account_id, token, raw)
-                     SELECT id, ?2, ?3 FROM accounts WHERE id = ?1 AND (?3 IS NULL OR EXISTS (
-                        SELECT 1 FROM drafts WHERE CASE WHEN json_valid(data) THEN
-                            json_extract(data, '$.server_token') = ?2 AND
-                            coalesce(json_extract(data, '$.server_account'), account_id) = ?1
-                        ELSE 0 END
-                     )) RETURNING id",
-                    params![account.0, token, raw],
-                    |r| r.get(0),
-                )
-                .optional()?)
+            let tx = conn.unchecked_transaction()?;
+            let Some(id) = queue_job(&tx, account, token, None, Some(&data))? else { return Ok(None) };
+            for (position, part) in parts.iter().enumerate() {
+                tx.execute(
+                    "INSERT INTO server_draft_parts (job, position, filename, mime, data) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![id, position as i64, part.filename, part.mime, part.data],
+                )?;
+            }
+            tx.commit()?;
+            Ok(Some(id))
+        })
+    }
+
+    pub fn pending_server_forward(&self, account: AccountId, id: i64) -> Result<Option<PendingForward>> {
+        let conn = self.conn();
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT token, pending_forward FROM server_draft_jobs
+                  WHERE account_id = ?1 AND id = ?2 AND pending_forward IS NOT NULL",
+                params![account.0, id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((token, data)) = row else { return Ok(None) };
+        let (draft, count): (OutgoingDraft, usize) = serde_json::from_str(&data)
+            .map_err(|_| StoreError::Corrupt { column: "pending_forward", value: String::new() })?;
+        let mut stmt =
+            conn.prepare("SELECT filename, mime, data FROM server_draft_parts WHERE job = ?1 ORDER BY position")?;
+        let parts = stmt
+            .query_map([id], |r| Ok(OutgoingAttachment { filename: r.get(0)?, mime: r.get(1)?, data: r.get(2)? }))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if parts.len() != count {
+            return Err(StoreError::InvalidInput("Missing draft attachment copy."));
+        }
+        Ok(Some((token, draft, parts)))
+    }
+
+    /// Freeze the complete MIME before APPEND. A concurrent delete or newer
+    /// close has a different id, so it wins even when the download was slow.
+    pub fn finish_server_forward(&self, account: AccountId, id: i64, raw: &[u8]) -> Result<()> {
+        self.durable(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let changed = tx.execute(
+                "UPDATE server_draft_jobs SET raw = ?3, pending_forward = NULL
+                  WHERE account_id = ?1 AND id = ?2 AND pending_forward IS NOT NULL",
+                params![account.0, id, raw],
+            )?;
+            if changed > 0 {
+                tx.execute("DELETE FROM server_draft_parts WHERE job = ?1", [id])?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// A failed local snapshot must not leave the previous version ready to replay.
+    pub fn cancel_server_upload(&self, account: AccountId, token: &str) -> Result<()> {
+        self.durable(|conn| {
+            conn.execute(
+                "DELETE FROM server_draft_jobs WHERE account_id = ?1 AND token = ?2
+                  AND (raw IS NOT NULL OR pending_forward IS NOT NULL)",
+                params![account.0, token],
+            )?;
+            Ok(())
         })
     }
 
@@ -141,7 +246,8 @@ impl Store {
         Ok(self
             .conn()
             .query_row(
-                "SELECT token, raw FROM server_draft_jobs WHERE account_id = ?1 AND id = ?2",
+                "SELECT token, raw FROM server_draft_jobs
+                  WHERE account_id = ?1 AND id = ?2 AND pending_forward IS NULL",
                 params![account.0, id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )

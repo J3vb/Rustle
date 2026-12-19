@@ -384,10 +384,10 @@ impl Engine {
                 }
                 Command::SendOutbox => self.outbox_wake.notify_one(),
                 Command::SaveDraftOnServer { account, draft, token } => {
-                    _ = busy.spawn(self.clone().change_server_draft(account, token, Some(*draft)))
+                    self.clone().change_server_draft(account, token, Some(*draft), &mut busy).await
                 }
                 Command::DeleteDraftOnServer { account, token } => {
-                    _ = busy.spawn(self.clone().change_server_draft(account, token, None))
+                    self.clone().change_server_draft(account, token, None, &mut busy).await
                 }
                 Command::Move { messages, to } => {
                     let account = self.cfg.store.folder(to).map(|f| f.account_id).ok();
