@@ -280,9 +280,7 @@ fn a_new_delivery_does_not_repeat_a_rule_copy_after_store_was_refused() {
     s.server.refuse_store_after_copy_as_mail_arrives("Third", "friend@example.com");
     s.server.deliver("INBOX", "Sale", "news@shop.example", 200);
     s.server.deliver("INBOX", "Second", "friend@example.com", 300);
-    events_until(&handle, |e| {
-        matches!(e, Event::NewMail { mail, .. } if mail.iter().any(|m| m.subject == "Third"))
-    });
+    events_until(&handle, |e| matches!(e, Event::NewMail { mail, .. } if mail.iter().any(|m| m.subject == "Third")));
     wait_until("the copied mail is shown", || s.store.count_messages(news).unwrap() == 1);
     assert_eq!(s.server.uids("News"), [1]);
     assert_eq!(s.server.uids("INBOX").len(), 3);

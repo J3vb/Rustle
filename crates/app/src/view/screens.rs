@@ -122,7 +122,9 @@ impl MailView {
             // The account is gone for every window. Run the normal refresh and reader notifications.
             return Some(*result);
         }
-        if attempt.is_removal() && let Event::AccountSetupFailed { error, .. } = result.as_ref() {
+        if attempt.is_removal()
+            && let Event::AccountSetupFailed { error, .. } = result.as_ref()
+        {
             // The user closed the form. Report the failure without touching a newer sign-in.
             self.state.status = Status::Error(format!("Could not remove the account: {error}"));
             cx.notify();
