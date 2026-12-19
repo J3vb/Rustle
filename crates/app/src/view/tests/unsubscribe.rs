@@ -122,9 +122,34 @@ fn a_late_unsubscribe_cannot_replace_another_messages_status(cx: &mut TestAppCon
     let id = open_first_with_body(&view, cx, list_mail(ONE_CLICK).as_bytes());
     click(cx, "unsubscribe");
     click(cx, "unsubscribe-go");
+    assert!(cx.debug_bounds("unsubscribe-wait").is_some());
     click(cx, "message-1");
+    assert!(cx.debug_bounds("unsubscribe-wait").is_none());
+    view.read_with(cx, |v, _| assert!(!matches!(&v.state.status, Status::Ok(t) if t.starts_with("Asking"))));
     view.update(cx, |v, _| v.state.status = Status::Ok("Different message".into()));
     rec.events.try_send(rustle_engine::Event::Unsubscribed { message: id, error: Some("late".into()) }).unwrap();
     cx.run_until_parked();
-    view.read_with(cx, |v, _| assert!(matches!(&v.state.status, Status::Ok(t) if t == "Different message")));
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.state.status, Status::Ok("Different message".into()));
+        assert!(v.state.notices.iter().any(|n| n.text.contains("Could not unsubscribe (late)")));
+        assert!(!v.state.pending_unsubscribe.contains(&id));
+    });
+}
+
+#[gpui::test]
+fn a_reader_unsubscribe_error_is_kept_in_the_main_notice_list(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    let id = open_first_with_body(&view, cx, list_mail(ONE_CLICK).as_bytes());
+    double_click(cx, "message-0");
+    let mut windows = own_windows(&view, cx);
+    let (_, reader, own) = &mut windows[0];
+    click(own, "unsubscribe");
+    click(own, "unsubscribe-go");
+    rec.events.try_send(Event::Unsubscribed { message: id, error: Some("offline".into()) }).unwrap();
+    cx.run_until_parked();
+    reader.read_with(own, |r, _| assert!(matches!(&r.state.status, Status::Error(t) if t.contains("offline"))));
+    view.read_with(cx, |v, _| {
+        assert!(!matches!(v.state.status, Status::Error(_)));
+        assert!(v.state.notices.iter().any(|n| n.text.contains("Could not unsubscribe (offline)")));
+    });
 }

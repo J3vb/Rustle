@@ -230,3 +230,18 @@ fn snooze_in_a_reader_updates_the_main_window(cx: &mut TestAppContext) {
     cx.run_until_parked();
     view.read_with(cx, |v, _| assert_eq!(v.snoozed[0].0.id, *id));
 }
+
+#[gpui::test]
+fn sending_in_the_main_window_does_not_report_success_in_a_reader(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    double_click(cx, "message-0");
+    let mut windows = own_windows(&view, cx);
+    let (_, reader, own) = &mut windows[0];
+    click(cx, "message-1");
+    let account = view.read_with(cx, |v, _| v.state.accounts[0].account.id);
+    rec.events.try_send(Event::MessageSent { account, saved_copy: false, copy_failed: false }).unwrap();
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| assert_eq!(v.state.status, Status::Ok("Sent".into())));
+    reader.read_with(own, |r, _| assert!(!matches!(r.state.status, Status::Ok(_))));
+    assert!(own.debug_bounds("reader-status").is_none());
+}

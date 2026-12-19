@@ -267,13 +267,17 @@ impl MailState {
             }
             Event::RulesRan { acted, error, .. } => self.rules_ran(*acted, error.as_deref()),
             Event::Unsubscribed { message, error } => {
-                if self.pending_unsubscribe == Some(*message) {
-                    self.pending_unsubscribe = None;
-                    if matches!(&self.body, BodyView::Ready(id, _) if id == message)
-                        && !matches!(self.status, Status::Error(_))
-                    {
-                        self.status = unsubscribe::status(error.as_deref());
-                    }
+                let result = unsubscribe::status(error.as_deref());
+                if self.pending_unsubscribe.remove(message)
+                    && matches!(&self.body, BodyView::Ready(id, _) if id == message)
+                    && !matches!(self.status, Status::Error(_))
+                {
+                    self.status = result;
+                } else if self.single.is_none()
+                    && let Status::Error(text) = result
+                {
+                    // Only the main window has a problem list. The request's reader may even have closed.
+                    self.notices.note(&text, chrono::Local::now());
                 }
             }
             Event::ImagesReady { message } => {

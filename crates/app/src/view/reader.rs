@@ -287,7 +287,13 @@ impl MailView {
     }
 
     fn reader_sees(&mut self, event: &Event, window: &mut Window, cx: &mut Context<Self>) {
+        // Engine events are broadcast. Keep feedback about this window's own actions
+        // (e.g. waiting for pictures to print) instead of showing another window's success.
+        let previous = self.state.status.clone();
         self.state.apply_event(event);
+        if matches!(self.state.status, Status::Ok(_)) && !matches!(event, Event::Unsubscribed { .. }) {
+            self.state.status = previous;
+        }
         // Not every event reads the list again, and this window must notice when its mail is gone.
         self.state.look_for_single_again();
         let cmds = self.state.take_pending();

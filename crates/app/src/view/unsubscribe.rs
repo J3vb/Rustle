@@ -94,6 +94,18 @@ impl MailView {
         if self.in_junk(id) {
             return None;
         }
+        if let Way::OneClick { site, .. } = &way
+            && self.state.pending_unsubscribe.contains(&id)
+        {
+            return Some(
+                div()
+                    .debug_selector(|| "unsubscribe-wait".into())
+                    .mb_3()
+                    .text_xs()
+                    .text_color(Theme::muted())
+                    .child(format!("Asking {site} to unsubscribe you…")),
+            );
+        }
         Some(
             div()
                 .debug_selector(|| "unsubscribe-bar".into())
@@ -123,10 +135,10 @@ impl MailView {
         }
         tracing::info!(mail = id.0, way = way.kind(), "unsubscribe asked");
         match way {
-            Way::OneClick { url, site } => {
-                self.state.pending_unsubscribe = Some(id);
-                self.state.status = Status::Ok(format!("Asking {site} to unsubscribe you…"));
-                self.send_all(vec![Command::Unsubscribe { message: id, url }]);
+            Way::OneClick { url, .. } => {
+                if self.state.pending_unsubscribe.insert(id) {
+                    self.send_all(vec![Command::Unsubscribe { message: id, url }]);
+                }
             }
             Way::Mail(parts) => {
                 let Some(account) = self.account_of_message(id).map(|a| a.id) else {
