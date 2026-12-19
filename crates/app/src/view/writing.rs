@@ -289,14 +289,10 @@ impl MailView {
             );
         if !self.local_only_drafts.is_empty() {
             pane = pane.child(
-                div()
-                    .debug_selector(|| "draft-copy-warning".into())
-                    .text_xs()
-                    .text_color(Theme::error())
-                    .child(
-                        "Drafts marked ‘Local only’ may be out of date on the server. To upload to your current \
+                div().debug_selector(|| "draft-copy-warning".into()).text_xs().text_color(Theme::error()).child(
+                    "Drafts marked ‘Local only’ may be out of date on the server. To upload to your current \
                          server, reopen the draft, check the attachments and close it again.",
-                    ),
+                ),
             );
         }
         for (ix, draft) in self.drafts.iter().enumerate() {

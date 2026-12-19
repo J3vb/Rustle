@@ -42,9 +42,7 @@ impl ImapConnection {
                 }
             })
             .await?;
-            if !has_move
-                && let Err(e) = self.expunge_messages(chunk).await
-            {
+            if !has_move && let Err(e) = self.expunge_messages(chunk).await {
                 // A broken session must still be discarded. Neither failure is safe to replay.
                 if e.connection_lost() || e.half_read() {
                     return Err(e);
