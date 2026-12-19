@@ -635,6 +635,8 @@ impl SessionPool {
             on_its_way.my_turn().await;
             for (loc, list) in groups {
                 let uids: Vec<u32> = list.iter().map(|c| c.1).collect();
+                // How many of `uids`, from the start, the server took in this try.
+                let sent_uids = Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 let result = match on_its_way.unreachable(loc.account) {
                     // An earlier folder of this account (or a change before this one) found
                     // the server gone: this folder is not tried, and waits no time-out.
@@ -648,11 +650,15 @@ impl SessionPool {
                             .run_noting_login(loc.account, 1, |s| {
                                 let (loc, uids) = (loc.clone(), uids.clone());
                                 let (add, remove) = (add.clone(), remove.clone());
+                                let sent_uids = sent_uids.clone();
                                 Box::pin(async move {
+                                    use std::sync::atomic::Ordering::SeqCst;
+                                    sent_uids.store(0, SeqCst);
                                     let status = s.open_write(&loc.folder_path).await?;
                                     check_validity(&loc, status.uid_validity)?;
                                     for chunk in uids.chunks(UIDS_PER_COMMAND) {
                                         s.store_flags(chunk, &add, &remove).await?;
+                                        sent_uids.fetch_add(chunk.len(), SeqCst);
                                     }
                                     Ok(())
                                 })
@@ -669,61 +675,22 @@ impl SessionPool {
                 }
                 let ids: Vec<MessageId> = list.iter().map(|c| c.0).collect();
                 match result {
-                    Ok(()) => {
-                        report.changed += list.iter().filter(|c| c.2).count();
-                        {
-                            let mut all = on_its_way.all();
-                            let current = self.store.messages_flags(&ids).unwrap_or_else(|e| {
-                                warn!(error = %e, "could not read flags after the server took them");
-                                Default::default()
-                            });
-                            let mut updates = Vec::with_capacity(list.len());
-                            for (id, ..) in &list {
-                                if let Some(&now) = current.get(id) {
-                                    let mine = OnItsWay::mine_alone_locked(&all, on_its_way.number, *id, change);
-                                    updates.push((*id, mine.apply(now)));
-                                }
-                            }
-                            if let Err(e) = self.store.set_messages_flags(&updates) {
-                                // The server has them; the next sync brings them here.
-                                warn!(error = %e, "could not store flags the server took");
-                            }
-                            OnItsWay::remove_in_flight_locked(&mut all, on_its_way.number, &ids);
-                        }
-                        let gmail_like = self
-                            .store
-                            .list_folders(loc.account)
-                            .is_ok_and(|fs| fs.iter().any(|f| f.role == Some(FolderRole::All)));
-                        if gmail_like {
-                            let _ = self.store.copy_flags_to_label_copies_many(&ids);
-                        }
-                        debug!(folder = %folder_label(&loc.folder_path), count = list.len(), "flags updated");
-                    }
+                    Ok(()) => self.keep_taken(&on_its_way, &loc, &list, &mut report),
                     Err(e) => {
-                        warn!(folder = %folder_label(&loc.folder_path), error = %e, "flag change failed, undone locally");
-                        {
-                            let mut all = on_its_way.all();
-                            let current = match self.store.messages_flags(&ids) {
-                                Ok(current) => current,
-                                Err(e) => {
-                                    warn!(error = %e, "could not read flags to undo them");
-                                    Default::default()
-                                }
-                            };
-                            let mut rollbacks = Vec::with_capacity(list.len());
-                            for (id, ..) in &list {
-                                if let Some(&now) = current.get(id) {
-                                    rollbacks.push((
-                                        *id,
-                                        OnItsWay::take_back_locked(&mut all, on_its_way.number, change, *id, now),
-                                    ));
-                                }
-                            }
-                            if let Err(e) = self.store.set_messages_flags(&rollbacks) {
-                                warn!(error = %e, "could not undo flags here; the next sync puts them right");
-                            }
-                            OnItsWay::remove_in_flight_locked(&mut all, on_its_way.number, &ids);
+                        // Commands that went through before the failure stay: taking those
+                        // back here would only hide the server's state until the next sync.
+                        let sent = sent_uids.load(std::sync::atomic::Ordering::SeqCst).min(list.len());
+                        let (taken, not_taken) = list.split_at(sent);
+                        warn!(
+                            folder = %folder_label(&loc.folder_path),
+                            taken = taken.len(),
+                            error = %e,
+                            "flag change failed, undone locally"
+                        );
+                        if !taken.is_empty() {
+                            self.keep_taken(&on_its_way, &loc, taken, &mut report);
                         }
+                        self.take_back(&on_its_way, not_taken);
                         report.error.get_or_insert(e);
                     }
                 }
@@ -734,6 +701,64 @@ impl SessionPool {
         }
         .instrument(span)
         .await
+    }
+
+    /// The server took the change for `list` (in `loc`): store it here as it is now.
+    fn keep_taken(&self, on_its_way: &OnItsWay, loc: &MessageLocation, list: &[Changed], report: &mut BulkFlagReport) {
+        report.changed += list.iter().filter(|c| c.2).count();
+        let ids: Vec<MessageId> = list.iter().map(|c| c.0).collect();
+        {
+            let mut all = on_its_way.all();
+            let current = self.store.messages_flags(&ids).unwrap_or_else(|e| {
+                warn!(error = %e, "could not read flags after the server took them");
+                Default::default()
+            });
+            let mut updates = Vec::with_capacity(list.len());
+            for (id, ..) in list {
+                if let Some(&now) = current.get(id) {
+                    let mine = OnItsWay::mine_alone_locked(&all, on_its_way.number, *id, on_its_way.change);
+                    updates.push((*id, mine.apply(now)));
+                }
+            }
+            if let Err(e) = self.store.set_messages_flags(&updates) {
+                // The server has them; the next sync brings them here.
+                warn!(error = %e, "could not store flags the server took");
+            }
+            OnItsWay::remove_in_flight_locked(&mut all, on_its_way.number, &ids);
+        }
+        let gmail_like =
+            self.store.list_folders(loc.account).is_ok_and(|fs| fs.iter().any(|f| f.role == Some(FolderRole::All)));
+        if gmail_like {
+            let _ = self.store.copy_flags_to_label_copies_many(&ids);
+        }
+        debug!(folder = %folder_label(&loc.folder_path), count = list.len(), "flags updated");
+    }
+
+    /// The server did not take the change for `list`: put those mails back as they were.
+    fn take_back(&self, on_its_way: &OnItsWay, list: &[Changed]) {
+        if list.is_empty() {
+            return;
+        }
+        let ids: Vec<MessageId> = list.iter().map(|c| c.0).collect();
+        let mut all = on_its_way.all();
+        let current = match self.store.messages_flags(&ids) {
+            Ok(current) => current,
+            Err(e) => {
+                warn!(error = %e, "could not read flags to undo them");
+                Default::default()
+            }
+        };
+        let mut rollbacks = Vec::with_capacity(list.len());
+        for (id, ..) in list {
+            if let Some(&now) = current.get(id) {
+                rollbacks
+                    .push((*id, OnItsWay::take_back_locked(&mut all, on_its_way.number, on_its_way.change, *id, now)));
+            }
+        }
+        if let Err(e) = self.store.set_messages_flags(&rollbacks) {
+            warn!(error = %e, "could not undo flags here; the next sync puts them right");
+        }
+        OnItsWay::remove_in_flight_locked(&mut all, on_its_way.number, &ids);
     }
 }
 

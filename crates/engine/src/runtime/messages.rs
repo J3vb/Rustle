@@ -284,6 +284,8 @@ pub enum Event {
     MessageSent {
         account: AccountId,
         saved_copy: bool,
+        /// The mail went out, but no copy of it could be saved in Sent.
+        copy_failed: bool,
     },
     /// Sending did not work. `error` is for the user, `kept` says where the message is now.
     SendFailed {

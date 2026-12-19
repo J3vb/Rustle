@@ -66,7 +66,7 @@ pub fn open_mail(raw: &[u8], preview_limit: usize) -> OpenedMail {
         return OpenedMail { body: unreadable(raw), ..OpenedMail::default() };
     };
     let html = html_part(&msg);
-    let body = with_header_checks(raw, &msg, body_of_with_html(&msg, html.as_deref()));
+    let mut body = with_header_checks(raw, &msg, body_of_with_html(&msg, html.as_deref()));
     let mut inline: Vec<(String, String, Vec<u8>)> = Vec::new();
     let mut seen_srcs: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut alias_counts: HashMap<String, usize> = HashMap::new();
@@ -109,6 +109,9 @@ pub fn open_mail(raw: &[u8], preview_limit: usize) -> OpenedMail {
         let (html, pictures, links) = crate::original::safe_page_with_links(&html);
         OriginalPage { html, pictures, links }
     });
+    if let Some(page) = &original {
+        crate::scam::add_page_link_signs(&mut body.scam, &page.links);
+    }
     // The page can show pictures of the mail that the text view leaves out.
     for src in original.iter().flat_map(|page| &page.pictures) {
         collect_inline(src);

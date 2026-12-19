@@ -227,11 +227,11 @@ impl Store {
         let tx = crate::write_tx(&mut conn)?;
         let url: String =
             tx.query_row("SELECT url FROM calendars WHERE id = ?1 AND source = 'web'", [id.0], |r| r.get(0))?;
-        let uid = crate::invites::extract_ics_uid(ics);
         tx.execute("DELETE FROM calendar_objects WHERE calendar_id = ?1", [id.0])?;
+        // No UID read from the feed: invitations are only looked up in server calendars.
         tx.execute(
-            "INSERT INTO calendar_objects (calendar_id, url, etag, ics, uid) VALUES (?1, ?2, '', ?3, ?4)",
-            params![id.0, url, ics, uid],
+            "INSERT INTO calendar_objects (calendar_id, url, etag, ics, uid) VALUES (?1, ?2, '', ?3, '')",
+            params![id.0, url, ics],
         )?;
         tx.execute("UPDATE calendars SET ctag = ?2 WHERE id = ?1", params![id.0, fetched_at.to_string()])?;
         tx.commit()?;

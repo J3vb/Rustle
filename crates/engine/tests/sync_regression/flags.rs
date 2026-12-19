@@ -276,3 +276,32 @@ async fn an_empty_folder_is_not_asked_which_flags_changed() {
     assert_eq!(report.flag_changes, 1);
     assert_eq!(s.server.take_changed_since_asks(), 1, "only the folder that holds mail is asked");
 }
+
+/// Audit H13.2: a change for more than one command's worth of mail failed on its second
+/// command, and the mails the server had already taken were shown as before here too.
+#[tokio::test]
+async fn a_bulk_change_that_fails_halfway_keeps_what_the_server_took() {
+    let s = setup();
+    for n in 0..505 {
+        s.server.deliver("INBOX", &format!("M{n}"), "a@example.com", 100 + n);
+    }
+    s.sync().await;
+    let msgs = s.store.list_messages(s.inbox().id, 1000, 0).unwrap();
+    assert_eq!(msgs.len(), 505);
+    let ids: Vec<_> = msgs.iter().map(|m| m.id).collect();
+    let pool = s.pool();
+    s.server.fail_stores_after(1);
+    let read = rustle_engine::FlagChange { seen: Some(true), ..Default::default() };
+    let report = pool.set_flags_many(&ids, read).await;
+    assert!(report.error.is_some(), "the second command failed");
+    assert_eq!(report.changed, 500, "the first command went through");
+    let mut seen_here = 0;
+    for id in &ids {
+        let here = s.store.message_flags(*id).unwrap().seen;
+        let uid = s.store.message_location(*id).unwrap().uid;
+        assert_eq!(here, s.server.flags("INBOX", uid).unwrap().seen, "same as the server");
+        seen_here += usize::from(here);
+        assert_eq!(pool.flag_changes_on_their_way(*id), 0);
+    }
+    assert_eq!(seen_here, 500);
+}

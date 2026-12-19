@@ -512,6 +512,9 @@ impl SessionPool {
 pub struct SendReport {
     /// A copy was put in the Sent folder by Rustle (Gmail and Outlook do this themselves).
     pub saved_copy: bool,
+    /// Rustle had to save the copy and could not (or found no Sent folder): the mail went
+    /// out, but there is no copy of it in Sent.
+    pub copy_failed: bool,
 }
 
 /// Most providers (Gmail, Outlook, Telenet) refuse mail over about 25 MB, and
@@ -716,7 +719,8 @@ impl SessionPool {
             {
                 warn!(error = %e, "could not mark the original as answered");
             }
-            Ok(SendReport { saved_copy })
+            let copy_failed = !provider_saves && !saved_copy;
+            Ok(SendReport { saved_copy, copy_failed })
         }
         .instrument(span)
         .await
