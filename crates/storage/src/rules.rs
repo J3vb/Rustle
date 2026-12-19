@@ -85,9 +85,8 @@ impl Store {
     /// Previous paths are display hints only. New servers may use identical names for unrelated folders.
     pub fn detached_move_paths(&self, account: AccountId) -> Result<HashMap<RuleId, String>> {
         let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT id, detached_path FROM rules WHERE account_id = ?1 AND detached_path IS NOT NULL",
-        )?;
+        let mut stmt =
+            conn.prepare("SELECT id, detached_path FROM rules WHERE account_id = ?1 AND detached_path IS NOT NULL")?;
         let rows = stmt.query_map([account.0], |r| Ok((RuleId(r.get(0)?), r.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }

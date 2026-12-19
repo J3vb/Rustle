@@ -42,7 +42,9 @@ pub(super) fn stage(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustle_accounts::{AccountsError, CredentialSource, Credentials, MemorySecrets, OAuthClients, StoredCredentials};
+    use rustle_accounts::{
+        AccountsError, CredentialSource, Credentials, MemorySecrets, OAuthClients, StoredCredentials,
+    };
     use rustle_domain::{Account, Provider};
     use std::sync::Arc;
 

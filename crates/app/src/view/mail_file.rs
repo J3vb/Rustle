@@ -68,13 +68,11 @@ impl Render for TextWindow {
             .role(gpui::Role::Document)
             .aria_label(self.title.clone())
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
-                match ev.keystroke.key.as_str() {
-                    "escape" => window.remove_window(),
-                    "pageup" if ev.keystroke.modifiers.control => this.change_page(-1, cx),
-                    "pagedown" if ev.keystroke.modifiers.control => this.change_page(1, cx),
-                    _ => {}
-                }
+            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| match ev.keystroke.key.as_str() {
+                "escape" => window.remove_window(),
+                "pageup" if ev.keystroke.modifiers.control => this.change_page(-1, cx),
+                "pagedown" if ev.keystroke.modifiers.control => this.change_page(1, cx),
+                _ => {}
             }))
             .size_full()
             .p(px(16.))
@@ -84,17 +82,31 @@ impl Render for TextWindow {
             .text_color(Theme::text())
             .when_some(pages, |d, (page, count, escaped)| {
                 d.child(
-                    div().flex().gap_3().pb_2().items_center()
+                    div()
+                        .flex()
+                        .gap_3()
+                        .pb_2()
+                        .items_center()
                         .child(format!("Source page {} of {count}", page + 1))
                         .when(escaped, |row| row.child("Byte escapes"))
-                        .when(page > 0, |row| row.child(
-                            div().id("previous-source").cursor_pointer().child("← Previous")
-                                .on_click(cx.listener(|this, _, _, cx| this.change_page(-1, cx))),
-                        ))
-                        .when(page + 1 < count, |row| row.child(
-                            div().id("next-source").cursor_pointer().child("Next →")
-                                .on_click(cx.listener(|this, _, _, cx| this.change_page(1, cx))),
-                        )),
+                        .when(page > 0, |row| {
+                            row.child(
+                                div()
+                                    .id("previous-source")
+                                    .cursor_pointer()
+                                    .child("← Previous")
+                                    .on_click(cx.listener(|this, _, _, cx| this.change_page(-1, cx))),
+                            )
+                        })
+                        .when(page + 1 < count, |row| {
+                            row.child(
+                                div()
+                                    .id("next-source")
+                                    .cursor_pointer()
+                                    .child("Next →")
+                                    .on_click(cx.listener(|this, _, _, cx| this.change_page(1, cx))),
+                            )
+                        }),
                 )
             })
             .child(
