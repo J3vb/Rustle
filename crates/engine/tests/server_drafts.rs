@@ -176,21 +176,15 @@ async fn change_preserves_the_original_copies_for_server_drafts_and_delivery() {
 
     let s = setup(true).await;
     let id = s.account.id;
-    let message = OutgoingDraft {
-        attachments_from: Some(MessageId(42)),
-        files: vec!["gone.pdf".into()],
-        ..draft("Original")
-    };
+    let message =
+        OutgoingDraft { attachments_from: Some(MessageId(42)), files: vec!["gone.pdf".into()], ..draft("Original") };
     let parts = [
         OutgoingAttachment { filename: "a.pdf".into(), mime: "application/pdf".into(), data: b"original".to_vec() },
         OutgoingAttachment { filename: "gone.pdf".into(), mime: "application/pdf".into(), data: b"before".to_vec() },
     ];
     let queued = s.store.outbox_add_with_attachments(id, &message, None, &parts).unwrap();
-    let source = DraftContent {
-        attachments_from: message.attachments_from,
-        files: message.files.clone(),
-        ..Default::default()
-    };
+    let source =
+        DraftContent { attachments_from: message.attachments_from, files: message.files.clone(), ..Default::default() };
     let local = s.store.outbox_to_draft(queued, |_| source).unwrap().unwrap();
     let content = s.store.get_draft(local).unwrap().unwrap().content;
     assert!(content.files.is_empty());

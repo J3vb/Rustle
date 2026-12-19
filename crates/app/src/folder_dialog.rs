@@ -21,19 +21,11 @@ pub fn key_bindings() -> Vec<KeyBinding> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FolderAsk {
     /// A new folder, at the top of the account or inside `parent` (id and shown name).
-    New {
-        account: AccountId,
-        parent: Option<(FolderId, String)>,
-    },
+    New { account: AccountId, parent: Option<(FolderId, String)> },
     /// Hold the original mailbox even if a sync runs while the dialog is open.
-    Rename {
-        folder: Folder,
-    },
+    Rename { folder: Folder },
     /// `to_trash`: the account has a Trash folder for the mail in it.
-    Delete {
-        folder: Folder,
-        to_trash: bool,
-    },
+    Delete { folder: Folder, to_trash: bool },
 }
 
 pub enum FolderDialogEvent {

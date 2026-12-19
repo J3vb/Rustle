@@ -840,9 +840,11 @@ impl Render for ComposeView {
             let mut chips = div().flex().flex_wrap().gap_2();
             for name in &self.seed.attachment_names {
                 let shown = crate::attachments::display_name(name);
-                chips = chips.child(chip().child(shown).when(self.missing_copies(), |d| {
-                    d.text_color(Theme::error()).child("(unavailable)")
-                }));
+                chips = chips.child(
+                    chip()
+                        .child(shown)
+                        .when(self.missing_copies(), |d| d.text_color(Theme::error()).child("(unavailable)")),
+                );
             }
             if self.missing_copies() {
                 chips = chips.child(

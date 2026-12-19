@@ -445,7 +445,9 @@ impl EventForm {
                 .child(label("Reminder", value(reminder)))
                 .child(label("Location", value(v.location)))
                 .child(label("Notes", value(v.notes)))
-                .child(div().debug_selector(|| "event-busy".into()).text_xs().child("Sending to the calendar server…"));
+                .child(
+                    div().debug_selector(|| "event-busy".into()).text_xs().child("Sending to the calendar server…"),
+                );
         }
         body = body
             .child(label("Title", self.title.clone()))

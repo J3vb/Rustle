@@ -419,7 +419,9 @@ impl Removal {
             && (expected.is_empty() || s.all_uids().await? == expected);
         s.examine(&self.inbox).await?;
         if !unchanged {
-            return Err(EngineError::Invalid("The folder changed or received new mail. Its contents were kept.".into()));
+            return Err(EngineError::Invalid(
+                "The folder changed or received new mail. Its contents were kept.".into(),
+            ));
         }
         self.asked.store(true, Ordering::SeqCst);
         s.delete_folder(&self.temporary).await
