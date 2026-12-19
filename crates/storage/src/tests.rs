@@ -123,6 +123,27 @@ fn an_encryption_cut_off_midway_is_finished_on_the_next_start() {
 }
 
 #[test]
+fn a_cut_off_encryption_with_a_lost_key_keeps_the_mail() {
+    // Cut off between moving the old file aside and moving the copy in, and the key is gone:
+    // a new key is made. The old plain file must not be wiped for a copy nobody can open.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rustle.db");
+    make_plain_database(&path);
+    drop(Store::open(&path, &test_key()).unwrap());
+    std::fs::rename(&path, dir.path().join("rustle.db.encrypting")).unwrap();
+    make_plain_database(&dir.path().join("rustle.db.wiping"));
+
+    let new_key = DbKey::generate().unwrap();
+    let store = Store::open(&path, &new_key).unwrap();
+    assert_eq!(store.search(MARKER, 10).unwrap().len(), 1, "the mail is still there");
+    drop(store);
+    assert!(!dir.path().join("rustle.db.wiping").exists());
+    for f in files_beside(&path) {
+        assert!(!file_contains(&f, MARKER.as_bytes()), "{} still holds plain mail", f.display());
+    }
+}
+
+#[test]
 fn a_half_made_copy_is_thrown_away_and_made_again() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("rustle.db");

@@ -136,6 +136,7 @@ impl Store {
 
     fn init(mut conn: Connection) -> Result<Self> {
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?; // Sorting never spills plain text to disk.
         migrate(&mut conn)?;
         invites::backfill_calendar_uids(&mut conn)?;
         Ok(Self { conn: Arc::new(Mutex::new(conn)) })

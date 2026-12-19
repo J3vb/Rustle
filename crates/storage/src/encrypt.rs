@@ -147,16 +147,31 @@ pub fn prepare(path: &Path, key: &DbKey) -> Result<()> {
     let enc = encrypting(path);
     let old = wiping(path);
 
+    // The old plain file is only wiped once the encrypted copy is known to open with this
+    // key. A key that was lost meanwhile (and made again) must not cost the only readable copy:
+    // then the plain file comes back and is encrypted again with the new key.
+    let opens = |p: &Path| crate::Store::open_raw(p, key).is_ok();
     // Cut off after step 4: wipe the old file and any stray journals left beside it.
     if any_with_journals_exists(&old) && path.exists() && !enc.exists() {
-        info!("finishing the wipe of the old unencrypted database");
-        wipe_with_journals(&old).map_err(io)?;
+        if old.exists() && !opens(path) {
+            warn!("the encrypted database does not open with this key; going back to the old file");
+            fs::rename(path, &enc).map_err(io)?;
+            fs::rename(&old, path).map_err(io)?;
+        } else {
+            info!("finishing the wipe of the old unencrypted database");
+            wipe_with_journals(&old).map_err(io)?;
+        }
     }
     // Cut off between steps 3 and 4.
     if !path.exists() && enc.exists() && old.exists() {
-        info!("finishing the move of the encrypted copy");
-        fs::rename(&enc, path).map_err(io)?;
-        wipe_with_journals(&old).map_err(io)?;
+        if opens(&enc) {
+            info!("finishing the move of the encrypted copy");
+            fs::rename(&enc, path).map_err(io)?;
+            wipe_with_journals(&old).map_err(io)?;
+        } else {
+            warn!("the encrypted copy does not open with this key; going back to the old file");
+            fs::rename(&old, path).map_err(io)?;
+        }
     }
     // Cut off before step 3: the copy may be half done, start it again.
     if any_with_journals_exists(&enc) {
@@ -175,8 +190,13 @@ fn encrypt_plain(path: &Path, key: &DbKey) -> Result<()> {
     let enc = encrypting(path);
     {
         let plain = Connection::open(path)?;
-        let _ = plain.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-        plain.pragma_update(None, "journal_mode", "DELETE")?;
+        plain.busy_timeout(std::time::Duration::from_secs(5))?;
+        // Every write must be in the main file before it is copied and its journal goes.
+        let busy: i64 = plain.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+        let mode: String = plain.query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))?;
+        if busy != 0 || !mode.eq_ignore_ascii_case("delete") {
+            return Err(StoreError::Io("the old database is in use; it is encrypted on the next start".into()));
+        }
         let version: u32 = plain.pragma_query_value(None, "user_version", |r| r.get(0))?;
         let target =
             enc.to_str().ok_or_else(|| StoreError::Io("database path is not valid UTF-8".into()))?.replace('\'', "''");
@@ -187,9 +207,6 @@ fn encrypt_plain(path: &Path, key: &DbKey) -> Result<()> {
         plain.execute_batch(&attach)?;
         plain.query_row("SELECT sqlcipher_export('encrypted')", [], |_| Ok(()))?;
         plain.execute_batch(&format!("PRAGMA encrypted.user_version = {version}; DETACH DATABASE encrypted;"))?;
-    }
-    for j in ["-wal", "-shm"] {
-        wipe_file(&with_suffix(path, j)).map_err(io)?;
     }
     // Step 2: the copy must open with the key and hold the same tables.
     {
