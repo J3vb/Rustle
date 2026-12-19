@@ -30,9 +30,8 @@ impl ComposeView {
     }
 
     pub fn check_saved_forward(&mut self, cx: &mut Context<Self>) {
-        if let Check::Refused(why) = &self.saved_check
-            && self.error.as_ref() == Some(why)
-        {
+        let refused = matches!(&self.saved_check, Check::Refused(why) if self.error.as_ref() == Some(why));
+        if refused || self.error.as_deref() == Some(CHECKING) {
             self.error = None;
         }
         if !self.has_saved_forward() {
@@ -52,7 +51,12 @@ impl ComposeView {
                     return;
                 }
                 view.saved_check = match result {
-                    Ok(()) => Check::Passed,
+                    Ok(()) => {
+                        if view.error.as_deref() == Some(CHECKING) {
+                            view.error = None;
+                        }
+                        Check::Passed
+                    }
                     Err(e) => {
                         let why = format!("Could not send the forwarded attachments. {e}");
                         view.error = Some(why.clone());
@@ -76,8 +80,7 @@ impl ComposeView {
         let reason = match &self.saved_check {
             Check::Passed => return None,
             Check::Running => return Some(CHECKING.into()),
-            Check::Waiting => CHECKING.into(),
-            Check::Refused(why) => why.clone(),
+            Check::Waiting | Check::Refused(_) => CHECKING.into(),
         };
         self.check_saved_forward(cx);
         Some(reason)

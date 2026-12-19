@@ -916,6 +916,14 @@ impl Render for ComposeView {
                 );
             }
             fields = fields.child(row("Attached", chips));
+            if matches!(self.saved_check, saved_forward::Check::Running) {
+                fields = fields.child(
+                    div()
+                        .text_xs()
+                        .text_color(Theme::muted())
+                        .child("Checking forwarded files. Closing now keeps this draft on this computer only."),
+                );
+            }
         }
 
         div()
