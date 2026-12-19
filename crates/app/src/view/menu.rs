@@ -65,6 +65,7 @@ impl MailView {
     /// Esc: close the move list; if none is open, go back from several selected rows to one.
     pub(super) fn open_menu(&mut self, at: gpui::Point<gpui::Pixels>, about: MenuAbout, cx: &mut Context<Self>) {
         self.move_menu = false;
+        self.menu_targets = if about == MenuAbout::Messages { self.state.selection() } else { Vec::new() };
         self.menu = Some(ContextMenu { at, about });
         cx.notify();
     }
@@ -173,7 +174,11 @@ impl MailView {
     }
 
     pub(super) fn run_menu_item(&mut self, item: MenuItem, window: &mut Window, cx: &mut Context<Self>) {
-        self.menu = None;
+        let targets = std::mem::take(&mut self.menu_targets);
+        if self.menu.take().is_some_and(|menu| menu.about == MenuAbout::Messages) && targets != self.state.selection() {
+            self.state.status = Status::Error("The selection changed. Open the menu again.".into());
+            return cx.notify();
+        }
         match item {
             MenuItem::Reply => self.start_compose(ComposeKind::Reply, cx),
             MenuItem::ReplyAll => self.start_compose(ComposeKind::ReplyAll, cx),
@@ -225,7 +230,7 @@ impl MailView {
     /// account has no Trash, or the folder already sits inside it.
     pub(super) fn goes_to_trash(&self, folder: &rustle_domain::Folder) -> bool {
         let Some(tree) = self.state.accounts.iter().find(|t| t.account.id == folder.account_id) else { return false };
-        tree.folders.iter().find(|f| f.role == Some(FolderRole::Trash)).is_some_and(|trash| {
+        tree.folders.iter().find(|f| f.role == Some(FolderRole::Trash) && f.selectable).is_some_and(|trash| {
             let delimiter = trash.delimiter.clone().unwrap_or_default();
             delimiter.is_empty() || !folder.path.starts_with(&format!("{}{delimiter}", trash.path))
         })
@@ -276,7 +281,11 @@ impl MailView {
                         )
                     })
                     .child(text)
-                    .on_click(cx.listener(move |this, _, window, cx| this.run_menu_item(item, window, cx))),
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.menu == Some(menu) {
+                            this.run_menu_item(item, window, cx);
+                        }
+                    })),
             );
         }
         let close = cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {

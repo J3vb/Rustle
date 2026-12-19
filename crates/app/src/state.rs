@@ -195,7 +195,7 @@ pub struct MailState {
     /// The row a Shift selection stretches from.
     anchor: Option<MessageId>,
     /// Emptying Trash or Junk is for good, so the first click only asks.
-    confirm_empty: Option<FolderId>,
+    confirm_empty: Option<(FolderId, Status)>,
     /// Commands that came out of handling an engine event; the view sends them.
     pending: Vec<Command>,
     syncing: HashSet<AccountId>,

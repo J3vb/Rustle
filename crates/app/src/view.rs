@@ -410,6 +410,7 @@ pub struct MailView {
     _activation_sub: Option<Subscription>,
     /// The right-click menu that is open.
     menu: Option<ContextMenu>,
+    menu_targets: Vec<MessageId>,
     /// The list of recent problems, opened from the status bar.
     notices_open: bool,
     /// The list of keys (`?`) is shown.
@@ -628,6 +629,7 @@ impl MailView {
             _appearance_sub: None,
             _activation_sub: None,
             menu: None,
+            menu_targets: Vec::new(),
             notices_open: false,
             keys_open: false,
             zoom: zoom::MailZoom::default(),

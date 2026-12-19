@@ -70,3 +70,17 @@ fn changed_servers_go_along_with_the_sign_in(cx: &mut TestAppContext) {
         other => panic!("{other:?}"),
     }
 }
+
+#[gpui::test]
+fn removing_an_account_warns_about_local_mail_before_sending_the_command(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    open_account_dialog(cx);
+    let at = center(cx, "form-remove");
+    cx.simulate_click(at, Modifiers::none());
+    let form = view.read_with(cx, |v, _| v.form.as_deref().cloned()).unwrap();
+    form.read_with(cx, |f, _| {
+        let warning = f.error.as_deref().unwrap();
+        assert!(warning.contains("drafts") && warning.contains("Outbox") && warning.contains("scheduled"));
+    });
+    assert!(rec.take().is_empty());
+}

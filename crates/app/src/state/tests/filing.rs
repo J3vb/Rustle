@@ -116,3 +116,20 @@ fn folder_changes_show_in_the_sidebar_and_the_status_line() {
         matches!(&s.status, Status::Error(e) if e == "Folder not changed: There is already a folder with that name.")
     );
 }
+
+#[test]
+fn empty_needs_a_fresh_warning_after_refresh_or_status_change() {
+    let (store, acc, _, _) = store_with_mail();
+    let junk = with_folder(&store, acc, "Junk", FolderRole::Junk);
+    store.upsert_messages(junk, &[headers(1, 10)]).unwrap();
+    let mut s = MailState::new(store.clone());
+    s.select_folder(junk);
+    assert!(s.empty_folder().is_empty());
+    store.upsert_messages(junk, &[headers(2, 20)]).unwrap();
+    s.reload();
+    assert!(s.empty_folder().is_empty());
+    s.status = Status::Ok("Updated".into());
+    assert!(s.empty_folder().is_empty());
+    assert_eq!(s.messages.len(), 2);
+    assert_eq!(s.empty_folder(), [Command::EmptyFolder(junk)]);
+}

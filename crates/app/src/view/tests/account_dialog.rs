@@ -214,6 +214,7 @@ fn account_dialog_signs_in_again_or_removes(cx: &mut TestAppContext) {
     let remove = center(cx, "form-remove");
     cx.simulate_click(remove, Modifiers::none());
     assert!(rec.take().is_empty(), "first click only asks to confirm");
+    let remove = center(cx, "form-remove");
     cx.simulate_click(remove, Modifiers::none());
     assert_eq!(rec.take(), vec![Command::RemoveAccount(id)]);
 }

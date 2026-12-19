@@ -211,10 +211,10 @@ impl ContactsView {
         };
         let id = form.id;
         match self.own.store.save_own_contact(id, &name, &emails, chrono::Utc::now().timestamp()) {
-            Ok(_) => {
+            Ok(saved) => {
                 info!(new = id.is_none(), "contact saved from the form");
                 self.state.reload();
-                self.state.select_email(&emails[0]);
+                self.state.select_own(saved);
                 if self.state.query().is_empty() && !self.search.read(cx).text().is_empty() {
                     self.search.update(cx, |s, cx| s.set_text("", cx));
                 }

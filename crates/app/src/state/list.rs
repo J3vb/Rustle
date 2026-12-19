@@ -77,6 +77,12 @@ impl MailState {
 
     /// Put a freshly read list on screen: at most `limit` messages, one more tells there are more.
     pub(super) fn show_messages(&mut self, mut found: Vec<MessageSummary>) {
+        // A refreshed list may include mail the user never saw when clicking Empty.
+        if let Some((_, warning)) = self.confirm_empty.take()
+            && warning == self.status
+        {
+            self.status = Status::Idle;
+        }
         // Counted before held mail is taken out: the one extra row may be a held one.
         self.has_more = found.len() > self.limit as usize;
         if !self.held.is_empty() {

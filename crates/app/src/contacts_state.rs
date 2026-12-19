@@ -26,8 +26,9 @@ pub enum Show {
 pub struct ContactsState {
     store: Store,
     all: Vec<Person>,
-    /// Places in `all` of the people on screen, in screen order.
-    shown: Vec<usize>,
+    account_book: Vec<Person>,
+    /// Display copies put the matching address first without changing the saved order.
+    shown: Vec<Person>,
     pub show: Show,
     query: String,
     /// The selected row of the list.
@@ -49,13 +50,20 @@ fn fits(p: &Person, show: Show) -> bool {
 /// Every word typed must be part of the name or of an address.
 fn matches(p: &Person, words: &[String]) -> bool {
     let name = p.name.to_lowercase();
-    words.iter().all(|w| name.contains(w) || p.emails.iter().any(|e| e.contains(w)))
+    p.emails.iter().any(|e| words.iter().all(|w| name.contains(w) || e.contains(w)))
 }
 
 impl ContactsState {
     pub fn new(store: Store) -> Self {
-        let mut s =
-            Self { store, all: Vec::new(), shown: Vec::new(), show: Show::All, query: String::new(), selected: None };
+        let mut s = Self {
+            store,
+            all: Vec::new(),
+            account_book: Vec::new(),
+            shown: Vec::new(),
+            show: Show::All,
+            query: String::new(),
+            selected: None,
+        };
         s.reload();
         // With an address book that is what you come for; people from mail are one click away.
         if s.counts().0 > 0 {
@@ -66,15 +74,25 @@ impl ContactsState {
 
     /// Read everybody again (after a contact sync or new mail). The selected person stays selected.
     pub fn reload(&mut self) {
-        let keep = self.selected().map(|p| p.emails.clone());
+        let keep = self.selected().map(|p| (p.own, p.emails.clone()));
         self.all = self.store.list_people().unwrap_or_else(|e| {
             warn!(error = %e, "could not read the contacts");
             Vec::new()
         });
+        self.read_book();
         self.refresh();
-        if let Some(emails) = keep {
-            self.selected = self.shown.iter().position(|ix| self.all[*ix].emails == emails).or(self.selected);
+        if let Some((own, emails)) = keep {
+            self.selected = self.shown.iter().position(|p| p.own == own && p.emails == emails).or(self.selected);
             self.clamp();
+        }
+    }
+
+    fn read_book(&mut self) {
+        if let Show::Account(id) = self.show {
+            self.account_book = self.store.people_in(Some(id)).unwrap_or_else(|e| {
+                warn!(error = %e, "could not read the address book");
+                Vec::new()
+            });
         }
     }
 
@@ -88,15 +106,25 @@ impl ContactsState {
 
     fn refresh(&mut self) {
         let words: Vec<String> = self.query.split_whitespace().map(str::to_lowercase).collect();
-        self.shown = (0..self.all.len())
-            .filter(|ix| {
-                let p = &self.all[*ix];
-                fits(p, self.show) && matches(p, &words)
-            })
-            .collect();
+        let people = if matches!(self.show, Show::Account(_)) { &self.account_book } else { &self.all };
+        self.shown = people.iter().filter(|p| fits(p, self.show) && matches(p, &words)).cloned().collect();
+        if !words.is_empty() {
+            for p in &mut self.shown {
+                let name = p.name.to_lowercase();
+                let rank = |e: &String| {
+                    let exact = words.contains(e);
+                    let matched = words.iter().all(|w| name.contains(w) || e.contains(w));
+                    (!exact, !matched)
+                };
+                p.emails.sort_by_key(rank);
+            }
+        }
         if self.show == Show::Mail {
             // Stable: equal scores stay in name order.
-            self.shown.sort_by_key(|ix| std::cmp::Reverse(self.all[*ix].score));
+            self.shown.sort_by_key(|p| std::cmp::Reverse(p.score));
+        }
+        if words.iter().any(|w| w.contains('@')) {
+            self.shown.sort_by_key(|p| !p.emails.iter().any(|e| words.contains(e)));
         }
         self.clamp();
     }
@@ -112,6 +140,7 @@ impl ContactsState {
     pub fn set_show(&mut self, show: Show) {
         if show != self.show {
             self.show = show;
+            self.read_book();
             self.selected = None;
             self.refresh();
         }
@@ -122,7 +151,7 @@ impl ContactsState {
     }
 
     pub fn row(&self, ix: usize) -> Option<&Person> {
-        self.shown.get(ix).map(|i| &self.all[*i])
+        self.shown.get(ix)
     }
 
     pub fn selected(&self) -> Option<&Person> {
@@ -155,9 +184,9 @@ impl ContactsState {
         self.all.iter().filter(|p| fits(p, show)).count()
     }
 
-    /// Select the person with this address, showing the address book if they are not on screen.
-    pub fn select_email(&mut self, email: &str) {
-        let find = |s: &Self| s.shown.iter().position(|ix| s.all[*ix].emails.iter().any(|e| e == email));
+    /// Keep a saved contact selected even when another person has the same address.
+    pub fn select_own(&mut self, id: i64) {
+        let find = |s: &Self| s.shown.iter().position(|p| p.own == Some(id));
         if find(self).is_none() {
             self.query.clear();
             self.show = Show::Book;
@@ -224,6 +253,36 @@ pub(crate) mod tests {
             .unwrap();
         store.upsert_contact(acc, "c2", "e", "Bob Peeters", &["bob@example.org".into()]).unwrap();
         store
+    }
+
+    #[test]
+    fn search_and_account_filter_use_the_matching_address() {
+        let store = store_with_people();
+        let other = rustle_accounts::preset(Provider::Custom, "work@example.com", "Work");
+        let work = store.insert_account(&other).unwrap();
+        store.upsert_contact(work, "c1", "e", "Ann Janssens", &["ann@work.example".into()]).unwrap();
+        let mut s = ContactsState::new(store);
+        s.set_query("ANN@WORK.EXAMPLE");
+        assert_eq!(s.selected().unwrap().emails[0], "ann@work.example");
+        s.set_query("");
+        assert_eq!(s.selected().unwrap().emails[0], "ann.j@example.net");
+        s.set_show(Show::Account(work));
+        assert_eq!(s.selected().unwrap().emails, ["ann@work.example"]);
+        s.set_query("home.example");
+        assert!(s.selected().is_none());
+    }
+
+    #[test]
+    fn namesakes_have_separate_edit_and_delete_targets() {
+        let store = store_with_people();
+        let first = store.save_own_contact(None, "Alex Doe", &["a@example.org".into()], 1).unwrap();
+        let other = store.save_own_contact(None, "Alex Doe", &["b@example.org".into()], 1).unwrap();
+        let mut s = ContactsState::new(store.clone());
+        s.set_query("b@example.org");
+        assert_eq!(s.selected().unwrap().own, Some(other));
+        store.delete_own_contact(s.selected().unwrap().own.unwrap()).unwrap();
+        assert!(store.own_contact(first).unwrap().is_some());
+        assert!(store.own_contact(other).unwrap().is_none());
     }
 
     fn names(s: &ContactsState) -> Vec<&str> {

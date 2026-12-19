@@ -45,10 +45,11 @@ impl MailState {
 
     /// A sent answer shown in a conversation of another folder: it doesn't live here.
     pub fn lives_elsewhere(&self, m: &MessageSummary) -> bool {
-        if !self.grouping() || self.single.is_some() {
+        // A pending quick filter changes grouping before the previous rows leave the screen.
+        if self.search.is_some() || self.single.is_some() {
             return false;
         }
-        if self.all_inboxes && self.search.is_none() {
+        if self.all_inboxes {
             return self.inboxes().all(|f| f.id != m.folder_id);
         }
         self.selected_folder.is_some_and(|f| f != m.folder_id)
@@ -65,6 +66,18 @@ impl MailState {
 mod tests {
     use super::super::tests::{store_with_conversation, subjects, talk};
     use crate::state::{MailState, ThreadRow};
+
+    #[test]
+    fn a_pending_filter_does_not_add_sent_mail_to_a_folder_action() {
+        let (store, _, sent) = store_with_conversation();
+        store.upsert_messages(sent, &[talk(1, 60, "Re: Plan", "<me@x>", &["<a@x>"])]).unwrap();
+        let mut s = MailState::new(store);
+        s.select_message(0);
+        let before = s.selection();
+        assert_eq!(before.len(), 3);
+        s.set_quick_filter_text_pending("plan".into());
+        assert_eq!(s.selection(), before);
+    }
 
     /// Feature list: "Own replies shown inside conversations".
     #[test]

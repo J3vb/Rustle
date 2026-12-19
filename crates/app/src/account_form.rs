@@ -529,9 +529,10 @@ impl AccountForm {
 
     fn remove(&mut self, cx: &mut Context<Self>) {
         let Mode::Existing { account, .. } = self.mode else { return };
-        if !self.confirm_remove {
+        let warning = "Removal permanently deletes local drafts and all Outbox mail, including scheduled messages.";
+        if !self.confirm_remove || self.error.as_deref() != Some(warning) {
             self.confirm_remove = true;
-            cx.notify();
+            self.set_error(warning.into(), cx);
             return;
         }
         self.busy = true;
@@ -763,7 +764,7 @@ impl Render for AccountForm {
             }
             Mode::Existing { auth, .. } => {
                 body = body.child(div().text_xs().text_color(Theme::muted()).child(
-                    "Sign in again if your password changed or the server asks for it. Removing the account deletes Rustle's copy of its mail; the mail stays on the server.",
+                    "Removing this account deletes drafts on this PC and all unsent mail. Server copies stay there.",
                 ));
                 if *auth == AuthKind::Password {
                     body = body.child(label("Password", self.password.clone()));
@@ -933,7 +934,7 @@ impl Render for AccountForm {
             footer = footer.child(
                 button(
                     "form-remove",
-                    if self.confirm_remove { "Click again to remove" } else { "Remove account" },
+                    if self.confirm_remove { "Delete local mail and remove" } else { "Remove account" },
                     false,
                 )
                 .when(self.confirm_remove, |d| d.text_color(Theme::error()))

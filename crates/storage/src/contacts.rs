@@ -107,6 +107,10 @@ fn join_duplicates(cards: Vec<Card>) -> Vec<Person> {
     let mut by_email: HashMap<&str, Vec<usize>> = HashMap::new();
     let mut by_name: HashMap<String, usize> = HashMap::new();
     for (ix, card) in cards.iter().enumerate() {
+        // Every editable card has its own identity, even when two people share a name or address.
+        if card.own.is_some() {
+            continue;
+        }
         if words[ix].len() >= 2 {
             match by_name.entry(words[ix].join(" ")) {
                 std::collections::hash_map::Entry::Occupied(first) => join(&mut parent, ix, *first.get(), false),
@@ -143,7 +147,6 @@ fn join_duplicates(cards: Vec<Card>) -> Vec<Person> {
                 {
                     p.books.push(account);
                 }
-                p.own = p.own.or(card.own);
                 p.entries += 1;
                 if rank > best[*at] {
                     best[*at] = rank;
@@ -232,6 +235,11 @@ impl Store {
     /// (see `join_duplicates`) are listed once, with all their addresses.
     #[instrument(skip_all)]
     pub fn list_people(&self) -> Result<Vec<Person>> {
+        self.people_in(None)
+    }
+
+    /// Select an account before joining cards so a private address cannot enter a work address book.
+    pub fn people_in(&self, account: Option<AccountId>) -> Result<Vec<Person>> {
         let conn = self.conn();
         let mut cards: Vec<Card> = Vec::new();
         {
@@ -264,6 +272,12 @@ impl Store {
                 }
                 last = Some((kind, id));
             }
+        }
+        if let Some(id) = account {
+            cards.retain(|c| c.account == Some(id));
+            let mut people = join_duplicates(cards);
+            people.sort_by_cached_key(|p| (p.label().to_lowercase(), p.emails.first().cloned().unwrap_or_default()));
+            return Ok(people);
         }
         let entries = cards.len();
         let mut people = join_duplicates(cards);

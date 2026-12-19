@@ -188,3 +188,14 @@ fn right_click_on_an_account_offers_a_new_folder_and_a_sync(cx: &mut TestAppCont
     cx.simulate_keystrokes("down");
     view.read_with(cx, |v, _| assert_eq!(v.state.selected_message, Some(0)));
 }
+
+#[gpui::test]
+fn a_message_menu_cannot_delete_a_different_selection(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail_and_trash());
+    right_click(cx, "message-0");
+    rec.take();
+    view.update(cx, |v, _| v.state.select_all());
+    pick(cx, "menu-delete");
+    assert!(moves_and_deletes(&rec).is_empty());
+    view.read_with(cx, |v, _| assert!(v.menu.is_none() && v.state.selection_len() > 1));
+}
