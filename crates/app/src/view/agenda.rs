@@ -50,7 +50,7 @@ impl MailView {
         if !calendar.state.has_calendars() || !self.settings.show_agenda {
             return None;
         }
-        let now = chrono::Local::now().naive_local();
+        let now = self.reminder_time(cx);
         let today = now.date();
         let events = calendar.state.agenda(today);
         let mut col = div()
@@ -145,6 +145,8 @@ mod tests {
             end,
             all_day,
             reminders: Vec::new(),
+            reminder_utc: Vec::new(),
+            utc_bounds: None,
         };
         assert_eq!(time_label(&occ(at(14, 9, 30), at(14, 10, 0), false), today), "09:30");
         assert_eq!(time_label(&occ(at(13, 22, 0), at(14, 2, 0), false), today), "until 02:00");

@@ -120,10 +120,11 @@ async fn removed_calendar_is_forgotten() {
     s.server.serve_calendars(HOME);
     s.server.add_calendar(WORK, "Work");
     s.server.add_calendar("https://dav.example.org/cal/me/home/", "Home");
-    s.sync_at(1000).await;
+    assert!(s.sync_at(1000).await.unwrap().changed(), "new empty calendars count");
     assert_eq!(s.store.list_calendars(s.account.id).unwrap().len(), 2);
+    assert!(!s.sync_at(1050).await.unwrap().changed());
     s.server.remove_calendar(WORK);
-    s.sync_at(1100).await;
+    assert!(s.sync_at(1100).await.unwrap().changed(), "removing an empty calendar counts");
     let names: Vec<String> = s.store.list_calendars(s.account.id).unwrap().into_iter().map(|c| c.name).collect();
     assert_eq!(names, vec!["Home"]);
 }
@@ -183,7 +184,15 @@ async fn outlook_without_a_calendar_token_asks_to_sign_in_again() {
 
 #[test]
 fn engine_syncs_calendars_after_mail() {
+    check_calendar_round(false, false);
+    check_calendar_round(true, false);
+    check_calendar_round(false, true);
+}
+
+fn check_calendar_round(mail_offline: bool, calendar_broken: bool) {
     let s = setup();
+    s.server.unreachable(mail_offline);
+    s.server.break_calendar(WORK, calendar_broken);
     s.server.serve_calendars(HOME);
     s.server.add_calendar(WORK, "Work");
     s.server.put_event(WORK, "https://dav.example.org/cal/me/work/1.ics", &ics("1", "Standup"));
@@ -209,8 +218,12 @@ fn engine_syncs_calendars_after_mail() {
             .unwrap();
         seen.push(ev);
     }
-    assert!(matches!(seen[1], Event::SyncFinished { .. }), "mail first: {seen:?}");
-    assert_eq!(seen.last(), Some(&Event::CalendarSynced { account: s.account.id, changed: true }));
+    assert_eq!(matches!(seen[1], Event::SyncFailed { .. }), mail_offline, "mail first: {seen:?}");
+    if calendar_broken {
+        assert!(matches!(seen.last(), Some(Event::CalendarFailed { .. })));
+    } else {
+        assert_eq!(seen.last(), Some(&Event::CalendarSynced { account: s.account.id, changed: true }));
+    }
     handle.shutdown();
 }
 
@@ -339,7 +352,8 @@ async fn a_reminder_chosen_in_rustle_reaches_the_server_and_can_be_changed() {
     s.save(&change(ReminderChoice::Keep)).await.unwrap();
     assert_eq!(alarms(&s).len(), 1, "saving other changes leaves the reminder");
     s.save(&change(ReminderChoice::Before(1440))).await.unwrap();
-    assert_eq!(alarms(&s), vec![Alarm::FromStart(-chrono::Duration::days(1))]);
+    let offset = rustle_calendar::IcsDuration { nominal_days: -1, exact_secs: 0 };
+    assert_eq!(alarms(&s), vec![Alarm::CalendarDays { offset, from_end: false }]);
     s.save(&change(ReminderChoice::Off)).await.unwrap();
     assert!(alarms(&s).is_empty());
     assert_eq!(s.work_events(), vec![s.server.event_file(WORK, &url).unwrap()]);

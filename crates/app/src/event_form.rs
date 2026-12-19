@@ -74,6 +74,8 @@ pub struct EventForm {
     /// Minutes before the start; `None` is no reminder.
     pub reminder: Option<u32>,
     reminder_was: Option<Option<u32>>,
+    custom_reminder: bool,
+    initial: FormValues,
     pub busy: bool,
     pub error: Option<String>,
     confirm_delete: bool,
@@ -91,6 +93,7 @@ impl EventForm {
         today: NaiveDate,
         cx: &mut Context<Self>,
     ) -> Self {
+        let has_alarm = matches!(&target, Target::Existing(ev) if !ev.occurrence.reminders.is_empty());
         let (calendar, target, repeats, values) = match &target {
             Target::New { day, calendar, hour } => {
                 let values = match hour {
@@ -148,6 +151,8 @@ impl EventForm {
             all_day: values.all_day,
             reminder: values.reminder,
             reminder_was: values.reminder_was,
+            custom_reminder: has_alarm && values.reminder.is_none(),
+            initial: values,
             busy: false,
             error: None,
             confirm_delete: false,
@@ -181,6 +186,7 @@ impl EventForm {
             notes: self.notes.read(cx).text().to_string(),
             reminder: self.reminder,
             reminder_was: self.reminder_was,
+            original_utc: self.initial.original_utc,
         }
     }
 
@@ -200,6 +206,11 @@ impl EventForm {
     }
 
     pub fn set_reminder(&mut self, reminder: Option<u32>, cx: &mut Context<Self>) {
+        if self.custom_reminder {
+            // An explicit choice replaces a trigger the minute picker cannot represent.
+            self.reminder_was = None;
+            self.custom_reminder = false;
+        }
         self.reminder = reminder;
         self.error = None;
         self.confirm_delete = false;
@@ -220,8 +231,11 @@ impl EventForm {
 
     fn render_reminder(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut chips = div().flex().flex_wrap().gap(px(6.));
+        if self.custom_reminder {
+            chips = chips.child(chip("event-reminder-custom".into(), true).child("Custom reminder (kept)"));
+        }
         for choice in self.reminder_choices() {
-            let chosen = choice == self.reminder;
+            let chosen = !self.custom_reminder && choice == self.reminder;
             let (key, text) = match choice {
                 None => ("none".to_string(), "None".to_string()),
                 Some(m) => (m.to_string(), reminder_label(m)),
@@ -246,7 +260,13 @@ impl EventForm {
         if self.busy {
             return;
         }
-        match self.values(cx).to_fields(&self.zone, self.today) {
+        let values = self.values(cx);
+        let changed = values.all_day != self.initial.all_day
+            || values.start_date != self.initial.start_date
+            || values.end_date != self.initial.end_date
+            || values.start_time != self.initial.start_time
+            || values.end_time != self.initial.end_time;
+        match values.to_fields(&self.zone, self.today) {
             Err(e) => self.set_error(e, cx),
             Ok(fields) => {
                 self.busy = true;
@@ -257,7 +277,7 @@ impl EventForm {
                     calendar: self.calendar,
                     target: self.target.clone(),
                     fields,
-                    change_times: !self.repeats,
+                    change_times: !self.repeats && (self.is_new() || changed),
                     request,
                 };
                 tracing::info!(new = draft.target.is_none(), "event form: save");

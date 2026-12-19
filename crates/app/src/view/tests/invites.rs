@@ -4,6 +4,23 @@ use super::*;
 
 const MEETING: &str = "meet-1@example.org";
 
+#[gpui::test]
+fn the_invited_alias_is_the_attendee_and_the_sender(cx: &mut TestAppContext) {
+    let store = store_with_invites();
+    let account = store.list_accounts().unwrap()[0].id;
+    let alias = rustle_domain::Address { name: Some("Jo".into()), email: "jo@example.org".into() };
+    store.set_aliases(account, std::slice::from_ref(&alias)).unwrap();
+    let (view, rec, cx) = open_with(cx, store);
+    open_first_with_body(&view, cx, &invite_mail("REQUEST", ""));
+    rec.take();
+    let accept = center(cx, "invite-accept");
+    cx.simulate_click(accept, Modifiers::none());
+    let commands = rec.take();
+    let [Command::WriteInviteAnswer { draft, .. }] = commands.as_slice() else { panic!("no reply") };
+    assert_eq!(draft.from.as_ref(), Some(&alias));
+    assert!(draft.calendar.as_ref().unwrap().ics.contains("mailto:jo@example.org"));
+}
+
 /// Review: "Meeting invites: the .ics in a mail is only an attachment."
 #[gpui::test]
 fn an_invitation_in_a_mail_shows_a_card_and_accept_sends_the_answer(cx: &mut TestAppContext) {
@@ -154,7 +171,9 @@ fn a_meeting_that_is_in_the_calendar_can_be_shown_from_the_mail(cx: &mut TestApp
     let cal = store.upsert_calendar(account, "https://x/cal/", "Work", None).unwrap();
     let ics = crate::invite::tests::invite_ics("REQUEST", "").replace("METHOD:REQUEST\r\n", "");
     store.upsert_calendar_object(cal, "https://x/cal/1.ics", "e", &ics).unwrap();
-    rec.events.try_send(Event::CalendarSynced { account, changed: true }).unwrap();
+    let written = rustle_engine::calendar::AnswerWritten::Added;
+    rec.events.try_send(Event::InviteAnswerWritten { account, written }).unwrap();
+    rec.events.try_send(Event::CalendarSynced { account, changed: false }).unwrap();
     cx.run_until_parked();
     let show = center(cx, "invite-show");
     cx.simulate_click(show, Modifiers::none());

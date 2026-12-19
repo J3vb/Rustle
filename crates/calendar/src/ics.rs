@@ -98,6 +98,8 @@ pub enum Alarm {
     FromStart(Duration),
     /// This long after the end (negative: before the end).
     FromEnd(Duration),
+    /// Calendar days advance in wall-clock time, followed by exact elapsed seconds.
+    CalendarDays { offset: IcsDuration, from_end: bool },
     /// At one fixed moment.
     At(DateTime<Utc>),
 }
@@ -165,6 +167,8 @@ pub struct VEvent {
     pub rrule: Option<String>,
     pub exdates: Vec<EventTime>,
     pub rdates: Vec<EventTime>,
+    /// Explicit PERIOD bounds, whose starts are also listed in rdates.
+    pub periods: Vec<(EventTime, EventTime)>,
     pub cancelled: bool,
     /// Reminders to show. Email reminders and switched-off ones are left out.
     pub alarms: Vec<Alarm>,
@@ -191,6 +195,10 @@ impl VEvent {
 
 /// Read every VEVENT in an `.ics` text. Broken lines are skipped, not fatal.
 pub fn parse(text: &str) -> Vec<VEvent> {
+    parse_events(text, false)
+}
+
+pub(crate) fn parse_events(text: &str, allow_undated: bool) -> Vec<VEvent> {
     let mut events = Vec::new();
     let mut current: Option<VEvent> = None;
     let mut duration: Option<IcsDuration> = None;
@@ -214,7 +222,10 @@ pub fn parse(text: &str) -> Vec<VEvent> {
                         ev.duration = Some(d);
                         ev.end = start.plus_ics(d);
                     }
-                    if ev.start.is_some() || (ev.cancelled && ev.recurrence_id.is_some()) {
+                    if ev.start.is_some()
+                        || (ev.cancelled && ev.recurrence_id.is_some())
+                        || (allow_undated && !ev.uid.trim().is_empty())
+                    {
                         events.push(ev);
                     }
                 }
@@ -266,7 +277,7 @@ pub fn parse(text: &str) -> Vec<VEvent> {
                     }
                     "RRULE" => ev.rrule = Some(value.to_string()),
                     "EXDATE" => ev.exdates.extend(value.split(',').filter_map(|v| parse_time(v, &params))),
-                    "RDATE" => ev.rdates.extend(value.split(',').filter_map(|v| parse_time(v, &params))),
+                    "RDATE" => read_rdates(ev, value, &params),
                     "SEQUENCE" => ev.sequence = value.trim().parse().unwrap_or(0),
                     "ORGANIZER" => ev.organizer = parse_person(value, &params),
                     "ATTENDEE" => {
@@ -301,14 +312,34 @@ impl AlarmDraft {
     }
 }
 
+fn read_rdates(event: &mut VEvent, value: &str, params: &Params) {
+    for entry in value.split(',') {
+        if let Some((start, end)) = entry.split_once('/') {
+            let Some(start) = parse_time(start, params) else { continue };
+            let end = parse_time(end, params).or_else(|| start.plus_ics(parse_duration_parts(end)?));
+            if let Some(end) = end
+                && !start.is_date()
+                && !end.is_date()
+            {
+                event.periods.push((start.clone(), end));
+                event.rdates.push(start);
+            }
+        } else if let Some(time) = parse_time(entry, params) {
+            event.rdates.push(time);
+        }
+    }
+}
+
 /// `-PT15M`, `PT0S`, `;RELATED=END:-PT5M` or `;VALUE=DATE-TIME:20261214T080000Z`.
 fn parse_trigger(value: &str, params: &Params) -> Option<Alarm> {
     let value = value.trim();
-    if let Some(d) = parse_duration(value) {
-        return Some(match param(params, "RELATED") {
-            Some(r) if r.eq_ignore_ascii_case("END") => Alarm::FromEnd(d),
-            _ => Alarm::FromStart(d),
-        });
+    if let Some(offset) = parse_duration_parts(value) {
+        let from_end = param(params, "RELATED").is_some_and(|r| r.eq_ignore_ascii_case("END"));
+        if offset.nominal_days != 0 {
+            return Some(Alarm::CalendarDays { offset, from_end });
+        }
+        let d = offset.as_chrono_duration()?;
+        return Some(if from_end { Alarm::FromEnd(d) } else { Alarm::FromStart(d) });
     }
     match parse_time(value, params)? {
         EventTime::Utc(t) => Some(Alarm::At(t)),
@@ -501,6 +532,7 @@ fn parse_duration_parts(value: &str) -> Option<IcsDuration> {
 }
 
 /// `P1D`, `PT1H30M`, `P2W`, `-PT15M` as a flat `chrono::Duration` (for alarms).
+#[cfg(test)]
 fn parse_duration(value: &str) -> Option<Duration> {
     parse_duration_parts(value).and_then(IcsDuration::as_chrono_duration)
 }

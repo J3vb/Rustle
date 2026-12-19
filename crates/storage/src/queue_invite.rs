@@ -44,7 +44,7 @@ fn index_replies(conn: &Connection, account: AccountId) -> Result<()> {
 impl Store {
     /// Replace an earlier unsent answer, including a scheduled retry. A worker
     /// that already read the old row cannot claim it after this transaction.
-    /// None means SMTP has already claimed the previous answer. Try again later.
+    /// None means SMTP has claimed the previous answer or this invitation is stale.
     pub fn queue_invite_answer(
         &self,
         account: AccountId,
@@ -67,11 +67,16 @@ impl Store {
             tx.execute("DELETE FROM outbox WHERE account_id = ?1 AND invite_key = ?2", params![account.0, key])?;
             let id = crate::outbox::insert_outbox(&tx, account, draft, None, &[])?;
             tx.execute("UPDATE outbox SET invite_key = ?2 WHERE id = ?1", params![id.0, key])?;
-            tx.execute(
+            let remembered = tx.execute(
                 "INSERT INTO invite_answers (account_id, uid, sequence, answer, answered_at) VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT (account_id, uid) DO UPDATE SET sequence = ?3, answer = ?4, answered_at = ?5",
+                 ON CONFLICT (account_id, uid) DO UPDATE SET sequence = ?3, answer = ?4, answered_at = ?5
+                 WHERE invite_answers.sequence <= excluded.sequence",
                 params![account.0, uid, choice.sequence, choice.answer, choice.answered_at],
             )?;
+            if remembered == 0 {
+                // Dropping the transaction restores any replaced reply as well.
+                return Ok(None);
+            }
             tx.commit()?;
             Ok(Some(id))
         })
@@ -109,6 +114,19 @@ mod tests {
         assert!(store.queue_invite_answer(account, &second, "u", &declined).is_err());
         assert_eq!(store.invite_answer(account, "u").unwrap(), Some(accepted));
         assert_eq!(store.outbox_get(old).unwrap().unwrap().draft, first);
+    }
+
+    #[test]
+    fn an_older_invitation_cannot_replace_the_latest_answer() {
+        let store = Store::open_in_memory().unwrap();
+        let account = store.insert_account(&sample_config("me@example.org")).unwrap();
+        let (first, accepted) = reply("accepted");
+        let (second, mut declined) = reply("declined");
+        declined.sequence = 2;
+        let current = store.queue_invite_answer(account, &second, "u", &declined).unwrap().unwrap();
+        assert_eq!(store.queue_invite_answer(account, &first, "u", &accepted).unwrap(), None);
+        assert_eq!(store.invite_answer(account, "u").unwrap(), Some(declined));
+        assert_eq!(store.outbox_get(current).unwrap().unwrap().draft, second);
     }
 
     #[test]

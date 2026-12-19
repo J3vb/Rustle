@@ -79,6 +79,11 @@ impl Engine {
         )
         .await
         {
+            Ok(Some(report)) if report.failed > 0 => {
+                self.refresh_web_calendars(account).await;
+                let error = format!("Could not sync {} of {} calendars. Will retry.", report.failed, report.calendars);
+                Some(Event::CalendarFailed { account, error, needs_sign_in: false })
+            }
             Ok(Some(report)) => {
                 let web = self.refresh_web_calendars(account).await;
                 Some(Event::CalendarSynced { account, changed: report.changed() || web })
@@ -147,22 +152,23 @@ impl Engine {
         let request = rustle_calendar::read_invite(invite)
             .filter(|i| i.method == rustle_calendar::Method::Request)
             .ok_or_else(|| EngineError::Invalid("not a meeting invitation".into()))?;
-        if draft.attachments_from.is_some() || !draft.files.is_empty() || draft.from.is_some() {
-            return Err(EngineError::Invalid("unexpected attachment or sender for a meeting reply".into()));
+        if draft.attachments_from.is_some() || !draft.files.is_empty() {
+            return Err(EngineError::Invalid("unexpected attachment for a meeting reply".into()));
         }
-        let sender = self.cfg.store.get_account(account)?.config.email;
-        draft.message_id = Some(rustle_protocol::smtp::message_id_for(&sender));
         self.check_sender(account, &draft)?;
+        let primary = self.cfg.store.get_account(account)?.config.email;
+        let sender = draft.from.as_ref().map_or(primary.as_str(), |a| a.email.as_str());
+        draft.message_id = Some(rustle_protocol::smtp::message_id_for(sender));
         self.pool.check_outgoing(account, &draft).await?;
         let choice = rustle_storage::InviteAnswer {
             sequence: request.event.sequence,
             answer: answer.as_str().into(),
             answered_at: chrono::Utc::now().timestamp(),
         };
-        self.cfg
-            .store
-            .queue_invite_answer(account, &draft, &request.event.uid, &choice)?
-            .ok_or_else(|| EngineError::Invalid("your previous answer is being sent, try again shortly".into()))
+        let key = rustle_calendar::answer_key(&request.event);
+        self.cfg.store.queue_invite_answer(account, &draft, &key, &choice)?.ok_or_else(|| {
+            EngineError::Invalid("another reply is being sent or you already answered a newer invitation".into())
+        })
     }
 
     /// Keep the queue and calendar writes in order, even when the next answer

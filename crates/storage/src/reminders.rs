@@ -1,7 +1,7 @@
 //! Calendar reminders that were dismissed. Kept so a reminder the user clicked
 //! away does not come back when the program starts again.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::params;
 
@@ -30,6 +30,26 @@ impl Store {
         let mut stmt = conn.prepare("SELECT key FROM reminders_done")?;
         let keys = stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<HashSet<_>>>()?;
         Ok(keys)
+    }
+
+    /// Persist the UTC deadline so a restart or clock change does not shorten a snooze.
+    pub fn snooze_reminder(&self, event: &str, until_at: i64) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = crate::write_tx(&mut conn)?;
+        tx.execute("DELETE FROM reminder_snooze WHERE until_at < ?1", params![until_at.saturating_sub(86_400)])?;
+        tx.execute(
+            "INSERT OR REPLACE INTO reminder_snooze (event, until_at) VALUES (?1, ?2)",
+            params![event, until_at],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn reminder_snoozes(&self) -> Result<HashMap<String, i64>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT event, until_at FROM reminder_snooze")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<HashMap<_, _>>>()?;
+        Ok(rows)
     }
 
     /// Forget reminders dismissed before `before` (Unix seconds). Returns how many.

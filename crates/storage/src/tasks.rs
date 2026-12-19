@@ -5,7 +5,7 @@ use rusqlite::params;
 
 use crate::{Result, Store};
 
-/// Longest title kept; longer text is cut.
+/// Longest title accepted. Reject a longer one so the input remains editable.
 pub const MAX_TITLE: usize = 300;
 /// How many done tasks the list keeps showing (newest first).
 pub const DONE_SHOWN: usize = 20;
@@ -19,16 +19,19 @@ pub struct Task {
     pub done_at: Option<i64>,
 }
 
-/// A title as stored: control characters become spaces, trimmed, at most `MAX_TITLE` characters.
+/// Turn control characters into spaces and trim the title before checking its length.
 pub fn clean_task_title(title: &str) -> String {
     let kept: String = title.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-    kept.trim().chars().take(MAX_TITLE).collect()
+    kept.trim().to_string()
 }
 
 impl Store {
     /// Add a task. Titles that are empty after `clean_task_title` are refused by the caller.
     pub fn add_task(&self, title: &str, due: Option<NaiveDate>, now: i64) -> Result<i64> {
         let title = clean_task_title(title);
+        if title.chars().count() > MAX_TITLE {
+            return Err(crate::StoreError::Io(format!("Shorten the task to {MAX_TITLE} characters or fewer.")));
+        }
         let conn = self.conn();
         conn.execute(
             "INSERT INTO tasks (title, due, created_at) VALUES (?1, ?2, ?3)",
@@ -88,7 +91,7 @@ mod tests {
     fn a_title_of_only_control_characters_is_empty() {
         assert_eq!(clean_task_title(" \u{7}\r\n "), "");
         assert_eq!(clean_task_title(" \u{7} Buy\tmilk "), "Buy milk");
-        assert_eq!(clean_task_title(&"x".repeat(400)).chars().count(), MAX_TITLE);
+        assert_eq!(clean_task_title(&"x".repeat(400)).chars().count(), 400);
     }
 
     fn d(m: u32, day: u32) -> Option<NaiveDate> {
@@ -127,9 +130,11 @@ mod tests {
     }
 
     #[test]
-    fn long_titles_are_cut() {
+    fn long_titles_are_rejected_without_writing_a_partial_task() {
         let s = Store::open_in_memory().unwrap();
-        s.add_task(&"x".repeat(MAX_TITLE + 50), None, 1).unwrap();
-        assert_eq!(s.tasks().unwrap()[0].title.len(), MAX_TITLE);
+        assert!(s.add_task(&"x".repeat(MAX_TITLE + 50), None, 1).is_err());
+        assert!(s.tasks().unwrap().is_empty());
+        s.add_task(&"é".repeat(MAX_TITLE), None, 1).unwrap();
+        assert_eq!(s.tasks().unwrap()[0].title.chars().count(), MAX_TITLE);
     }
 }

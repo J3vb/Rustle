@@ -192,7 +192,7 @@ impl GraphClient {
         url.path_segments_mut().map_err(|_| ProtocolError::Http("bad calendar address".into()))?.push("calendarView");
         let (start, end) = (from.format("%Y-%m-%dT%H:%M:%SZ").to_string(), to.format("%Y-%m-%dT%H:%M:%SZ").to_string());
         let fields = concat!(
-            "id,changeKey,subject,isAllDay,isCancelled,start,end,location,",
+            "id,iCalUId,changeKey,subject,isAllDay,isCancelled,start,end,location,",
             "body,bodyPreview,isReminderOn,reminderMinutesBeforeStart"
         );
         url.query_pairs_mut().extend_pairs([
@@ -383,6 +383,7 @@ fn ics_text(s: &str) -> String {
 /// One Graph event as a minimal iCalendar text. `None` if it has no usable times.
 pub fn event_to_ics(e: &Value) -> Option<String> {
     let id = e.get("id")?.as_str()?;
+    let uid = e.get("iCalUId").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).unwrap_or(id);
     let start = graph_time(e.get("start")?)?;
     let end = graph_time(e.get("end")?)?;
     let all_day = e.get("isAllDay").and_then(Value::as_bool).unwrap_or(false);
@@ -394,7 +395,7 @@ pub fn event_to_ics(e: &Value) -> Option<String> {
     let text = |k: &str| e.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     let location = e.get("location").and_then(|l| l.get("displayName")).and_then(Value::as_str).unwrap_or("");
     let mut ics = String::from("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Rustle//Graph//EN\r\nBEGIN:VEVENT\r\n");
-    ics.push_str(&format!("UID:{}\r\n", ics_text(id)));
+    ics.push_str(&format!("UID:{}\r\n", ics_text(uid)));
     ics.push_str(&format!("SUMMARY:{}\r\n", ics_text(&text("subject"))));
     if !location.is_empty() {
         ics.push_str(&format!("LOCATION:{}\r\n", ics_text(location)));
@@ -437,13 +438,14 @@ mod tests {
     #[test]
     fn timed_event_becomes_ics() {
         let e = json!({
-            "id": "AAMk1=", "changeKey": "ck", "subject": "Review; budget, Q1",
+            "id": "AAMk1=", "iCalUId": "meeting@example.org", "changeKey": "ck", "subject": "Review; budget, Q1",
             "isAllDay": false, "isCancelled": false,
             "start": {"dateTime": "2026-12-14T08:30:00.0000000", "timeZone": "UTC"},
             "end": {"dateTime": "2026-12-14T09:00:00.0000000", "timeZone": "UTC"},
             "location": {"displayName": "Room 4"}, "bodyPreview": "Line 1\r\nLine 2"
         });
         let ics = event_to_ics(&e).unwrap();
+        assert!(ics.contains("UID:meeting@example.org\r\n"));
         assert!(ics.contains("DTSTART:20261214T083000Z\r\n"), "{ics}");
         assert!(ics.contains("DTEND:20261214T090000Z\r\n"));
         assert!(ics.contains("SUMMARY:Review\\; budget\\, Q1\r\n"));

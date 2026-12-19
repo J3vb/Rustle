@@ -117,3 +117,20 @@ fn the_calendar_gets_its_keys_back_and_a_double_click_hits_one_task(cx: &mut Tes
     let left: Vec<String> = store.tasks().unwrap().into_iter().map(|t| t.title).collect();
     assert_eq!(left, vec!["two".to_string()]);
 }
+
+#[gpui::test]
+fn a_long_task_stays_in_the_box_until_shortened(cx: &mut TestAppContext) {
+    let (store, ..) = crate::calendar_state::tests::store_with_events();
+    let (_view, _rec, cx) = open_with(cx, store.clone());
+    cx.update(|_, cx| cx.bind_keys(crate::calendar_view::key_bindings()));
+    let tab = center(cx, "screen-calendar");
+    cx.simulate_click(tab, Modifiers::none());
+    cx.run_until_parked();
+    let input = center(cx, "task-input");
+    cx.simulate_click(input, Modifiers::none());
+    cx.simulate_input(&"x".repeat(301));
+    cx.simulate_keystrokes("enter");
+    assert!(store.tasks().unwrap().is_empty());
+    cx.simulate_keystrokes("backspace enter");
+    assert_eq!(store.tasks().unwrap()[0].title, "x".repeat(300));
+}

@@ -53,3 +53,16 @@ fn no_agenda_without_calendars(cx: &mut TestAppContext) {
     let (_view, _rec, cx) = open_with(cx, store_with_mail());
     assert!(cx.debug_bounds("agenda").is_none());
 }
+
+#[gpui::test]
+fn the_clock_refreshes_todays_agenda_even_with_reminders_off(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_today(&[("Today", "")]));
+    assert!(cx.debug_bounds("agenda-item-0").is_some());
+    view.update(cx, |v, cx| {
+        v.settings.calendar_reminders = false;
+        v.fixed_now = Some((chrono::Local::now() + chrono::Duration::days(1)).naive_local());
+        v.reminder_beat(cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("agenda-empty").is_some());
+}

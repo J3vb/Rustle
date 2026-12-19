@@ -95,7 +95,7 @@ impl MailView {
         let card = card(ics, &self.calendar.read(cx).state.zone(), &me)?;
         let (account, store) = (account.map(|a| a.id), self.state.store());
         let answered = account
-            .and_then(|a| store.invite_answer(a, &card.event.uid).ok().flatten())
+            .and_then(|a| store.invite_answer(a, &rustle_calendar::answer_key(&card.event)).ok().flatten())
             .and_then(|a| Some((Answer::from_name(&a.answer)?, a.sequence)));
         let in_calendar = account.is_some_and(|a| store.calendar_has_uid(a, &card.event.uid).unwrap_or(false));
         let other_sender = if card.can_answer { self.other_sender(id, &card) } else { None };
@@ -116,6 +116,7 @@ impl MailView {
         if matches!(
             event,
             Event::CalendarSynced { changed: true, .. }
+                | Event::CalendarFailed { .. }
                 | Event::EventSaved { .. }
                 | Event::SendQueued { .. }
                 | Event::InviteAnswerWritten { .. }
@@ -152,10 +153,25 @@ impl MailView {
     fn answer_invite(&mut self, id: MessageId, invite: &InviteCard, answer: Answer, cx: &mut Context<Self>) {
         let Some(account) = self.account_of_message(id).cloned() else { return };
         let config = &account.config;
-        let Some(draft) = answer_draft(invite, &config.email, &config.display_name, answer, id, chrono::Utc::now())
-        else {
-            return;
+        let invited = |email: &str| {
+            invite.event.attendees.iter().any(|a| a.who.email.trim().eq_ignore_ascii_case(email.trim()))
         };
+        let alias = if invited(&config.email) {
+            None
+        } else {
+            match self.state.store().aliases(account.id) {
+                Ok(aliases) => aliases.into_iter().find(|a| invited(&a.email)),
+                Err(e) => {
+                    self.state.status = Status::Error(format!("Could not check the invited address: {e}"));
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+        let email = alias.as_ref().map_or(config.email.as_str(), |a| a.email.as_str());
+        let name = alias.as_ref().and_then(|a| a.name.as_deref()).unwrap_or(&config.display_name);
+        let Some(mut draft) = answer_draft(invite, email, name, answer, id, chrono::Utc::now()) else { return };
+        draft.from = alias;
         if !self.may_send_now(cx) {
             return;
         }

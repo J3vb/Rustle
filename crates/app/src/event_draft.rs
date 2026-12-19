@@ -1,7 +1,7 @@
 //! What the event form holds, as plain text, and turning it into an event.
 //! No GPUI types, so it is tested with plain unit tests.
 
-use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Timelike, Utc};
 use rustle_calendar::{DisplayZone, EventFields, Occurrence, ReminderChoice, When};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -19,6 +19,8 @@ pub struct FormValues {
     /// What the event had when the form opened. Saving the same choice
     /// leaves the event's reminders alone. `None` for a new event.
     pub reminder_was: Option<Option<u32>>,
+    /// Preserve seconds and the original side of a repeated hour for unchanged endpoints.
+    pub original_utc: Option<(DateTime<Utc>, DateTime<Utc>)>,
 }
 
 /// The choices the form offers, in minutes before the start.
@@ -121,6 +123,7 @@ impl FormValues {
             notes: o.description.clone(),
             reminder: reminder_of(o),
             reminder_was: Some(reminder_of(o)),
+            original_utc: o.utc_bounds,
         }
     }
 
@@ -149,9 +152,17 @@ impl FormValues {
                 parse_time(&self.start_time).ok_or("Start time not understood: use hours:minutes, like 14:30.")?;
             let end_time =
                 parse_time(&self.end_time).ok_or("End time not understood: use hours:minutes, like 15:30.")?;
-            let utc = |t: NaiveDateTime| zone.to_utc(t).ok_or("That time doesn't exist (the clocks change then).");
-            let start = utc(start_date.and_time(start_time))?;
-            let end = utc(end_date.and_time(end_time))?;
+            let utc = |t: NaiveDateTime, original: Option<DateTime<Utc>>| {
+                original
+                    .filter(|old| {
+                        let shown = zone.show(*old);
+                        shown.date() == t.date() && show_time(shown.time()) == show_time(t.time())
+                    })
+                    .or_else(|| zone.to_utc(t))
+                    .ok_or("That time doesn't exist (the clocks change then).")
+            };
+            let start = utc(start_date.and_time(start_time), self.original_utc.map(|(s, _)| s))?;
+            let end = utc(end_date.and_time(end_time), self.original_utc.map(|(_, e)| e))?;
             if end < start {
                 return Err("The event ends before it starts.".into());
             }
@@ -259,6 +270,21 @@ mod tests {
     }
 
     #[test]
+    fn a_title_edit_keeps_seconds_and_the_second_pass_of_the_autumn_hour() {
+        let events = rustle_calendar::parse(
+            "BEGIN:VEVENT\nUID:a\nDTSTART:20261025T013023Z\nDTEND:20261025T014524Z\nEND:VEVENT",
+        );
+        let day = d(2026, 10, 25);
+        let from = day.and_time(NaiveTime::MIN);
+        let found = rustle_calendar::expand(&events, from, from + Duration::days(1), &BRUSSELS);
+        let mut values = FormValues::for_event(&found[0]);
+        values.title = "Renamed".into();
+        let start = Utc.with_ymd_and_hms(2026, 10, 25, 1, 30, 23).unwrap();
+        let end = Utc.with_ymd_and_hms(2026, 10, 25, 1, 45, 24).unwrap();
+        assert_eq!(values.to_fields(&BRUSSELS, day).unwrap().when, When::Timed { start, end });
+    }
+
+    #[test]
     fn an_event_round_trips_through_the_form() {
         let o = Occurrence {
             recurrence_id: None,
@@ -270,6 +296,8 @@ mod tests {
             end: d(2026, 12, 27).and_hms_opt(0, 0, 0).unwrap(),
             all_day: true,
             reminders: Vec::new(),
+            reminder_utc: Vec::new(),
+            utc_bounds: None,
         };
         let v = FormValues::for_event(&o);
         assert_eq!((v.start_date.as_str(), v.end_date.as_str()), ("24/12/2026", "26/12/2026"));
@@ -292,6 +320,8 @@ mod tests {
             end: start + Duration::hours(1),
             all_day: false,
             reminders,
+            reminder_utc: Vec::new(),
+            utc_bounds: None,
         };
         let choice = |v: &FormValues| v.to_fields(&BRUSSELS, today).unwrap().reminder;
 

@@ -133,6 +133,14 @@ fn a_new_event_can_get_a_reminder(cx: &mut TestAppContext) {
 fn an_event_shows_its_reminder_and_only_a_changed_one_is_sent(cx: &mut TestAppContext) {
     use rustle_calendar::ReminderChoice;
     let store = crate::reminders::tests::store_with_dentist();
+    crate::reminders::tests::add_event(
+        &store,
+        "late",
+        "Late",
+        "20261217T100000",
+        "20261217T110000",
+        "BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER;RELATED=END:-PT10M\r\nEND:VALARM\r\n",
+    );
     // One with a reminder time that is not in the usual row.
     crate::reminders::tests::add_event(
         &store,
@@ -189,6 +197,18 @@ fn an_event_shows_its_reminder_and_only_a_changed_one_is_sent(cx: &mut TestAppCo
     assert!(cx.debug_bounds("event-reminder-10").is_some(), "still there to go back to");
     pick_reminder(cx, "event-reminder-10");
     assert_eq!(save_event_form(&rec, cx).fields.reminder, ReminderChoice::Keep);
+    saved(cx);
+
+    open(cx, 17, "Late");
+    assert!(cx.debug_bounds("event-reminder-custom").is_some());
+    let draft = save_event_form(&rec, cx);
+    assert_eq!(draft.fields.reminder, ReminderChoice::Keep);
+    assert!(!draft.change_times);
+    saved(cx);
+
+    open(cx, 17, "Late");
+    pick_reminder(cx, "event-reminder-none");
+    assert_eq!(save_event_form(&rec, cx).fields.reminder, ReminderChoice::Off);
     saved(cx);
 
     // An event without one does not offer the odd choice.
@@ -306,6 +326,19 @@ fn calendar_reloads_after_sync_and_shows_sign_in_problems(cx: &mut TestAppContex
     cx.run_until_parked();
     let problems = view.read_with(cx, |v, cx| v.calendar.read(cx).problems.clone());
     assert_eq!(problems, vec!["me@example.org: sign in again to allow calendar access.".to_string()]);
+
+    let second = store.insert_account(&preset(Provider::Custom, "other@example.org", "Other")).unwrap();
+    rec.events.try_send(Event::CalendarSynced { account: second, changed: false }).unwrap();
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |v, cx| v.calendar.read(cx).problems.clone()), problems);
+
+    let web = store.add_web_calendar(account, "https://x/dates.ics", "Holidays").unwrap();
+    let ics = "BEGIN:VEVENT\nUID:w\nSUMMARY:Web\nDTSTART;VALUE=DATE:20261216\nEND:VEVENT";
+    store.replace_web_calendar(web, ics, 42).unwrap();
+    let failed = Event::CalendarFailed { account, error: "503".into(), needs_sign_in: false };
+    rec.events.try_send(failed).unwrap();
+    cx.run_until_parked();
+    assert_eq!(day_titles(&view, cx, 2026, 12, 16), vec!["Web"]);
 }
 
 /// A switched-off Google API was reported as "sign in again", which cannot fix it.

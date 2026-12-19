@@ -328,6 +328,8 @@ impl DavSession for GraphSession {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CalendarReport {
     pub calendars: usize,
+    /// Calendar additions, removals, renames and colour changes count even without events.
+    pub calendars_changed: bool,
     /// Event files downloaded because they were new or changed.
     pub fetched: usize,
     pub removed: usize,
@@ -337,7 +339,7 @@ pub struct CalendarReport {
 
 impl CalendarReport {
     pub fn changed(&self) -> bool {
-        self.fetched > 0 || self.removed > 0
+        self.calendars_changed || self.fetched > 0 || self.removed > 0
     }
 }
 
@@ -479,6 +481,7 @@ async fn sync_calendars_round(
     if address_changed()? {
         return Ok(Round::AddressChanged);
     }
+    let before = store.list_calendars(account.id)?;
     let keep: Vec<&str> = remote.iter().map(|c| c.url.as_str()).collect();
     store.remove_calendars_except(account.id, &keep)?;
     let mut report = CalendarReport { calendars: remote.len(), ..Default::default() };
@@ -504,6 +507,7 @@ async fn sync_calendars_round(
             }
         }
     }
+    report.calendars_changed = before != store.list_calendars(account.id)?;
     info!(
         calendars = report.calendars,
         fetched = report.fetched,

@@ -900,28 +900,29 @@ impl Engine {
             if let Err(e) = self.pool.retry_wakes(account).await {
                 warn!(%account, error = %e, "snoozed mail still waits to be marked unread");
             }
-            let outlook = self
-                .cfg
-                .store
-                .get_account(account)
-                .is_ok_and(|a| a.config.provider == rustle_domain::Provider::Microsoft);
-            let last = self.outlook_calendar_at.lock().unwrap_or_else(PoisonError::into_inner).get(&account).copied();
-            if calendars::outlook_calendar_due(outlook, last, std::time::Instant::now()) {
-                if let Some(ev) = self.sync_calendars(account).await {
-                    if outlook && matches!(ev, Event::CalendarSynced { .. }) {
-                        self.outlook_calendar_at
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .insert(account, std::time::Instant::now());
-                    }
-                    let _ = self.events.send(ev).await;
+        }
+        // IMAP, CalDAV, web feeds and contacts can fail independently.
+        let outlook = self
+            .cfg
+            .store
+            .get_account(account)
+            .is_ok_and(|a| a.config.provider == rustle_domain::Provider::Microsoft);
+        let last = self.outlook_calendar_at.lock().unwrap_or_else(PoisonError::into_inner).get(&account).copied();
+        if calendars::outlook_calendar_due(outlook, last, std::time::Instant::now()) {
+            if let Some(ev) = self.sync_calendars(account).await {
+                if outlook && matches!(ev, Event::CalendarSynced { .. }) {
+                    self.outlook_calendar_at
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(account, std::time::Instant::now());
                 }
-            } else {
-                debug!(%account, "outlook calendars read recently, skipped");
-            }
-            if let Some(ev) = self.sync_contacts(account).await {
                 let _ = self.events.send(ev).await;
             }
+        } else {
+            debug!(%account, "outlook calendars read recently, skipped");
+        }
+        if let Some(ev) = self.sync_contacts(account).await {
+            let _ = self.events.send(ev).await;
         }
     }
 }

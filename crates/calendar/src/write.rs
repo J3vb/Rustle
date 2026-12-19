@@ -358,10 +358,11 @@ DTSTART;TZID=Europe/Brussels:20261214T110000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
         use crate::Alarm;
         use chrono::Duration;
         let with = |reminder| EventFields { reminder, ..fields("Dentist, 2nd floor") };
+        let offset = crate::IcsDuration { nominal_days: -1, exact_secs: 0 };
         for (choice, want) in [
             (ReminderChoice::Before(15), Some(Alarm::FromStart(-Duration::minutes(15)))),
             (ReminderChoice::Before(0), Some(Alarm::FromStart(Duration::zero()))),
-            (ReminderChoice::Before(1440), Some(Alarm::FromStart(-Duration::days(1)))),
+            (ReminderChoice::Before(1440), Some(Alarm::CalendarDays { offset, from_end: false })),
             (ReminderChoice::Before(90), Some(Alarm::FromStart(-Duration::minutes(90)))),
             (ReminderChoice::Off, None),
             (ReminderChoice::Keep, None),

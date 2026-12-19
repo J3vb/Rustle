@@ -417,3 +417,34 @@ DTSTART;VALUE=DATE:20261203\nEND:VEVENT");
         ]
     );
 }
+
+#[test]
+fn an_alarm_one_day_before_uses_the_same_clock_time_across_spring_forward() {
+    let events = cal("BEGIN:VEVENT\nUID:a\nDTSTART;TZID=Europe/Brussels:20260329T100000\n\
+BEGIN:VALARM\nACTION:DISPLAY\nTRIGGER:-P1D\nEND:VALARM\nEND:VEVENT");
+    let (from, to) = month(2026, 3);
+    let found = expand(&events, from, to, &BRUSSELS);
+    assert_eq!(found[0].reminders, vec![at(2026, 3, 28, 10, 0)]);
+}
+
+#[test]
+fn extra_periods_supply_their_own_end_times() {
+    let events = cal("BEGIN:VEVENT\nUID:p\nDTSTART:20261201T090000\nDURATION:PT30M\n\
+RDATE;VALUE=PERIOD:20261202T090000/20261202T110000,20261203T090000/PT45M\nEND:VEVENT");
+    let (from, to) = month(2026, 12);
+    let found = expand(&events, from, to, &BRUSSELS);
+    assert_eq!(found.len(), 3);
+    assert_eq!(found[1].end, at(2026, 12, 2, 11, 0));
+    assert_eq!(found[2].end, at(2026, 12, 3, 9, 45));
+}
+
+#[test]
+fn an_hourly_series_fills_the_last_day_of_a_six_week_grid() {
+    let events = cal("BEGIN:VEVENT\nUID:h\nDTSTART:20261101T000000\nRRULE:FREQ=HOURLY\nEND:VEVENT");
+    let from = at(2026, 12, 1, 0, 0);
+    let to = from + Duration::days(42);
+    let grid = expand(&events, from, to, &BRUSSELS);
+    let last = expand(&events, to - Duration::days(1), to, &BRUSSELS);
+    assert_eq!(grid.len(), 42 * 24);
+    assert_eq!(&grid[41 * 24..], last);
+}

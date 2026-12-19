@@ -3,7 +3,7 @@
 
 use chrono::{DateTime, TimeZone, Utc};
 
-use crate::ics::{EventTime, PartStat, Person, VEvent, method, parse};
+use crate::ics::{EventTime, PartStat, Person, VEvent, method, parse_events};
 use crate::recur::known_zone;
 use crate::write::{escape, fold};
 
@@ -33,7 +33,7 @@ pub fn read_invite(text: &str) -> Option<Invite> {
         "REPLY" => Method::Reply,
         _ => return None,
     };
-    let events = parse(text);
+    let events = parse_events(text, matches!(method, Method::Cancel | Method::Reply));
     // A repeating meeting: the series itself, not one changed day of it.
     let event = events.iter().find(|e| e.recurrence_id.is_none()).or(events.first())?.clone();
     Some(Invite { method, event })
@@ -111,6 +111,15 @@ fn person_line(name: &str, extra: &str, p: &Person) -> String {
     format!("{name}{extra}{cn}:mailto:{}", email.trim())
 }
 
+/// Keep whole-series answers under the existing UID. NUL is not valid in an
+/// iCalendar UID, so an individual instance cannot collide with a series.
+pub fn answer_key(event: &VEvent) -> String {
+    match &event.recurrence_id {
+        None => event.uid.clone(),
+        Some(id) => format!("{}\0{}", event.uid, time_line("RECURRENCE-ID", id)),
+    }
+}
+
 /// The calendar text of the answer (METHOD:REPLY) for the organizer.
 pub fn reply_ics(event: &VEvent, me: &Person, answer: Answer, now: DateTime<Utc>) -> String {
     let uid: String = event.uid.chars().filter(|c| !c.is_control()).collect();
@@ -147,11 +156,30 @@ pub fn reply_ics(event: &VEvent, me: &Person, answer: Answer, now: DateTime<Utc>
 mod tests {
     use super::*;
 
+    #[test]
+    fn cancellations_and_answers_can_identify_a_meeting_by_uid_alone() {
+        let mail = |m: &str| format!("BEGIN:VCALENDAR\nMETHOD:{m}\nBEGIN:VEVENT\nUID:a\nEND:VEVENT\nEND:VCALENDAR");
+        for method in ["CANCEL", "REPLY"] {
+            assert_eq!(read_invite(&mail(method)).unwrap().event.uid, "a");
+        }
+        assert!(read_invite(&mail("REQUEST")).is_none());
+    }
+
     const INVITE: &str = "BEGIN:VCALENDAR\r\nPRODID:-//Example//EN\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\n\
 UID:meet-1@example.org\r\nSEQUENCE:1\r\nSUMMARY:Budget\\, round 2\r\nLOCATION:Room 4\r\n\
 DTSTART;TZID=Europe/Brussels:20261214T100000\r\nDTEND;TZID=Europe/Brussels:20261214T110000\r\n\
 ORGANIZER;CN=Ann Peeters:mailto:ann@example.org\r\n\
 ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE;CN=Jo:mailto:jo@example.org\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+
+    #[test]
+    fn an_instance_has_a_different_answer_key_than_the_series() {
+        let series = read_invite(INVITE).unwrap().event;
+        let mut day = series.clone();
+        day.recurrence_id = day.start.clone();
+        assert_eq!(answer_key(&series), series.uid);
+        assert_ne!(answer_key(&day), answer_key(&series));
+        assert!(answer_key(&day).ends_with("RECURRENCE-ID:20261214T090000Z"));
+    }
 
     fn now() -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 12, 13, 8, 0, 0).unwrap()

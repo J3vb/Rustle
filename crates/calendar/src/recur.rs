@@ -33,7 +33,7 @@ impl DisplayZone {
         }
     }
 
-    fn show(&self, t: DateTime<Utc>) -> NaiveDateTime {
+    pub fn show(&self, t: DateTime<Utc>) -> NaiveDateTime {
         match self {
             DisplayZone::Local => t.with_timezone(&chrono::Local).naive_local(),
             DisplayZone::Zone(z) => t.with_timezone(z).naive_local(),
@@ -55,10 +55,14 @@ pub struct Occurrence {
     pub all_day: bool,
     /// When to remind of this occurrence, in the display zone, earliest first.
     pub reminders: Vec<NaiveDateTime>,
+    /// Exact instants disambiguate the repeated local hour when daylight saving ends.
+    pub utc_bounds: Option<(DateTime<Utc>, DateTime<Utc>)>,
+    /// One instant per reminder. Floating times use the display zone.
+    pub reminder_utc: Vec<Option<DateTime<Utc>>>,
 }
 
-/// Most times one repeating event is listed in one range. Stops runaway rules.
-const MAX_PER_EVENT: u16 = 1000;
+/// Enough room for hourly events across a six-week grid plus padding and DST.
+const MAX_PER_EVENT: u16 = 1200;
 
 /// Times are worked out in the event's own zone. Dates, floating times and
 /// zones we don't know are kept as plain clock times.
@@ -218,6 +222,37 @@ fn end_for_occurrence(ev: &VEvent, s: DateTime<RTz>, fallback_len: Duration, fra
         return Some(end.max(s));
     }
     s.checked_add_signed(fallback_len)
+}
+
+fn alarm_time(
+    alarm: &Alarm,
+    start: DateTime<RTz>,
+    end: DateTime<RTz>,
+    frame: Frame,
+    zone: &DisplayZone,
+    repeats: bool,
+) -> Option<(NaiveDateTime, Option<DateTime<Utc>>)> {
+    let time = match alarm {
+        Alarm::FromStart(d) => start.checked_add_signed(*d)?,
+        Alarm::FromEnd(d) => end.checked_add_signed(*d)?,
+        Alarm::CalendarDays { offset, from_end } => {
+            let base = if *from_end { end } else { start };
+            let days = Duration::try_days(offset.nominal_days)?;
+            let shifted = match frame {
+                Frame::Real(z) => resolve_local_in_zone(base.naive_local().checked_add_signed(days)?, z),
+                Frame::Clock => base.checked_add_signed(days)?,
+            };
+            shifted.checked_add_signed(Duration::try_seconds(offset.exact_secs)?)?
+        }
+        // One fixed moment cannot belong to every time a repeating event happens.
+        Alarm::At(t) => return (!repeats).then(|| (zone.show(*t), Some(*t))),
+    };
+    let shown = to_display(time, frame, zone);
+    let instant = match frame {
+        Frame::Real(_) => Some(time.with_timezone(&Utc)),
+        Frame::Clock => zone.to_utc(shown),
+    };
+    Some((shown, instant))
 }
 
 fn to_display(t: DateTime<RTz>, frame: Frame, zone: &DisplayZone) -> NaiveDateTime {
@@ -465,10 +500,17 @@ pub fn expand(events: &[VEvent], from: NaiveDateTime, to: NaiveDateTime, zone: &
         let start_f = in_frame(&start, frame);
         let length = event_length(ev, &start, start_f, &end, frame);
         let all_day = start.is_date();
+        let periods: HashMap<_, _> = ev
+            .periods
+            .iter()
+            .map(|(s, e)| (in_frame(s, frame), in_frame(e, frame)))
+            .filter(|(s, e)| e > s)
+            .collect();
 
         let starts: Vec<DateTime<RTz>> = match (&ev.rrule, &ev.recurrence_id) {
             (Some(rule), None) => {
-                let windows = overrides.repeat_windows(ev.uid.as_str(), frame, length, from, to);
+                let longest = periods.iter().map(|(s, e)| *e - *s).fold(length, Duration::max);
+                let windows = overrides.repeat_windows(ev.uid.as_str(), frame, longest, from, to);
                 repeat(ev, rule, start_f, frame, &windows).unwrap_or_else(|e| {
                     debug!(uid = %ev.uid, error = %e, "repeat rule not understood; showing the first time only");
                     vec![start_f]
@@ -523,7 +565,10 @@ pub fn expand(events: &[VEvent], from: NaiveDateTime, to: NaiveDateTime, zone: &
                 (s, length, all_day, ev, frame)
             };
             let shown_start = to_display(eff_s, frame, zone);
-            let Some(end_f) = end_for_occurrence(eff_ev, eff_s, eff_len, frame) else { continue };
+            let period_end = periods.get(&s).copied().filter(|_| active_future.is_none());
+            let Some(end_f) = period_end.or_else(|| end_for_occurrence(eff_ev, eff_s, eff_len, frame)) else {
+                continue;
+            };
             let shown_end = to_display(end_f, frame, zone);
             let overlaps = if end_f > eff_s {
                 match frame {
@@ -539,19 +584,19 @@ pub fn expand(events: &[VEvent], from: NaiveDateTime, to: NaiveDateTime, zone: &
                 shown_start >= from && shown_start < to
             };
             if overlaps {
-                let mut reminders: Vec<NaiveDateTime> = eff_ev
+                let repeats = ev.rrule.is_some() || !ev.rdates.is_empty();
+                let mut alarms: Vec<_> = eff_ev
                     .alarms
                     .iter()
-                    .filter_map(|a| match a {
-                        Alarm::FromStart(d) => eff_s.checked_add_signed(*d).map(|t| to_display(t, frame, zone)),
-                        Alarm::FromEnd(d) => end_f.checked_add_signed(*d).map(|t| to_display(t, frame, zone)),
-                        // One fixed moment cannot belong to every time a repeating event happens.
-                        Alarm::At(t) if ev.rrule.is_none() && ev.rdates.is_empty() => Some(zone.show(*t)),
-                        Alarm::At(_) => None,
-                    })
+                    .filter_map(|a| alarm_time(a, eff_s, end_f, frame, zone, repeats))
                     .collect();
-                reminders.sort();
-                reminders.dedup();
+                alarms.sort_unstable();
+                alarms.dedup();
+                let (reminders, reminder_utc) = alarms.into_iter().unzip();
+                let utc_bounds = match frame {
+                    Frame::Real(_) => Some((eff_s.with_timezone(&Utc), end_f.with_timezone(&Utc))),
+                    Frame::Clock => None,
+                };
                 out.push(Occurrence {
                     uid: eff_ev.uid.clone(),
                     recurrence_id: eff_ev.recurrence_id.clone(),
@@ -562,6 +607,8 @@ pub fn expand(events: &[VEvent], from: NaiveDateTime, to: NaiveDateTime, zone: &
                     end: shown_end,
                     all_day: eff_all_day,
                     reminders,
+                    reminder_utc,
+                    utc_bounds,
                 });
             }
         }
