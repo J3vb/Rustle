@@ -583,7 +583,10 @@ pub const MIGRATIONS: &[&str] = &[
     UPDATE contact_group_members AS m SET contact_id = (
         SELECT min(e.contact_id) FROM own_contact_emails e
          WHERE e.email = m.email HAVING count(DISTINCT e.contact_id) = 1
-    ) WHERE NOT EXISTS (SELECT 1 FROM contact_emails c WHERE lower(c.email) = m.email);
+    ) WHERE NOT EXISTS (SELECT 1 FROM contact_emails c WHERE lower(c.email) = m.email)
+        AND trim(m.name) <> ''
+        AND EXISTS (SELECT 1 FROM own_contacts o JOIN own_contact_emails e ON e.contact_id = o.id
+                    WHERE e.email = m.email AND o.name = m.name);
     CREATE INDEX contact_group_members_contact ON contact_group_members(contact_id);
 
     CREATE TABLE scored_mail (
