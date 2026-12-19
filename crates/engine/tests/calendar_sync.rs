@@ -89,6 +89,36 @@ async fn a_partial_download_keeps_existing_events_and_the_last_good_ctag() {
 }
 
 #[tokio::test]
+async fn an_unreadable_event_keeps_the_last_good_file_and_tags_until_retry() {
+    let s = setup();
+    s.server.serve_calendars(HOME);
+    s.server.add_calendar(WORK, "Work");
+    let url = "https://dav.example.org/cal/me/work/1.ics";
+    s.server.put_event(WORK, url, &ics("1", "Standup"));
+    s.sync_at(1000).await;
+    let id = s.work_id();
+    let previous = s.store.calendar_object(id, url).unwrap().unwrap();
+    let tag = s.store.calendar_ctag(id).unwrap();
+    for body in [
+        "BEGIN:VEVENT\nUID:1\nEND:VEVENT",
+        "BEGIN:VEVENT\nDTSTART:20261214T090000Z\nEND:VEVENT",
+        "BEGIN:VEVENT\nUID:1\nBEGIN:VALARM\nDTSTART:20261214T090000Z\nEND:VALARM\nEND:VEVENT",
+        "BEGIN:VEVENT\nUID:1\nDTSTART:20260230T090000Z\nEND:VEVENT",
+        "BEGIN:VEVENT\nUID:1\nDTSTART:20261214T090000Z\nRRULE:FREQ=DAILY\nEND:VEVENT\n\
+         BEGIN:VEVENT\nUID:1\nRECURRENCE-ID:20261215T090000Z\nDTSTART:bad\nEND:VEVENT",
+    ] {
+        s.server.put_event(WORK, url, &format!("BEGIN:VCALENDAR\n{body}\nEND:VCALENDAR\n"));
+        assert_eq!(s.sync_at(1100).await.unwrap().failed, 1);
+        assert_eq!(s.store.calendar_object(id, url).unwrap().unwrap(), previous);
+        assert_eq!(s.store.calendar_ctag(id).unwrap(), tag);
+    }
+    let fixed = ics("1", "Rescheduled");
+    s.server.put_event(WORK, url, &fixed);
+    assert_eq!(s.sync_at(1200).await.unwrap().fetched, 1);
+    assert_eq!(s.work_events(), vec![fixed]);
+}
+
+#[tokio::test]
 async fn complete_calendar_files_need_not_contain_a_dated_event() {
     let s = setup();
     s.server.serve_calendars(HOME);
@@ -96,6 +126,7 @@ async fn complete_calendar_files_need_not_contain_a_dated_event() {
     for (index, body) in [
         "BEGIN:VTODO\nUID:task\nSUMMARY:Call\nEND:VTODO",
         "METHOD:CANCEL\nBEGIN:VEVENT\nUID:cancel\nSTATUS:CANCELLED\nEND:VEVENT",
+        "BEGIN:VEVENT\nUID:daily\nRECURRENCE-ID:20261215T090000Z\nSTATUS:CANCELLED\nEND:VEVENT",
         "BEGIN:VTIMEZONE\nTZID:Europe/Brussels\nBEGIN:STANDARD\nTZOFFSETTO:+0100\nEND:STANDARD\nEND:VTIMEZONE\n\
          BEGIN:VEVENT\nUID:local\nDTSTART;TZID=Europe/Brussels:20261214T100000\nEND:VEVENT",
     ]
@@ -106,7 +137,7 @@ async fn complete_calendar_files_need_not_contain_a_dated_event() {
         s.server.put_event(WORK, &format!("{WORK}{index}.ics"), &file);
     }
     let report = s.sync_at(1000).await.unwrap();
-    assert_eq!((report.fetched, report.failed), (3, 0));
+    assert_eq!((report.fetched, report.failed), (4, 0));
 }
 
 #[tokio::test]

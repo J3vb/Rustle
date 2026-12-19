@@ -195,12 +195,63 @@ impl VEvent {
     }
 }
 
+/// Check a downloaded resource before replacing the cached copy. A complete
+/// calendar may include tasks or undated cancellations, but the normal reader
+/// must be able to read every other event, including individual overrides.
+pub fn complete_calendar_file(ics: &str) -> bool {
+    let mut blocks: Vec<String> = Vec::new();
+    let mut has_component = false;
+    let mut event_count = 0;
+    let lines = unfold(ics.trim_start_matches('\u{feff}'));
+    for line in &lines {
+        let Some((name, value)) = name_and_value(line) else { continue };
+        match name.as_str() {
+            "BEGIN" => {
+                let kind = value.trim().to_ascii_uppercase();
+                if kind.is_empty() || blocks.is_empty() != (kind == "VCALENDAR") {
+                    return false;
+                }
+                if blocks.len() == 1 && kind != "VTIMEZONE" {
+                    has_component = true;
+                }
+                if kind == "VEVENT" {
+                    if blocks.len() != 1 {
+                        return false;
+                    }
+                    event_count += 1;
+                }
+                blocks.push(kind);
+            }
+            "END" => {
+                let Some(kind) = blocks.pop() else { return false };
+                if !kind.eq_ignore_ascii_case(value.trim()) {
+                    return false;
+                }
+            }
+            _ if blocks.is_empty() => return false,
+            _ => {}
+        }
+    }
+    if !has_component || !blocks.is_empty() {
+        return false;
+    }
+    // Include undated components so a cancellation can be distinguished from
+    // an ordinary event with an absent or invalid DTSTART.
+    let events = parse_event_lines(lines, true);
+    events.len() == event_count
+        && events.iter().all(|ev| !ev.uid.trim().is_empty() && (ev.start.is_some() || ev.cancelled))
+}
+
 /// Read every VEVENT in an `.ics` text. Broken lines are skipped, not fatal.
 pub fn parse(text: &str) -> Vec<VEvent> {
     parse_events(text, false)
 }
 
 pub(crate) fn parse_events(text: &str, allow_undated: bool) -> Vec<VEvent> {
+    parse_event_lines(unfold(text), allow_undated)
+}
+
+fn parse_event_lines(lines: Vec<String>, allow_undated: bool) -> Vec<VEvent> {
     let mut events = Vec::new();
     let mut current: Option<VEvent> = None;
     let mut rustle = false;
@@ -208,7 +259,7 @@ pub(crate) fn parse_events(text: &str, allow_undated: bool) -> Vec<VEvent> {
     // Blocks inside a VEVENT. Only a VALARM is read; anything else is skipped.
     let mut nested = 0usize;
     let mut alarm: Option<AlarmDraft> = None;
-    for line in unfold(text) {
+    for line in lines {
         let Some((name, params, value)) = split_line(&line) else { continue };
         match (name.as_str(), value.trim()) {
             ("BEGIN", kind) if current.is_none() && kind.eq_ignore_ascii_case("VCALENDAR") => rustle = false,

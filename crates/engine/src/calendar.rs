@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use rustle_accounts::CredentialSource;
-use rustle_calendar::{Answer, EventFields, new_event_ics, update_event_ics};
+use rustle_calendar::{Answer, EventFields, complete_calendar_file, new_event_ics, update_event_ics};
 use rustle_domain::{Account, AccountId, AuthKind, CalendarId, Provider, folder_label};
 use rustle_protocol::caldav::{DavClient, DavObject, RemoteCalendar};
 use rustle_protocol::graph::{GRAPH_BASE, GraphClient};
@@ -525,38 +525,6 @@ pub(crate) fn is_oauth_sign_in_error(e: &rustle_accounts::AccountsError) -> bool
         rustle_accounts::AccountsError::MissingSecret { .. }
             | rustle_accounts::AccountsError::OAuth(rustle_accounts::oauth::OAuthError::Expired(_))
     )
-}
-
-/// A multiget can return a successful row with a truncated file. Check the
-/// component boundaries before replacing any cached files. An undated
-/// cancellation or a task can still be a complete calendar resource.
-fn complete_calendar_file(ics: &str) -> bool {
-    let mut blocks: Vec<String> = Vec::new();
-    let mut has_component = false;
-    for line in rustle_calendar::unfold_lines(ics.trim_start_matches('\u{feff}')) {
-        let Some((name, value)) = rustle_calendar::name_and_value(&line) else { continue };
-        match name.as_str() {
-            "BEGIN" => {
-                let kind = value.trim().to_ascii_uppercase();
-                if kind.is_empty() || blocks.is_empty() != (kind == "VCALENDAR") {
-                    return false;
-                }
-                if blocks.len() == 1 && kind != "VTIMEZONE" {
-                    has_component = true;
-                }
-                blocks.push(kind);
-            }
-            "END" => {
-                let Some(kind) = blocks.pop() else { return false };
-                if !kind.eq_ignore_ascii_case(value.trim()) {
-                    return false;
-                }
-            }
-            _ if blocks.is_empty() => return false,
-            _ => {}
-        }
-    }
-    has_component && blocks.is_empty()
 }
 
 /// Bring one calendar up to date. Returns `Ok(None)` if the manual address changed mid-sync,
