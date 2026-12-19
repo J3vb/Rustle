@@ -345,6 +345,7 @@ fn draft_with(seed: &Seed, typed: &Typed, to: Vec<String>, cc: Vec<String>, bcc:
         references: seed.references.clone(),
         replying_to: seed.replying_to,
         attachments_from: seed.attachments_from,
+        saved_attachments: Vec::new(),
         files: Vec::new(),
         calendar: None,
         send_at: None,

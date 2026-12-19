@@ -25,6 +25,14 @@ pub struct CalendarId(pub i64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct DraftId(pub i64);
 
+/// A saved copy from an edited or undone send. The bytes stay out of list queries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DraftAttachment {
+    pub draft: DraftId,
+    pub position: i64,
+    pub filename: String,
+}
+
 /// A message that is still being written, as the compose screen holds it.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -42,8 +50,10 @@ pub struct DraftContent {
     pub references: Vec<String>,
     pub replying_to: Option<MessageId>,
     pub attachments_from: Option<MessageId>,
-    /// Names of the attachments that come along from a forwarded mail.
+    /// With no source these are unavailable legacy attachments awaiting review.
     pub attachment_names: Vec<String>,
+    /// Immutable copies from an earlier send, retained across local saves.
+    pub saved_attachments: Vec<DraftAttachment>,
     /// Files from disk to attach.
     pub files: Vec<std::path::PathBuf>,
     /// Bold, italic and underlined parts of the body: (start, end, marks) in
@@ -752,7 +762,9 @@ pub struct OutgoingDraft {
     pub replying_to: Option<MessageId>,
     /// Send along the attachments of this (forwarded) message.
     pub attachments_from: Option<MessageId>,
-    /// Files from disk to attach. The engine reads them when sending.
+    /// Immutable parts kept by the draft until the new outbox row owns its copies.
+    pub saved_attachments: Vec<DraftAttachment>,
+    /// Files from disk to attach. The engine reads them when queuing.
     pub files: Vec<std::path::PathBuf>,
     /// The answer to a meeting invitation, sent next to the text so the
     /// organizer's calendar program can read it.
@@ -763,6 +775,13 @@ pub struct OutgoingDraft {
     pub from: Option<Address>,
     /// Stable Message-ID persisted when queued in the outbox so retries never mint duplicates.
     pub message_id: Option<String>,
+}
+
+impl OutgoingDraft {
+    /// A forward can contribute more than one file.
+    pub fn minimum_attachments(&self) -> usize {
+        self.files.len() + self.saved_attachments.len() + usize::from(self.attachments_from.is_some())
+    }
 }
 
 /// Calendar text inside a mail, with what the receiver should do with it.

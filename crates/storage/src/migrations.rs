@@ -668,4 +668,28 @@ pub const MIGRATIONS: &[&str] = &[
         DELETE FROM snoozed_kept WHERE folder_id = NEW.folder_id AND message_id_header = NEW.message_id_header;
     END;
     "#,
+    // 43: Unverified legacy forwards and durable attachment copies for Change and Undo.
+    r#"
+    -- An old forward may already point at a different message with the same id.
+    -- Keep its names for review but never fetch bytes from that id, even on edit.
+    UPDATE drafts SET data = json_set(data, '$.attachments_from', NULL,
+        '$.attachment_names', json(CASE WHEN json_array_length(data, '$.attachment_names') > 0
+            THEN json_extract(data, '$.attachment_names') ELSE '["Forwarded attachment"]' END))
+    WHERE CASE WHEN json_valid(data) THEN json_type(data, '$.attachments_from') = 'integer' ELSE 0 END;
+    UPDATE outbox SET draft = json_set(draft, '$.attachments_from', NULL)
+    WHERE attachment_count IS NULL AND CASE WHEN json_valid(draft)
+        THEN json_type(draft, '$.attachments_from') = 'integer' ELSE 0 END;
+    UPDATE outbox SET source = json_set(source, '$.attachments_from', NULL)
+    WHERE attachment_count IS NULL AND CASE WHEN json_valid(source)
+        THEN json_type(source, '$.attachments_from') = 'integer' ELSE 0 END;
+
+    CREATE TABLE draft_attachments (
+        draft_id INTEGER NOT NULL REFERENCES drafts(id) ON DELETE CASCADE,
+        position INTEGER NOT NULL,
+        filename TEXT NOT NULL,
+        mime TEXT NOT NULL,
+        data BLOB NOT NULL,
+        PRIMARY KEY (draft_id, position)
+    ) WITHOUT ROWID;
+    "#,
 ];

@@ -55,11 +55,24 @@ fn failed_draft_insert_keeps_the_message_and_its_attachment_snapshot() {
     assert!(store.outbox_to_draft(id, |_| DraftContent::default()).is_err());
     assert!(store.list_drafts().unwrap().is_empty());
     assert_eq!(store.outbox_get(id).unwrap().unwrap().draft, draft);
-    assert_eq!(store.outbox_attachments(id).unwrap().unwrap(), [part]);
+    assert_eq!(store.outbox_attachments(id).unwrap().unwrap(), [part.clone()]);
     store.conn().execute_batch("DROP TRIGGER reject_draft").unwrap();
-    let content = DraftContent { subject: "Returned".into(), ..Default::default() };
+
+    let fail = "CREATE TRIGGER reject_copy BEFORE INSERT ON draft_attachments BEGIN SELECT raise(ABORT, 'full'); END;";
+    store.conn().execute_batch(fail).unwrap();
+    assert!(store.outbox_to_draft(id, |_| DraftContent::default()).is_err());
+    assert!(store.list_drafts().unwrap().is_empty());
+    assert_eq!(store.outbox_attachments(id).unwrap().unwrap(), [part.clone()]);
+    store.conn().execute_batch("DROP TRIGGER reject_copy").unwrap();
+
+    let mut content = DraftContent { subject: "Returned".into(), ..Default::default() };
     let saved = store.outbox_to_draft(id, |_| content.clone()).unwrap().unwrap();
+    let copy = rustle_domain::DraftAttachment { draft: saved, position: 0, filename: part.filename.clone() };
+    content.saved_attachments.push(copy);
     assert_eq!(store.get_draft(saved).unwrap().unwrap().content, content);
+    assert_eq!(store.draft_attachments(&content.saved_attachments).unwrap(), [part]);
+    store.delete_draft(saved).unwrap();
+    assert!(store.draft_attachments(&content.saved_attachments).is_err());
     assert!(store.outbox_get(id).unwrap().is_none());
     let remaining: i64 = store.conn().query_row("SELECT count(*) FROM outbox_attachments", [], |r| r.get(0)).unwrap();
     assert_eq!(remaining, 0);
@@ -129,6 +142,46 @@ fn upgrade_reserves_missing_forward_sources_and_assigns_stable_message_ids() {
     let retry = store.outbox_due(0).unwrap();
     assert_eq!(retry[0].draft.message_id.as_ref(), Some(&stable));
     assert_eq!(retry[1].draft.message_id.as_deref(), Some("<fixed@example.org>"));
+}
+
+#[test]
+fn legacy_forwards_never_resolve_an_id_reused_before_the_upgrade() {
+    let conn = old_database(30);
+    conn.execute_batch(
+        r#"INSERT INTO messages (id, folder_id, uid, subject, date) VALUES (42, 1, 1, 'Invoice', 1);
+           INSERT INTO outbox (account_id, draft, source) VALUES
+               (1, '{"attachments_from":42}', '{"attachments_from":42,"attachment_names":["invoice.pdf"]}'),
+               (1, '{"files":["quote.pdf"]}', NULL);
+           INSERT INTO drafts (account_id, data, updated_at) VALUES
+               (1, '{"attachments_from":42,"attachment_names":["invoice.pdf"]}', 1),
+               (1, '{"attachments_from":42}', 1),
+               (1, '{', 1);
+           DELETE FROM messages WHERE id = 42;
+           INSERT INTO messages (id, folder_id, uid, subject, date) VALUES (42, 1, 2, 'Unrelated', 2);"#,
+    )
+    .unwrap();
+    let store = Store::init(conn).unwrap();
+    let drafts = store.list_drafts().unwrap();
+    assert_eq!(drafts.len(), 2);
+    for draft in drafts {
+        assert!(draft.content.attachments_from.is_none());
+        assert!(!draft.content.attachment_names.is_empty());
+    }
+    let id = OutboxId(1);
+    let stale = store.outbox_get(id).unwrap().unwrap();
+    assert_eq!(stale.state, OutboxState::Stopped);
+    assert!(stale.draft.attachments_from.is_none());
+    assert!(stale.source.unwrap().attachments_from.is_none());
+    assert!(store.outbox_retry_now(id).unwrap());
+    assert!(store.outbox_attachments(id).unwrap().is_none());
+    let saved = store.outbox_to_draft(id, |item| item.source.clone().unwrap()).unwrap().unwrap();
+    let edited = store.get_draft(saved).unwrap().unwrap().content;
+    assert!(edited.attachments_from.is_none());
+    assert_eq!(edited.attachment_names, ["invoice.pdf"]);
+    let local = store.outbox_to_draft(OutboxId(2), |_| DraftContent::default()).unwrap().unwrap();
+    let files = store.get_draft(local).unwrap().unwrap().content;
+    assert!(files.files.is_empty());
+    assert_eq!(files.attachment_names, ["quote.pdf"]);
 }
 
 #[test]

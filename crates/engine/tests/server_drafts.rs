@@ -169,3 +169,43 @@ async fn offline_draft_upload_and_delete_retry_without_reviving_a_discarded_copy
     assert!(s.store.server_draft_jobs(account).unwrap().is_empty());
     assert!(subjects(&s).is_empty());
 }
+
+#[tokio::test]
+async fn change_preserves_the_original_copies_for_server_drafts_and_delivery() {
+    use rustle_domain::{DraftContent, MessageId, OutgoingAttachment};
+
+    let s = setup(true).await;
+    let id = s.account.id;
+    let message = OutgoingDraft {
+        attachments_from: Some(MessageId(42)),
+        files: vec!["gone.pdf".into()],
+        ..draft("Original")
+    };
+    let parts = [
+        OutgoingAttachment { filename: "a.pdf".into(), mime: "application/pdf".into(), data: b"original".to_vec() },
+        OutgoingAttachment { filename: "gone.pdf".into(), mime: "application/pdf".into(), data: b"before".to_vec() },
+    ];
+    let queued = s.store.outbox_add_with_attachments(id, &message, None, &parts).unwrap();
+    let source = DraftContent {
+        attachments_from: message.attachments_from,
+        files: message.files.clone(),
+        ..Default::default()
+    };
+    let local = s.store.outbox_to_draft(queued, |_| source).unwrap().unwrap();
+    let content = s.store.get_draft(local).unwrap().unwrap().content;
+    assert!(content.files.is_empty());
+    assert!(content.attachments_from.is_none());
+    let edited = OutgoingDraft {
+        to: vec!["anna@example.be".into()],
+        saved_attachments: content.saved_attachments,
+        ..draft("Changed")
+    };
+    s.pool.save_draft_on_server(id, edited.clone(), "changed123".into()).await.unwrap();
+    let raw = s.server.raw("Drafts", s.server.uids("Drafts")[0]).unwrap();
+    assert_eq!(rustle_protocol::mime::all_attachments(&raw), parts);
+    s.pool.send(id, edited.clone()).await.unwrap();
+    assert_eq!(rustle_protocol::mime::all_attachments(&s.server.sent()[0]), parts);
+    s.store.delete_draft(local).unwrap();
+    assert!(s.pool.send(id, edited).await.is_err());
+    assert_eq!(s.server.sent().len(), 1);
+}

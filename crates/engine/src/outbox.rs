@@ -132,7 +132,7 @@ impl Engine {
         };
         let sent = async {
             self.check_sender(account, &item.draft)?;
-            let expected = item.draft.files.len() + usize::from(item.draft.attachments_from.is_some());
+            let expected = item.draft.minimum_attachments();
             let parts = store.outbox_attachments(id)?.filter(|a| a.len() >= expected).ok_or_else(|| {
                 EngineError::Invalid("Missing attachment copies. Choose Change and check the attachments.".into())
             })?;

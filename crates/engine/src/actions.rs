@@ -667,6 +667,7 @@ impl SessionPool {
             }
             None => Vec::new(),
         };
+        attachments.extend(self.store.draft_attachments(&draft.saved_attachments)?);
         let existing: usize = attachments.iter().map(|a| a.data.len()).sum();
         if existing > MAX_ATTACHMENTS {
             return Err(EngineError::Invalid(format!(

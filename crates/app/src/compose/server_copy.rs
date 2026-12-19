@@ -13,7 +13,7 @@ impl ComposeView {
     /// for another account before (the sender was changed) is removed there.
     pub(super) fn server_copy(&mut self, cx: &App) -> Vec<Command> {
         // Never replace a complete server copy with one missing a temporarily unavailable file.
-        if self.files.iter().any(|(_, size)| size.is_none()) {
+        if self.missing_copies() || self.files.iter().any(|(_, size)| size.is_none()) {
             return Vec::new();
         }
         let (Some(sender), Some(token)) = (self.sender().cloned(), self.server_token.clone()) else {
@@ -25,6 +25,7 @@ impl ComposeView {
         }
         let mut draft = to_server_draft(&self.seed, &self.typed(cx));
         draft.files = self.files.iter().map(|(p, _)| p.clone()).collect();
+        draft.saved_attachments = self.saved_attachments.clone();
         draft.from = sender.alias_address();
         debug!(account = %sender.account, "draft goes to the server's Drafts folder");
         out.push(Command::SaveDraftOnServer { account: sender.account, draft: Box::new(draft), token });

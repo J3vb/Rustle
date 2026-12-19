@@ -2,9 +2,10 @@
 //! taken out when the mail server has it, so nothing is lost when the
 //! connection is down or the program is closed.
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use rustle_domain::{
-    AccountId, DraftContent, DraftId, OutboxId, OutboxItem, OutboxState, OutgoingAttachment, OutgoingDraft,
+    AccountId, DraftAttachment, DraftContent, DraftId, OutboxId, OutboxItem, OutboxState, OutgoingAttachment,
+    OutgoingDraft,
 };
 use tracing::debug;
 
@@ -82,6 +83,50 @@ fn take(conn: &Connection, id: OutboxId) -> Result<Option<OutboxItem>> {
     .optional()?
     .map(to_item)
     .transpose()
+}
+
+/// Replace every mutable input with a reference to bytes owned by this draft.
+/// A migrated row with no snapshot needs an explicit choice in the editor.
+fn transfer_parts(
+    tx: &Connection,
+    item: &OutboxItem,
+    count: Option<i64>,
+    mut content: DraftContent,
+) -> Result<DraftId> {
+    content.attachments_from = None;
+    content.saved_attachments.clear();
+    content.files.clear();
+    if count.is_none() {
+        for path in &item.draft.files {
+            if let Some(name) = path.file_name() {
+                content.attachment_names.push(name.to_string_lossy().into_owned());
+            }
+        }
+        if content.attachment_names.is_empty() {
+            content.attachment_names.push("Original attachment".into());
+        }
+    } else {
+        content.attachment_names.clear();
+    }
+
+    let id = crate::drafts::write_draft(tx, None, item.account, &content)?;
+    let copied = tx.execute(
+        "INSERT INTO draft_attachments (draft_id, position, filename, mime, data)
+         SELECT ?1, position, filename, mime, data FROM outbox_attachments WHERE outbox_id = ?2",
+        params![id.0, item.id.0],
+    )?;
+    if copied as i64 != count.unwrap_or(0) || (count.is_some() && copied < item.draft.minimum_attachments()) {
+        return Err(StoreError::InvalidInput("Incomplete attachment copies. The message remains in the Outbox."));
+    }
+    if copied != 0 {
+        let sql = "SELECT position, filename FROM draft_attachments WHERE draft_id = ?1 ORDER BY position";
+        let mut stmt = tx.prepare(sql)?;
+        content.saved_attachments = stmt
+            .query_map([id.0], |r| Ok(DraftAttachment { draft: id, position: r.get(0)?, filename: r.get(1)? }))?
+            .collect::<rusqlite::Result<_>>()?;
+        crate::drafts::write_draft(tx, Some(id), item.account, &content)?;
+    }
+    Ok(id)
 }
 
 impl Store {
@@ -241,12 +286,18 @@ impl Store {
         make: impl FnOnce(&OutboxItem) -> DraftContent,
     ) -> Result<Option<DraftId>> {
         self.durable(|conn| {
-            let tx = conn.unchecked_transaction()?;
-            let Some(item) = take(&tx, id)? else { return Ok(None) };
+            // Acquire the write lock before reading. The worker cannot claim
+            // this row while we copy its parts, or observe half a transfer.
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            let sql = format!("SELECT {COLUMNS}, attachment_count FROM outbox WHERE id = ?1 AND state <> 'sending'");
+            let row = tx.query_row(&sql, [id.0], |r| Ok((read_row(r)?, r.get(10)?))).optional()?;
+            let Some((row, count)) = row else { return Ok(None) };
+            let item = to_item(row)?;
             if item.draft.calendar.is_some() {
                 return Ok(None);
             }
-            let draft = crate::drafts::write_draft(&tx, None, item.account, &make(&item))?;
+            let draft = transfer_parts(&tx, &item, count, make(&item))?;
+            tx.execute("DELETE FROM outbox WHERE id = ?1", [id.0])?;
             tx.commit()?;
             Ok(Some(draft))
         })

@@ -7,7 +7,7 @@ use gpui::{
     App, Context, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, FontWeight, KeyBinding, SharedString,
     Subscription, Window, actions, div, px,
 };
-use rustle_domain::{AccountId, Address, DraftContent, DraftId, SavedDraft};
+use rustle_domain::{AccountId, Address, DraftAttachment, DraftContent, DraftId, SavedDraft};
 use rustle_engine::Command;
 use rustle_storage::Store;
 use tracing::{debug, warn};
@@ -35,6 +35,9 @@ actions!(
 
 pub const FORGOT_ATTACHMENT: &str =
     "You mention an attachment, but nothing is attached. Press Send again to send anyway.";
+
+const MISSING_COPIES: &str =
+    "This older message has no attachment copies. Remove the unavailable entries and attach any files again.";
 
 const SAVE_FAILED: &str = "Could not save your latest changes. Free some space and try again before closing.";
 
@@ -108,6 +111,7 @@ pub struct ComposeView {
     tail: String,
     /// Files from disk to attach, with their size in bytes.
     files: Vec<(PathBuf, Option<u64>)>,
+    saved_attachments: Vec<DraftAttachment>,
     pub busy: bool,
     sending: Option<DraftContent>,
     /// Shown in a window of its own.
@@ -192,6 +196,7 @@ impl ComposeView {
         let marks = Spans::from_saved(&c.marks, &c.body);
         view.body.update(cx, |a, cx| a.set_spans(marks, cx));
         view.draft_id = Some(draft.id);
+        view.saved_attachments = c.saved_attachments.clone();
         view.scheduled = c.send_at;
         view.server_token = c.server_token.clone();
         view.server_account = c.server_token.as_ref().map(|_| c.server_account.unwrap_or(draft.account));
@@ -208,6 +213,9 @@ impl ComposeView {
             }
         }
         let mut warnings = Vec::new();
+        if view.missing_copies() {
+            warnings.push(MISSING_COPIES.into());
+        }
         if matched.is_none() {
             view.missing_sender = Some((draft.account, c.from.clone()));
             warnings.push("The original sender is unavailable. Click From to choose a new address.".to_string());
@@ -276,6 +284,7 @@ impl ComposeView {
             body,
             tail,
             files: Vec::new(),
+            saved_attachments: Vec::new(),
             busy: false,
             sending: None,
             popped: false,
@@ -326,6 +335,7 @@ impl ComposeView {
             replying_to: s.replying_to,
             attachments_from: s.attachments_from,
             attachment_names: s.attachment_names.clone(),
+            saved_attachments: self.saved_attachments.clone(),
             files: self.files.iter().map(|(p, _)| p.clone()).collect(),
             marks: t.marks.to_saved(),
             from: match &self.missing_sender {
@@ -592,6 +602,9 @@ impl ComposeView {
         let Some(sender) = self.sender().cloned() else {
             return self.set_error("Add an account first.".into(), cx);
         };
+        if self.missing_copies() {
+            return self.set_error(MISSING_COPIES.into(), cx);
+        }
         let typed = self.typed(cx);
         match to_draft(&self.seed, &typed) {
             Ok(_) if self.forgot_attachment(&typed) => {
@@ -601,6 +614,7 @@ impl ComposeView {
             }
             Ok(mut draft) => {
                 draft.files = self.files.iter().map(|(p, _)| p.clone()).collect();
+                draft.saved_attachments = self.saved_attachments.clone();
                 draft.send_at = at;
                 draft.from = sender.alias_address();
                 if at.is_some() {
@@ -617,6 +631,10 @@ impl ComposeView {
         }
     }
 
+    fn missing_copies(&self) -> bool {
+        self.seed.attachments_from.is_none() && !self.seed.attachment_names.is_empty()
+    }
+
     /// The text speaks of an attachment, nothing is attached and the user wasn't told yet.
     fn forgot_attachment(&self, typed: &Typed) -> bool {
         // A subject that came with a reply or forward ("Re: invoice attached") is not the user's words.
@@ -624,6 +642,7 @@ impl ComposeView {
         let subject = if given { "" } else { typed.subject.as_str() };
         !self.warned_attachment
             && self.files.is_empty()
+            && self.saved_attachments.is_empty()
             && self.seed.attachment_names.is_empty()
             && mentions_attachment(subject, &typed.body, &self.tail)
     }
@@ -804,7 +823,7 @@ impl Render for ComposeView {
             })
             .when(suggestions && self.suggest_field == Some(Field::Bcc), |d| d.child(self.render_suggestions(cx)))
             .child(row("Subject", self.subject.clone()));
-        if !self.seed.attachment_names.is_empty() || !self.files.is_empty() {
+        if !self.seed.attachment_names.is_empty() || !self.files.is_empty() || !self.saved_attachments.is_empty() {
             let chip = || {
                 div()
                     .h(scaled(24.))
@@ -820,7 +839,48 @@ impl Render for ComposeView {
             };
             let mut chips = div().flex().flex_wrap().gap_2();
             for name in &self.seed.attachment_names {
-                chips = chips.child(chip().child(crate::attachments::display_name(name)));
+                let shown = crate::attachments::display_name(name);
+                chips = chips.child(chip().child(shown).when(self.missing_copies(), |d| {
+                    d.text_color(Theme::error()).child("(unavailable)")
+                }));
+            }
+            if self.missing_copies() {
+                chips = chips.child(
+                    chip()
+                        .id("remove-unavailable")
+                        .debug_selector(|| "remove-unavailable".into())
+                        .cursor_pointer()
+                        .text_color(Theme::bright())
+                        .on_click(cx.listener(|t, _, _, cx| {
+                            t.seed.attachment_names.clear();
+                            if t.error.as_deref() == Some(MISSING_COPIES) {
+                                t.error = None;
+                            }
+                            t.touched(cx);
+                        }))
+                        .child("Remove unavailable entries"),
+                );
+            }
+            for (ix, part) in self.saved_attachments.iter().enumerate() {
+                chips = chips.child(
+                    chip()
+                        .child(crate::attachments::display_name(&part.filename))
+                        .child(div().text_color(Theme::muted()).child("Saved copy"))
+                        .child(
+                            div()
+                                .id(("remove-copy", ix))
+                                .debug_selector(move || format!("remove-copy-{ix}"))
+                                .cursor_pointer()
+                                .hover(|s| s.text_color(Theme::error()))
+                                .on_click(cx.listener(move |t, _, _, cx| {
+                                    if ix < t.saved_attachments.len() {
+                                        t.saved_attachments.remove(ix);
+                                        t.touched(cx);
+                                    }
+                                }))
+                                .child("×"),
+                        ),
+                );
             }
             for (ix, (path, size)) in self.files.iter().enumerate() {
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();

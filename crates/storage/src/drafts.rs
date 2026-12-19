@@ -1,7 +1,7 @@
 //! Messages that are still being written. They live on this computer only.
 
 use rusqlite::{OptionalExtension, params};
-use rustle_domain::{AccountId, DraftContent, DraftId, SavedDraft};
+use rustle_domain::{AccountId, DraftAttachment, DraftContent, DraftId, OutgoingAttachment, SavedDraft};
 use tracing::debug;
 
 use crate::{Result, Store, StoreError};
@@ -71,6 +71,29 @@ impl Store {
             .query_row("SELECT id, account_id, updated_at, data FROM drafts WHERE id = ?1", [id.0], read_row)
             .optional()?;
         row.map(to_draft).transpose()
+    }
+
+    /// Resolve only the retained parts, in compose order. Never fall back to
+    /// reading a path or the body of a possibly unrelated message.
+    pub fn draft_attachments(&self, saved: &[DraftAttachment]) -> Result<Vec<OutgoingAttachment>> {
+        if saved.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT mime, data FROM draft_attachments WHERE draft_id = ?1 AND position = ?2 AND filename = ?3",
+        )?;
+        let mut parts = Vec::with_capacity(saved.len());
+        for part in saved {
+            let params = params![part.draft.0, part.position, part.filename];
+            let found = stmt.query_row(params, |r| {
+                Ok(OutgoingAttachment { filename: part.filename.clone(), mime: r.get(0)?, data: r.get(1)? })
+            });
+            parts.push(found.optional()?.ok_or(StoreError::InvalidInput(
+                "Missing draft attachment copy. Remove the unavailable attachment and attach it again.",
+            ))?);
+        }
+        Ok(parts)
     }
 
     /// Deleting a draft that is already gone is fine.
