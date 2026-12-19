@@ -2,24 +2,101 @@
 
 use std::collections::HashMap;
 
+use aws_lc_rs::digest::{SHA256, digest};
 use rusqlite::params;
+use rusqlite::types::Value;
 use rustle_domain::{AccountId, Address};
 use tracing::{debug, instrument};
 
 use crate::{Result, Store};
 
-/// A copied or moved message counts once per account. Its recipients only count
-/// in Sent, which can be synchronized later than the other copies.
-pub(crate) fn first_scored(
-    tx: &rusqlite::Transaction<'_>,
-    account: i64,
+/// Never include the folder, flags or UID. A move can change all three. Binary
+/// fingerprints cannot collide with a literal Message-ID (stored as SQLite text).
+pub(crate) fn score_key(
     id: Option<&str>,
-    sent: bool,
-) -> rusqlite::Result<bool> {
-    let Some(id) = id.filter(|id| !id.trim().is_empty()) else { return Ok(true) };
-    let mut remember =
-        tx.prepare_cached("INSERT OR IGNORE INTO scored_mail (account_id, msg_id, sent) VALUES (?, ?, ?)")?;
-    Ok(remember.execute(params![account, id, sent])? > 0)
+    subject: &str,
+    from: Option<&Address>,
+    to_json: &str,
+    date: i64,
+    size: i64,
+) -> Value {
+    if let Some(id) = id.filter(|id| !id.trim().is_empty()) {
+        return Value::Text(id.to_owned());
+    }
+    let bytes = serde_json::to_vec(&(subject, from, to_json, date, size)).expect("serializable headers");
+    Value::Blob(digest(&SHA256, &bytes).as_ref().to_vec())
+}
+
+/// Share the same sender and recipient scoring rules between sync and upgrades.
+pub(crate) struct Scores<'a> {
+    seen: rusqlite::Statement<'a>,
+    person: rusqlite::Statement<'a>,
+}
+
+impl<'a> Scores<'a> {
+    pub(crate) fn new(tx: &'a rusqlite::Transaction<'_>) -> rusqlite::Result<Self> {
+        let seen = tx.prepare("INSERT OR IGNORE INTO scored_mail (account_id, msg_id, sent) VALUES (?, ?, ?)")?;
+        let person = tx.prepare(
+            "INSERT INTO known_addresses (account_id, email, name, score)
+             SELECT ?1, lower(?2), NULLIF(trim(?3), ''), ?4 WHERE ?2 LIKE '%@%'
+             ON CONFLICT (account_id, email) DO UPDATE SET
+                score = score + excluded.score, name = COALESCE(excluded.name, name)",
+        )?;
+        Ok(Self { seen, person })
+    }
+
+    pub(crate) fn count(
+        &mut self,
+        account: i64,
+        key: &Value,
+        sent: bool,
+        from: Option<&Address>,
+        recipients: &[Address],
+    ) -> rusqlite::Result<()> {
+        if let Some(from) = from
+            && self.seen.execute(params![account, key, false])? > 0
+        {
+            self.person.execute(params![account, from.email, from.name, 1])?;
+        }
+        // A Sent copy can arrive after an Inbox or Archive copy.
+        if sent && self.seen.execute(params![account, key, true])? > 0 {
+            for to in recipients {
+                self.person.execute(params![account, to.email, to.name, 3])?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Migration 46. Stream headers in insertion order, keeping old addresses even
+/// when their mail has disappeared. Only surviving mail contributes to ranking.
+pub(crate) fn rebuild_scores(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    {
+        let mut scores = Scores::new(tx)?;
+        let mut stmt = tx.prepare(
+            "SELECT f.account_id, f.role IS 'sent', m.message_id_header, m.subject, m.from_email,
+                    m.from_name, m.to_json, m.date, m.size
+               FROM messages m JOIN folders f ON m.folder_id = f.id ORDER BY m.id",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let sent: bool = row.get(1)?;
+            let id: Option<String> = row.get(2)?;
+            let subject: String = row.get(3)?;
+            let name = row.get(5)?;
+            let from = row.get::<_, Option<String>>(4)?.map(|email| Address { name, email });
+            let to_json: String = row.get(6)?;
+            let to = if sent { serde_json::from_str::<Vec<Address>>(&to_json).unwrap_or_default() } else { Vec::new() };
+            let key = score_key(id.as_deref(), &subject, from.as_ref(), &to_json, row.get(7)?, row.get(8)?);
+            scores.count(row.get(0)?, &key, sent, from.as_ref(), &to)?;
+        }
+    }
+    // Keep deduplication history for messages that have since been deleted.
+    tx.execute_batch(
+        "INSERT OR IGNORE INTO scored_mail SELECT account_id, msg_id, sent FROM prior_scored_mail;
+         DROP TABLE prior_scored_mail;",
+    )?;
+    Ok(())
 }
 
 /// Someone for the contacts screen: from an address book, or only seen in mail.
@@ -348,13 +425,13 @@ impl Store {
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "WITH seen(name, email, weight, book) AS (
-                 SELECT c.name, lower(e.email), 1000000, 1
+                 SELECT c.name, rustle_lower(e.email), 1000000, 1
                    FROM contacts c JOIN contact_emails e ON e.contact_id = c.id
                  UNION ALL
-                 SELECT o.name, lower(e.email), 1000000, 1
+                 SELECT o.name, rustle_lower(e.email), 1000000, 1
                    FROM own_contacts o JOIN own_contact_emails e ON e.contact_id = o.id
                  UNION ALL
-                 SELECT name, email, score, 0 FROM known_addresses
+                 SELECT name, rustle_lower(email), score, 0 FROM known_addresses
              )
              SELECT MAX(CASE WHEN book = 1 THEN NULLIF(trim(name), '') END),
                     MAX(NULLIF(trim(name), '')),
@@ -362,20 +439,17 @@ impl Store {
                     SUM(weight) AS score
                FROM seen
               WHERE email LIKE '%@%'
-                AND (?2 OR email LIKE ?1 ESCAPE '\\' OR lower(name) LIKE ?1 ESCAPE '\\')
-                AND email NOT IN (SELECT lower(email) FROM accounts)
+                AND (email LIKE ?1 ESCAPE '\\' OR rustle_lower(name) LIKE ?1 ESCAPE '\\')
+                AND email NOT IN (SELECT rustle_lower(email) FROM accounts)
                 AND email NOT IN (
-                    SELECT lower(j.value ->> 'email') FROM accounts a,
+                    SELECT rustle_lower(j.value ->> 'email') FROM accounts a,
                            json_each(CASE WHEN json_valid(a.aliases) THEN a.aliases ELSE '[]' END) j
                      WHERE j.value ->> 'email' IS NOT NULL)
               GROUP BY email
-              ORDER BY score DESC, email",
+              ORDER BY score DESC, email LIMIT ?2",
         )?;
-        // SQLite's lower() only folds ASCII. Check accented queries with Rust's Unicode
-        // case conversion before applying the suggestion limit.
-        let unicode = !q.is_ascii();
         let rows = stmt
-            .query_map(params![like, unicode], |r| {
+            .query_map(params![like, MAX_SUGGESTIONS], |r| {
                 let book: Option<String> = r.get(0)?;
                 let any: Option<String> = r.get(1)?;
                 Ok(Address {
@@ -383,14 +457,6 @@ impl Store {
                     email: r.get(2)?,
                 })
             })?
-            .filter(|row| match row {
-                Ok(a) if unicode => {
-                    a.email.to_lowercase().contains(&q)
-                        || a.name.as_ref().is_some_and(|n| n.to_lowercase().contains(&q))
-                }
-                _ => true,
-            })
-            .take(MAX_SUGGESTIONS)
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
@@ -401,6 +467,92 @@ mod tests {
     use super::*;
     use crate::tests::sample_config;
     use rustle_domain::{Flags, FolderRole, MessageHeaders};
+
+    #[test]
+    fn accented_queries_match_each_card_before_shared_addresses_are_grouped() {
+        let store = Store::open_in_memory().unwrap();
+        let account = store.insert_account(&sample_config("me@example.net")).unwrap();
+        let shared = ["team@example.org".to_string()];
+        store.upsert_contact(account, "c1", "e", "Renée Dupont", &shared).unwrap();
+        store.upsert_contact(account, "c2", "e", "Zoe Dupont", &shared).unwrap();
+        store.save_own_contact(None, "Élodie", &shared, 1).unwrap();
+        for (q, name) in [("rené", "Renée Dupont"), ("RENÉ", "Renée Dupont"), ("élodie", "Élodie")] {
+            let found = store.suggest_addresses(q).unwrap();
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].name.as_deref(), Some(name));
+            assert_eq!(found[0].email, shared[0]);
+        }
+        assert_eq!(store.suggest_addresses("dupont").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn copies_without_an_id_count_once_per_account_and_sent_counts_recipients_once() {
+        let store = Store::open_in_memory().unwrap();
+        let account = store.insert_account(&sample_config("me@example.net")).unwrap();
+        let inbox = store.upsert_folder(account, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+        let sent = store.upsert_folder(account, "Sent", Some("/"), Some(FolderRole::Sent)).unwrap();
+        let mail = |uid: u32, date: i64| MessageHeaders {
+            uid,
+            subject: "Lunch".into(),
+            from: Some(Address { name: Some("Alice".into()), email: "a@example.org".into() }),
+            to: vec![Address { name: Some("Bob".into()), email: "b@example.org".into() }],
+            date,
+            flags: Flags::default(),
+            size: 12,
+            message_id_header: None,
+            has_attachments: false,
+            references: Vec::new(),
+        };
+        store.upsert_messages(inbox, &[mail(1, 1)]).unwrap();
+        store.delete_uids(inbox, &[1]).unwrap();
+        store.upsert_messages(sent, &[mail(2, 1), mail(3, 1)]).unwrap();
+        let scores = || store.list_people().unwrap().iter().map(|p| p.score).collect::<Vec<_>>();
+        assert_eq!(scores(), [1, 3]);
+        store.upsert_messages(inbox, &[mail(4, 2)]).unwrap();
+        let other = store.insert_account(&sample_config("work@example.net")).unwrap();
+        let second = store.upsert_folder(other, "INBOX", None, Some(FolderRole::Inbox)).unwrap();
+        store.upsert_messages(second, &[mail(1, 1)]).unwrap();
+        assert_eq!(scores(), [3, 3], "a different date or account really is another mail");
+    }
+
+    #[test]
+    fn upgrade_repairs_old_scores_and_remembers_the_copies_already_counted() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        for migration in &crate::MIGRATIONS[..43] {
+            conn.execute_batch(migration).unwrap();
+        }
+        conn.execute_batch(
+            "PRAGMA user_version = 43;
+             INSERT INTO accounts (id, display_name, email, provider, username, auth, imap_host, imap_port,
+                imap_security, smtp_host, smtp_port, smtp_security)
+             VALUES (1, 'T', 'me@x.be', 'other', 'me', 'password', 'h', 993, 'tls', 'h', 587, 'starttls');
+             INSERT INTO folders (id, account_id, path, role) VALUES (1, 1, 'INBOX', 'inbox'), (2, 1, 'Sent', 'sent');
+             INSERT INTO messages (folder_id, uid, subject, date, from_email, message_id_header) VALUES
+                (1, 1, 'a', 1, 'a@x.be', NULL), (1, 2, 'a', 1, 'a@x.be', '  '),
+                (1, 3, 'b', 2, 'b@x.be', '<b>'), (1, 4, 'b', 2, 'b@x.be', '<b>');
+             INSERT INTO known_addresses (account_id, email, score) VALUES
+                (1, 'a@x.be', 70), (1, 'b@x.be', 40), (1, 'deleted@x.be', 1);
+             INSERT INTO scored_mail (account_id, msg_id, sent) VALUES (1, '<b>', 0), (1, '<deleted>', 0);",
+        )
+        .unwrap();
+        let store = Store::init(conn).unwrap();
+        let scores = store.list_people().unwrap().iter().map(|p| p.score).collect::<Vec<_>>();
+        assert_eq!(scores, [1, 1, 0], "keep addresses from deleted mail without an unverifiable score");
+        let copy = MessageHeaders {
+            uid: 5,
+            subject: "a".into(),
+            from: Some(Address { name: None, email: "a@x.be".into() }),
+            to: Vec::new(),
+            date: 1,
+            flags: Flags::default(),
+            size: 0,
+            message_id_header: None,
+            has_attachments: false,
+            references: Vec::new(),
+        };
+        store.upsert_messages(rustle_domain::FolderId(1), &[copy]).unwrap();
+        assert_eq!(store.list_people().unwrap()[0].score, 1);
+    }
 
     #[test]
     fn label_copies_and_uid_changes_do_not_inflate_suggestions() {

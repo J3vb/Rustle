@@ -474,3 +474,20 @@ async fn a_return_copied_before_a_store_refusal_still_skips_the_rules() {
     assert_eq!(report.new_mail.len(), 1);
     assert_eq!(report.new_mail[0].subject, "new");
 }
+
+#[tokio::test]
+async fn moving_mail_without_a_message_id_does_not_inflate_suggestions() {
+    let s = with_trash();
+    let uid = s.server.deliver_without_id("INBOX", "Quote", "a@example.org", 100);
+    s.sync().await;
+    s.server.expunge("INBOX", uid);
+    s.sync().await;
+    s.server.deliver_without_id("Archive", "Quote", "a@example.org", 100);
+    s.sync().await;
+    let archived = s.store.list_messages(folder(&s, "Archive").id, 10, 0).unwrap();
+    assert_eq!(archived.len(), 1);
+    assert!(archived[0].message_id_header.is_none());
+    let people = s.store.list_people().unwrap();
+    assert_eq!(people.len(), 1);
+    assert_eq!(people[0].score, 1, "same mail, even when the source disappeared before the copy arrived");
+}

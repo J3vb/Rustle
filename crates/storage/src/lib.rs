@@ -33,6 +33,7 @@ pub mod vault;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use rusqlite::functions::FunctionFlags;
 use rusqlite::{Connection, OptionalExtension, params};
 use rustle_domain::{
     Account, AccountConfig, AccountId, Address, AuthKind, Flags, Folder, FolderId, FolderRole, MessageId,
@@ -142,6 +143,11 @@ impl Store {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "temp_store", "MEMORY")?; // Sorting never spills plain text to disk.
         migrate(&mut conn)?;
+        // SQLite's lower() only handles ASCII. Match each card before grouping shared addresses.
+        let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
+        conn.create_scalar_function("rustle_lower", 1, flags, |ctx| {
+            Ok(ctx.get::<Option<String>>(0)?.map(|s| s.to_lowercase()))
+        })?;
         Ok(Self { conn: Arc::new(Mutex::new(conn)) })
     }
 
@@ -894,6 +900,9 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     for (i, sql) in MIGRATIONS.iter().enumerate().skip(current as usize) {
         let version = i as u32 + 1;
         tx.execute_batch(sql)?;
+        if version == 46 {
+            contacts::rebuild_scores(&tx)?;
+        }
         tx.pragma_update(None, "user_version", version)?;
         info!(version, "database migrated");
     }

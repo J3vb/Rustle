@@ -230,3 +230,31 @@ fn an_unsent_member_cannot_move_to_another_group(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("enter");
     assert!(store.groups().unwrap().iter().all(|g| g.members.is_empty()));
 }
+
+#[gpui::test]
+fn an_unreviewed_group_cannot_start_mail_until_its_address_is_confirmed(cx: &mut TestAppContext) {
+    let (view, store, _rec, cx) = open_contacts(cx);
+    let id = store.save_own_contact(None, "Alex", &["old@example.org".into()], 1).unwrap();
+    let group = store.add_group("Family").unwrap().unwrap();
+    store.add_to_group(group, "", "old@example.org").unwrap();
+    view.update(cx, |v, cx| v.contacts.update(cx, |c, cx| c.reload(&store, cx)));
+    cx.run_until_parked();
+    click(cx, "contacts-group-0");
+    view.update(cx, |v, cx| {
+        v.contacts.update(cx, |c, cx| {
+            // Show the same review state as the storage upgrade test.
+            c.own.groups[0].unconfirmed.push("old@example.org".into());
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("group-write").is_none());
+    assert!(cx.debug_bounds("group-keep-0").is_some());
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(compose_of(&view, cx).is_none());
+    click(cx, "group-follow-0-0");
+    assert!(cx.debug_bounds("group-write").is_some());
+    store.save_own_contact(Some(id), "Alex", &["new@example.org".into()], 2).unwrap();
+    assert_eq!(store.groups().unwrap()[0].members[0].1, "new@example.org");
+}

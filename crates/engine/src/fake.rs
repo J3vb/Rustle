@@ -349,6 +349,15 @@ impl FakeBackend {
         self.deliver_with_raw(path, subject, from, date, plain_mail(subject, from))
     }
 
+    /// Deliver a message without the fallback Message-ID normally supplied by this fake server.
+    pub fn deliver_without_id(&self, path: &str, subject: &str, from: &str, date: i64) -> u32 {
+        let mut state = self.state.lock().expect("fake server lock");
+        let uid = insert_mail(&mut state, path, subject, from, date, plain_mail(subject, from));
+        let folder = state.folders.get_mut(path).expect("no such fake folder");
+        folder.messages.get_mut(&uid).expect("just delivered").message_id_header = None;
+        uid
+    }
+
     /// Deliver a message with a given full source.
     pub fn deliver_with_raw(&self, path: &str, subject: &str, from: &str, date: i64, raw: Vec<u8>) -> u32 {
         insert_mail(&mut self.state.lock().unwrap(), path, subject, from, date, raw)

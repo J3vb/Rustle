@@ -3,6 +3,7 @@
 use rusqlite::{OptionalExtension, params};
 use rustle_domain::{Account, AccountId, Folder, FolderId, FolderRole, MessageHeaders, MessageId};
 
+use crate::contacts::{Scores, score_key};
 use crate::{LOCAL_FLAGS_WIN, Result, Store, StoreError, threads, write_tx};
 
 /// During a network operation the mail is hidden, but its original row, body,
@@ -225,13 +226,7 @@ impl Store {
                 })
                 .optional()?
                 .ok_or_else(|| StoreError::NotFound(folder.to_string()))?;
-            // People seen in new mail, for suggestions: who wrote it, and who you wrote to.
-            let mut person = tx.prepare(
-                "INSERT INTO known_addresses (account_id, email, name, score)
-                 SELECT ?1, lower(?2), NULLIF(trim(?3), ''), ?4 WHERE ?2 LIKE '%@%'
-                 ON CONFLICT (account_id, email) DO UPDATE SET
-                    score = score + excluded.score, name = COALESCE(excluded.name, name)",
-            )?;
+            let mut scores = Scores::new(&tx)?;
             let mut known = tx.prepare("SELECT 1 FROM messages WHERE folder_id = ?1 AND uid = ?2")?;
             let mut stmt = tx.prepare(
                 // Never the id of a deleted mail (migration 34).
@@ -273,18 +268,15 @@ impl Store {
                     let row = tx.last_insert_rowid();
                     added.push((m.uid, MessageId(row)));
                     threads::join_thread(&tx, account, row, &m.subject, m.message_id_header.as_deref(), &m.references)?;
-                    let first =
-                        |sent: bool| crate::contacts::first_scored(&tx, account, m.message_id_header.as_deref(), sent);
-                    if let Some(from) = &m.from
-                        && first(false)?
-                    {
-                        person.execute(params![account, from.email, from.name, 1])?;
-                    }
-                    if sent && first(true)? {
-                        for to in &m.to {
-                            person.execute(params![account, to.email, to.name, 3])?;
-                        }
-                    }
+                    let key = score_key(
+                        m.message_id_header.as_deref(),
+                        &m.subject,
+                        m.from.as_ref(),
+                        &to_json,
+                        m.date,
+                        m.size as i64,
+                    );
+                    scores.count(account, &key, sent, m.from.as_ref(), &m.to)?;
                 }
             }
         }

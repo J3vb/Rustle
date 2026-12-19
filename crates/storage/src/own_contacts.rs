@@ -19,6 +19,8 @@ pub struct Group {
     pub name: String,
     /// (name, address), the address in lower case.
     pub members: Vec<(String, String)>,
+    /// Addresses carried over from versions that could guess the wrong contact.
+    pub unconfirmed: Vec<String>,
 }
 
 /// A name as stored: one line, no control characters, trimmed, at most `MAX_NAME` characters.
@@ -158,7 +160,7 @@ impl Store {
     pub fn groups(&self) -> Result<Vec<Group>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT g.id, g.name, m.name, m.email FROM contact_groups g
+            "SELECT g.id, g.name, m.name, m.email, m.needs_review FROM contact_groups g
                LEFT JOIN contact_group_members m ON m.group_id = g.id
               ORDER BY g.name COLLATE NOCASE, g.id, m.email",
         )?;
@@ -167,10 +169,14 @@ impl Store {
         while let Some(r) = rows.next()? {
             let id: i64 = r.get(0)?;
             if groups.last().is_none_or(|g| g.id != id) {
-                groups.push(Group { id, name: r.get(1)?, members: Vec::new() });
+                groups.push(Group { id, name: r.get(1)?, members: Vec::new(), unconfirmed: Vec::new() });
             }
             if let (Some(name), Some(email)) = (r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?) {
-                groups.last_mut().expect("pushed above").members.push((name, email));
+                let group = groups.last_mut().expect("pushed above");
+                if r.get::<_, bool>(4)? {
+                    group.unconfirmed.push(email.clone());
+                }
+                group.members.push((name, email));
             }
         }
         Ok(groups)
@@ -252,11 +258,21 @@ impl Store {
         let n = tx.execute(
             "INSERT INTO contact_group_members (group_id, email, name, contact_id)
              SELECT id, ?2, ?3, ?4 FROM contact_groups WHERE id = ?1
-             ON CONFLICT (group_id, email) DO UPDATE SET name = excluded.name, contact_id = excluded.contact_id",
+             ON CONFLICT (group_id, email) DO UPDATE SET
+                 name = excluded.name, contact_id = excluded.contact_id, needs_review = 0",
             params![group, email, name, contact],
         )?;
         tx.commit()?;
         Ok(n > 0)
+    }
+
+    /// Keep a legacy entry independent. A stale click must never detach a newly linked contact.
+    pub fn keep_group_address(&self, group: i64, email: &str) -> Result<()> {
+        self.conn().execute(
+            "UPDATE contact_group_members SET needs_review = 0 WHERE group_id = ?1 AND email = ?2 AND needs_review = 1",
+            params![group, email],
+        )?;
+        Ok(())
     }
 
     pub fn remove_from_group(&self, group: i64, email: &str) -> Result<()> {
@@ -337,6 +353,41 @@ mod tests {
         assert!(s.save_own_contact(Some(id), "New", &many, 2).is_err());
         assert!(s.save_own_contact(Some(id), &"é".repeat(MAX_NAME + 1), &old, 3).is_err());
         assert_eq!(s.own_contact(id).unwrap(), Some(("Ann".into(), old)));
+    }
+
+    #[test]
+    fn upgrading_preserves_group_addresses_until_the_owner_confirms_each_link() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        for migration in &crate::MIGRATIONS[..36] {
+            conn.execute_batch(migration).unwrap();
+        }
+        conn.execute_batch(
+            "PRAGMA user_version = 36;
+             INSERT INTO own_contacts (id, name, created_at) VALUES (1, 'Ann', 1), (2, 'Bob', 1), (3, 'Chris', 1);
+             INSERT INTO own_contact_emails (contact_id, email) VALUES
+                (1, 'ann@example.org'), (2, 'team@example.org'), (3, 'team@example.org');
+             INSERT INTO contact_groups (id, name) VALUES (1, 'Family'), (2, 'Friends');
+             INSERT INTO contact_group_members (group_id, email, name) VALUES
+                (1, 'ann@example.org', 'Ann'), (1, 'team@example.org', ''), (2, 'team@example.org', 'Bob');",
+        )
+        .unwrap();
+        let store = Store::init(conn).unwrap();
+        let groups = store.groups().unwrap();
+        assert_eq!(groups[0].unconfirmed, ["ann@example.org", "team@example.org"]);
+        assert_eq!(groups[1].unconfirmed, ["team@example.org"]);
+
+        // Even a perfect name/address match may have been typed independently.
+        store.save_own_contact(Some(1), "Anna", &["other@example.org".into()], 2).unwrap();
+        store.delete_own_contact(1).unwrap();
+        assert_eq!(store.groups().unwrap(), groups);
+        store.keep_group_address(1, "ann@example.org").unwrap();
+        assert!(store.add_contact_to_group(1, 3, "team@example.org").unwrap());
+        store.save_own_contact(Some(3), "Chris", &["new@example.org".into()], 2).unwrap();
+        let after = store.groups().unwrap();
+        assert!(after[0].unconfirmed.is_empty());
+        assert_eq!(after[0].members[0], ("Ann".to_string(), "ann@example.org".to_string()));
+        assert_eq!(after[0].members[1], ("Chris".to_string(), "new@example.org".to_string()));
+        assert_eq!(after[1], groups[1], "the other group still needs its own decision");
     }
 
     #[test]

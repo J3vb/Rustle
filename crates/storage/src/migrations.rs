@@ -707,4 +707,22 @@ pub const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE rules ADD COLUMN detached_path TEXT;
     "#,
+    // 46: Review legacy group members and count each mail once for address suggestions.
+    r#"
+    -- Older group rows did not record whether the address was typed or chosen
+    -- from a card. Even links guessed in migration 37 need confirmation.
+    ALTER TABLE contact_group_members ADD COLUMN needs_review INTEGER NOT NULL DEFAULT 0;
+    UPDATE contact_group_members SET needs_review = 1, contact_id = NULL;
+
+    -- Rebuild rankings from retained headers in this transaction. Text keys are
+    -- Message-IDs, binary keys are header fingerprints when that ID is absent.
+    ALTER TABLE scored_mail RENAME TO prior_scored_mail;
+    CREATE TABLE scored_mail (
+        account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        msg_id BLOB NOT NULL,
+        sent INTEGER NOT NULL,
+        PRIMARY KEY (account_id, msg_id, sent)
+    ) WITHOUT ROWID;
+    UPDATE known_addresses SET score = 0;
+    "#,
 ];

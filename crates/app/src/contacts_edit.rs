@@ -76,8 +76,11 @@ pub fn parse_member(text: &str) -> Option<(String, String)> {
 }
 
 /// Everyone in a group, as the To field takes them.
-pub fn group_recipients(group: &Group) -> String {
-    group.members.iter().map(|(name, email)| recipient(name, email)).collect::<Vec<_>>().join(", ")
+fn group_recipients(group: &Group) -> Option<String> {
+    if !group.unconfirmed.is_empty() || group.members.is_empty() {
+        return None;
+    }
+    Some(group.members.iter().map(|(name, email)| recipient(name, email)).collect::<Vec<_>>().join(", "))
 }
 
 fn button(name: String, label: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
@@ -427,10 +430,8 @@ impl ContactsView {
     }
 
     pub(crate) fn write_to_group(&mut self, cx: &mut Context<Self>) {
-        if let Some(g) = self.own.group()
-            && !g.members.is_empty()
-        {
-            cx.emit(ContactsEvent::Write(group_recipients(g), None));
+        if let Some(to) = self.own.group().and_then(group_recipients) {
+            cx.emit(ContactsEvent::Write(to, None));
         }
     }
 
@@ -562,6 +563,42 @@ impl ContactsView {
             })
     }
 
+    fn review_address(&self, group: i64, n: usize, email: &str, cx: &mut Context<Self>) -> gpui::Div {
+        let keep = email.to_string();
+        let keep_button = button(format!("group-keep-{n}"), "Keep fixed address");
+        let keep_button = keep_button.on_click(cx.listener(move |this, ev, _, cx| {
+            if single(ev) {
+                this.confirm_address(group, &keep, None, cx);
+            }
+        }));
+        let mut choices = div().flex().flex_none().flex_wrap().gap_1().px(px(14.)).pb(px(10.)).child(keep_button);
+        for (i, (id, person)) in self.state.local_contacts(email).enumerate() {
+            let address = email.to_string();
+            let label = format!("Follow {} (#{id})", person.label());
+            let follow = button(format!("group-follow-{n}-{i}"), label);
+            choices = choices.child(follow.on_click(cx.listener(move |this, ev, _, cx| {
+                if single(ev) {
+                    this.confirm_address(group, &address, Some(id), cx);
+                }
+            })));
+        }
+        choices
+    }
+
+    fn confirm_address(&mut self, group: i64, email: &str, contact: Option<i64>, cx: &mut Context<Self>) {
+        let result = match contact {
+            Some(id) => self.own.store.add_contact_to_group(group, id, email),
+            None => self.own.store.keep_group_address(group, email).map(|()| true),
+        };
+        match result {
+            Ok(true) => self.own.error = None,
+            Ok(false) => self.own.error = Some("The group changed. Check this address again.".into()),
+            Err(e) => self.own.failed("Confirming the address", e),
+        }
+        self.own.reload_groups(cx);
+        cx.notify();
+    }
+
     /// The middle column when a group is open: who is in it.
     pub(crate) fn render_group_members(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let mut list = div().id("group-members").flex().flex_col().flex_1().min_h_0().overflow_y_scroll();
@@ -626,6 +663,9 @@ impl ContactsView {
                             })),
                     ),
             );
+            if g.unconfirmed.contains(email) {
+                list = list.child(self.review_address(id, n, email, cx));
+            }
         }
         list
     }
@@ -694,7 +734,7 @@ impl ContactsView {
                 div()
                     .flex()
                     .gap_2()
-                    .when(!empty, |d| {
+                    .when(!empty && g.unconfirmed.is_empty(), |d| {
                         d.child(
                             button("group-write".into(), "Write mail to the group")
                                 .bg(Theme::accent())
@@ -714,6 +754,12 @@ impl ContactsView {
                             })),
                     ),
             )
+            .when(!g.unconfirmed.is_empty(), |d| {
+                d.child(div().text_sm().text_color(Theme::bright()).child(
+                    "Review the old addresses before writing. Keep each address fixed, follow a local contact, \
+                     or remove it and add the correct address.",
+                ))
+            })
             .child(div().pt_2().text_xs().text_color(Theme::muted()).child("Add someone"))
             .child(
                 div()
@@ -769,11 +815,15 @@ mod tests {
         assert_eq!(parse_member("Ann <ann@example.org>, Bob <bob@example.org>"), None);
         assert_eq!(parse_member("ann@example.org, Bob <bob@example.org>"), None);
         assert_eq!(parse_member("just a name"), None);
-        let g = Group {
+        let mut g = Group {
             id: 1,
             name: "Family".into(),
+            unconfirmed: Vec::new(),
             members: vec![("Peeters, Bob".into(), "bob@example.org".into()), (String::new(), "c@example.org".into())],
         };
-        assert_eq!(group_recipients(&g), "\"Peeters, Bob\" <bob@example.org>, c@example.org");
+        let recipients = "\"Peeters, Bob\" <bob@example.org>, c@example.org";
+        assert_eq!(group_recipients(&g).as_deref(), Some(recipients));
+        g.unconfirmed.push("c@example.org".into());
+        assert_eq!(group_recipients(&g), None, "never silently send to a partial or unreviewed group");
     }
 }

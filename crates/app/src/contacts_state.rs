@@ -201,6 +201,14 @@ impl ContactsState {
         &self.query
     }
 
+    /// Offer every local card for a shared address, independent of the current list filter.
+    pub fn local_contacts(&self, email: &str) -> impl Iterator<Item = (i64, &Person)> {
+        self.all.iter().filter_map(move |p| {
+            let id = p.own?;
+            p.emails.iter().any(|e| e == email).then_some((id, p))
+        })
+    }
+
     pub fn has_query(&self) -> bool {
         !self.query.trim().is_empty()
     }
