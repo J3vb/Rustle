@@ -421,6 +421,13 @@ async fn sync_calendars_round(
             Ok(Some(home)) => {
                 info!("calendar server found");
                 store.set_dav_endpoint(account.id, CALDAV, Some(&home), now)?;
+                // A new address saved between the check above and this write must not keep
+                // the old server: saving forgets what was found after it saved the address,
+                // so looking again after the write catches the rest.
+                if address_changed()? {
+                    store.forget_dav_endpoint(account.id, CALDAV)?;
+                    return Ok(Round::AddressChanged);
+                }
                 home
             }
             // Gmail and Outlook always have a calendar: a refusal means the sign-in lacks calendar access.

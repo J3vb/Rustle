@@ -44,7 +44,10 @@ fn an_invitation_in_a_mail_shows_a_card_and_accept_sends_the_answer(cx: &mut Tes
     assert!(cx.debug_bounds("invite-accept-chosen").is_some(), "the card shows what was answered");
     assert_eq!(store.invite_answer(account, MEETING).unwrap().unwrap().answer, "accepted");
 
-    // Changed your mind: the new answer is sent and replaces the old one.
+    // Changed your mind (once the first answer is in the Outbox): the new answer is sent
+    // and replaces the old one.
+    rec.events.try_send(Event::SendQueued { account, id: rustle_domain::OutboxId(1) }).unwrap();
+    cx.run_until_parked();
     let decline = center(cx, "invite-decline");
     cx.simulate_click(decline, Modifiers::none());
     match &rec.take()[..] {

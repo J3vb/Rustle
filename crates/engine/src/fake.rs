@@ -44,6 +44,10 @@ struct State {
     fail_folder: Option<String>,
     raw_fetches: u32,
     fail_actions: bool,
+    /// Flag changes the server still takes before it refuses the rest (`None`: no limit).
+    stores_before_failing: Option<usize>,
+    /// The next move fails, and a mail with this (subject, sender) lands in INBOX meanwhile.
+    pub(super) arrives_on_failed_move: Option<(String, String)>,
     fail_as_not_understood: bool,
     half_read: Option<String>,
     generation: u32,
@@ -333,36 +337,17 @@ impl FakeBackend {
 
     /// Deliver a message; returns its UID. Its body says "Body of <subject>".
     pub fn deliver(&self, path: &str, subject: &str, from: &str, date: i64) -> u32 {
-        let raw = format!(
-            "From: {from}\r\nTo: me@example.com\r\nSubject: {subject}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nBody of {subject}\r\n"
-        );
-        self.deliver_with_raw(path, subject, from, date, raw.into_bytes())
+        self.deliver_with_raw(path, subject, from, date, plain_mail(subject, from))
     }
 
     /// Deliver a message with a given full source.
     pub fn deliver_with_raw(&self, path: &str, subject: &str, from: &str, date: i64, raw: Vec<u8>) -> u32 {
-        let parsed = rustle_protocol::headers::parse(&raw);
-        let mut st = self.state.lock().unwrap();
-        let f = st.folders.get_mut(path).expect("no such fake folder");
-        let uid = f.next_uid;
-        f.next_uid += 1;
-        f.raw.insert(uid, raw);
-        f.messages.insert(
-            uid,
-            MessageHeaders {
-                uid,
-                subject: subject.into(),
-                from: Some(Address { name: None, email: from.into() }),
-                to: vec![Address { name: None, email: "me@example.com".into() }],
-                date,
-                flags: Flags::default(),
-                size: 1024,
-                message_id_header: parsed.message_id.or_else(|| Some(format!("<{uid}.{date}@fake>"))),
-                has_attachments: parsed.has_attachments,
-                references: parsed.references,
-            },
-        );
-        uid
+        insert_mail(&mut self.state.lock().unwrap(), path, subject, from, date, raw)
+    }
+
+    /// The next move fails, and in that moment a mail from `from` lands in INBOX.
+    pub fn next_move_fails_as_mail_arrives(&self, subject: &str, from: &str) {
+        self.state.lock().unwrap().arrives_on_failed_move = Some((subject.into(), from.into()));
     }
 
     /// Make the server claim another size for a message (as RFC822.SIZE).
@@ -399,6 +384,11 @@ impl FakeBackend {
     /// Make body fetches and flag changes fail, to test error handling.
     pub fn fail_actions(&self, fail: bool) {
         self.state.lock().unwrap().fail_actions = fail;
+    }
+
+    /// The server takes `count` more flag change commands, then refuses every later one.
+    pub fn fail_stores_after(&self, count: usize) {
+        self.state.lock().unwrap().stores_before_failing = Some(count);
     }
 
     /// The next look at this folder gets an answer that cannot be read. The connection
@@ -726,3 +716,34 @@ h1{margin:0;color:#b4552d} th{text-align:left;border-bottom:2px solid #b4552d;pa
 <tr><td><b>Both together</b></td><td class=\"price\"><b>&euro;8.00</b></td></tr></table>\
 <p style=\"margin-top:20px\"><a class=\"button\" href=\"https://example.com\">Visit the shop</a></p>\
 </td></tr></table></td></tr></table></body></html>\r\n";
+
+fn insert_mail(st: &mut State, path: &str, subject: &str, from: &str, date: i64, raw: Vec<u8>) -> u32 {
+    let parsed = rustle_protocol::headers::parse(&raw);
+    let f = st.folders.get_mut(path).expect("no such fake folder");
+    let uid = f.next_uid;
+    f.next_uid += 1;
+    f.raw.insert(uid, raw);
+    f.messages.insert(
+        uid,
+        MessageHeaders {
+            uid,
+            subject: subject.into(),
+            from: Some(Address { name: None, email: from.into() }),
+            to: vec![Address { name: None, email: "me@example.com".into() }],
+            date,
+            flags: Flags::default(),
+            size: 1024,
+            message_id_header: parsed.message_id.or_else(|| Some(format!("<{uid}.{date}@fake>"))),
+            has_attachments: parsed.has_attachments,
+            references: parsed.references,
+        },
+    );
+    uid
+}
+
+fn plain_mail(subject: &str, from: &str) -> Vec<u8> {
+    format!(
+        "From: {from}\r\nTo: me@example.com\r\nSubject: {subject}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nBody of {subject}\r\n"
+    )
+    .into_bytes()
+}

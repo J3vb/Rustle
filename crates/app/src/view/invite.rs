@@ -155,6 +155,9 @@ impl MailView {
         else {
             return;
         };
+        if !self.may_send_now(cx) {
+            return;
+        }
         let organizer = draft.to.first().cloned().unwrap_or_default();
         tracing::info!(account = account.id.0, answer = answer.as_str(), "invitation answered");
         self.engine.send(Command::Send { account: account.id, draft, source: None });

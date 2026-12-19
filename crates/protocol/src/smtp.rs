@@ -279,6 +279,15 @@ fn transport(
         .build())
 }
 
+/// The connection broke after it was set up (a reset, or the server hung up without an
+/// answer). The server may have taken the mail just before, so sending it again by itself
+/// could send it twice. Failing to connect at all is a different kind and is retried.
+fn cut_off_mid_session(e: &lettre::transport::smtp::Error) -> bool {
+    // lettre has no `is_network()`; its kind shows only in the debug text. A test with a
+    // server that hangs up after the mail pins this down.
+    e.is_response() || format!("{e:?}").contains("kind: Network")
+}
+
 /// True when the SMTP server returned a structured RFC 4954 permanent authentication failure
 /// (530 Authentication required, 534 mechanism too weak, or 535 credentials invalid).
 fn is_smtp_auth_error(e: &lettre::transport::smtp::Error) -> bool {
@@ -326,7 +335,7 @@ pub async fn send(
                 ProtocolError::Auth(e.to_string())
             } else if e.is_permanent() {
                 ProtocolError::Rejected(e.to_string())
-            } else if e.is_timeout() {
+            } else if e.is_timeout() || cut_off_mid_session(&e) {
                 ProtocolError::SendUncertain(e.to_string())
             } else {
                 ProtocolError::Smtp(e.to_string())
@@ -363,6 +372,63 @@ mod tests {
         let server = ServerConfig { host: "127.0.0.1".into(), port, security: Security::Plain };
         let creds = Credentials::Password("pw".into());
         assert!(check(&server, "me", &creds).await.is_err());
+    }
+
+    /// A tiny SMTP server that takes the whole mail and then hangs up without an answer.
+    async fn hanging_up_server() -> u16 {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            write.write_all(b"220 hi\r\n").await.unwrap();
+            let mut lines = BufReader::new(read).lines();
+            let mut in_data = false;
+            while let Ok(Some(line)) = lines.next_line().await {
+                let reply: &[u8] = if in_data {
+                    if line == "." {
+                        return;
+                    }
+                    continue;
+                } else if line.starts_with("EHLO") {
+                    b"250-hi\r\n250 AUTH PLAIN LOGIN\r\n"
+                } else if line.starts_with("AUTH") {
+                    b"235 ok\r\n"
+                } else if line.starts_with("DATA") {
+                    in_data = true;
+                    b"354 go\r\n"
+                } else {
+                    b"250 ok\r\n"
+                };
+                write.write_all(reply).await.unwrap();
+            }
+        });
+        port
+    }
+
+    fn test_mail() -> Message {
+        build(&Draft { from: "me@example.com", to: &["a@example.com"], subject: "Hi", body: "Hello" }).unwrap()
+    }
+
+    /// Audit M8: the server took the mail and the line broke before its answer. Sending it
+    /// again by itself sent it twice.
+    #[tokio::test]
+    async fn a_line_that_breaks_after_the_mail_is_uncertain() {
+        let port = hanging_up_server().await;
+        let server = ServerConfig { host: "127.0.0.1".into(), port, security: Security::Plain };
+        let err = send(&server, "me", &Credentials::Password("pw".into()), test_mail()).await.unwrap_err();
+        assert!(matches!(err, ProtocolError::SendUncertain(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn no_server_at_all_is_a_plain_failure_that_is_retried() {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let server = ServerConfig { host: "127.0.0.1".into(), port, security: Security::Plain };
+        let err = send(&server, "me", &Credentials::Password("pw".into()), test_mail()).await.unwrap_err();
+        assert!(matches!(err, ProtocolError::Smtp(_)), "{err:?}");
     }
 
     #[test]

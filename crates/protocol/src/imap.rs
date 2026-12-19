@@ -14,6 +14,9 @@ use crate::timeout::IdleTimeout;
 use crate::tls::{MaybeTls, wrap_tls};
 use crate::{ProtocolError, headers, uidset};
 
+mod names;
+pub(crate) use names::{canonical_mailbox, encode_wire_mailbox, validate_search_key};
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long the server may stay silent in the middle of a command before we give up.
 const IO_TIMEOUT: Duration = Duration::from_secs(90);
@@ -106,6 +109,9 @@ pub struct ImapConnection {
     /// A folder was opened on this connection once. The server then stays in the Selected
     /// state (also after RENAME or DELETE), where ENABLE is not allowed (RFC 5161 §3.1).
     ever_selected: bool,
+    /// The server told of new or removed mail in the open folder in the middle of another
+    /// command. Such a line is not sent again, so the next wait for news ends at once.
+    news: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -173,69 +179,6 @@ pub(crate) fn validate_imap_flag(flag: &str) -> Result<(), ProtocolError> {
     Ok(())
 }
 
-/// Reject IMAP search keys containing control characters or unbalanced grouping/quoting.
-pub(crate) fn validate_search_key(key: &str) -> Result<(), ProtocolError> {
-    if key.trim().is_empty() || key.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return Err(ProtocolError::Imap(async_imap::error::Error::Bad("invalid IMAP search key".into())));
-    }
-    let mut depth = 0i32;
-    let mut in_quotes = false;
-    let mut escaped = false;
-    for b in key.bytes() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match b {
-            b'\\' if in_quotes => escaped = true,
-            b'"' => in_quotes = !in_quotes,
-            // `{N}` starts a literal: the server would read the next command as its text.
-            b'{' | b'}' if !in_quotes => {
-                return Err(ProtocolError::Imap(async_imap::error::Error::Bad("literal in IMAP search key".into())));
-            }
-            b'(' if !in_quotes => depth += 1,
-            b')' if !in_quotes => {
-                depth -= 1;
-                if depth < 0 {
-                    return Err(ProtocolError::Imap(async_imap::error::Error::Bad(
-                        "unbalanced IMAP search key".into(),
-                    )));
-                }
-            }
-            _ => {}
-        }
-    }
-    if in_quotes || depth != 0 {
-        return Err(ProtocolError::Imap(async_imap::error::Error::Bad("unterminated IMAP search key".into())));
-    }
-    Ok(())
-}
-
-/// Encode a canonical mailbox path (Modified UTF-7 from storage/`LIST`, or raw UTF-8) for the wire:
-/// - When `UTF8=ACCEPT` is enabled (RFC 6855 §3), servers expect raw UTF-8, so stored Modified UTF-7
-///   paths (e.g. `Caf&AOk-`, `Tom &- Jerry`) are decoded to UTF-8.
-/// - Otherwise, non-ASCII UTF-8 paths are encoded as RFC 3501 Modified UTF-7 while ASCII paths
-///   (including already-encoded Modified UTF-7) pass through unchanged.
-pub(crate) fn encode_wire_mailbox(path: &str, utf8_enabled: bool) -> std::borrow::Cow<'_, str> {
-    if utf8_enabled {
-        if path.contains('&') {
-            std::borrow::Cow::Owned(rustle_domain::decode_folder_name(path))
-        } else {
-            std::borrow::Cow::Borrowed(path)
-        }
-    } else if path.is_ascii() {
-        std::borrow::Cow::Borrowed(path)
-    } else {
-        std::borrow::Cow::Owned(rustle_domain::encode_folder_name(path))
-    }
-}
-
-/// Normalize a server `LIST` mailbox name into Rustle's canonical Modified UTF-7 path form so
-/// stored folder paths stay identical whether or not `ENABLE UTF8=ACCEPT` was negotiated.
-pub(crate) fn canonical_mailbox(name: &str, utf8_enabled: bool) -> String {
-    if utf8_enabled { rustle_domain::encode_folder_name(name) } else { name.to_string() }
-}
-
 impl ImapConnection {
     pub async fn connect(server: &ServerConfig, username: &str, creds: &Credentials) -> Result<Self, ProtocolError> {
         Self::connect_with_timeout(server, username, creds, IO_TIMEOUT).await
@@ -298,6 +241,7 @@ impl ImapConnection {
             changed_since_refused: false,
             open: None,
             ever_selected: false,
+            news: false,
         })
     }
 
@@ -350,6 +294,7 @@ impl ImapConnection {
         let wire = self.wire_mailbox(path).await.into_owned();
         self.reset_budget();
         self.ever_selected = true;
+        self.news = false;
         let mb = self.session.examine(&wire).await?;
         let status = RemoteFolderStatus::of(&mb);
         debug!(?status, "examined");
@@ -425,7 +370,13 @@ impl ImapConnection {
                             other => Err(Imap::Io(std::io::Error::other(format!("{other:?}: {said}"))).into()),
                         };
                     }
-                    other => each(other),
+                    other => {
+                        use async_imap::imap_proto::MailboxDatum;
+                        if matches!(other, Response::MailboxData(MailboxDatum::Exists(_)) | Response::Expunge(_)) {
+                            self.news = true;
+                        }
+                        each(other)
+                    }
                 }
             }
         }
@@ -574,6 +525,7 @@ impl ImapConnection {
         let wire = self.wire_mailbox(path).await.into_owned();
         self.reset_budget();
         self.ever_selected = true;
+        self.news = false;
         let mb = self.session.select(&wire).await?;
         let status = RemoteFolderStatus::of(&mb);
         self.open = Some(OpenFolder { path: path.to_string(), writable: true, status });
@@ -687,7 +639,9 @@ impl ImapConnection {
             let mut confirmed = false;
             if self
                 .ask("ENABLE UTF8=ACCEPT", |line| {
+                    // `* CAPABILITY` parses to the same type; only `* ENABLED` lacks IMAP4rev1.
                     if let Response::Capabilities(list) = line
+                        && !list.contains(&Capability::Imap4rev1)
                         && list.iter().any(
                             |cap| matches!(cap, Capability::Atom(atom) if atom.eq_ignore_ascii_case("UTF8=ACCEPT")),
                         )
@@ -742,7 +696,11 @@ impl ImapConnection {
     /// it cannot be used again, which is why this takes the connection and hands it back.
     #[instrument(skip(self), fields(host = %self.host))]
     pub async fn idle(self, max: Duration) -> Result<(Self, IdleEnd), ProtocolError> {
-        let Self { mut session, host, caps, utf8_enabled, changed_since_refused, open, ever_selected } = self;
+        if self.news {
+            debug!("news came in during the last command; not waiting");
+            return Ok((Self { news: false, ..self }, IdleEnd::Changed));
+        }
+        let Self { mut session, host, caps, utf8_enabled, changed_since_refused, open, ever_selected, .. } = self;
         session.as_mut().set_read_budget(Some(COMMAND_READ_BUDGET));
         let mut handle = session.idle();
         handle.init().await?;
@@ -763,7 +721,7 @@ impl ImapConnection {
         let mut session = handle.done().await?;
         session.as_mut().set_read_budget(Some(COMMAND_READ_BUDGET));
         debug!(?end, "wait for news ended");
-        Ok((Self { session, host, caps, utf8_enabled, changed_since_refused, open, ever_selected }, end))
+        Ok((Self { session, host, caps, utf8_enabled, changed_since_refused, open, ever_selected, news: false }, end))
     }
 
     /// Move messages from the selected folder to `dest`. Uses MOVE when the

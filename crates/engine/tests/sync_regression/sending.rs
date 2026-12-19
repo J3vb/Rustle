@@ -183,6 +183,8 @@ async fn sent_copy_failure_still_counts_as_sent() {
     s.server.fail_actions(true);
     let report = s.pool().send(s.account.id, draft("anna@example.be")).await.unwrap();
     assert!(!report.saved_copy);
+    // Audit M8: the user is told there is no copy, not just "Sent".
+    assert!(report.copy_failed);
     assert_eq!(s.server.sent().len(), 1);
 }
 
@@ -213,7 +215,10 @@ fn engine_send_reports_and_refreshes_sent() {
     });
     // Into the outbox first, then out of it.
     assert!(matches!(events[0], Event::SendQueued { .. }), "{events:?}");
-    assert!(events.contains(&Event::MessageSent { account: s.account.id, saved_copy: true }), "{events:?}");
+    assert!(
+        events.contains(&Event::MessageSent { account: s.account.id, saved_copy: true, copy_failed: false }),
+        "{events:?}"
+    );
     assert!(s.store.outbox_list().unwrap().is_empty(), "sent mail leaves the outbox");
     let sent_folder = s.store.list_folders(s.account.id).unwrap().into_iter().find(|f| f.path == "Sent").unwrap();
     assert_eq!(sent_folder.total, 1, "the copy shows up after the refresh");

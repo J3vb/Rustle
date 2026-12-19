@@ -193,7 +193,7 @@ fn sent_mail_waits_in_the_outbox_and_the_window_shows_it(cx: &mut TestAppContext
 
     // Out: the list and the button go away.
     store.outbox_sent(id).unwrap();
-    rec.events.try_send(Event::MessageSent { account, saved_copy: true }).unwrap();
+    rec.events.try_send(Event::MessageSent { account, saved_copy: true, copy_failed: false }).unwrap();
     cx.run_until_parked();
     assert!(cx.debug_bounds("outbox").is_none());
     assert!(cx.debug_bounds("outbox-button").is_none());

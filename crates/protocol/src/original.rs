@@ -255,19 +255,11 @@ fn cleaned(html: &str, plain: bool) -> Option<(RcDom, Vec<String>)> {
     Some((dom, pictures))
 }
 
+/// Same list as the web view's `safe_image_mime` (icons are refused there, so they go here too).
 fn is_safe_raster_data_image(lower: &str) -> bool {
-    [
-        "data:image/png",
-        "data:image/jpeg",
-        "data:image/jpg",
-        "data:image/gif",
-        "data:image/webp",
-        "data:image/bmp",
-        "data:image/x-icon",
-        "data:image/vnd.microsoft.icon",
-    ]
-    .iter()
-    .any(|prefix| lower.strip_prefix(prefix).is_some_and(|rest| rest.starts_with([';', ','])))
+    ["data:image/png", "data:image/jpeg", "data:image/jpg", "data:image/gif", "data:image/webp", "data:image/bmp"]
+        .iter()
+        .any(|prefix| lower.strip_prefix(prefix).is_some_and(|rest| rest.starts_with([';', ','])))
 }
 
 /// Strip CSS `/* ... */` comments and decode simple `\` escapes so obfuscated
@@ -703,11 +695,10 @@ fn extract_links_from_dom(dom: &RcDom) -> std::collections::HashMap<String, Vec<
                     text_of_iterative(&node, &mut raw_text);
                 }
                 let text = raw_text.split_whitespace().collect::<Vec<_>>().join(" ");
-                if !text.is_empty() {
-                    let list = found.entry(key).or_default();
-                    if !list.contains(&text) {
-                        list.push(text);
-                    }
+                // A link with no text (a picture button) is kept too: the scam check needs it.
+                let list = found.entry(key).or_default();
+                if !text.is_empty() && !list.contains(&text) {
+                    list.push(text);
                 }
             }
         }
