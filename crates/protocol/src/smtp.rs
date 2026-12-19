@@ -283,9 +283,18 @@ fn transport(
 /// answer). The server may have taken the mail just before, so sending it again by itself
 /// could send it twice. Failing to connect at all is a different kind and is retried.
 fn cut_off_mid_session(e: &lettre::transport::smtp::Error) -> bool {
-    // lettre has no `is_network()`; its kind shows only in the debug text. A test with a
-    // server that hangs up after the mail pins this down.
-    e.is_response() || format!("{e:?}").contains("kind: Network")
+    // lettre 0.11.26 uses Connection for the TCP/TLS handshake and Network for
+    // subsequent I/O. It exposes neither as a predicate. Only trust the outer
+    // error kind, never a server's text inside the source.
+    let kind = format!("{e:?}");
+    e.is_response()
+        || kind.starts_with("lettre::transport::smtp::Error { kind: Network,")
+        || (e.is_timeout() && timeout_may_have_delivered(&kind))
+}
+
+fn timeout_may_have_delivered(kind: &str) -> bool {
+    // A changed or unknown error format must still stop automatic redelivery.
+    !kind.starts_with("lettre::transport::smtp::Error { kind: Connection,")
 }
 
 /// True when the SMTP server returned a structured RFC 4954 permanent authentication failure
@@ -335,7 +344,7 @@ pub async fn send(
                 ProtocolError::Auth(e.to_string())
             } else if e.is_permanent() {
                 ProtocolError::Rejected(e.to_string())
-            } else if e.is_timeout() || cut_off_mid_session(&e) {
+            } else if cut_off_mid_session(&e) {
                 ProtocolError::SendUncertain(e.to_string())
             } else {
                 ProtocolError::Smtp(e.to_string())
@@ -429,6 +438,20 @@ mod tests {
         let server = ServerConfig { host: "127.0.0.1".into(), port, security: Security::Plain };
         let err = send(&server, "me", &Credentials::Password("pw".into()), test_mail()).await.unwrap_err();
         assert!(matches!(err, ProtocolError::Smtp(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn only_a_timeout_before_the_connection_is_established_can_be_retried() {
+        // Use the real outer error kind without waiting for a TCP timeout.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let server = ServerConfig { host: "127.0.0.1".into(), port, security: Security::Plain };
+        let smtp = transport(&server, "me", &Credentials::Password("pw".into())).unwrap();
+        let error = smtp.test_connection().await.unwrap_err();
+        assert!(!timeout_may_have_delivered(&format!("{error:?}")));
+        assert!(timeout_may_have_delivered("lettre::transport::smtp::Error { kind: Network, source: TimedOut }"));
+        assert!(timeout_may_have_delivered("unknown timeout"));
     }
 
     #[test]
