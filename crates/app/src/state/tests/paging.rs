@@ -179,6 +179,25 @@ fn the_open_mail_past_a_filtered_page_must_still_match_the_filter() {
 }
 
 #[test]
+fn the_filtered_extra_row_is_unique_even_with_a_pending_delete() {
+    let (store, _, _) = store_with_many(MESSAGE_PAGE + 1);
+    let mut s = MailState::new(store.clone());
+    s.set_quick_filter(rustle_storage::QuickFilter { text: "a@b.c".into(), ..Default::default() });
+    s.sort_by(rustle_storage::SortBy::Read);
+    s.select_message(0);
+    let message = s.selected().unwrap().id;
+    let held = s.messages[1].id;
+    s.hold_back(&[held]);
+    let flags = Flags { seen: true, ..Default::default() };
+    store.set_message_flags(message, flags).unwrap();
+    s.apply_event(&Event::FlagsUpdated { message, flags });
+    assert_eq!(s.selected().unwrap().id, message);
+    assert_eq!(s.messages.iter().filter(|m| m.id == message).count(), 1);
+    assert_eq!(s.messages.len(), MESSAGE_PAGE as usize);
+    assert!(s.messages.iter().all(|m| m.id != held));
+}
+
+#[test]
 fn a_notice_can_reach_beyond_ten_pages_in_its_own_folder() {
     let (store, inbox, _) = store_with_many(MESSAGE_PAGE * 12);
     let wanted = store.list_messages(inbox, 1, 0).unwrap()[0].id;

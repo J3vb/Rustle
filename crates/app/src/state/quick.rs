@@ -158,6 +158,12 @@ impl MailState {
         if !folders.contains(&open.folder_id) || found[..page].iter().any(|m| m.id == open.id) {
             return;
         }
+        // A pending delete may make the extra row visible after this step.
+        // Move it instead of leaving two copies and losing the displaced row.
+        if found[page].id == open.id {
+            found.swap(page - 1, page);
+            return;
+        }
         // A read or flag change may also remove the mail from the filter altogether.
         if let Ok(Some(mail)) = self.store.filtered_message(open.folder_id, open.id, &self.quick)
             && !self.is_held(&mail)
