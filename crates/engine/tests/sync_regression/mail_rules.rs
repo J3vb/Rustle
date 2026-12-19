@@ -286,3 +286,24 @@ fn a_new_delivery_does_not_repeat_a_rule_copy_after_store_was_refused() {
     assert_eq!(s.server.uids("INBOX").len(), 3);
     handle.shutdown();
 }
+
+#[tokio::test]
+async fn manual_rules_skip_a_pending_move_and_still_move_the_rest_of_the_batch() {
+    let s = setup();
+    s.server.add_folder("Archive", Some(FolderRole::Archive));
+    let pending = s.server.deliver("INBOX", "Sale A", "shop@example.org", 1);
+    s.server.deliver("INBOX", "Sale B", "shop@example.org", 2);
+    s.sync().await;
+    let inbox = s.inbox();
+    let archive = folder_id(&s, "Archive");
+    rule(&s, RuleField::Subject, "Sale", RuleAction::Move(archive));
+    let hidden = s.store.hide_for_move(inbox.id, inbox.uid_validity, &[pending]).unwrap();
+    let report = rustle_engine::rules::on_folder(&s.store, &s.pool(), inbox.id).await.unwrap();
+    assert_eq!(report.error, None);
+    assert_eq!(report.acted, 1);
+    assert_eq!(s.server.uids("INBOX"), [pending]);
+    assert_eq!(s.server.uids("Archive").len(), 1);
+    assert_eq!(s.store.count_messages(inbox.id).unwrap(), 0);
+    drop(hidden);
+    assert_eq!(s.first_inbox_message().uid, pending);
+}

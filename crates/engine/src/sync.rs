@@ -505,6 +505,7 @@ async fn sync_folder_locked(
     // Before the server is asked anything: mail that starts leaving from here on may
     // still be in the server's answers.
     let leaving = opts.leaving.watch(folder);
+    let _returns = opts.leaving.returns.lock(folder).await;
     let expected = store.folder(folder)?;
     if expected.path != path {
         return Err(EngineError::Invalid("Folder changed. Sync again first.".into()));
@@ -681,9 +682,6 @@ async fn sync_folder_locked(
             let added_by_uid: HashMap<u32, rustle_domain::MessageId> = added.into_iter().collect();
             for h in headers.iter().filter(|h| h.uid > newest_before && !h.flags.deleted) {
                 let Some(&message) = added_by_uid.get(&h.uid) else { continue };
-                if opts.leaving.was_returned(&expected, h) {
-                    continue;
-                }
                 let arrival = NewMail {
                     message,
                     folder,

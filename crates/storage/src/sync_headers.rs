@@ -1,5 +1,7 @@
 //! Store a batch of IMAP headers and its high-water mark together.
 
+mod returns;
+
 use rusqlite::{OptionalExtension, params};
 use rustle_domain::{Account, AccountId, Folder, FolderId, FolderRole, MessageHeaders, MessageId};
 
@@ -220,6 +222,7 @@ impl Store {
     }
 
     /// The folder must still belong to the same account and mailbox when this batch commits.
+    /// Returned Inbox messages are stored but excluded from the new arrivals.
     pub fn save_sync_headers(
         &self,
         expected: &Folder,
@@ -316,6 +319,9 @@ impl Store {
             }
         }
         if let Some(last) = msgs.iter().map(|m| m.uid).max() {
+            if expected.is_some_and(|(f, _)| f.role == Some(FolderRole::Inbox)) {
+                returns::exclude(&tx, folder, last, msgs, &mut added)?;
+            }
             tx.execute(
                 "UPDATE folders SET highest_seen_uid = max(coalesce(highest_seen_uid, 0), ?2) WHERE id = ?1",
                 params![folder.0, last],

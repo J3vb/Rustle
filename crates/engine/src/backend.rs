@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use rustle_accounts::Credentials;
 use rustle_domain::{Account, Flags, MessageHeaders};
 use rustle_protocol::smtp::OutgoingMessage;
-use rustle_protocol::{ImapConnection, RemoteFolder, RemoteFolderStatus};
+use rustle_protocol::{IdleEnd, ImapConnection, RemoteFolder, RemoteFolderStatus};
 
 use crate::EngineError;
 use crate::calendar::DavSession;
@@ -72,6 +72,15 @@ pub trait MailSession: Send {
     async fn append(&mut self, path: &str, raw: &[u8], flags: &[&str]) -> Result<(), EngineError>;
     /// Move messages from the selected folder to `dest`.
     async fn move_messages(&mut self, uids: &[u32], dest: &str) -> Result<(), EngineError>;
+    /// Also report destination (UIDVALIDITY, UID) pairs when the server supports COPYUID.
+    async fn move_with_uids(
+        &mut self,
+        uids: &[u32],
+        dest: &str,
+        _copied: &mut Vec<(u32, u32)>,
+    ) -> Result<(), EngineError> {
+        self.move_messages(uids, dest).await
+    }
     /// Delete messages in the selected folder for good.
     async fn expunge_messages(&mut self, uids: &[u32]) -> Result<(), EngineError>;
     /// Can the server tell us about changes by itself (IMAP IDLE)?
@@ -89,9 +98,9 @@ pub trait MailSession: Send {
     /// Is the connection still there? (IMAP NOOP.) Used before reusing a kept connection.
     async fn noop(&mut self) -> Result<(), EngineError>;
     /// Wait until something changes in the open folder, for at most `max`.
-    /// Gives the session back with `true` when the server reported a change.
+    /// Gives the session back with the reason the wait ended or was skipped.
     /// An error means the connection is gone.
-    async fn idle(self: Box<Self>, max: Duration) -> Result<(Box<dyn MailSession>, bool), EngineError>;
+    async fn idle(self: Box<Self>, max: Duration) -> Result<(Box<dyn MailSession>, IdleEnd), EngineError>;
     async fn logout(self: Box<Self>);
 }
 
@@ -219,6 +228,14 @@ impl MailSession for ImapConnection {
     async fn move_messages(&mut self, uids: &[u32], dest: &str) -> Result<(), EngineError> {
         Ok(ImapConnection::move_messages(self, uids, dest).await?)
     }
+    async fn move_with_uids(
+        &mut self,
+        uids: &[u32],
+        dest: &str,
+        copied: &mut Vec<(u32, u32)>,
+    ) -> Result<(), EngineError> {
+        Ok(ImapConnection::move_with_uids(self, uids, dest, copied).await?)
+    }
     async fn expunge_messages(&mut self, uids: &[u32]) -> Result<(), EngineError> {
         Ok(ImapConnection::expunge_messages(self, uids).await?)
     }
@@ -240,9 +257,9 @@ impl MailSession for ImapConnection {
     async fn can_expunge_some(&mut self) -> Result<bool, EngineError> {
         Ok(ImapConnection::can_expunge_some(self).await?)
     }
-    async fn idle(self: Box<Self>, max: Duration) -> Result<(Box<dyn MailSession>, bool), EngineError> {
+    async fn idle(self: Box<Self>, max: Duration) -> Result<(Box<dyn MailSession>, IdleEnd), EngineError> {
         let (conn, end) = ImapConnection::idle(*self, max).await?;
-        Ok((Box::new(conn), end == rustle_protocol::IdleEnd::Changed))
+        Ok((Box::new(conn), end))
     }
     async fn logout(self: Box<Self>) {
         ImapConnection::logout(*self).await

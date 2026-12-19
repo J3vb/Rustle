@@ -45,6 +45,7 @@ impl Store {
         let mut stmt = conn.prepare(&format!(
             "SELECT {SUMMARY_COLUMNS} FROM messages
              WHERE folder_id = ?1 AND uid <= ?2
+               AND id NOT IN (SELECT message_id FROM hidden_messages)
                AND NOT EXISTS (SELECT 1 FROM snoozed s WHERE s.message_id = messages.id)
              ORDER BY uid DESC LIMIT ?3"
         ))?;

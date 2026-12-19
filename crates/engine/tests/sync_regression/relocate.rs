@@ -491,3 +491,79 @@ async fn moving_mail_without_a_message_id_does_not_inflate_suggestions() {
     assert_eq!(people.len(), 1);
     assert_eq!(people[0].score, 1, "same mail, even when the source disappeared before the copy arrived");
 }
+
+#[test]
+fn closing_during_a_return_keeps_the_exact_inbox_uid_across_restart() {
+    use rustle_domain::{Rule, RuleAction, RuleField};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("returns.db");
+    let key = rustle_storage::DbKey::generate().unwrap();
+    let mut s = with_trash();
+    s.store = Store::open(&path, &key).unwrap();
+    assert_eq!(s.store.insert_account(&s.account.config).unwrap(), s.account.id);
+    s.server.deliver_without_id("Trash", "Offer", "shop@example.org", 1);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(s.sync());
+    let back = s.store.list_messages(folder_id(&s, "Trash"), 1, 0).unwrap()[0].id;
+    let archive = folder_id(&s, "Archive");
+    s.store
+        .save_rule(&Rule {
+            id: None,
+            account: s.account.id,
+            field: RuleField::Subject,
+            contains: "Offer".into(),
+            action: RuleAction::Move(archive),
+            enabled: true,
+        })
+        .unwrap();
+    let handle = Engine::start(EngineConfig {
+        store: s.store.clone(),
+        backend: Arc::new(s.server.clone()),
+        credentials: s.creds.clone(),
+        secrets: Arc::new(MemorySecrets::default()),
+        authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
+        sync_interval: None,
+        sync_options: SyncOptions::default(),
+        updates: None,
+        outbox: Default::default(),
+        watch: None,
+    });
+    let fresh = s.server.deliver_without_id("INBOX", "Offer", "shop@example.org", 1);
+    s.server.slow_open(Some(Duration::from_millis(300)));
+    handle.send(Command::Move { messages: vec![back], to: s.inbox().id });
+    handle.shutdown();
+    s.server.slow_open(None);
+    assert_eq!(s.inbox().total, 0, "the Inbox refresh did not run");
+    assert_eq!(s.server.uids("INBOX"), [fresh, fresh + 1]);
+
+    drop(s.store);
+    s.store = Store::open(&path, &key).unwrap();
+    s.store.clear_pending_moves().unwrap();
+    let report = rt.block_on(s.sync());
+    assert_eq!(report.new_mail.len(), 1);
+    let delivery = report.new_mail[0].message;
+    assert_eq!(s.store.message_location(delivery).unwrap().uid, fresh);
+    let (_, rules) = rt.block_on(rustle_engine::rules::on_new_mail(&s.store, &s.pool(), s.account.id, report.new_mail));
+    assert_eq!(rules.moved, [delivery]);
+    assert_eq!(s.server.uids("INBOX"), [fresh + 1], "the restored mail stayed in the Inbox");
+}
+
+#[tokio::test]
+async fn without_copyuid_only_an_unambiguous_return_skips_the_rules() {
+    for identical_delivery in [false, true] {
+        let s = with_trash();
+        s.server.without_uidplus(true);
+        s.server.deliver_without_id("Trash", "Offer", "shop@example.org", 1);
+        s.sync().await;
+        let back = s.store.list_messages(folder_id(&s, "Trash"), 1, 0).unwrap()[0].id;
+        s.pool().move_messages(&[back], s.inbox().id).await.unwrap();
+        if identical_delivery {
+            s.server.deliver_without_id("INBOX", "Offer", "shop@example.org", 1);
+        }
+        let report = s.sync().await;
+        assert_eq!(report.new_mail.len(), if identical_delivery { 2 } else { 0 });
+        s.server.deliver_without_id("INBOX", "Offer", "shop@example.org", 1);
+        assert_eq!(s.sync().await.new_mail.len(), 1, "the fallback was consumed once");
+    }
+}

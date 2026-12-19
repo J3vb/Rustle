@@ -880,8 +880,8 @@ struct MoveGroup {
 }
 
 impl MoveGroup {
-    /// Register only the command about to go over the wire. Earlier commands
-    /// may already be visible to IDLE when a later folder or batch fails.
+    /// Persist each command's returns before another Inbox sync or shutdown.
+    /// A later refusal must leave earlier successful batches intact.
     async fn return_to_inbox(
         &self,
         s: &mut dyn MailSession,
@@ -890,20 +890,24 @@ impl MoveGroup {
         dest: &rustle_domain::Folder,
     ) -> Result<(), EngineError> {
         for batch in self.messages.chunks(UIDS_PER_COMMAND) {
-            let (uids, ids): (Vec<_>, Vec<_>) = batch.iter().copied().unzip();
-            let mut rows = Vec::with_capacity(ids.len());
-            for id in &ids {
-                if let Some(row) = store.message_summary(*id)? {
+            let _guard = leaving.returns.lock(dest.id).await;
+            let mut rows = Vec::with_capacity(batch.len());
+            for &(_, id) in batch {
+                if let Some(row) = store.message_summary(id)? {
                     rows.push(row);
                 }
             }
-            leaving.returning(dest, rows);
-            if let Err(e) = s.move_messages(&uids, &dest.path).await {
-                if !e.move_may_have_applied() {
-                    leaving.cancel_returns(&ids);
+            let uids: Vec<_> = batch.iter().map(|m| m.0).collect();
+            let mut copied = Vec::new();
+            let result = s.move_with_uids(&uids, &dest.path, &mut copied).await;
+            if result.is_ok() || result.as_ref().is_err_and(|e| e.move_may_have_applied()) || !copied.is_empty() {
+                // A lost reply alone cannot identify mail without a Message-ID.
+                if result.as_ref().is_err_and(|e| e.connection_lost()) {
+                    rows.retain(|m| m.message_id_header.as_ref().is_some_and(|id| !id.trim().is_empty()));
                 }
-                return Err(e);
+                store.record_inbox_returns(dest, &copied, &rows)?;
             }
+            result?;
         }
         Ok(())
     }

@@ -741,4 +741,19 @@ pub const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE pending_folder_renames ADD COLUMN retry_later INTEGER NOT NULL DEFAULT 0;
     "#,
+    // 49: Recognise mail moved back to the Inbox even when shutdown cancels its refresh.
+    r#"
+    CREATE TABLE inbox_returns (
+        folder_id INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+        uid INTEGER,
+        signature BLOB,
+        after_uid INTEGER,
+        UNIQUE (folder_id, uid),
+        CHECK ((uid IS NULL) = (signature IS NOT NULL))
+    );
+    CREATE TRIGGER folders_drop_old_returns AFTER UPDATE OF uid_validity, path, role ON folders
+    WHEN OLD.uid_validity IS NOT NEW.uid_validity OR OLD.path IS NOT NEW.path OR OLD.role IS NOT NEW.role BEGIN
+        DELETE FROM inbox_returns WHERE folder_id = OLD.id;
+    END;
+    "#,
 ];

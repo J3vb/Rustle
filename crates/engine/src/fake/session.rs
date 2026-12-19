@@ -1,6 +1,7 @@
 //! In-memory IMAP session implementation for [`super::FakeBackend`].
 
 use super::*;
+use rustle_protocol::IdleEnd;
 
 pub(super) struct FakeSession {
     pub(super) state: Arc<Mutex<State>>,
@@ -257,6 +258,15 @@ impl MailSession for FakeSession {
     }
 
     async fn move_messages(&mut self, uids: &[u32], dest: &str) -> Result<(), EngineError> {
+        self.move_with_uids(uids, dest, &mut Vec::new()).await
+    }
+
+    async fn move_with_uids(
+        &mut self,
+        uids: &[u32],
+        dest: &str,
+        copied: &mut Vec<(u32, u32)>,
+    ) -> Result<(), EngineError> {
         self.wait_if_held().await;
         let path = self.selected.clone().ok_or_else(|| EngineError::Server("no folder selected".into()))?;
         let mut st = self.state.lock().unwrap();
@@ -271,7 +281,9 @@ impl MailSession for FakeSession {
             return Err(EngineError::Server(format!("no folder {dest}")));
         }
         let arrival = st.arrives_after_copy.take();
-        let copy_only = std::mem::take(&mut st.lose_copy_answer) || arrival.is_some();
+        let lost = std::mem::take(&mut st.lose_copy_answer);
+        let copy_only = lost || arrival.is_some();
+        let uidplus = !st.no_uidplus && !lost;
         let mut moving = Vec::new();
         {
             let src = st.folders.get_mut(&path).ok_or_else(|| EngineError::Server(format!("folder {path} gone")))?;
@@ -289,6 +301,9 @@ impl MailSession for FakeSession {
         for (mut m, raw) in moving {
             m.uid = dst.next_uid;
             dst.next_uid += 1;
+            if uidplus {
+                copied.push((dst.uid_validity, m.uid));
+            }
             if let Some(raw) = raw {
                 dst.raw.insert(m.uid, raw);
             }
@@ -409,7 +424,7 @@ impl MailSession for FakeSession {
         Ok(())
     }
 
-    async fn idle(self: Box<Self>, max: Duration) -> Result<(Box<dyn MailSession>, bool), EngineError> {
+    async fn idle(self: Box<Self>, max: Duration) -> Result<(Box<dyn MailSession>, IdleEnd), EngineError> {
         let before = self.with_selected(|f| (f.uid_validity, fingerprint(f)))?;
         self.state.lock().unwrap().idles += 1;
         if self.state.lock().unwrap().refuse_idle {
@@ -422,10 +437,10 @@ impl MailSession for FakeSession {
                 return Err(EngineError::Lost("connection closed by server".into()));
             }
             if self.with_selected(|f| (f.uid_validity, fingerprint(f)))? != before {
-                return Ok((self, true));
+                return Ok((self, IdleEnd::Changed));
             }
             if tokio::time::Instant::now() >= give_up {
-                return Ok((self, false));
+                return Ok((self, IdleEnd::Quiet));
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

@@ -15,6 +15,7 @@ use async_channel::Sender;
 use rustle_accounts::CredentialSource;
 use rustle_domain::folder_label;
 use rustle_domain::{AccountId, FolderRole};
+use rustle_protocol::IdleEnd;
 use rustle_storage::Store;
 use std::sync::Arc;
 use tracing::{Instrument, debug, info, info_span, warn};
@@ -221,11 +222,38 @@ impl Watcher {
                 continue;
             }
 
-            let (back, changed) = session.idle(self.options.idle_for).await?;
-            // A successful login and EXAMINE say nothing about whether IDLE is accepted.
-            *pause = self.options.retry;
+            let (back, end) = session.idle(self.options.idle_for).await?;
+            *pause = self.options.after_wait(*pause, end);
             session = back;
-            debug!(changed, "inbox wait ended");
+            debug!(?end, "inbox wait ended");
         }
+    }
+}
+
+impl WatchOptions {
+    fn after_wait(&self, pause: Duration, end: IdleEnd) -> Duration {
+        match end {
+            // An EXISTS during FETCH asks for another sync, but tells us nothing about IDLE.
+            IdleEnd::Pending => pause,
+            IdleEnd::Changed | IdleEnd::Quiet => self.retry,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn news_before_idle_preserves_the_backoff_between_refusals() {
+        let options = WatchOptions::default();
+        let mut pause = options.retry;
+        for seconds in [10, 20, 40, 80, 160, 300, 300] {
+            pause = options.after_wait(pause, IdleEnd::Pending);
+            assert_eq!(pause, Duration::from_secs(seconds));
+            pause = (pause * 2).min(options.max_retry);
+        }
+        assert_eq!(options.after_wait(pause, IdleEnd::Changed), options.retry);
+        assert_eq!(options.after_wait(pause, IdleEnd::Quiet), options.retry);
     }
 }

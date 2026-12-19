@@ -14,6 +14,7 @@ use crate::timeout::IdleTimeout;
 use crate::tls::{MaybeTls, wrap_tls};
 use crate::{ProtocolError, headers, uidset};
 
+mod moving;
 mod names;
 pub(crate) use names::{canonical_mailbox, encode_wire_mailbox, validate_search_key};
 
@@ -140,7 +141,9 @@ pub const LIST_HEADER_FIELDS: &str =
 /// How a wait for news ([`ImapConnection::idle`]) ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdleEnd {
-    /// The server said something changed in the open folder.
+    /// News arrived during an earlier command. No IDLE was attempted.
+    Pending,
+    /// The server said something changed while waiting in IDLE.
     Changed,
     /// Nothing happened for the whole wait.
     Quiet,
@@ -364,7 +367,11 @@ impl ImapConnection {
                     Response::Done { tag: of, status, outcome } if *of == tag => {
                         let said = outcome.information.as_deref().unwrap_or_default().to_string();
                         return match status {
-                            Status::Ok => Ok(()),
+                            Status::Ok => {
+                                // COPYUID can be on the final tagged OK (RFC 4315).
+                                each(line.parsed());
+                                Ok(())
+                            }
                             Status::No => Err(Imap::No(said).into()),
                             Status::Bad => Err(Imap::Bad(said).into()),
                             other => Err(Imap::Io(std::io::Error::other(format!("{other:?}: {said}"))).into()),
@@ -698,7 +705,7 @@ impl ImapConnection {
     pub async fn idle(self, max: Duration) -> Result<(Self, IdleEnd), ProtocolError> {
         if self.news {
             debug!("news came in during the last command; not waiting");
-            return Ok((Self { news: false, ..self }, IdleEnd::Changed));
+            return Ok((Self { news: false, ..self }, IdleEnd::Pending));
         }
         let Self { mut session, host, caps, utf8_enabled, changed_since_refused, open, ever_selected, .. } = self;
         session.as_mut().set_read_budget(Some(COMMAND_READ_BUDGET));
@@ -722,40 +729,6 @@ impl ImapConnection {
         session.as_mut().set_read_budget(Some(COMMAND_READ_BUDGET));
         debug!(?end, "wait for news ended");
         Ok((Self { session, host, caps, utf8_enabled, changed_since_refused, open, ever_selected, news: false }, end))
-    }
-
-    /// Move messages from the selected folder to `dest`. Uses MOVE when the
-    /// server has it, otherwise copy, mark deleted and expunge.
-    #[instrument(skip(self, uids, dest), fields(host = %self.host, count = uids.len(), dest = %folder_label(dest)))]
-    pub async fn move_messages(&mut self, uids: &[u32], dest: &str) -> Result<(), ProtocolError> {
-        if uids.is_empty() {
-            return Ok(());
-        }
-        let caps = self.caps().await?;
-        let has_move = caps.has_move;
-        if !has_move && !caps.uidplus {
-            return Err(ProtocolError::Unsupported("moving mail safely requires MOVE or UIDPLUS"));
-        }
-        let wire_dest = self.wire_mailbox(dest).await.into_owned();
-        for chunk in uidset::chunks(uids, 500) {
-            let set = uidset::format(chunk);
-            if has_move {
-                self.reset_budget();
-                self.session.uid_mv(&set, &wire_dest).await?;
-            } else {
-                self.reset_budget();
-                self.session.uid_copy(&set, &wire_dest).await?;
-                if let Err(e) = self.expunge_messages(chunk).await {
-                    // A broken session must still be discarded. Neither failure is safe to replay.
-                    if e.connection_lost() || e.half_read() {
-                        return Err(e);
-                    }
-                    return Err(ProtocolError::Copied(e.to_string()));
-                }
-            }
-        }
-        debug!(has_move, "messages moved");
-        Ok(())
     }
 
     /// Delete messages in the selected folder for good.

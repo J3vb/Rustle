@@ -17,13 +17,15 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use rustle_domain::{AccountId, Folder, FolderId, MessageHeaders, MessageId, MessageSummary};
+use rustle_domain::{AccountId, FolderId};
 
 /// Shared between the moves and deletes ([`crate::SessionPool`]) and the syncs
 /// ([`crate::SyncOptions`]) of one engine.
 #[derive(Debug, Default)]
 pub struct Leaving {
     inner: Mutex<Inner>,
+    /// An Inbox sync must see the move's COPYUID before classifying new deliveries.
+    pub(crate) returns: crate::sync::FolderLocks,
 }
 
 #[derive(Debug, Default)]
@@ -35,82 +37,12 @@ struct Inner {
     next_watch: u64,
     /// Per account: how many folder edits started or ended so far, and how many go on now.
     folder_edits: HashMap<AccountId, (u64, usize)>,
-    returning: HashMap<ReturnKey, Vec<(MessageId, std::time::Instant)>>,
 }
-
-/// Moving into the Inbox creates a new UID. A move refresh and IDLE can see it
-/// in either order. Match only that message, once, in the intended mailbox.
-#[derive(Debug, PartialEq, Eq, Hash)]
-struct ReturnKey {
-    folder: FolderId,
-    validity: Option<u32>,
-    header: Option<String>,
-    subject: String,
-    from: Option<String>,
-    date: i64,
-    size: u32,
-}
-
-const RETURN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
 impl Leaving {
     fn lock(&self) -> MutexGuard<'_, Inner> {
         // Only sets and counters behind the lock: a panic elsewhere cannot leave them half done.
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Register before MOVE, so even IDLE that beats the reply recognises a return.
-    pub(crate) fn returning(&self, dest: &Folder, rows: Vec<MessageSummary>) {
-        let mut inner = self.lock();
-        inner.returning.retain(|_, pending| {
-            pending.retain(|(_, at)| at.elapsed() < RETURN_TIMEOUT);
-            !pending.is_empty()
-        });
-        for m in rows {
-            if m.folder_id == dest.id {
-                continue;
-            }
-            let key = ReturnKey {
-                folder: dest.id,
-                validity: dest.uid_validity,
-                header: m.message_id_header,
-                subject: m.subject,
-                from: m.from.map(|a| a.email),
-                date: m.date,
-                size: m.size,
-            };
-            inner.returning.entry(key).or_default().push((m.id, std::time::Instant::now()));
-        }
-    }
-
-    pub(crate) fn cancel_returns(&self, ids: &[MessageId]) {
-        let ids: HashSet<_> = ids.iter().copied().collect();
-        self.lock().returning.retain(|_, pending| {
-            pending.retain(|(id, _)| !ids.contains(id));
-            !pending.is_empty()
-        });
-    }
-
-    pub(crate) fn was_returned(&self, dest: &Folder, h: &MessageHeaders) -> bool {
-        let mut inner = self.lock();
-        if inner.returning.is_empty() {
-            return false;
-        }
-        let key = ReturnKey {
-            folder: dest.id,
-            validity: dest.uid_validity,
-            header: h.message_id_header.clone(),
-            subject: h.subject.clone(),
-            from: h.from.as_ref().map(|a| a.email.clone()),
-            date: h.date,
-            size: h.size,
-        };
-        let Some(pending) = inner.returning.get_mut(&key) else { return false };
-        let matched = pending.pop().is_some_and(|(_, at)| at.elapsed() < RETURN_TIMEOUT);
-        if pending.is_empty() {
-            inner.returning.remove(&key);
-        }
-        matched
     }
 
     /// Mark mail as leaving `folder`, before its rows are taken out of the store.

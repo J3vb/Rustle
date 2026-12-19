@@ -370,7 +370,10 @@ async fn recording_server_with(
                 "CAPABILITY" => format!("* CAPABILITY {caps}\r\n{tag} OK done\r\n"),
                 "EXAMINE" => format!("{opened}{tag} OK [READ-ONLY] done\r\n"),
                 "SELECT" => format!("{opened}{tag} OK [READ-WRITE] done\r\n"),
-                "UID" if rest.starts_with("UID COPY ") => format!("{tag} OK copied\r\n"),
+                "UID" if rest.starts_with("UID COPY ") => format!("{tag} OK [COPYUID 42 7 91] copied\r\n"),
+                "UID" if rest.starts_with("UID MOVE ") => {
+                    format!("* OK [COPYUID 42 7:9 91,95:96] moved\r\n{tag} OK done\r\n")
+                }
                 "UID" if rest.starts_with("UID STORE ") && rest.contains("\\Deleted") => {
                     format!("{tag} NO cannot mark deleted\r\n")
                 }
@@ -746,7 +749,7 @@ async fn news_told_during_a_command_ends_the_next_wait_at_once() {
     assert_eq!(conn.fetch_raw(1).await.unwrap(), None);
     let waited = tokio::time::timeout(Duration::from_secs(5), conn.idle(Duration::from_secs(60))).await;
     let (mut conn, end) = waited.expect("no wait").unwrap();
-    assert_eq!(end, IdleEnd::Changed);
+    assert_eq!(end, IdleEnd::Pending);
     assert!(!seen.lock().unwrap().iter().any(|c| c == "IDLE"), "no wait was started");
     // Told once: a fresh look at the folder starts quiet again.
     conn.examine("INBOX").await.unwrap();
@@ -768,9 +771,28 @@ async fn a_refusal_after_uid_copy_reports_the_copy_already_made() {
     let mut conn =
         ImapConnection::connect_with_timeout(&server, "me@example.com", &creds, Duration::from_secs(5)).await.unwrap();
     conn.select("INBOX").await.unwrap();
-    let error = conn.move_messages(&[7], "Archive").await.unwrap_err();
+    let mut copied = Vec::new();
+    let error = conn.move_with_uids(&[7], "Archive", &mut copied).await.unwrap_err();
+    assert_eq!(copied, [(42, 91)]);
     assert!(matches!(error, ProtocolError::Copied(_)), "{error:?}");
     assert_eq!(recorded(&seen, "UID COPY").await, 1);
     assert_eq!(recorded(&seen, "UID STORE").await, 1);
     assert_eq!(recorded(&seen, "UID EXPUNGE").await, 0);
+}
+
+#[tokio::test]
+async fn move_reports_untagged_copyuid_only_for_requested_messages() {
+    let (server, seen) = recording_server_with("IMAP4rev1 MOVE UIDPLUS", "").await;
+    let creds = Credentials::Password("pw".into());
+    let mut conn =
+        ImapConnection::connect_with_timeout(&server, "me@example.com", &creds, Duration::from_secs(5)).await.unwrap();
+    conn.select("Archive").await.unwrap();
+    let mut copied = Vec::new();
+    conn.move_with_uids(&[7, 8, 9], "INBOX", &mut copied).await.unwrap();
+    assert_eq!(copied, [(42, 91), (42, 95), (42, 96)]);
+    copied.clear();
+    conn.move_with_uids(&[7, 8, 10], "INBOX", &mut copied).await.unwrap();
+    assert!(copied.is_empty(), "the server included an unrelated UID");
+    assert!(conn.move_with_uids(&[7], "invalid\r\nfolder", &mut copied).await.is_err());
+    assert_eq!(recorded(&seen, "UID MOVE").await, 2);
 }

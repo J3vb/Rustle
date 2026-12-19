@@ -84,9 +84,9 @@ impl rustle_engine::MailSession for HangingLogout {
     async fn idle(
         self: Box<Self>,
         max: Duration,
-    ) -> Result<(Box<dyn rustle_engine::MailSession>, bool), rustle_engine::EngineError> {
-        let (inner, changed) = self.0.idle(max).await?;
-        Ok((Box::new(HangingLogout(inner)), changed))
+    ) -> Result<(Box<dyn rustle_engine::MailSession>, rustle_protocol::IdleEnd), rustle_engine::EngineError> {
+        let (inner, end) = self.0.idle(max).await?;
+        Ok((Box::new(HangingLogout(inner)), end))
     }
     async fn logout(self: Box<Self>) {
         tokio::time::sleep(Duration::from_secs(600)).await;
