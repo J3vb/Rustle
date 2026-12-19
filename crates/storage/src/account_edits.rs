@@ -52,7 +52,8 @@ impl Store {
             .map_err(StoreError::from)?
             .ok_or_else(|| StoreError::NotFound(id.to_string()))?;
         if changed && crate::sync_headers::recovering_folder(&tx, id)? {
-            return Err(StoreError::InvalidInput("Sync to recover the interrupted folder change before switching IMAP servers.").into());
+            let message = "Sync to recover the interrupted folder change before switching IMAP servers.";
+            return Err(StoreError::InvalidInput(message).into());
         }
         tx.execute(
             "UPDATE accounts SET imap_host = ?2, imap_port = ?3, imap_security = ?4,
