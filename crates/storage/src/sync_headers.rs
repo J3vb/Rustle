@@ -137,6 +137,28 @@ impl Store {
         Ok(())
     }
 
+    /// Neither name still identifies this mailbox. Retire its id before LIST
+    /// can assign it to a replacement. Preserve the rules for the user to edit.
+    pub fn retire_folder_rename(&self, id: FolderId, temporary: &str) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = write_tx(&mut conn)?;
+        let removed = tx.execute(
+            "DELETE FROM pending_folder_renames WHERE folder_id = ?1 AND temporary = ?2",
+            params![id.0, temporary],
+        )?;
+        if removed == 0 {
+            return Err(StoreError::InvalidInput("Folder recovery changed. Sync and try again."));
+        }
+        tx.execute(
+            "UPDATE rules SET enabled = 0, detached_path = (SELECT path FROM folders WHERE id = ?1),
+                    folder_id = NULL WHERE action = 'move' AND folder_id = ?1",
+            [id.0],
+        )?;
+        tx.execute("DELETE FROM folders WHERE id = ?1", [id.0])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Reject LIST responses from an old host under the same lock as the cache update.
     pub fn apply_folder_listing<'a>(
         &self,

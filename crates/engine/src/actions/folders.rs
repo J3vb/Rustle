@@ -505,6 +505,37 @@ enum Recovery {
     Deferred,
 }
 
+#[derive(PartialEq, Eq)]
+enum MailboxMatch {
+    Original,
+    AbsentOrReplaced,
+    Unverified,
+}
+
+async fn identify_mailbox(
+    s: &mut dyn MailSession,
+    source: &Folder,
+    candidate: Option<&rustle_protocol::RemoteFolder>,
+) -> Result<MailboxMatch, EngineError> {
+    let Some(folder) = candidate else { return Ok(MailboxMatch::AbsentOrReplaced) };
+    if !folder.selectable || folder.role.is_some() || source.uid_validity.is_none_or(|v| v == 0) {
+        return Ok(MailboxMatch::Unverified);
+    }
+    match s.examine(&folder.path).await {
+        Ok(status) if status.uid_validity == 0 => Ok(MailboxMatch::Unverified),
+        Ok(status) if Some(status.uid_validity) == source.uid_validity => Ok(MailboxMatch::Original),
+        Ok(_) => Ok(MailboxMatch::AbsentOrReplaced),
+        Err(e @ (EngineError::Server(_) | EngineError::NotUnderstood(_))) => {
+            if !s.is_alive().await {
+                return Err(e.into_lost());
+            }
+            warn!(folder = %source.id, "could not check mailbox, will retry recovery");
+            Ok(MailboxMatch::Unverified)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// After a disconnect, never replay the deletion or guess from a name suffix.
 /// A mailbox may have received new mail, or either path may have been reused.
 async fn recover_rename(
@@ -515,32 +546,33 @@ async fn recover_rename(
 ) -> Result<Recovery, EngineError> {
     check_source(store, source)?;
     let folders = s.list_folders().await?;
-    let Some(candidate) = folders.iter().find(|f| f.path == temporary) else {
-        store.finish_folder_rename(source.id, temporary, false)?;
-        return Ok(Recovery::Missing);
+    let candidate = folders.iter().find(|f| f.path == temporary);
+    let original = folders.iter().find(|f| f.path == source.path);
+    let defer = || {
+        store.set_rename_deferred(source.id, temporary, true)?;
+        Ok(Recovery::Deferred)
     };
-    let verified = if candidate.selectable && candidate.role.is_none() {
-        match s.examine(temporary).await {
-            Ok(status) => same_mailbox(source.uid_validity, status.uid_validity).is_ok(),
-            Err(e @ (EngineError::Server(_) | EngineError::NotUnderstood(_))) => {
-                if !s.is_alive().await {
-                    return Err(e.into_lost());
-                }
-                warn!(folder = %source.id, error = %e, "could not check temporary mailbox, will retry");
-                store.set_rename_deferred(source.id, temporary, true)?;
-                return Ok(Recovery::Deferred);
-            }
-            Err(e) => return Err(e),
-        }
-    } else {
-        false
-    };
-    if !verified {
-        warn!(folder = %source.id, "temporary mailbox changed, leaving it untouched");
-        store.finish_folder_rename(source.id, temporary, false)?;
-        return Ok(Recovery::Changed);
+    let renamed = identify_mailbox(s, source, candidate).await?;
+    if renamed == MailboxMatch::Unverified {
+        return defer();
     }
-    let mut keep = folders.iter().any(|f| f.path == source.path);
+    if renamed == MailboxMatch::AbsentOrReplaced {
+        // A restoring RENAME may have succeeded without a reply. Only release the
+        // old id at its original path after verifying that generation as well.
+        match identify_mailbox(s, source, original).await? {
+            MailboxMatch::Unverified => return defer(),
+            MailboxMatch::Original => {
+                store.finish_folder_rename(source.id, temporary, false)?;
+                return Ok(Recovery::Restored);
+            }
+            MailboxMatch::AbsentOrReplaced => {
+                warn!(folder = %source.id, "neither name holds the original mailbox, detaching move rules");
+                store.retire_folder_rename(source.id, temporary)?;
+                return Ok(if candidate.is_none() { Recovery::Missing } else { Recovery::Changed });
+            }
+        }
+    }
+    let mut keep = original.is_some();
     if !keep {
         let inbox = folders.iter().find(|f| f.role == Some(FolderRole::Inbox)).map_or("INBOX", |f| f.path.as_str());
         s.examine(inbox).await?;

@@ -738,3 +738,92 @@ async fn an_unverified_rename_cannot_redirect_a_rule_or_a_manual_move() {
     assert_eq!(s.server.uids("Work"), [1]);
     assert_eq!(s.server.uids(&temporary), [1, 2]);
 }
+
+#[tokio::test]
+async fn losing_the_temporary_folder_never_redirects_old_moves_to_a_replacement() {
+    use rustle_domain::{Rule, RuleAction, RuleField};
+    for disappeared in [true, false] {
+        let s = setup();
+        let (work, temporary) = interrupt_removal(&s).await;
+        let account = s.account.id;
+        let rule = Rule {
+            id: None,
+            account,
+            field: RuleField::Subject,
+            contains: "plan".into(),
+            action: RuleAction::Move(work),
+            enabled: true,
+        };
+        let saved = s.store.save_rule(&rule).unwrap();
+        assert_eq!(s.sync().await.folder_errors.len(), 1);
+        if disappeared {
+            s.server.remove_folder(&temporary);
+        } else {
+            s.server.reset_uid_validity(&temporary);
+        }
+        s.server.add_folder("Work", None);
+        s.server.reset_uid_validity("Work");
+        s.server.deliver("Work", "replacement", "x@example.com", 2);
+
+        // A refusal at the old name is inconclusive. Keep the cached mail and the rule.
+        s.server.fail_folder(Some("Work"));
+        assert_eq!(s.sync().await.folder_errors.len(), 1);
+        assert_eq!(s.store.count_messages(work).unwrap(), 1);
+        assert_eq!(s.store.rules(account).unwrap()[0].action, RuleAction::Move(work));
+        assert_eq!(s.store.pending_folder_renames(account).unwrap().len(), 1);
+
+        s.server.fail_folder(None);
+        let uid = s.server.deliver("INBOX", "plan", "friend@example.com", 3);
+        let report = s.sync().await;
+        assert!(report.folder_errors.is_empty());
+        assert_ne!(folder_id(&s, "Work"), work);
+        assert!(s.store.pending_folder_renames(account).unwrap().is_empty());
+        let paused = &s.store.rules(account).unwrap()[0];
+        assert_eq!(paused.id, Some(saved));
+        assert_eq!(paused.action, RuleAction::DetachedMove);
+        assert!(!paused.enabled);
+        assert_eq!(s.store.detached_move_paths(account).unwrap()[&saved], "Work");
+
+        let pool = s.pool();
+        let (notices, rules) = rustle_engine::rules::on_new_mail(&s.store, &pool, account, report.new_mail).await;
+        assert!(rules.moved.is_empty());
+        assert_eq!(notices.len(), 1);
+        assert!(pool.move_messages(&[notices[0].message], work).await.is_err());
+        assert_eq!(s.server.uids("INBOX"), [uid]);
+        assert_eq!(s.server.uids("Work"), [1]);
+        if !disappeared {
+            assert_eq!(s.server.uids(&temporary), [1]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_already_restored_folder_keeps_its_id_and_move_rules() {
+    use rustle_domain::{Rule, RuleAction, RuleField};
+    let s = setup();
+    s.server.add_folder("Work", None);
+    s.sync().await;
+    let work = folder_id(&s, "Work");
+    let rule = Rule {
+        id: None,
+        account: s.account.id,
+        field: RuleField::Subject,
+        contains: "plan".into(),
+        action: RuleAction::Move(work),
+        enabled: true,
+    };
+    s.store.save_rule(&rule).unwrap();
+    // The server restored Work, but its reply never reached the local store.
+    let folder = s.store.folder(work).unwrap();
+    s.store.begin_folder_rename(&folder, "Work-Rustle-1").unwrap();
+    s.store.set_rename_deferred(work, "Work-Rustle-1", true).unwrap();
+    s.server.deliver("INBOX", "plan", "friend@example.com", 3);
+    let report = s.sync().await;
+    assert!(report.folder_errors.is_empty());
+    assert_eq!(folder_id(&s, "Work"), work);
+    assert!(s.store.pending_folder_renames(s.account.id).unwrap().is_empty());
+    let pool = s.pool();
+    let (_, rules) = rustle_engine::rules::on_new_mail(&s.store, &pool, s.account.id, report.new_mail).await;
+    assert_eq!(rules.moved.len(), 1);
+    assert_eq!(s.server.uids("Work"), [1]);
+}
