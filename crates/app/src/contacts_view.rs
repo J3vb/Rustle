@@ -223,9 +223,10 @@ impl ContactsView {
         self.moved(cx);
     }
 
-    fn book_account(&self) -> Option<AccountId> {
-        match self.state.show {
-            Show::Account(id) => Some(id),
+    fn book_account(&self, person: &Person) -> Option<AccountId> {
+        match (self.state.show, person.books.as_slice()) {
+            (Show::Account(id), _) => Some(id),
+            (Show::Book | Show::All, [id]) => Some(*id),
             _ => None,
         }
     }
@@ -237,7 +238,7 @@ impl ContactsView {
         if let Some(p) = self.state.selected()
             && let Some(email) = p.emails.first()
         {
-            cx.emit(ContactsEvent::Write(recipient(&p.name, email), self.book_account()));
+            cx.emit(ContactsEvent::Write(recipient(&p.name, email), self.book_account(p)));
         }
     }
 
@@ -445,7 +446,7 @@ impl ContactsView {
                     .text_color(Theme::muted())
                     .child(if many { "Addresses" } else { "Address" }),
             );
-        let account = self.book_account();
+        let account = self.book_account(p);
         for (n, email) in p.emails.iter().enumerate() {
             let to = recipient(&p.name, email);
             let (for_copy, for_mail) = (email.clone(), email.clone());

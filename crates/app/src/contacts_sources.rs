@@ -104,8 +104,8 @@ impl ContactsView {
             .filter(|(_, _, n)| *n > 0)
             .collect();
         let own = self.state.count(Show::Own);
-        // One line per address book only when there is more than one to tell apart.
-        let split = books.len() + usize::from(own > 0) > 1;
+        // A single populated book still identifies a sender when there are several accounts.
+        let split = !books.is_empty() && (self.accounts.len() > 1 || own > 0);
 
         let mut col = div()
             .id("contacts-sources")
