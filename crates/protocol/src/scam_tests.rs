@@ -231,6 +231,16 @@ fn a_result_the_sender_wrote_or_a_dkim_pass_for_no_domain_does_not_clear_a_failu
         "<p>Hi</p>",
     );
     assert_eq!(parse_body(&copied).scam, vec![ScamSign::SenderNotVerified { domain: "bank.example".into() }]);
+    // Fields above the first Received are all the server's own (one per mail filter):
+    // a DKIM pass in the second one still clears the SPF failure in the first.
+    let milters = mail(
+        "Authentication-Results: mx.victim.example; spf=fail smtp.mailfrom=bank.example\r\n\
+         Authentication-Results: mx.victim.example; dkim=pass header.d=bank.example\r\n\
+         Received: from relay.example by mx.victim.example\r\n\
+         From: Bank <alerts@bank.example>",
+        "<p>Hi</p>",
+    );
+    assert!(parse_body(&milters).scam.is_empty(), "{:?}", parse_body(&milters).scam);
 
     let no_domain = mail(
         "Authentication-Results: mx.example.org; spf=fail; dkim=pass\r\nFrom: Bank <alerts@bank.example>",

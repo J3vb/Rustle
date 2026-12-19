@@ -41,8 +41,12 @@ pub(crate) fn signs_with(
         let domain = domain_of(&from.email);
         if !domain.is_empty() {
             let ascii_domain = ascii_domain_of(&domain);
-            let auth_headers = crate::headers::fields_in_first_hop(fields, "Authentication-Results");
-            if auth_failed_any(&auth_headers, Some(&ascii_domain)) {
+            // Fields above the first Received are all the receiving server's own. Fields
+            // below one may hold a copy the sender wrote.
+            let name = "Authentication-Results";
+            let all_ours = !crate::headers::fields_before_received(fields, name).is_empty();
+            let auth_headers = crate::headers::fields_in_first_hop(fields, name);
+            if auth_failed_any(&auth_headers, Some(&ascii_domain), all_ours) {
                 out.push(ScamSign::SenderNotVerified { domain: domain.clone() });
             }
             if let Some(shown) = from.name.as_deref().and_then(|name| name_shows_other(name, &ascii_domain)) {
@@ -80,17 +84,17 @@ fn ascii_domain_of(domain: &str) -> String {
 /// True when the receiving server's `Authentication-Results` field(s) say the sender failed:
 /// `dmarc=fail`, or `spf=fail` with no aligned `dkim=pass`.
 pub fn auth_failed(value: &str) -> bool {
-    auth_failed_any(&[value.to_string()], None)
+    auth_failed_any(&[value.to_string()], None, true)
 }
 
-fn auth_failed_any(headers: &[String], from_domain: Option<&str>) -> bool {
+fn auth_failed_any(headers: &[String], from_domain: Option<&str>, all_ours: bool) -> bool {
     let mut dmarc: Option<String> = None;
     let mut spf: Option<String> = None;
     let mut dkim_pass = false;
     // Only the receiving server's own results count: a field a sender put in the mail
     // names another server (RFC 8601 §5). A sender can also copy the receiving server's
-    // name, so only the topmost field (added last, by the server) can say "pass"; a field
-    // further down with the same name can only add a failure.
+    // name, so unless all fields are the server's own, only the topmost one can say
+    // "pass"; a field further down with the same name can only add a failure.
     let server_of = |value: &str| {
         auth_results_parts(value)
             .first()
@@ -100,7 +104,7 @@ fn auth_failed_any(headers: &[String], from_domain: Option<&str>) -> bool {
     };
     let ours = headers.first().map(|v| server_of(v)).unwrap_or_default();
     for (n, value) in headers.iter().filter(|v| server_of(v) == ours).enumerate() {
-        let trusted = n == 0;
+        let trusted = all_ours || n == 0;
         for part in auth_results_parts(value).into_iter().skip(1) {
             let Some((method, rest)) = part.trim().split_once('=') else { continue };
             let method = method.trim().split('/').next().unwrap_or_default().trim().to_ascii_lowercase();
