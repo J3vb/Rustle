@@ -87,7 +87,17 @@ fn auth_failed_any(headers: &[String], from_domain: Option<&str>) -> bool {
     let mut dmarc: Option<String> = None;
     let mut spf: Option<String> = None;
     let mut dkim_pass = false;
-    for value in headers {
+    // Only the receiving server's own results count: a field a sender put in the mail
+    // beforehand names another server (RFC 8601 §5), and must not outvote it.
+    let server_of = |value: &str| {
+        auth_results_parts(value)
+            .first()
+            .and_then(|id| id.split_whitespace().next())
+            .map(|id| id.trim_end_matches('.').to_ascii_lowercase())
+            .unwrap_or_default()
+    };
+    let ours = headers.first().map(|v| server_of(v)).unwrap_or_default();
+    for value in headers.iter().filter(|v| server_of(v) == ours) {
         for part in auth_results_parts(value).into_iter().skip(1) {
             let Some((method, rest)) = part.trim().split_once('=') else { continue };
             let method = method.trim().split('/').next().unwrap_or_default().trim().to_ascii_lowercase();
@@ -96,9 +106,11 @@ fn auth_failed_any(headers: &[String], from_domain: Option<&str>) -> bool {
                 "dmarc" if dmarc.is_none() => dmarc = Some(result),
                 "spf" if spf.is_none() => spf = Some(result),
                 "dkim" if result == "pass" => {
+                    // A pass that does not say for which domain cannot vouch for the sender.
                     let aligned = match (from_domain, dkim_clause_domain(rest)) {
                         (Some(from), Some(dkim_dom)) => safelink::same_site(&ascii_domain_of(&dkim_dom), from),
-                        _ => true,
+                        (Some(_), None) => false,
+                        (None, _) => true,
                     };
                     dkim_pass |= aligned;
                 }
@@ -116,7 +128,15 @@ fn auth_failed_any(headers: &[String], from_domain: Option<&str>) -> bool {
 /// Extract the signing domain from `header.d=...` or `header.i=...` inside a `dkim=pass ...` clause.
 fn dkim_clause_domain(rest: &str) -> Option<String> {
     let mut header_i: Option<String> = None;
-    for token in rest.split_whitespace().skip(1) {
+    // `header.d = example.org` is allowed too (RFC 8601 lets space sit around `=`).
+    let mut joined = String::with_capacity(rest.len());
+    for word in rest.split_whitespace() {
+        if !(joined.is_empty() || joined.ends_with('=') || word.starts_with('=')) {
+            joined.push(' ');
+        }
+        joined.push_str(word);
+    }
+    for token in joined.split_whitespace().skip(1) {
         let Some((k, v)) = token.split_once('=') else { continue };
         let v = v.trim_matches(['"', '\'', '<', '>']).trim_end_matches('.');
         if k.eq_ignore_ascii_case("header.d") && !v.is_empty() {

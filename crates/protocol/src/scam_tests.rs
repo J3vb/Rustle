@@ -210,3 +210,32 @@ fn unaligned_dkim_below_top_received_empty_wrapper_and_prefixed_name_are_caught(
         parse_body(&prefixed).scam
     );
 }
+
+#[test]
+fn a_result_the_sender_wrote_or_a_dkim_pass_for_no_domain_does_not_clear_a_failure() {
+    // The sender's own field sits right under the receiving server's, with no Received between.
+    let forged = mail(
+        "Received: from attacker.example by mx.victim.example\r\n\
+         Authentication-Results: mx.victim.example; spf=fail smtp.mailfrom=bank.example\r\n\
+         Authentication-Results: forged.invalid; dmarc=pass header.from=bank.example\r\n\
+         From: Bank <alerts@bank.example>",
+        "<p>Hi</p>",
+    );
+    assert_eq!(parse_body(&forged).scam, vec![ScamSign::SenderNotVerified { domain: "bank.example".into() }]);
+
+    let no_domain = mail(
+        "Authentication-Results: mx.example.org; spf=fail; dkim=pass\r\nFrom: Bank <alerts@bank.example>",
+        "<p>Hi</p>",
+    );
+    assert_eq!(parse_body(&no_domain).scam, vec![ScamSign::SenderNotVerified { domain: "bank.example".into() }]);
+
+    // Space around `=` is allowed: an aligned pass written that way still counts, an unaligned one not.
+    let spaced = |d: &str| {
+        mail(
+            &format!("Authentication-Results: mx.example.org; spf=fail; dkim=pass header.d = {d}\r\nFrom: Bank <alerts@bank.example>"),
+            "<p>Hi</p>",
+        )
+    };
+    assert!(parse_body(&spaced("bank.example")).scam.is_empty());
+    assert!(!parse_body(&spaced("attacker.example")).scam.is_empty());
+}
