@@ -162,8 +162,10 @@ impl ComposeView {
         cx: &mut Context<Self>,
     ) -> Self {
         let sender_ix = senders.iter().position(|s| s.account == sender).unwrap_or(0);
-        let tail = seed.body.clone();
-        seed.body = with_signature(&tail, senders.get(sender_ix).map_or("", |s| s.signature.as_str()));
+        // A mailto body is message text. Only replies and forwards start with quoted mail.
+        let tail = if kind == ComposeKind::New { String::new() } else { std::mem::take(&mut seed.body) };
+        let signature = senders.get(sender_ix).map_or("", |s| s.signature.as_str());
+        seed.body.push_str(&with_signature(&tail, signature));
         Self::build(kind, seed, tail, senders, sender_ix, cx)
     }
 

@@ -112,28 +112,38 @@ pub fn parse_aliases(text: &str, own: &str) -> Result<Vec<Address>, String> {
     Ok(out)
 }
 
+/// Keep delimiters outside quoted display names and the quotes themselves.
+/// A backslash inside a name escapes exactly one character.
+fn recipient_syntax(text: &str) -> impl Iterator<Item = (usize, char)> {
+    let (mut quoted, mut escaped) = (false, false);
+    text.char_indices().filter(move |&(_, ch)| {
+        if escaped {
+            escaped = false;
+            return false;
+        }
+        if ch == '"' {
+            quoted = !quoted;
+            return true;
+        }
+        escaped = quoted && ch == '\\';
+        !quoted
+    })
+}
+
+fn separators(text: &str) -> impl Iterator<Item = usize> {
+    recipient_syntax(text).filter_map(|(i, ch)| matches!(ch, ',' | ';' | '\n').then_some(i))
+}
+
 /// Split what the user typed in To/Cc into separate addresses. Commas inside quotes are kept.
 pub fn split_recipients(text: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut quoted = false;
-    for c in text.chars() {
-        match c {
-            '"' => {
-                quoted = !quoted;
-                cur.push(c);
-            }
-            ',' | ';' | '\n' if !quoted => {
-                if !cur.trim().is_empty() {
-                    out.push(cur.trim().to_string());
-                }
-                cur.clear();
-            }
-            _ => cur.push(c),
+    let mut start = 0;
+    for end in separators(text).chain(std::iter::once(text.len())) {
+        let address = text[start..end].trim();
+        if !address.is_empty() {
+            out.push(address.to_string());
         }
-    }
-    if !cur.trim().is_empty() {
-        out.push(cur.trim().to_string());
+        start = end + 1;
     }
     out
 }
@@ -322,8 +332,10 @@ fn is_address(entry: &str) -> bool {
     let entry = entry.trim();
     if let Some((name, rest)) = entry.rsplit_once('<') {
         let name = name.trim();
-        let quoted = name.starts_with('"') && name.ends_with('"') && name.matches('"').count() == 2;
-        if !rest.ends_with('>') || (!quoted && name.contains(['<', '>', '@'])) {
+        let Some(address) = rest.strip_suffix('>') else { return false };
+        let syntax = recipient_syntax(name).map(|(_, c)| c);
+        let quoted = name.starts_with('"') && name.ends_with('"') && syntax.eq(['"', '"']);
+        if !quoted && name.contains(['<', '>', '@']) && !name.eq_ignore_ascii_case(address.trim()) {
             return false;
         }
     }
@@ -482,16 +494,7 @@ pub fn parse_send_time<Tz: chrono::TimeZone>(
 /// Where the address being typed starts: after the last comma or semicolon
 /// that is not inside quotes.
 fn term_start(text: &str) -> usize {
-    let mut quoted = false;
-    let mut start = 0;
-    for (i, c) in text.char_indices() {
-        match c {
-            '"' => quoted = !quoted,
-            ',' | ';' if !quoted => start = i + 1,
-            _ => {}
-        }
-    }
-    start
+    separators(text).last().map_or(0, |i| i + 1)
 }
 
 /// The address being typed at the end of a To/Cc field.
@@ -746,6 +749,19 @@ mod tests {
         let joann = addr(None, "joann@example.net");
         assert!(worth_suggesting("ann@example.net", vec![ann, joann.clone()]).is_empty());
         assert!(worth_suggesting("Ann <ann@example.net>", vec![joann]).is_empty());
+    }
+
+    #[test]
+    fn valid_display_names_keep_both_recipients_when_sending_or_saving() {
+        let same = "sam@gmail.com <sam@gmail.com>";
+        let quoted = r#""Shop \"West, HQ\" @ Work" <shop@example.org>"#;
+        let typed = Typed { to: format!("{same}, {quoted}"), ..Default::default() };
+        let seed = Seed::default();
+        assert_eq!(to_draft(&seed, &typed).unwrap().to, [same, quoted]);
+        assert_eq!(to_server_draft(&seed, &typed).to, [same, quoted]);
+        assert_eq!(typed_term(&format!("{quoted}, jo")), "jo");
+        assert!(!is_address("other@example.org <sam@gmail.com>"));
+        assert!(!is_address(r#""Shop \"West\"" <a@example.org> "Bill" <b@example.org>"#));
     }
 
     #[test]

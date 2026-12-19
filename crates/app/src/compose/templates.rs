@@ -30,7 +30,10 @@ pub fn own_text<'a>(body: &'a str, tail: &str, signature: &str) -> &'a str {
         body
     } else {
         let header = tail.trim_start().lines().next().unwrap_or(tail);
-        body.split_once(header).map_or("", |(before, _)| before)
+        // A nested forward repeats the same heading. If the outer one was
+        // edited, the inner heading would include private mail in the template.
+        let boundary = if tail.matches(header).nth(1).is_some() { tail } else { header };
+        body.split_once(boundary).map_or("", |(before, _)| before)
     };
     let block = signature_block(signature);
     let typed = match (block.is_empty(), typed.rfind(&block)) {
@@ -262,6 +265,16 @@ mod tests {
         assert_eq!(own_text(edited, tail, ""), "Thanks!");
         assert_eq!(own_text("Thanks!\n\nEdited header\n> Private", tail, ""), "");
         assert_eq!(own_text("Text\n\n-- \nOld sig", "", "Jeroen"), "Text\n\n-- \nOld sig", "an edited signature stays");
+    }
+
+    #[test]
+    fn a_nested_forward_cannot_take_the_place_of_an_edited_outer_header() {
+        let header = "---------- Forwarded message ----------";
+        let tail = format!("\n\n{header}\nFrom: Anna\nPrivate\n{header}\nFrom: Bart\nMore private text");
+        let body = format!("Thanks!{tail}");
+        assert_eq!(own_text(&body, &tail, ""), "Thanks!");
+        let edited = body.replacen(header, "Edited header", 1);
+        assert_eq!(own_text(&edited, &tail, ""), "");
     }
 
     #[test]
