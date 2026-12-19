@@ -63,6 +63,9 @@ impl rustle_engine::MailSession for HangingLogout {
     async fn append(&mut self, path: &str, raw: &[u8], flags: &[&str]) -> Result<(), rustle_engine::EngineError> {
         self.0.append(path, raw, flags).await
     }
+    async fn can_move_messages(&mut self) -> Result<bool, rustle_engine::EngineError> {
+        self.0.can_move_messages().await
+    }
     async fn move_messages(&mut self, uids: &[u32], dest: &str) -> Result<(), rustle_engine::EngineError> {
         self.0.move_messages(uids, dest).await
     }
