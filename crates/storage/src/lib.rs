@@ -619,7 +619,7 @@ impl Store {
             _ => "m.date DESC, m.id DESC",
         };
         let mut from = String::from("messages m JOIN folders f ON f.id = m.folder_id");
-        let mut conds = vec!["m.id NOT IN (SELECT message_id FROM pending_moves)"];
+        let mut conds = vec!["m.id NOT IN (SELECT message_id FROM hidden_messages)"];
         let mut args: Vec<rusqlite::types::Value> = Vec::new();
         if let Some(words) = q.words {
             from = "message_search s JOIN messages m ON m.id = s.rowid JOIN folders f ON f.id = m.folder_id".into();
@@ -709,7 +709,7 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT id FROM messages
              WHERE folder_id = ?1 AND (flags & 1) = 0
-               AND id NOT IN (SELECT message_id FROM pending_moves)
+               AND id NOT IN (SELECT message_id FROM hidden_messages)
                AND NOT EXISTS (SELECT 1 FROM snoozed s WHERE s.message_id = messages.id)",
         )?;
         let rows = stmt.query_map([folder.0], |r| r.get(0).map(MessageId))?;
@@ -720,7 +720,7 @@ impl Store {
         Ok(self.conn().query_row(
             "SELECT COUNT(*) FROM messages
              WHERE folder_id = ?1
-               AND id NOT IN (SELECT message_id FROM pending_moves)
+               AND id NOT IN (SELECT message_id FROM hidden_messages)
                AND NOT EXISTS (SELECT 1 FROM snoozed s WHERE s.message_id = messages.id)",
             [folder.0],
             |r| r.get::<_, i64>(0).map(|v| v as u32),
@@ -807,7 +807,7 @@ const LIST_FOLDERS_SQL: &str = "SELECT f.id, f.account_id, f.path, f.delimiter, 
         COUNT(CASE WHEN sn.message_id IS NULL THEN m.id END),
         f.selectable
      FROM folders f
-     LEFT JOIN messages m ON m.folder_id = f.id AND m.id NOT IN (SELECT message_id FROM pending_moves)
+     LEFT JOIN messages m ON m.folder_id = f.id AND m.id NOT IN (SELECT message_id FROM hidden_messages)
      LEFT JOIN snoozed sn ON sn.message_id = m.id
      WHERE f.account_id = ?1
      GROUP BY f.id";
@@ -817,7 +817,7 @@ const FOLDER_SQL: &str = "SELECT f.id, f.account_id, f.path, f.delimiter, f.role
         COUNT(CASE WHEN sn.message_id IS NULL THEN m.id END),
         f.selectable
      FROM folders f
-     LEFT JOIN messages m ON m.folder_id = f.id AND m.id NOT IN (SELECT message_id FROM pending_moves)
+     LEFT JOIN messages m ON m.folder_id = f.id AND m.id NOT IN (SELECT message_id FROM hidden_messages)
      LEFT JOIN snoozed sn ON sn.message_id = m.id
      WHERE f.id = ?1
      GROUP BY f.id";

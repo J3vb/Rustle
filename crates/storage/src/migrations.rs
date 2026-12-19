@@ -612,4 +612,31 @@ pub const MIGRATIONS: &[&str] = &[
     r#"
     CREATE TABLE reminder_snooze (event TEXT PRIMARY KEY, until_at INTEGER NOT NULL);
     "#,
+    // 40: Without UIDPLUS the server keeps old draft copies marked deleted.
+    // Hide them in every list, while retaining their UIDs for synchronization.
+    r#"
+    CREATE INDEX messages_deleted_folder ON messages(folder_id) WHERE (flags & 8) <> 0;
+    CREATE VIEW hidden_messages AS
+        SELECT message_id FROM pending_moves
+        UNION ALL
+        SELECT m.id FROM messages m JOIN folders f ON m.folder_id = f.id
+         WHERE f.role = 'drafts' AND (m.flags & 8) <> 0;
+
+    -- Each new intent supersedes the last one for this mark. Only acknowledge
+    -- its own id, even if a delete raced a server upload on another connection.
+    CREATE TABLE server_draft_jobs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        token TEXT NOT NULL,
+        raw BLOB,
+        UNIQUE (account_id, token)
+    );
+    CREATE TRIGGER drafts_queue_delete AFTER DELETE ON drafts
+    WHEN json_valid(OLD.data) BEGIN
+        INSERT OR REPLACE INTO server_draft_jobs (account_id, token, raw)
+        SELECT id, json_extract(OLD.data, '$.server_token'), NULL FROM accounts
+         WHERE id = coalesce(json_extract(OLD.data, '$.server_account'), OLD.account_id)
+           AND json_type(OLD.data, '$.server_token') = 'text';
+    END;
+    "#,
 ];
