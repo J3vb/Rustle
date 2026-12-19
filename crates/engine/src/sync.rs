@@ -543,7 +543,7 @@ async fn sync_folder_locked(
             } else {
                 None
             };
-            store.set_sync_mark_if_unchanged(folder, next_mark, None, Some(keep_after))?;
+            set_mark_unless_leaving(store, &leaving, folder, next_mark, None, Some(keep_after))?;
         }
         store.mark_folder_synced(folder)?;
         report.unchanged_folders = 1;
@@ -578,7 +578,7 @@ async fn sync_folder_locked(
                 report.flag_changes = store.update_flags(folder, &flags, keep_after)?;
                 // Mail leaving meanwhile: its move can still fail, and then the next sync must look.
                 let candidate = if expected && leaving.left_out().is_empty() { mark.as_deref() } else { None };
-                store.set_sync_mark_if_unchanged(folder, candidate, None, Some(keep_after))?;
+                set_mark_unless_leaving(store, &leaving, folder, candidate, None, Some(keep_after))?;
                 store.mark_folder_synced(folder)?;
                 report.unchanged_folders = usize::from(report.flag_changes == 0);
                 debug!(flags = report.flag_changes, "only flags could have changed, asked for those");
@@ -654,20 +654,19 @@ async fn sync_folder_locked(
     }
 
     let existing: Vec<u32> = local_uids.iter().copied().filter(|u| server_set.contains(u)).collect();
-    let keep_after = if !existing.is_empty() {
-        let keep_after = unix_now() - opts.local_flags_seconds;
+    // Also with no mail to compare (a first sync, a rebuild): a flag changed here meanwhile
+    // still keeps the mark away.
+    let keep_after = unix_now() - opts.local_flags_seconds;
+    if !existing.is_empty() {
         let flags = session.fetch_flags(&existing).await?;
         report.flag_changes = store.update_flags(folder, &flags, keep_after)?;
-        Some(keep_after)
-    } else {
-        None
-    };
+    }
 
     // Written atomically last: when a flag changed here was kept over the server's (or changed
     // concurrently right before this commit), or mail was leaving, clear the mark so the next sync looks again.
     let look_again = left_out > 0 || !leaving.left_out().is_empty();
     let candidate = if look_again { None } else { mark.as_deref() };
-    store.set_sync_mark_if_unchanged(folder, candidate, None, keep_after)?;
+    set_mark_unless_leaving(store, &leaving, folder, candidate, None, Some(keep_after))?;
     store.mark_folder_synced(folder)?;
     debug!(
         server = server_uids.len(),
@@ -679,7 +678,63 @@ async fn sync_folder_locked(
     Ok(report)
 }
 
+/// The mark is set as [`Store::set_sync_mark_if_unchanged`] does, then taken away when mail
+/// started leaving the folder in between the check and the write: that move can still fail,
+/// and then the next sync must look at the whole folder to bring the mail back.
+fn set_mark_unless_leaving(
+    store: &Store,
+    leaving: &crate::leaving::LeavingWatch,
+    folder: rustle_domain::FolderId,
+    mark: Option<&str>,
+    expected: Option<Option<&str>>,
+    keep_after: Option<i64>,
+) -> Result<(), EngineError> {
+    store.set_sync_mark_if_unchanged(folder, mark, expected, keep_after)?;
+    if mark.is_some() && !leaving.left_out().is_empty() {
+        store.set_sync_mark(folder, None)?;
+    }
+    Ok(())
+}
+
 /// Now, in Unix seconds (what the store's `unixepoch()` gives).
 fn unix_now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustle_domain::{AccountConfig, AuthKind, FolderRole, Provider, Security, ServerConfig};
+
+    /// Audit H12: a sync checked "nothing leaving" and then wrote its mark. A delete that
+    /// started in between took the mark away, and the sync wrote it back: should the
+    /// delete then fail on the server, the next sync skipped the folder and the mail
+    /// stayed hidden.
+    #[test]
+    fn mail_that_starts_leaving_before_the_mark_is_written_keeps_the_mark_away() {
+        let store = Store::open_in_memory().unwrap();
+        let server = ServerConfig { host: "imap.example.com".into(), port: 993, security: Security::Tls };
+        let acc = store
+            .insert_account(&AccountConfig {
+                display_name: "Test".into(),
+                email: "me@example.com".into(),
+                provider: Provider::Telenet,
+                username: "me@example.com".into(),
+                auth: AuthKind::Password,
+                imap: server.clone(),
+                smtp: server,
+            })
+            .unwrap();
+        let inbox = store.upsert_folder(acc, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+        let leaving = Arc::new(crate::leaving::Leaving::default());
+        let watch = leaving.watch(inbox);
+        assert!(watch.left_out().is_empty(), "the sync's check: nothing leaving");
+        let delete = leaving.start(inbox, &[7]);
+        set_mark_unless_leaving(&store, &watch, inbox, Some("mark-1"), None, None).unwrap();
+        assert_eq!(store.sync_mark(inbox).unwrap(), None);
+
+        drop((watch, delete));
+        set_mark_unless_leaving(&store, &leaving.watch(inbox), inbox, Some("mark-2"), None, None).unwrap();
+        assert_eq!(store.sync_mark(inbox).unwrap().as_deref(), Some("mark-2"), "with nothing leaving it is kept");
+    }
 }
