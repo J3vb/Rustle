@@ -5,6 +5,7 @@ use super::*;
 impl MailView {
     pub(super) fn cancel_setup(&mut self) -> bool {
         if let Some(attempt) = &self.form_attempt
+            && !attempt.is_removal()
             && !attempt.cancel()
         {
             // The final write is already underway. Let its response close the form.
@@ -21,10 +22,14 @@ impl MailView {
         let form = cx.new(|cx| AccountForm::new(mode, cx));
         let events = cx.subscribe(&form, |this: &mut Self, _, ev: &FormEvent, cx| match ev {
             FormEvent::Send(cmd) => {
-                if !this.cancel_setup() {
+                use rustle_engine::setup::SetupAttempt;
+                if this.form_attempt.as_ref().is_some_and(SetupAttempt::is_removal) || !this.cancel_setup() {
                     return;
                 }
-                let attempt = rustle_engine::setup::SetupAttempt::default();
+                let attempt = match **cmd {
+                    Command::RemoveAccount(_) => SetupAttempt::for_removal(),
+                    _ => SetupAttempt::default(),
+                };
                 if this.engine.offer_with_attempt((**cmd).clone(), Some(attempt.clone())) {
                     this.form_attempt = Some(attempt);
                 } else if let Some(form) = &this.form {
@@ -113,8 +118,15 @@ impl MailView {
     ) -> Option<rustle_engine::Event> {
         use rustle_engine::Event;
         let Event::SetupFinished { attempt, result } = event else { return Some(event) };
-        if self.form_attempt.as_ref() == Some(&attempt) {
+        if self.form_attempt.as_ref() == Some(&attempt) || matches!(*result, Event::AccountRemoved { .. }) {
+            // The account is gone for every window. Run the normal refresh and reader notifications.
             return Some(*result);
+        }
+        if attempt.is_removal() && let Event::AccountSetupFailed { error, .. } = result.as_ref() {
+            // The user closed the form. Report the failure without touching a newer sign-in.
+            self.state.status = Status::Error(format!("Could not remove the account: {error}"));
+            cx.notify();
+            return None;
         }
         if !matches!(*result, Event::AccountSetupFailed { .. }) {
             self.state.reload();

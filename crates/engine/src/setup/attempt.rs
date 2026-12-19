@@ -13,6 +13,7 @@ const COMMITTING: u8 = 2;
 #[derive(Debug, Default)]
 struct State {
     phase: AtomicU8,
+    removal: bool,
     cancelled: tokio::sync::Notify,
 }
 
@@ -28,6 +29,15 @@ impl PartialEq for SetupAttempt {
 impl Eq for SetupAttempt {}
 
 impl SetupAttempt {
+    /// A confirmed removal runs to completion even if its form closes.
+    pub fn for_removal() -> Self {
+        Self(Arc::new(State { removal: true, ..State::default() }))
+    }
+
+    pub fn is_removal(&self) -> bool {
+        self.0.removal
+    }
+
     /// Returns false once the final, synchronous keyring and store write has started.
     pub fn cancel(&self) -> bool {
         match self.0.phase.compare_exchange(PENDING, CANCELLED, Ordering::SeqCst, Ordering::SeqCst) {
