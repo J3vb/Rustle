@@ -498,7 +498,7 @@ impl Engine {
                     });
                 }
                 Command::WriteInviteAnswer { account, invite, answer, draft } => {
-                    _ = busy.spawn(self.clone().write_invite_answer(account, invite, answer, *draft))
+                    self.queue_invite_answer(account, invite, answer, *draft, &mut busy).await;
                 }
                 Command::SubscribeCalendar { account, url, request } => {
                     _ = busy.spawn(self.clone().subscribe_web_calendar(account, url, request))

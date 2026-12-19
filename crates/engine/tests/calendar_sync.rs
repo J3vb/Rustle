@@ -537,6 +537,69 @@ fn engine_saves_an_event_then_syncs_the_calendar() {
     handle.shutdown();
 }
 
+/// A slow calendar sync holds the calendar lock past the next two commands.
+#[test]
+fn closing_during_calendar_sync_keeps_the_last_reply_in_the_outbox() {
+    use rustle_calendar::{Answer, Person, read_invite, reply_ics};
+    use rustle_domain::{CalendarPart, OutgoingDraft};
+
+    let s = setup();
+    s.server.serve_calendars(HOME);
+    s.server.add_calendar(WORK, "Work");
+    let (started, wait) = std::sync::mpsc::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    s.server.during_calendar_list(move || {
+        started.send(()).unwrap();
+        let _ = blocked.recv_timeout(Duration::from_secs(10));
+    });
+    let handle = Engine::start(EngineConfig {
+        store: s.store.clone(),
+        backend: Arc::new(s.server.clone()),
+        credentials: s.creds.clone(),
+        secrets: Arc::new(MemorySecrets::default()),
+        authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
+        sync_interval: None,
+        sync_options: SyncOptions::default(),
+        updates: None,
+        outbox: Default::default(),
+        watch: None,
+    });
+    let account = s.account.id;
+    handle.send(Command::SyncAccount(account));
+    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+    let invite = invite("while-syncing");
+    let event = read_invite(&invite).unwrap().event;
+    let me = Person { name: "Me".into(), email: "me@example.org".into() };
+    for answer in [Answer::Accept, Answer::Decline] {
+        let ics = reply_ics(&event, &me, answer, chrono::Utc::now());
+        let draft = OutgoingDraft {
+            to: vec!["ann@example.org".into()],
+            calendar: Some(CalendarPart { method: "REPLY".into(), ics }),
+            // Keep SMTP from claiming the first answer before we can replace it.
+            send_at: Some(chrono::Utc::now().timestamp_millis() + 60_000),
+            ..Default::default()
+        };
+        handle.send(Command::WriteInviteAnswer { account, draft: Box::new(draft), invite: invite.clone(), answer });
+    }
+    handle.send(Command::Shutdown);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    rt.block_on(async {
+        let queued = async {
+            for _ in 0..2 {
+                while !matches!(handle.events.recv().await.unwrap(), Event::SendQueued { .. }) {}
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), queued).await.expect("queued while sync is blocked");
+    });
+    assert_eq!(s.store.invite_answer(account, "while-syncing").unwrap().unwrap().answer, "declined");
+    release.send(()).unwrap();
+    handle.shutdown();
+    let waiting = s.store.outbox_list().unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert!(waiting[0].draft.calendar.as_ref().unwrap().ics.contains("PARTSTAT=DECLINED"));
+    assert_eq!(s.server.calendar_writes(), 0, "the old acceptance must not add the meeting");
+}
+
 fn invite(uid: &str) -> String {
     format!(
         "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:{uid}\r\nSUMMARY:Planning\r\n\

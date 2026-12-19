@@ -148,11 +148,11 @@ impl Engine {
         invite: &str,
         answer: rustle_calendar::Answer,
         mut draft: rustle_domain::OutgoingDraft,
-    ) -> Result<rustle_domain::OutboxId, EngineError> {
+    ) -> Result<(rustle_domain::OutboxId, String, rustle_storage::InviteAnswer), EngineError> {
         let request = rustle_calendar::read_invite(invite)
             .filter(|i| i.method == rustle_calendar::Method::Request)
             .ok_or_else(|| EngineError::Invalid("not a meeting invitation".into()))?;
-        if draft.attachments_from.is_some() || !draft.files.is_empty() {
+        if draft.attachments_from.is_some() || !draft.files.is_empty() || !draft.saved_attachments.is_empty() {
             return Err(EngineError::Invalid("unexpected attachment for a meeting reply".into()));
         }
         self.check_sender(account, &draft)?;
@@ -166,45 +166,65 @@ impl Engine {
             answered_at: chrono::Utc::now().timestamp(),
         };
         let key = rustle_calendar::answer_key(&request.event);
-        self.cfg.store.queue_invite_answer(account, &draft, &key, &choice)?.ok_or_else(|| {
+        let id = self.cfg.store.queue_invite_answer(account, &draft, &key, &choice)?.ok_or_else(|| {
             EngineError::Invalid("another reply is being sent or you already answered a newer invitation".into())
-        })
+        })?;
+        Ok((id, key, choice))
     }
 
-    /// Keep the queue and calendar writes in order, even when the next answer
-    /// arrives as soon as the first one enters the outbox.
-    pub(super) async fn write_invite_answer(
-        self: Arc<Self>,
+    /// The attachment-free validation and transaction are local. Finish them in command
+    /// order, before accepting another answer or shutting down. Only CalDAV can wait.
+    pub(super) async fn queue_invite_answer(
+        self: &Arc<Self>,
         account: AccountId,
         invite: String,
         answer: rustle_calendar::Answer,
         draft: rustle_domain::OutgoingDraft,
+        busy: &mut tokio::task::JoinSet<()>,
+    ) {
+        match self.queue_reply(account, &invite, answer, draft).await {
+            Ok((id, key, choice)) => {
+                let _ = self.events.send(Event::SendQueued { account, id }).await;
+                self.outbox_wake.notify_one();
+                busy.spawn(self.clone().write_invite_answer(account, invite, answer, key, choice));
+            }
+            Err(e) => {
+                warn!(%account, error = %e, "invitation reply refused before queueing");
+                let ev = Event::SendFailed { account, error: e.to_string(), kept: super::Kept::No };
+                let _ = self.events.send(ev).await;
+            }
+        }
+    }
+
+    async fn write_invite_answer(
+        self: Arc<Self>,
+        account: AccountId,
+        invite: String,
+        answer: rustle_calendar::Answer,
+        key: String,
+        choice: rustle_storage::InviteAnswer,
     ) {
         let cfg = &self.cfg;
         let result = {
             let lock = self.calendar_lock(account);
             let _guard = lock.lock().await;
-            match self.queue_reply(account, &invite, answer, draft).await {
-                Ok(id) => {
-                    let _ = self.events.send(Event::SendQueued { account, id }).await;
-                    self.outbox_wake.notify_one();
-                }
-                Err(e) => {
-                    warn!(%account, error = %e, "invitation reply refused before queueing");
-                    let ev = Event::SendFailed { account, error: e.to_string(), kept: super::Kept::No };
-                    let _ = self.events.send(ev).await;
-                    return;
+            // Another choice may have replaced this one during a slow sync.
+            // A successful send removes the outbox row, so check the saved choice.
+            match cfg.store.invite_answer(account, &key) {
+                Ok(current) if current.as_ref() != Some(&choice) => return,
+                Err(e) => Err(EngineError::from(e)),
+                Ok(_) => {
+                    crate::calendar::write_invite_answer(
+                        &cfg.store,
+                        cfg.backend.as_ref(),
+                        cfg.credentials.as_ref(),
+                        account,
+                        &invite,
+                        answer,
+                    )
+                    .await
                 }
             }
-            crate::calendar::write_invite_answer(
-                &cfg.store,
-                cfg.backend.as_ref(),
-                cfg.credentials.as_ref(),
-                account,
-                &invite,
-                answer,
-            )
-            .await
         };
         match result {
             Ok(written) => {
