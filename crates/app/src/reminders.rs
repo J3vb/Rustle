@@ -234,6 +234,7 @@ pub fn find_for_plan(store: &Store, zone: &DisplayZone, now: NaiveDateTime, mut 
     });
     let instant = zone.to_utc(now);
     let mut out = Vec::new();
+    let mut pending = crate::calendar_state::PendingSeries::default();
     // Web calendars never remind: their text comes from someone else's web server.
     for cal in calendars.into_iter().filter(|c| !c.web) {
         let files = match store.calendar_files(cal.id) {
@@ -251,6 +252,17 @@ pub fn find_for_plan(store: &Store, zone: &DisplayZone, now: NaiveDateTime, mut 
                 // Graph expands each occurrence into a separate resource.
                 let old = rustle_protocol::graph::previous_uid(file, ics);
                 series.entry((event.uid.clone(), old)).or_default().push(event);
+            }
+        }
+        match pending.read(store, &cal) {
+            Ok(events) => {
+                for (event, old) in events {
+                    series.entry((event.uid.clone(), old)).or_default().push(event);
+                }
+            }
+            Err(e) => {
+                tidy = false;
+                warn!(calendar = cal.id.0, error = %e, "could not read retained events for reminders");
             }
         }
         let alarmed = series.iter().filter(|(_, events)| events.iter().any(|e| !e.alarms.is_empty()));
@@ -533,6 +545,7 @@ pub(crate) mod tests {
 
     mod dense_and_long;
     pub(crate) mod graph;
+    mod pending;
 
     const BRUSSELS: DisplayZone = DisplayZone::Zone(chrono_tz::Europe::Brussels);
 

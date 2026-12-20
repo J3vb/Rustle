@@ -32,7 +32,11 @@ impl DavSession for FakeBackend {
         if !homes.is_empty() {
             return Ok(homes);
         }
-        if let Some(home) = cached {
+        // stop_serving_calendars simulates empty discovery. The engine can
+        // still try its cached home independently of that result.
+        if let Some(home) = cached
+            && self.state.lock().unwrap().dav.home.is_some()
+        {
             return Ok(vec![home.to_owned()]);
         }
         Ok(self.find_calendar_home(start).await?.into_iter().collect())

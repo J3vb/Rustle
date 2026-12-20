@@ -94,6 +94,9 @@ impl Engine {
                     let error =
                         format!("Could not sync {} of {} calendars. Will retry.", report.failed, report.calendars);
                     Some(Event::CalendarFailed { account, error, needs_sign_in: false })
+                } else if report.discovery_failed {
+                    let error = "Could not refresh the calendar list. Will retry.".into();
+                    Some(Event::CalendarFailed { account, error, needs_sign_in: false })
                 } else {
                     Some(Event::CalendarSynced { account, changed: report.changed() || declines || web })
                 }
@@ -339,7 +342,7 @@ impl Engine {
                     }
                 }
             };
-            let partial = (snapshot.report.failed > 0).then_some(snapshot);
+            let partial = (!snapshot.report.all_read()).then_some(snapshot);
             match self.apply_calendar_reply(id, &job, Answer::Decline, partial).await? {
                 // A matching meeting may only be visible once the remaining calendars recover.
                 AnswerWritten::NotMatching if partial.is_some() && fresh.is_some() => Ok(None),

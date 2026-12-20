@@ -1,11 +1,11 @@
 //! What the calendar screen shows, without any GPUI types, so it is tested
 //! with plain unit tests.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{Datelike, Duration, NaiveDate, NaiveTime};
 use rustle_calendar::{DisplayZone, EventTime, Occurrence, VEvent};
-use rustle_domain::{Calendar, CalendarId};
+use rustle_domain::{AccountId, Calendar, CalendarId};
 use rustle_engine::calendar::EventTarget;
 use rustle_storage::Store;
 use tracing::warn;
@@ -53,6 +53,43 @@ type Component = (CalendarId, String, Option<EventTime>);
 
 /// A duplicate component in two resources is ambiguous. Leave both read-only.
 type Sources = std::collections::HashMap<Component, Option<(EventTarget, bool)>>;
+
+/// One fallback series per account and UID. A live DAV copy always wins,
+/// even if its calendar comes later in the list or is hidden.
+#[derive(Default)]
+pub(crate) struct PendingSeries {
+    seen: HashSet<(AccountId, String)>,
+}
+
+impl PendingSeries {
+    pub(crate) fn read(
+        &mut self,
+        store: &Store,
+        cal: &Calendar,
+    ) -> rustle_storage::Result<Vec<(VEvent, Option<String>)>> {
+        // A series can span several files. Retain its exceptions and cancellations
+        // and prefer a newer sequence if the same component disappeared twice.
+        let mut series = HashMap::new();
+        for (file, ics) in store.pending_calendar_removals(cal.id)? {
+            let old = rustle_protocol::graph::previous_uid(&file, &ics);
+            for event in rustle_calendar::parse(&ics) {
+                let components =
+                    series.entry(event.uid.clone()).or_insert_with(HashMap::<_, (VEvent, Option<String>)>::new);
+                let key = event.recurrence_id.clone();
+                if components.get(&key).is_none_or(|(saved, _)| saved.sequence < event.sequence) {
+                    components.insert(key, (event, old.clone()));
+                }
+            }
+        }
+        let mut events = Vec::new();
+        for (uid, components) in series {
+            if self.seen.insert((cal.account_id, uid.clone())) && !store.calendar_has_uid(cal.account_id, &uid)? {
+                events.extend(components.into_values());
+            }
+        }
+        Ok(events)
+    }
+}
 
 /// One stored event file, read once. Kept until its etag or text changes.
 struct ParsedFile {
@@ -146,6 +183,7 @@ impl CalendarState {
         self.events.clear();
         self.sources.clear();
         self.files_read = 0;
+        let mut pending = PendingSeries::default();
         let mut seen: HashSet<(CalendarId, String)> = HashSet::new();
         for cal in &self.calendars {
             match self.store.calendar_file_etags(cal.id) {
@@ -193,6 +231,13 @@ impl CalendarState {
                     }
                 }
                 Err(e) => warn!(calendar = cal.id.0, error = %e, "could not read events"),
+            }
+            if !cal.web {
+                // Deliberately omit these from sources: there is no live URL to edit.
+                match pending.read(&self.store, cal) {
+                    Ok(events) => self.events.extend(events.into_iter().map(|(event, _)| (cal.id, event))),
+                    Err(e) => warn!(calendar = cal.id.0, error = %e, "could not read retained events"),
+                }
             }
         }
         self.parsed.retain(|k, _| seen.contains(k));
@@ -493,6 +538,55 @@ pub(crate) mod tests {
             )
             .unwrap();
         (store, work, home)
+    }
+
+    #[test]
+    fn pending_files_keep_separate_overrides_and_ignore_other_accounts() {
+        let (store, work, _) = store_with_events();
+        let day = d(2026, 12, 14);
+        let url = "https://x/work/1.ics";
+        let (_, master) = store.calendar_object(work, url).unwrap().unwrap();
+        let other = store.insert_account(&rustle_accounts::preset(Provider::Custom, "other@x.org", "Other")).unwrap();
+        let calendar = store.upsert_calendar(other, "https://x/other/", "Other", None).unwrap();
+        store.upsert_calendar_object(calendar, "other.ics", "v1", &master).unwrap();
+        let moved = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:1\r\nSUMMARY:Later\r\n\
+            RECURRENCE-ID;TZID=Europe/Brussels:20261214T093000\r\n\
+            DTSTART;TZID=Europe/Brussels:20261214T123000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        store.upsert_calendar_object(work, "later.ics", "v2", moved).unwrap();
+        store.finish_calendar_snapshot(work, None, &[url.into(), "later.ics".into()], true).unwrap();
+        let state = CalendarState::new(store, day, BRUSSELS);
+        assert_eq!(state.day(day).len(), 2);
+        let retained = state.day(day).iter().find(|e| e.calendar == work).unwrap();
+        assert_eq!(retained.occurrence.summary, "Later");
+        assert!(retained.target.is_none());
+    }
+
+    #[test]
+    fn pending_files_show_read_only_until_a_live_copy_or_a_complete_sync() {
+        let (store, work, home) = store_with_events();
+        let day = d(2026, 12, 14);
+        let account = store.calendar(work).unwrap().unwrap().account_id;
+        let mut state = CalendarState::new(store.clone(), day, BRUSSELS);
+        let url = "https://x/work/1.ics";
+        let (_, ics) = store.calendar_object(work, url).unwrap().unwrap();
+        store.finish_calendar_snapshot(work, None, &[url.into()], true).unwrap();
+        state.reload();
+        assert_eq!(state.day(day).len(), 1);
+        assert!(state.day(day)[0].target.is_none());
+        assert_eq!(state.agenda(day).len(), 1);
+
+        let moved = "https://x/home/moved.ics";
+        store.upsert_calendar_object(home, moved, "e2", &ics).unwrap();
+        state.reload();
+        assert_eq!(state.day(day).len(), 1);
+        assert_eq!(state.day(day)[0].calendar, home);
+        assert_eq!(state.day(day)[0].target.as_ref().unwrap().url, moved);
+        store.finish_calendar_snapshot(home, None, &[moved.into()], true).unwrap();
+        state.reload();
+        assert_eq!(state.day(day).len(), 1);
+        store.clear_calendar_pending_removals(account).unwrap();
+        state.reload();
+        assert!(state.day(day).is_empty());
     }
 
     #[test]
