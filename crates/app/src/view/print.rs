@@ -259,19 +259,20 @@ impl PrintView {
             if !matches!(ready, Ok(true)) {
                 return;
             }
-            // Only one probe at a time. A slow or closed browser must never
-            // produce a late dialog or cause an incomplete automatic print.
+            // WebView2 can drop an outstanding callback when the initial blank
+            // page is replaced. Retry a lost probe while this preview is open.
             let (send, receive) = async_channel::bounded(1);
-            let mut in_flight = false;
-            for _ in 0..150 {
+            let mut retry_at = 0;
+            for tick in 0..150 {
                 cx.background_executor().timer(PRINT_POLL).await;
                 let pending = this.update(cx, |view, cx| {
                     let PrintPane::Ready(pane) = &view.pane else { return false };
                     if view.is_locked(cx) {
                         return false;
                     }
-                    if !in_flight {
-                        in_flight = pane.borrow().check_print_ready(send.clone()).is_ok();
+                    if tick >= retry_at && receive.is_empty() {
+                        let _ = pane.borrow().check_print_ready(send.clone());
+                        retry_at = tick + 5;
                     }
                     match receive.try_recv() {
                         Ok(true) => {
@@ -282,7 +283,7 @@ impl PrintView {
                             false
                         }
                         Ok(false) => {
-                            in_flight = false;
+                            retry_at = tick + 1;
                             true
                         }
                         Err(_) => true,

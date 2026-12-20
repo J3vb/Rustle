@@ -25,6 +25,7 @@ struct Seen {
     zoom: f64,
     prints: usize,
     decoding: bool,
+    drop_first_probe: bool,
     clears: usize,
     /// A click on a link in the page, or the link the mouse rests on, arrives here.
     links: Option<async_channel::Sender<FromPage>>,
@@ -81,6 +82,9 @@ impl WebPane for FakePane {
     }
 
     fn check_print_ready(&self, ready: async_channel::Sender<bool>) -> Result<(), String> {
+        if std::mem::take(&mut self.seen.borrow_mut().drop_first_probe) {
+            return Ok(());
+        }
         ready.try_send(!self.seen.borrow().decoding).map_err(|e| e.to_string())
     }
 

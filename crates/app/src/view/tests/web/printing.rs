@@ -86,3 +86,19 @@ fn an_unresponsive_preview_never_prints_unconfirmed_images(cx: &mut TestAppConte
     cx.run_until_parked();
     assert_eq!(seen.borrow().prints, 0);
 }
+
+#[gpui::test]
+fn print_recovers_when_navigation_drops_the_first_callback(cx: &mut TestAppContext) {
+    let (_view, _rec, cx, seen, _, _) = open_shop_mail(cx);
+    seen.borrow_mut().drop_first_probe = true;
+    click(cx, "print");
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(100));
+    cx.run_until_parked();
+    assert_eq!(seen.borrow().prints, 0);
+    for _ in 0..10 {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+    }
+    assert_eq!(seen.borrow().prints, 1);
+}
