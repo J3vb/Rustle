@@ -143,3 +143,83 @@ impl Store {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use rustle_domain::{Flags, FolderRole, MessageHeaders};
+
+    use super::*;
+    use crate::tests::sample_config;
+
+    fn delivery(uid: u32) -> MessageHeaders {
+        MessageHeaders {
+            uid,
+            subject: "Receipt".into(),
+            from: None,
+            to: Vec::new(),
+            cc: Vec::new(),
+            date: 100,
+            flags: Flags { seen: true, ..Default::default() },
+            size: 25,
+            message_id_header: None,
+            has_attachments: false,
+            references: Vec::new(),
+        }
+    }
+
+    fn start_rebuild(wake: bool) -> (Store, FolderId, MessageId) {
+        let store = Store::open_in_memory().unwrap();
+        let account = store.insert_account(&sample_config("me@example.com")).unwrap();
+        let folder = store.upsert_folder(account, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+        store.set_uid_validity(folder, 1).unwrap();
+        let original = store.upsert_messages(folder, &[delivery(1)]).unwrap()[0].1;
+        store.save_body(original, b"Subject: Receipt\r\n\r\nA\r\n").unwrap();
+        store.snooze(&[original], 500).unwrap();
+        if wake {
+            assert_eq!(store.take_due_snoozes(500).unwrap(), [original]);
+        }
+
+        assert!(store.set_uid_validity(folder, 2).unwrap());
+        store.set_older_on_server(folder, 1).unwrap();
+        store.mark_folder_synced(folder).unwrap();
+        assert!(store.has_pending_folder_actions(folder).unwrap());
+        (store, folder, original)
+    }
+
+    #[test]
+    fn snoozing_a_deleted_copy_during_rebuild_preserves_the_original_timer() {
+        let (store, folder, original) = start_rebuild(false);
+        let copy = store.upsert_messages(folder, &[delivery(12)]).unwrap()[0].1;
+        store.save_body(copy, b"Subject: Receipt\r\n\r\nB\r\n").unwrap();
+        store.snooze(&[copy], 1000).unwrap();
+        assert_eq!(store.delete_uids(folder, &[12]).unwrap(), 1);
+        assert!(store.snoozed().unwrap().is_empty());
+
+        let restored = store.upsert_messages(folder, &[delivery(11)]).unwrap()[0].1;
+        store.save_body(restored, b"Subject: Receipt\r\n\r\nA\r\n").unwrap();
+        store.set_older_on_server(folder, 0).unwrap();
+
+        assert_ne!(restored, original);
+        assert_eq!(store.take_due_snoozes(500).unwrap(), [restored]);
+        assert!(store.take_due_snoozes(1000).unwrap().is_empty());
+    }
+
+    #[test]
+    fn replacing_an_action_on_the_only_match_during_rebuild_cancels_the_old_action() {
+        for wake in [false, true] {
+            let (store, folder, _) = start_rebuild(wake);
+            let restored = store.upsert_messages(folder, &[delivery(12)]).unwrap()[0].1;
+            store.snooze(&[restored], 1000).unwrap();
+            assert_eq!(store.unsnooze(&[restored]).unwrap(), 1);
+            store.finish_wakes(&[restored]).unwrap();
+
+            let mut older = delivery(11);
+            older.subject = "Other mail".into();
+            store.upsert_messages(folder, &[older]).unwrap();
+            store.set_older_on_server(folder, 0).unwrap();
+
+            assert!(!store.has_pending_wake(restored).unwrap());
+            assert!(store.take_due_snoozes(1000).unwrap().is_empty());
+        }
+    }
+}

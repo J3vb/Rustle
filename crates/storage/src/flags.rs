@@ -328,6 +328,50 @@ mod tests {
     use crate::tests::sample_config;
 
     #[test]
+    fn reading_a_different_cc_delivery_does_not_settle_an_offline_wake() {
+        for legacy_copy in [None, Some("INBOX"), Some("All")] {
+            let store = Store::open_in_memory().unwrap();
+            let account = store.insert_account(&sample_config("me@example.org")).unwrap();
+            let inbox = store.upsert_folder(account, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+            let all = store.upsert_folder(account, "All", Some("/"), Some(FolderRole::All)).unwrap();
+            let recipient = |email: &str| Address { name: None, email: email.into() };
+            let first = MessageHeaders {
+                uid: 1,
+                subject: "Notice".into(),
+                from: Some(recipient("sender@example.org")),
+                to: vec![recipient("shared@example.org")],
+                cc: vec![recipient("first@example.org")],
+                date: 100,
+                flags: Flags { seen: true, ..Default::default() },
+                size: 1024,
+                message_id_header: Some("<collision@example.org>".into()),
+                has_attachments: false,
+                references: Vec::new(),
+            };
+            let other = MessageHeaders { cc: vec![recipient("other@example.org")], ..first.clone() };
+            let inbox_id = store.upsert_messages(inbox, &[first]).unwrap()[0].1;
+            let all_id = store.upsert_messages(all, &[other]).unwrap()[0].1;
+            if let Some(path) = legacy_copy {
+                let legacy_id = if path == "INBOX" { inbox_id } else { all_id };
+                // A cached header from before Cc was stored.
+                store.conn().execute("UPDATE messages SET cc_json = NULL WHERE id = ?1", [legacy_id.0]).unwrap();
+            }
+            store.snooze(&[inbox_id], 500).unwrap();
+            assert_eq!(store.take_due_snoozes(500).unwrap(), [inbox_id]);
+            assert!(store.has_pending_wake(inbox_id).unwrap());
+            assert!(!store.message_flags(inbox_id).unwrap().seen);
+
+            store.apply_label_flags(&[all_id], 1, 0).unwrap();
+
+            assert_eq!(
+                (store.pending_wakes(account).unwrap(), store.message_flags(inbox_id).unwrap().seen),
+                (vec![inbox_id], false),
+                "legacy cache in {legacy_copy:?}",
+            );
+        }
+    }
+
+    #[test]
     fn reading_legacy_label_copies_supersedes_an_offline_wake() {
         for bulk in [false, true] {
             let store = Store::open_in_memory().unwrap();
