@@ -794,4 +794,28 @@ mod tests {
         assert_eq!(moved.reminders, [prior]);
         assert_eq!(moved.reminder_utc, [BRUSSELS.to_utc(prior)]);
     }
+
+    #[test]
+    fn moving_imported_multiday_end_alarms_preserves_days_and_exact_hours() {
+        let start = d(2026, 4, 3);
+        let moved_start = d(2026, 3, 28);
+        let moved_end = d(2026, 3, 29);
+        for (trigger, hour) in [("-P1D", 11), ("-P1DT1H", 10), ("-PT25H", 9)] {
+            let ics = format!(
+                "BEGIN:VCALENDAR\nPRODID:-//Other//Calendar//EN\nBEGIN:VEVENT\nUID:visit\nSUMMARY:Visit\n\
+                 DTSTART:20260403T100000\nDTEND:20260404T110000\n\
+                 BEGIN:VALARM\nACTION:DISPLAY\nTRIGGER;RELATED=END:{trigger}\nEND:VALARM\n\
+                 END:VEVENT\nEND:VCALENDAR"
+            );
+            let mut form = FormValues::for_event(&read_occurrence(&ics, start));
+            form.start_date = show_date(moved_start);
+            form.end_date = show_date(moved_end);
+            let fields = form.to_fields(&BRUSSELS, start).unwrap();
+            let saved = rustle_calendar::update_event_ics(&ics, &fields, true, Utc::now());
+            let moved = read_occurrence(&saved, moved_start);
+            let expected = moved_start.and_hms_opt(hour, 0, 0).unwrap();
+            assert_eq!(moved.reminders, [expected], "{trigger}");
+            assert_eq!(moved.reminder_utc, [BRUSSELS.to_utc(expected)], "{trigger}");
+        }
+    }
 }

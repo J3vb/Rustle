@@ -528,6 +528,7 @@ impl Reminders {
 pub(crate) mod tests {
     use super::*;
 
+    mod dense_and_long;
     pub(crate) mod graph;
 
     const BRUSSELS: DisplayZone = DisplayZone::Zone(chrono_tz::Europe::Brussels);

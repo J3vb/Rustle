@@ -250,3 +250,32 @@ async fn incomplete_discovery_can_refresh_a_known_calendar_without_pruning_other
     assert!(result.unwrap().unwrap().failed > 0);
     replies.await.unwrap();
 }
+
+#[tokio::test]
+async fn a_large_valid_interval_does_not_block_independent_caldav_changes() {
+    let s = setup();
+    s.server.serve_calendars(HOME);
+    s.server.add_calendar(WORK, "Work");
+    let series_url = format!("{WORK}series.ics");
+    let meeting_url = format!("{WORK}meeting.ics");
+    let removed_url = format!("{WORK}removed.ics");
+    let weekly = |interval| {
+        ics("weekly", "Weekly check")
+            .replace("END:VEVENT", &format!("RRULE:FREQ=MINUTELY;INTERVAL={interval};COUNT=2\r\nEND:VEVENT"))
+    };
+    s.server.put_event(WORK, &series_url, &weekly(1));
+    s.server.put_event(WORK, &meeting_url, &ics("meeting", "Before"));
+    s.server.put_event(WORK, &removed_url, &ics("removed", "Cancelled"));
+    assert_eq!(s.sync_at(1000).await.unwrap().fetched, 3);
+
+    let revised = ics("meeting", "After");
+    s.server.put_event(WORK, &series_url, &weekly(10080));
+    s.server.put_event(WORK, &meeting_url, &revised);
+    s.server.delete_event(WORK, &removed_url);
+    let report = s.sync_at(1100).await.unwrap();
+    assert_eq!((report.failed, report.fetched, report.removed), (0, 2, 1));
+    let id = s.work_id();
+    assert_eq!(s.store.calendar_object(id, &meeting_url).unwrap().unwrap().1, revised);
+    assert_eq!(s.store.calendar_object(id, &series_url).unwrap().unwrap().1, weekly(10080));
+    assert!(s.store.calendar_object(id, &removed_url).unwrap().is_none());
+}
