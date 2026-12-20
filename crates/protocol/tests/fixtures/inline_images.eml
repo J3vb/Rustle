@@ -17,7 +17,7 @@ Content-Type: image/gif
 Content-ID: <logo@parcel>
 Content-Transfer-Encoding: base64
 
-R0lGODlhAQABAGZha2U=
+R0lGODlhBAAEAIAAAAAAAP///ywAAAAABAAEAAACDQTDEAxBMAxBMATDEAUAOw==
 
 --REL
 Content-Type: image/png
@@ -25,7 +25,8 @@ Content-ID: <banner@parcel>
 Content-Disposition: inline
 Content-Transfer-Encoding: base64
 
-R0lGODlhAQABAGZha2U=
+iVBORw0KGgoAAAANSUhEUgAAACgAAAAUCAYAAAD/Rn+7AAAAMElEQVR4
+nO3OsQ0AAAjDsJ7O5+UKFIYM3p1O+lnogEGDdMCgQTpg0CAdMGiQDhi8toT2yioiEGpUAAAAAElFTkSuQmCC
 
 --REL--
 

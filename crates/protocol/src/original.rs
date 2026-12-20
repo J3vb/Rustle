@@ -17,7 +17,7 @@ use crate::mime::OriginalPage;
 mod embedded;
 mod print_rules;
 
-pub(crate) use embedded::readable_cid;
+pub(crate) use embedded::readable_cids;
 
 /// Keep an image-only ticket. If it cannot be verified on paper, isolate the
 /// escaped alternative in its own part so sender styles cannot hide it.

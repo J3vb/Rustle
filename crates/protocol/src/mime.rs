@@ -93,8 +93,11 @@ pub fn open_mail(raw: &[u8], preview_limit: usize) -> OpenedMail {
             missing.insert(image.src.as_str());
         }
     }
-    for (src, ..) in &inline {
-        missing.remove(src.as_str());
+    let candidates =
+        inline.iter().filter(|(src, _, _)| missing.contains(src.as_str())).map(|(src, _, data)| (src.as_str(), data));
+    let available: Vec<_> = crate::original::readable_cids(candidates).collect();
+    for src in available {
+        missing.remove(src);
     }
     let original = html.map(|mut parts| {
         if !missing.is_empty() {

@@ -11,6 +11,7 @@ pub mod mime;
 pub mod net;
 pub mod original;
 pub mod people;
+pub mod raster;
 mod rows;
 pub mod safelink;
 pub mod scam;

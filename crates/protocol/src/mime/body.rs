@@ -57,9 +57,10 @@ pub(super) fn read(msg: &Message<'_>) -> (MessageBody, Option<Vec<String>>) {
             // Check each CID once in document order, just as the reader loads it.
             let mut seen = std::collections::HashSet::new();
             let images = cids.iter().filter(|cid| seen.insert(*cid)).filter_map(|cid| {
-                super::inline_image_in_capped(msg, cid, super::MAX_INLINE_IMAGE_BYTES).map(|(_, bytes)| bytes)
+                super::inline_image_in_capped(msg, cid, super::MAX_INLINE_IMAGE_BYTES)
+                    .map(|(_, bytes)| (cid.as_str(), bytes))
             });
-            has_html = crate::original::readable_cid(images);
+            has_html = crate::original::readable_cids(images).next().is_some();
             if !has_html {
                 lines = plain;
             }

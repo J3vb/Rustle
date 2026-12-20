@@ -14,18 +14,19 @@ impl Budget {
     }
 }
 
-/// A broken CID will be replaced by a transparent pixel in the web view.
-/// Check the actual bytes before letting it displace readable text.
-pub(crate) fn readable_cid(images: impl Iterator<Item = Vec<u8>>) -> bool {
-    let mut budget = Budget::new();
-    for bytes in images.take(64) {
-        let Some(left) = budget.encoded.checked_sub(bytes.len()) else { break };
-        budget.encoded = left;
-        if raster(&bytes, &mut budget).is_some() {
-            return true;
-        }
-    }
-    false
+/// Return the CIDs whose local bytes can be shown, without exceeding the
+/// verification budget shared by the candidates in one message.
+pub(crate) fn readable_cids<'a>(
+    images: impl Iterator<Item = (&'a str, impl AsRef<[u8]>)>,
+) -> impl Iterator<Item = &'a str> {
+    images
+        .take(64)
+        .scan(Budget::new(), |budget, (src, bytes)| {
+            let bytes = bytes.as_ref();
+            budget.encoded = budget.encoded.checked_sub(bytes.len())?;
+            Some(raster(bytes, budget).is_some().then_some(src))
+        })
+        .flatten()
 }
 
 pub(super) enum Picture {
@@ -115,63 +116,21 @@ fn embedded_raster(src: &str, budget: &mut Budget) -> Option<ImageType> {
 }
 
 fn raster(bytes: &[u8], budget: &mut Budget) -> Option<ImageType> {
-    let kind = imagesize::image_type(bytes).ok()?;
-    let size = imagesize::blob_size(bytes).ok()?;
+    let (kind, size) = crate::raster::drawable_type(bytes)?;
     let area = size.width.saturating_mul(size.height);
-    if area == 0 || area > budget.pixels {
+    if area > budget.pixels {
         return None;
     }
-    let usable = match kind {
-        ImageType::Png if size.width.max(size.height) <= 32768 => {
-            budget.pixels -= area;
-            readable_png(bytes)
+    if matches!(kind, ImageType::Png) {
+        if size.width.max(size.height) > 32768 {
+            return None;
         }
-        ImageType::Gif => complete_gif(bytes),
-        ImageType::Jpeg | ImageType::Webp | ImageType::Bmp | ImageType::Tiff => true,
-        _ => false,
-    };
-    usable.then_some(kind)
-}
-
-/// Walk length-prefixed sub-blocks through their zero terminator. A complete
-/// first chunk alone is not enough for the image decoder to show the frame.
-fn after_blocks(mut data: &[u8]) -> Option<&[u8]> {
-    loop {
-        let len = usize::from(*data.first()?);
-        data = data.get(1 + len..)?;
-        if len == 0 {
-            return Some(data);
+        budget.pixels -= area;
+        if !readable_png(bytes) {
+            return None;
         }
     }
-}
-
-/// A logical screen and a comment can exist without any image. Skip palettes
-/// and extensions by length, and require a trailer after the last block.
-fn complete_gif(data: &[u8]) -> bool {
-    let palette = |flags: u8| if flags & 0x80 == 0 { 0 } else { 6usize << (flags & 7) };
-    let Some(header) = data.get(..13) else { return false };
-    let mut next = data.get(13 + palette(header[10])..);
-    let mut frame = false;
-    while let Some(rest) = next {
-        match rest.first() {
-            Some(0x21) => next = rest.get(2..).and_then(after_blocks),
-            Some(0x2c) => {
-                let Some(descriptor) = rest.get(..10) else { return false };
-                if descriptor[5..7] == [0, 0] || descriptor[7..9] == [0, 0] {
-                    return false;
-                }
-                let Some(image) = rest.get(10 + palette(descriptor[9])..) else { return false };
-                if !matches!(image, [2..=8, 1..=255, ..]) {
-                    return false;
-                }
-                next = after_blocks(&image[1..]);
-                frame = true;
-            }
-            Some(0x3b) => return frame,
-            _ => return false,
-        }
-    }
-    false
+    Some(kind)
 }
 
 /// A complete header and trailer can still surround unusable IDAT bytes.
