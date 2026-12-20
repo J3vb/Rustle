@@ -377,3 +377,42 @@ async fn changing_a_scheduled_forward_keeps_the_recovered_files_path() {
     assert_eq!(saved[2].source_path.as_ref(), Some(&second));
     assert_eq!(saved[1].source_path.as_ref(), Some(&first));
 }
+
+#[tokio::test]
+async fn a_completed_upload_preserves_the_latest_bytes_for_explicit_recovery() {
+    let (dir, first, second) = same_named_files();
+    let files = vec![first.clone(), second.clone()];
+    let f = Forward::queued(files, vec!["first".into(), "second".into()]).await;
+    let store = &f.pool.store;
+    let stale = store.server_draft_jobs(f.owner).unwrap()[0];
+
+    std::fs::remove_file(second).unwrap();
+    store.save_draft_with_revision(Some(f.id), f.owner, &f.reopen(), Some("missing2")).unwrap();
+    let editor = f.reopen();
+    assert_eq!(editor.files, std::slice::from_ref(&first));
+    assert_eq!(editor.saved_attachments.len(), 2);
+
+    std::fs::write(&first, [4]).unwrap();
+    let current = f.close(f.owner, editor, "updated").await.unwrap().unwrap();
+    assert!(f.pool.apply_draft_job(f.owner, current).await.unwrap());
+    assert!(store.server_draft_jobs(f.owner).unwrap().is_empty());
+    let [uid] = f.server.uids("Drafts").try_into().unwrap();
+    let raw = f.server.raw("Drafts", uid).unwrap();
+    assert_eq!(all_attachments(&raw).into_iter().map(|p| p.data).collect::<Vec<_>>(), [vec![1], vec![4], vec![3]]);
+    store.finish_server_draft_job(f.owner, stale).unwrap();
+
+    let moved = dir.path().join("moved.pdf");
+    std::fs::rename(&first, &moved).unwrap();
+    let mut opened = f.reopen();
+    assert_eq!(opened.files, [first]);
+    assert_eq!(f.reopen(), opened);
+    let choice = opened.file_placements.remove(0);
+    let copy = choice.older_copy.expect("the uploaded replacement must remain available");
+    assert_eq!(store.draft_attachments(std::slice::from_ref(&copy)).unwrap()[0].data, [4]);
+    opened.saved_attachments.insert(choice.saved_before, copy);
+    opened.files.clear();
+    opened.file_tokens.clear();
+    store.save_draft(Some(f.id), f.owner, &opened).unwrap();
+    f.check_delivery(f.owner, &[1, 4, 3]).await;
+    assert_eq!(std::fs::read(moved).unwrap(), [4]);
+}

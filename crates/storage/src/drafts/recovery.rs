@@ -523,6 +523,55 @@ mod tests {
     }
 
     #[test]
+    fn removing_an_attachment_from_a_schema_52_forward_keeps_the_other_as_a_choice() {
+        let conn = Connection::open_in_memory().unwrap();
+        for sql in &crate::migrations::MIGRATIONS[..52] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 52).unwrap();
+        conn.execute_batch(
+            "INSERT INTO accounts (id, display_name, email, provider, username, auth, imap_host, imap_port,
+                imap_security, smtp_host, smtp_port, smtp_security)
+             VALUES (1, 'T', 'me@x.be', 'telenet', 'me', 'password', 'h', 993, 'tls', 'h', 587, 'starttls');
+             INSERT INTO folders (id, account_id, path) VALUES (1, 1, 'INBOX');
+             INSERT INTO messages (id, folder_id, uid, subject, date) VALUES (42, 1, 1, 'A', 1);
+             INSERT INTO server_draft_jobs (account_id, token, raw) VALUES (1, 'pending1', x'01');",
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let keep = dir.path().join("kept.pdf");
+        let removed = dir.path().join("removed.pdf");
+        std::fs::write(&removed, [3]).unwrap();
+        let content = DraftContent {
+            kind: "forward".into(),
+            attachments_from: Some(MessageId(42)),
+            attachment_names: vec!["original.pdf".into()],
+            server_token: Some("pending1".into()),
+            files: vec![keep.clone(), removed],
+            ..Default::default()
+        };
+        let old = serde_json::to_string(&content).unwrap();
+        conn.execute("INSERT INTO drafts (id, account_id, data, updated_at) VALUES (1, 1, ?1, 1)", [old]).unwrap();
+        let store = Store::init(conn).unwrap();
+        let draft = store.list_drafts().unwrap().remove(0);
+        let mut editor = draft.content;
+        editor.file_tokens = rustle_domain::legacy_file_tokens(editor.file_selection, editor.files.len());
+        editor.file_selection += 1;
+        editor.files.remove(1);
+        editor.file_tokens.remove(1);
+        store.save_draft_with_revision(Some(draft.id), draft.account, &editor, Some("removed")).unwrap();
+
+        let part = |name: &str, n| OutgoingAttachment { filename: name.into(), mime: "application/pdf".into(), data: vec![n] };
+        let parts = [part("original.pdf", 1), part("kept.pdf", 2), part("removed.pdf", 3)];
+        let reopened = store.resume_draft(draft.id, |_| parts.to_vec()).unwrap().unwrap().content;
+        assert_eq!(reopened.files, [keep]);
+        assert_eq!(store.draft_attachments(&reopened.saved_attachments).unwrap(), parts[..1]);
+        let choice = reopened.file_placements[0].older_copy.as_ref().expect("the remaining pick needs review");
+        assert_eq!(store.draft_attachments(std::slice::from_ref(choice)).unwrap(), parts[1..2]);
+        assert_eq!(store.resume_draft(draft.id, |_| parts.to_vec()).unwrap().unwrap().content, reopened);
+    }
+
+    #[test]
     fn older_layouts_distinguish_append_from_reselecting_the_same_path() {
         let draft = OutgoingDraft {
             attachments_from: Some(MessageId(42)),

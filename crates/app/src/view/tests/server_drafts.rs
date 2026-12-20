@@ -1,6 +1,7 @@
 //! Feature list: "Drafts saved to the server Drafts folder" (see `compose/server_copy.rs`).
 
 use super::*;
+use crate::compose_logic::ComposeKind;
 
 fn server_token(cmds: &[Command]) -> (AccountId, String) {
     match cmds {
@@ -307,20 +308,25 @@ fn an_uncertain_older_file_needs_an_explicit_choice_after_reopening(cx: &mut Tes
 
 #[gpui::test]
 fn new_mail_can_restore_an_offline_file_after_restart(cx: &mut TestAppContext) {
-    offline_disk_attachment(cx, false, false);
+    offline_disk_attachment(cx, ComposeKind::New, false);
 }
 
 #[gpui::test]
 fn a_reply_can_restore_an_offline_file_after_restart(cx: &mut TestAppContext) {
-    offline_disk_attachment(cx, true, false);
+    offline_disk_attachment(cx, ComposeKind::Reply, false);
 }
 
 #[gpui::test]
 fn reselecting_the_same_path_does_not_restore_the_previous_offline_file(cx: &mut TestAppContext) {
-    offline_disk_attachment(cx, false, true);
+    offline_disk_attachment(cx, ComposeKind::New, true);
 }
 
-fn offline_disk_attachment(cx: &mut TestAppContext, reply: bool, reselected: bool) {
+#[gpui::test]
+fn forwarding_without_source_attachments_can_restore_an_offline_file(cx: &mut TestAppContext) {
+    offline_disk_attachment(cx, ComposeKind::Forward, false);
+}
+
+fn offline_disk_attachment(cx: &mut TestAppContext, kind: ComposeKind, reselected: bool) {
     use rustle_domain::OutgoingAttachment;
     use rustle_protocol::{mime::all_attachments, smtp::compose_draft};
 
@@ -335,15 +341,23 @@ fn offline_disk_attachment(cx: &mut TestAppContext, reply: bool, reselected: boo
         store.upsert_folder(account, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
         deliver_new(&store, 1, "Anna", "Original message");
         let (view, rec, cx) = open_with(cx, store.clone());
-        let replying_to = if reply {
-            let message = open_first_with_body(&view, cx, RAW_WITH_ATTACHMENT);
-            cx.simulate_keystrokes("ctrl-r");
-            cx.simulate_input("Thanks!");
-            Some(message)
-        } else {
-            cx.simulate_keystrokes("ctrl-n");
-            cx.simulate_input("anna@example.be");
-            None
+        let replying_to = match kind {
+            ComposeKind::Reply => {
+                let message = open_first_with_body(&view, cx, RAW_WITH_ATTACHMENT);
+                cx.simulate_keystrokes("ctrl-r");
+                cx.simulate_input("Thanks!");
+                Some(message)
+            }
+            ComposeKind::Forward => {
+                open_first_with_body(&view, cx, b"From: Anna <anna@example.be>\r\nSubject: Original\r\n\r\nOnly text");
+                click(cx, "forward");
+                None
+            }
+            _ => {
+                cx.simulate_keystrokes("ctrl-n");
+                cx.simulate_input("anna@example.be");
+                None
+            }
         };
         compose_of(&view, cx).unwrap().update(cx, |c, cx| c.add_files([file.clone()], cx));
         rec.take();
@@ -390,7 +404,8 @@ fn offline_disk_attachment(cx: &mut TestAppContext, reply: bool, reselected: boo
     view.update(cx, |v, cx| v.resume_draft(id, cx));
     cx.run_until_parked();
     let content = store.get_draft(id).unwrap().unwrap().content;
-    assert_eq!(content.kind, if reply { "reply" } else { "new" });
+    assert_eq!(content.kind, kind.as_str());
+    assert!(content.attachment_names.is_empty());
     assert_eq!(content.replying_to, replying_to);
     assert!(content.saved_attachments.is_empty());
     assert_eq!(content.files, [file]);
