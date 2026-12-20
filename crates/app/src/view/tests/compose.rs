@@ -310,6 +310,32 @@ fn undo_send_takes_the_message_back_into_the_compose_screen(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+fn the_undo_bar_expires_at_the_deadline_recorded_after_checks(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let (view, rec, cx) = open_with(cx, store.clone());
+    view.update(cx, |v, _| v.settings.undo_send_seconds = 5);
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("anna@example.be");
+    cx.simulate_keystrokes("ctrl-enter");
+
+    // Model an acknowledgement with a later deadline, without sleeping in the test.
+    let (account, mut draft, source) = match rec.take().pop() {
+        Some(Command::Send { account, draft, source }) => (account, draft, source),
+        other => panic!("{other:?}"),
+    };
+    draft.send_at = Some(chrono::Utc::now().timestamp_millis() + 15_000);
+    let id = store.outbox_add(account, &draft, source.as_deref()).unwrap();
+    rec.events.try_send(Event::SendQueued { account, id }).unwrap();
+    cx.run_until_parked();
+    cx.executor().advance_clock(std::time::Duration::from_secs(6));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("undo-send").is_some());
+    cx.executor().advance_clock(std::time::Duration::from_secs(10));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("undo-send").is_none());
+}
+
+#[gpui::test]
 fn changing_an_immediate_send_starts_a_fresh_undo_delay(cx: &mut TestAppContext) {
     let store = store_with_mail();
     let (view, rec, cx) = open_with(cx, store.clone());

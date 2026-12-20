@@ -74,7 +74,13 @@ impl Way {
 }
 
 fn delivery_alias(aliases: &[Address], to: &[Address], cc: &[Address]) -> Option<Address> {
-    to.iter().chain(cc).find_map(|r| aliases.iter().find(|a| a.email.eq_ignore_ascii_case(&r.email))).cloned()
+    to.iter()
+        .chain(cc)
+        .find_map(|recipient| {
+            let email = recipient.email.trim().to_lowercase();
+            aliases.iter().find(|alias| alias.email.trim().to_lowercase() == email)
+        })
+        .cloned()
 }
 
 impl MailView {

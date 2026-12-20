@@ -67,13 +67,16 @@ impl MailView {
         let Some((owner, _, _)) = undo.pending.as_ref() else { return };
         match event {
             Event::SendQueued { account, id } if account == owner => {
-                let Some((_, until, name)) = undo.pending.take() else { return };
+                let Some((_, requested, name)) = undo.pending.take() else { return };
+                // The engine moves the deadline past the attachment checks. Use its persisted time.
+                let queued = self.state.store().outbox_get(*id).ok().flatten();
+                let until = queued.map_or(requested, |item| item.send_at);
                 undo.ready.push((*id, name));
                 // The reader handles its own admission with or without an Undo delay.
                 if !self.reader {
                     self.state.status = self.state.queued_status(*id, "Sending…");
                 }
-                let left = (until - chrono::Utc::now().timestamp_millis()).max(0) as u64;
+                let left = until.saturating_sub(chrono::Utc::now().timestamp_millis()).max(0) as u64;
                 let id = *id;
                 cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(Duration::from_millis(left)).await;

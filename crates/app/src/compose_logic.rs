@@ -112,20 +112,33 @@ pub fn parse_aliases(text: &str, own: &str) -> Result<Vec<Address>, String> {
     Ok(out)
 }
 
-/// Keep delimiters outside quoted display names and the quotes themselves.
-/// A backslash inside a name escapes exactly one character.
+/// Keep delimiters outside quoted words and comments, including the opening and closing
+/// delimiters themselves so validation can spot an unfinished name. Comments can nest.
 fn recipient_syntax(text: &str) -> impl Iterator<Item = (usize, char)> {
-    let (mut quoted, mut escaped) = (false, false);
+    let (mut quoted, mut escaped, mut depth) = (false, false, 0usize);
     text.char_indices().filter(move |&(_, ch)| {
         if escaped {
             escaped = false;
             return false;
         }
+        if ch == '\\' && (quoted || depth > 0) {
+            escaped = true;
+            return false;
+        }
+        if !quoted && ch == '(' {
+            depth += 1;
+            return depth == 1;
+        }
+        if depth > 0 {
+            if ch == ')' {
+                depth -= 1;
+            }
+            return depth == 0;
+        }
         if ch == '"' {
             quoted = !quoted;
             return true;
         }
-        escaped = quoted && ch == '\\';
         !quoted
     })
 }
@@ -134,7 +147,7 @@ fn separators(text: &str) -> impl Iterator<Item = usize> {
     recipient_syntax(text).filter_map(|(i, ch)| matches!(ch, ',' | ';' | '\n').then_some(i))
 }
 
-/// Split what the user typed in To/Cc into separate addresses. Commas inside quotes are kept.
+/// Split To/Cc into addresses, keeping commas inside quoted words and comments.
 pub fn split_recipients(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut start = 0;
@@ -334,17 +347,20 @@ fn is_address(entry: &str) -> bool {
     if let Some((name, rest)) = entry.rsplit_once('<') {
         let name = name.trim();
         let Some(address) = rest.strip_suffix('>') else { return false };
-        // A display name can mix plain and quoted words. Only unquoted
-        // address syntax suggests another recipient without a separator.
+        // Address syntax outside quotes and comments suggests a missing separator.
         let mut quoted = false;
+        let mut comment = false;
         for (_, ch) in recipient_syntax(name) {
             match ch {
                 '"' => quoted = !quoted,
+                '(' => comment = true,
+                ')' if !comment => return false,
+                ')' => comment = false,
                 '<' | '>' | '@' if !name.eq_ignore_ascii_case(address.trim()) => return false,
                 _ => {}
             }
         }
-        if quoted {
+        if quoted || comment {
             return false;
         }
     }
@@ -412,22 +428,21 @@ const ATTACHMENT_WORDS: &[&str] = &[
 /// Whether the text the user wrote speaks of an attachment. The quoted or
 /// forwarded mail (`tail`), quote lines and the signature don't count.
 pub fn mentions_attachment(subject: &str, body: &str, tail: &str) -> bool {
-    let mut own = match body.find(tail).filter(|_| !tail.trim().is_empty()) {
+    let own = match body.find(tail).filter(|_| !tail.trim().is_empty()) {
         Some(at) => &body[..at],
         None => body,
     };
-    // Also when the quoted part was changed: cut at where it starts.
-    for start in [FORWARD_LINE, "\n-- \n"] {
-        if let Some(at) = own.find(start) {
-            own = &own[..at];
-        }
-    }
-    if own.starts_with("-- \n") {
-        own = "";
-    }
-
+    let own = own.split_once(FORWARD_LINE).map_or(own, |(before, _)| before);
+    // The editor removes the configured signature. For a manually typed or edited
+    // signature, resume checking at the next paragraph below it.
+    let (before, signed) = match own.strip_prefix("-- \n") {
+        Some(signed) => ("", signed),
+        None => own.split_once("\n-- \n").unwrap_or((own, "")),
+    };
+    let postscript = signed.split_once("\n\n").map_or("", |(_, after)| after);
+    let lines = before.lines().chain(postscript.lines());
     let text: String = std::iter::once(subject)
-        .chain(own.lines().filter(|l| !l.trim_start().starts_with('>')))
+        .chain(lines.filter(|l| !l.trim_start().starts_with('>')))
         .collect::<Vec<_>>()
         .join("\n")
         .to_lowercase();
@@ -479,15 +494,12 @@ pub fn parse_send_time<Tz: chrono::TimeZone>(
                 .iter()
                 .find_map(|f| NaiveDate::parse_from_str(date, f).ok())
                 .or_else(|| {
-                    // Day and month only: this year, or next year when that date has passed.
+                    // Try next year too if the date has passed or this year has no leap day.
                     let (d, m) = date.split_once('/').or_else(|| date.split_once('-'))?;
                     let (d, m) = (d.parse().ok()?, m.parse().ok()?);
-                    let this_year = NaiveDate::from_ymd_opt(local_now.year(), m, d)?;
-                    if this_year.and_time(time) > local_now {
-                        Some(this_year)
-                    } else {
-                        NaiveDate::from_ymd_opt(local_now.year() + 1, m, d)
-                    }
+                    NaiveDate::from_ymd_opt(local_now.year(), m, d)
+                        .filter(|date| date.and_time(time) > local_now)
+                        .or_else(|| NaiveDate::from_ymd_opt(local_now.year() + 1, m, d))
                 })
                 .ok_or_else(bad)?;
             date.and_time(time)
@@ -506,7 +518,7 @@ pub fn parse_send_time<Tz: chrono::TimeZone>(
 }
 
 /// Where the address being typed starts: after the last comma or semicolon
-/// that is not inside quotes.
+/// that is not inside quotes or a comment.
 fn term_start(text: &str) -> usize {
     separators(text).last().map_or(0, |i| i + 1)
 }
@@ -811,6 +823,15 @@ mod tests {
     }
 
     #[test]
+    fn address_comments_can_nest_but_cannot_hide_a_second_recipient() {
+        let team = r"Team (Support (HQ, sales) \) @ work) <help@example.org>";
+        assert!(is_address(team));
+        assert_eq!(split_recipients(&format!("{team}; a@example.org")), [team, "a@example.org"]);
+        assert!(!is_address("Team (Support @ HQ <help@example.org>"));
+        assert!(!is_address("Team (Support) a@example.org <help@example.org>"));
+    }
+
+    #[test]
     fn joined_addresses_cannot_hide_a_recipient() {
         assert!(!is_address("Anne <a@example.org> Bill <b@example.org>"));
         assert!(!is_address("\"Anne\" <a@example.org> \"Bill\" <b@example.org>"));
@@ -839,6 +860,14 @@ mod tests {
         let fwd = format!("FYI\n\n{FORWARD_LINE}\nSubject: plan\n\nThe plan is attached.");
         assert!(!mentions_attachment("Fwd: plan", &fwd, "something else"));
         assert!(!mentions_attachment("", "-- \nAttached Ltd.", ""));
+    }
+
+    #[test]
+    fn postscripts_after_a_typed_signature_exclude_the_quoted_mail() {
+        let tail = "\n\nOn Monday Ann wrote:\n> see attachment";
+        let signed = "Thanks!\n\n-- \nAttached Ltd.\n\n";
+        assert!(mentions_attachment("", &format!("{signed}P.S. In bijlage.{tail}"), tail));
+        assert!(!mentions_attachment("", &format!("{signed}P.S. See you soon.{tail}"), tail));
     }
 
     #[test]

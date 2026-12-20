@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_channel::{Receiver, Sender};
 use futures::FutureExt;
@@ -47,8 +47,11 @@ pub struct EngineConfig {
     pub outbox: crate::outbox::OutboxOptions,
 }
 
+/// Count time in the command queue as well as time spent checking attachments.
+type Submitted = (Command, Option<SetupAttempt>, Instant);
+
 pub struct EngineHandle {
-    commands: Sender<(Command, Option<SetupAttempt>)>,
+    commands: Sender<Submitted>,
     pub events: Receiver<Event>,
     thread: Option<JoinHandle<()>>,
 }
@@ -66,7 +69,7 @@ impl EngineHandle {
 
     /// The account form keeps its copy of the attempt to cancel and identify the response.
     pub fn offer_with_attempt(&self, cmd: Command, attempt: Option<SetupAttempt>) -> bool {
-        let taken = self.commands.try_send((cmd, attempt)).is_ok();
+        let taken = self.commands.try_send((cmd, attempt, Instant::now())).is_ok();
         if !taken {
             warn!("engine is not running; command dropped");
         }
@@ -79,7 +82,7 @@ impl EngineHandle {
     }
 
     fn stop(&mut self) {
-        let _ = self.commands.try_send((Command::Shutdown, None));
+        let _ = self.commands.try_send((Command::Shutdown, None, Instant::now()));
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -205,7 +208,7 @@ impl Engine {
     }
 
     #[expect(clippy::too_many_lines, reason = "one match over every command; each arm is short")]
-    async fn run(self: Arc<Self>, commands: Receiver<(Command, Option<SetupAttempt>)>) {
+    async fn run(self: Arc<Self>, commands: Receiver<Submitted>) {
         info!(interval = ?self.cfg.sync_interval, "engine started");
         if let Err(e) = self.cfg.store.clear_pending_moves() {
             warn!(error = %e, "could not recover moves interrupted by shutdown");
@@ -253,16 +256,16 @@ impl Engine {
         loop {
             while busy.try_join_next().is_some() {}
             let mut scheduled = false;
-            let (cmd, form) = tokio::select! {
+            let (cmd, form, submitted) = tokio::select! {
                 Ok(id) = replies.recv() => {
                     busy.spawn(self.clone().write_invite_answer(id));
                     continue;
                 }
                 _ = async { if let Some(t) = &mut ticker { t.tick().await; } }, if ticker.is_some() => {
                     scheduled = true;
-                    (Command::SyncAll, None)
+                    (Command::SyncAll, None, Instant::now())
                 },
-                c = commands.recv() => c.unwrap_or((Command::Shutdown, None)),
+                c = commands.recv() => c.unwrap_or_else(|_| (Command::Shutdown, None, Instant::now())),
             };
             debug!(cmd = %cmd.summary(), "engine command");
             let permanent = matches!(cmd, Command::Expunge(_) | Command::ExpungeFolder(_));
@@ -372,6 +375,13 @@ impl Engine {
                                         .or_else(|| me.cfg.store.get_account(account).ok().map(|a| a.config.email))
                                         .unwrap_or_else(|| "x@rustle.invalid".into());
                                     draft.message_id = Some(rustle_protocol::smtp::message_id_for(&sender_email));
+                                }
+                                // Only an immediate send gets this time back. An explicit schedule stays fixed.
+                                if draft.undo_delay
+                                    && let Some(until) = &mut draft.send_at
+                                {
+                                    let ms = i64::try_from(submitted.elapsed().as_millis()).unwrap_or(i64::MAX);
+                                    *until = until.saturating_add(ms);
                                 }
                                 me.cfg
                                     .store

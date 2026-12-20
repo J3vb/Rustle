@@ -616,7 +616,7 @@ impl ComposeView {
         }
         let typed = self.typed(cx);
         match to_draft(&self.seed, &typed) {
-            Ok(_) if self.forgot_attachment(&typed) => {
+            Ok(_) if self.forgot_attachment(&typed, &sender.signature) => {
                 self.warned_attachment = true;
                 debug!("send held: the text mentions an attachment and none is added");
                 self.set_error(FORGOT_ATTACHMENT.into(), cx);
@@ -647,15 +647,16 @@ impl ComposeView {
     }
 
     /// The text speaks of an attachment, nothing is attached and the user wasn't told yet.
-    fn forgot_attachment(&self, typed: &Typed) -> bool {
+    fn forgot_attachment(&self, typed: &Typed, signature: &str) -> bool {
         // A subject that came with a reply or forward ("Re: invoice attached") is not the user's words.
         let given = self.kind != ComposeKind::New && typed.subject.trim() == self.seed.subject.trim();
         let subject = if given { "" } else { typed.subject.as_str() };
+        // Remove only the signature itself, even when a postscript follows directly.
         !self.warned_attachment
             && self.files.is_empty()
             && self.saved_attachments.is_empty()
             && self.seed.attachment_names.is_empty()
-            && mentions_attachment(subject, &typed.body, &self.tail)
+            && mentions_attachment(subject, &swap_signature(&typed.body, &self.tail, signature, ""), &self.tail)
     }
 
     /// Save the draft locally and return `(kept, server_commands)` so closing via Esc
