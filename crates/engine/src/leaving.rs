@@ -28,12 +28,15 @@ pub struct Leaving {
     pub(crate) returns: crate::sync::FolderLocks,
 }
 
+// A UID identifies mail only within one generation of its mailbox.
+type Mail = (Option<u32>, u32);
+
 #[derive(Debug, Default)]
 struct Inner {
     /// Mail leaving now, with how many moves are taking it out (a second click can race the first).
-    moving: HashMap<(FolderId, u32), usize>,
+    moving: HashMap<(FolderId, Mail), usize>,
     /// Syncs going on: the folder each one looks at, and the mail it must leave out.
-    watches: HashMap<u64, (FolderId, HashSet<u32>)>,
+    watches: HashMap<u64, (FolderId, HashSet<Mail>)>,
     next_watch: u64,
     /// Per account: how many folder edits started or ended so far, and how many go on now.
     folder_edits: HashMap<AccountId, (u64, usize)>,
@@ -48,16 +51,20 @@ impl Leaving {
     /// Mark mail as leaving `folder`, before its rows are taken out of the store.
     /// It stays marked until the returned guard is dropped (the server step ended).
     pub fn start(self: &Arc<Self>, folder: FolderId, uids: &[u32]) -> LeavingGuard {
+        self.start_in(folder, None, uids)
+    }
+
+    pub(crate) fn start_in(self: &Arc<Self>, folder: FolderId, validity: Option<u32>, uids: &[u32]) -> LeavingGuard {
         let mut inner = self.lock();
         for &uid in uids {
-            *inner.moving.entry((folder, uid)).or_default() += 1;
+            *inner.moving.entry((folder, (validity, uid))).or_default() += 1;
         }
         for (watched, out) in inner.watches.values_mut() {
             if *watched == folder {
-                out.extend(uids.iter().copied());
+                out.extend(uids.iter().map(|&uid| (validity, uid)));
             }
         }
-        LeavingGuard { leaving: self.clone(), folder, uids: uids.to_vec() }
+        LeavingGuard { leaving: self.clone(), folder, validity, uids: uids.to_vec() }
     }
 
     /// A folder of `account` is being made, renamed or deleted, from before the server is
@@ -88,11 +95,11 @@ impl Leaving {
     /// Start watching `folder` for a sync: call before asking the server for its mail.
     pub fn watch(self: &Arc<Self>, folder: FolderId) -> LeavingWatch {
         let mut inner = self.lock();
-        let now: HashSet<u32> = inner.moving.keys().filter(|(f, _)| *f == folder).map(|(_, uid)| *uid).collect();
+        let now = inner.moving.keys().filter(|(f, _)| *f == folder).map(|(_, mail)| *mail).collect();
         let id = inner.next_watch;
         inner.next_watch += 1;
         inner.watches.insert(id, (folder, now));
-        LeavingWatch { leaving: self.clone(), id }
+        LeavingWatch { leaving: self.clone(), id, validity: None }
     }
 }
 
@@ -101,6 +108,7 @@ impl Leaving {
 pub struct LeavingGuard {
     leaving: Arc<Leaving>,
     folder: FolderId,
+    validity: Option<u32>,
     uids: Vec<u32>,
 }
 
@@ -125,7 +133,7 @@ impl Drop for LeavingGuard {
     fn drop(&mut self) {
         let mut inner = self.leaving.lock();
         for &uid in &self.uids {
-            let key = (self.folder, uid);
+            let key = (self.folder, (self.validity, uid));
             if let Some(count) = inner.moving.get_mut(&key) {
                 *count -= 1;
                 if *count == 0 {
@@ -140,12 +148,24 @@ impl Drop for LeavingGuard {
 pub struct LeavingWatch {
     leaving: Arc<Leaving>,
     id: u64,
+    validity: Option<u32>,
 }
 
 impl LeavingWatch {
+    /// Start watching before EXAMINE, then select the generation in its reply.
+    pub(crate) fn in_generation(mut self, validity: u32) -> Self {
+        self.validity = Some(validity);
+        self
+    }
+
     /// Mail that left (or is leaving) the folder since this watch started.
     pub fn left_out(&self) -> HashSet<u32> {
-        self.leaving.lock().watches.get(&self.id).map(|(_, out)| out.clone()).unwrap_or_default()
+        let inner = self.leaving.lock();
+        let Some((_, out)) = inner.watches.get(&self.id) else { return HashSet::new() };
+        out.iter()
+            .filter(|(v, _)| self.validity.is_none() || v.is_none() || *v == self.validity)
+            .map(|(_, uid)| *uid)
+            .collect()
     }
 }
 

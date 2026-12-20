@@ -100,7 +100,7 @@ impl SessionPool {
         let span = info_span!("empty_folder", account = %f.account_id, folder = %folder_label(&f.path));
         async {
             let local = self.store.list_uids(folder)?;
-            let _leaving = self.leaving.start(folder, &local);
+            let _leaving = self.leaving.start_in(folder, f.uid_validity, &local);
             let _hidden = self.store.hide_for_move(folder, f.uid_validity, &local)?;
             let count = self
                 .run_once(f.account_id, |s| {
@@ -717,7 +717,8 @@ async fn follow_subscription(
     let subscribed = match subscribed {
         Some(known) => known,
         // Older jobs and failed initial LSUB attempts have no recorded state.
-        None => s.is_subscribed(original).await?,
+        // Once the name is reused its subscription says nothing about the old mailbox.
+        None => s.is_subscribed(original).await? && !s.list_folders().await?.iter().any(|f| f.path == original),
     };
     if subscribed {
         s.subscribe_folder(temporary).await?;

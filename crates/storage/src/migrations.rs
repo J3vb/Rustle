@@ -903,4 +903,50 @@ pub const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE pending_folder_renames ADD COLUMN subscribed INTEGER;
     "#,
+    // 60: A reused Message-ID cannot give a different delivery a snooze.
+    r#"
+    DROP TRIGGER messages_snooze_again;
+    ALTER TABLE snoozed_kept RENAME TO old_snoozes;
+    CREATE TABLE snoozed_kept (
+        folder_id INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+        message_id_header TEXT NOT NULL,
+        headers TEXT NOT NULL,
+        until INTEGER NOT NULL,
+        PRIMARY KEY (folder_id, message_id_header, headers)
+    ) WITHOUT ROWID;
+    INSERT INTO snoozed_kept SELECT folder_id, message_id_header, '', until FROM old_snoozes;
+    DROP TABLE old_snoozes;
+
+    CREATE TRIGGER messages_snooze_again AFTER INSERT ON messages
+    WHEN NEW.message_id_header IS NOT NULL AND EXISTS (SELECT 1 FROM snoozed_kept) BEGIN
+        INSERT INTO snoozed (message_id, until)
+        SELECT NEW.id, k.until FROM snoozed_kept k JOIN folders f ON f.id = NEW.folder_id
+        WHERE k.folder_id = NEW.folder_id AND k.message_id_header = NEW.message_id_header
+            AND k.headers = json_array(NEW.subject, NEW.from_name, NEW.from_email, NEW.to_json, NEW.date, NEW.size)
+            AND f.role IS NOT 'trash' AND f.role IS NOT 'junk'
+        ON CONFLICT (message_id) DO NOTHING;
+        DELETE FROM snoozed_kept WHERE folder_id = NEW.folder_id AND message_id_header = NEW.message_id_header
+            AND headers = json_array(NEW.subject, NEW.from_name, NEW.from_email, NEW.to_json, NEW.date, NEW.size);
+    END;
+
+    -- Pre-upgrade timers lack recipient information. Wait for the complete
+    -- refetch and restore only a unique match in the original folder.
+    CREATE TRIGGER legacy_snoozes AFTER UPDATE OF last_synced, older_on_server ON folders
+    WHEN NEW.last_synced IS NOT NULL AND NEW.older_on_server = 0
+        AND EXISTS (SELECT 1 FROM snoozed_kept WHERE folder_id = NEW.id AND headers = '') BEGIN
+        INSERT INTO snoozed (message_id, until)
+        SELECT min(m.id), k.until FROM snoozed_kept k
+        JOIN messages m ON m.folder_id = k.folder_id AND m.message_id_header = k.message_id_header
+        WHERE k.folder_id = NEW.id AND k.headers = '' AND NEW.role IS NOT 'trash' AND NEW.role IS NOT 'junk'
+        GROUP BY k.message_id_header HAVING count(*) = 1
+        ON CONFLICT (message_id) DO NOTHING;
+        DELETE FROM snoozed_kept WHERE folder_id = NEW.id AND headers = '';
+    END;
+    "#,
+    // 61: A later folder can interrupt the sync after Inbox headers are committed.
+    r#"
+    CREATE TABLE pending_inbox_arrivals (
+        message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE
+    );
+    "#,
 ];

@@ -27,6 +27,7 @@ mod rule_moves;
 use flags::FlagQueue;
 pub use flags::{BulkFlagReport, FlagChange, StartedBulkFlags, StartedFlags};
 pub use folders::FolderEdit;
+pub(crate) use rule_moves::RuleMove;
 
 pub struct SessionPool {
     pub(crate) store: Store,
@@ -370,23 +371,27 @@ impl SessionPool {
         let span = tracing::info_span!("refresh_folders", %account, count = folders.len());
         async {
             let mut report = crate::sync::SyncReport::default();
+            let mut inboxes = Vec::new();
             let mut first_error = None;
             for folder in folders {
                 let one = self
                     .run(account, |session| {
                         let (store, folder, opts) = (self.store.clone(), [*folder], opts.clone());
                         Box::pin(async move {
-                            let report = crate::sync::sync_folders_on(&store, session, &folder, &opts).await?;
+                            let (report, synced) = crate::sync::refresh_on(&store, session, &folder, &opts).await?;
                             // Handed on as an error, so it counts against the connection.
                             match report.not_understood {
                                 Some(text) => Err(EngineError::NotUnderstood(text)),
-                                None => Ok(report),
+                                None => Ok((report, synced)),
                             }
                         })
                     })
                     .await;
                 match one {
-                    Ok(r) => report.merge(r),
+                    Ok((r, synced)) => {
+                        report.merge(r);
+                        inboxes.extend(synced);
+                    }
                     Err(e) if e.is_auth() => return Err(e),
                     Err(e) => {
                         warn!(folder_id = folder.0, error = %e, "folder refresh failed");
@@ -400,7 +405,10 @@ impl SessionPool {
             }
             match first_error {
                 Some(e) if report.folders == 0 && report.folder_errors.len() == folders.len() => Err(e),
-                _ => Ok(report),
+                _ => {
+                    report.collect_arrivals(&self.store, &inboxes)?;
+                    Ok(report)
+                }
             }
         }
         .instrument(span)
@@ -766,7 +774,7 @@ impl SessionPool {
 #[derive(Clone)]
 enum Target {
     Folder(rustle_domain::Folder),
-    Rule(rustle_domain::Folder),
+    Rule(rustle_domain::Folder, Arc<std::sync::atomic::AtomicBool>),
     Expunge,
 }
 
@@ -843,7 +851,7 @@ impl SessionPool {
                 group.messages.sort_unstable_by_key(|m| m.0);
                 group.messages.dedup_by_key(|m| m.0);
                 let uids: Vec<_> = group.messages.iter().map(|m| m.0).collect();
-                let _leaving = self.leaving.start(loc.folder, &uids);
+                let _leaving = self.leaving.start_in(loc.folder, loc.uid_validity, &uids);
                 let _hidden = self.store.hide_for_move(loc.folder, loc.uid_validity, &uids)?;
                 self.send_move(group, &uids, &target).await?;
             }
@@ -860,10 +868,12 @@ impl SessionPool {
             let (group, uids, target) = (group.clone(), uids.to_vec(), target.clone());
             Box::pin(async move {
                 match target {
-                    Target::Folder(dest) | Target::Rule(dest) if dest.role == Some(FolderRole::Inbox) => {
+                    Target::Folder(dest) | Target::Rule(dest, _) if dest.role == Some(FolderRole::Inbox) => {
                         group.return_to_inbox(s, &store, &leaving, &dest).await
                     }
-                    Target::Rule(dest) => group.send_rule_move(s, &store, &dest, &uids).await,
+                    Target::Rule(dest, unavailable) => {
+                        group.send_rule_move(s, &store, &dest, &uids, &unavailable).await
+                    }
                     Target::Folder(dest) => {
                         group.open_source(s, &store, Some(&dest)).await?;
                         s.move_messages(&uids, &dest.path).await

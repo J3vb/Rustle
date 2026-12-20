@@ -128,6 +128,14 @@ impl Store {
             |r| r.get::<_, bool>(0),
         )? {
             detach_moves(&tx, dest.id)?;
+            // Trash actions store the role, not the folder id. Until the user
+            // reviews a changed Trash mailbox, these rules must pause too.
+            if dest.role == Some(rustle_domain::FolderRole::Trash) {
+                tx.execute(
+                    "UPDATE rules SET enabled = 0 WHERE account_id = ?1 AND action = 'trash'",
+                    [dest.account_id.0],
+                )?;
+            }
         }
         tx.commit()?;
         Ok(())

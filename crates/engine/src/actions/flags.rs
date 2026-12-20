@@ -42,6 +42,24 @@ impl<'a> FlagTarget<'a> {
         Ok(())
     }
 
+    // A refused folder DELETE can return mail from Trash under a fresh UID
+    // while this change waits in line. STORE of an absent UID also reports OK.
+    fn current_uids(&self, ids: &[MessageId]) -> Result<Vec<u32>, EngineError> {
+        self.check()?;
+        let current = self.store.message_flags_and_locations(ids)?;
+        let mut uids = Vec::with_capacity(ids.len());
+        for id in ids {
+            let Some((_, loc)) = current.get(id) else {
+                return Err(EngineError::Invalid("Message disappeared while waiting for the server.".into()));
+            };
+            if loc.folder != self.folder || loc.uid_validity != self.validity || loc.folder_path != self.path {
+                return Err(EngineError::Invalid("Message changed folders. Sync and try again.".into()));
+            }
+            uids.push(loc.uid);
+        }
+        Ok(uids)
+    }
+
     async fn open(&self, s: &mut dyn MailSession) -> Result<(), EngineError> {
         self.check()?;
         let status = s.open_write(self.path).await?;
@@ -465,8 +483,8 @@ impl SessionPool {
                         Box::pin(async move {
                             let target = FlagTarget::message(&store, server, &loc);
                             target.open(s).await?;
-                            target.check()?;
-                            s.store_flags(&[loc.uid], &add, &remove).await
+                            let uids = target.current_uids(&[message])?;
+                            s.store_flags(&uids, &add, &remove).await
                         })
                     })
                     .instrument(span)
@@ -567,9 +585,9 @@ pub struct BulkFlagReport {
     pub accounts: Vec<AccountId>,
 }
 
-/// A message whose flags were changed locally: its id, UID, and whether its flags differ
+/// A message whose flags were changed locally: its id and whether its flags differ
 /// now (not: only sent again behind an older change that sets them too).
-type Changed = (MessageId, u32, bool);
+type Changed = (MessageId, bool);
 
 /// A flag change on many mails that has its place in line ([`SessionPool::start_flags_many`]).
 pub struct StartedBulkFlags {
@@ -639,7 +657,7 @@ impl SessionPool {
                 }
                 added.push((*id, loc.folder, before));
                 to_write.push((*id, after));
-                let entry = (*id, loc.uid, differs);
+                let entry = (*id, differs);
                 match groups.iter_mut().find(|(l, _)| l.folder == loc.folder) {
                     Some((_, list)) => list.push(entry),
                     None => groups.push((loc, vec![entry])),
@@ -763,7 +781,7 @@ impl SessionPool {
             // cannot get in between two folders.
             on_its_way.my_turn().await;
             for (loc, list) in groups {
-                let uids: Vec<u32> = list.iter().map(|c| c.1).collect();
+                let ids: Vec<MessageId> = list.iter().map(|c| c.0).collect();
                 // The acknowledged prefix survives replacing a lost connection.
                 let sent_uids = Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 let result = match on_its_way.unreachable(loc.account) {
@@ -778,16 +796,16 @@ impl SessionPool {
                         let (result, login_failed) = self
                             .run_pooled(loc.account, 1, true, |s, server| {
                                 let store = self.store.clone();
-                                let (loc, uids) = (loc.clone(), uids.clone());
+                                let (loc, ids) = (loc.clone(), ids.clone());
                                 let (add, remove) = (add.clone(), remove.clone());
                                 let sent_uids = sent_uids.clone();
                                 Box::pin(async move {
                                     use std::sync::atomic::Ordering::SeqCst;
                                     let target = FlagTarget::message(&store, server, &loc);
                                     target.open(s).await?;
-                                    for chunk in uids[sent_uids.load(SeqCst)..].chunks(UIDS_PER_COMMAND) {
-                                        target.check()?;
-                                        s.store_flags(chunk, &add, &remove).await?;
+                                    for chunk in ids[sent_uids.load(SeqCst)..].chunks(UIDS_PER_COMMAND) {
+                                        let uids = target.current_uids(chunk)?;
+                                        s.store_flags(&uids, &add, &remove).await?;
                                         sent_uids.fetch_add(chunk.len(), SeqCst);
                                     }
                                     Ok(())
@@ -803,7 +821,6 @@ impl SessionPool {
                 if !report.accounts.contains(&loc.account) {
                     report.accounts.push(loc.account);
                 }
-                let ids: Vec<MessageId> = list.iter().map(|c| c.0).collect();
                 match result {
                     Ok(()) => self.keep_taken(&on_its_way, &loc, &list, &mut report),
                     Err(e) => {
@@ -844,7 +861,7 @@ impl SessionPool {
 
     /// The server took the change for `list` (in `loc`): store it here as it is now.
     fn keep_taken(&self, on_its_way: &OnItsWay, loc: &MessageLocation, list: &[Changed], report: &mut BulkFlagReport) {
-        report.changed += list.iter().filter(|c| c.2).count();
+        report.changed += list.iter().filter(|c| c.1).count();
         let ids: Vec<MessageId> = list.iter().map(|c| c.0).collect();
         {
             let mut all = on_its_way.all();

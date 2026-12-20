@@ -2,7 +2,7 @@
 //! each sync, and on a whole folder when the user asks. The work on the server goes
 //! through the [`SessionPool`], like the user's own clicks.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use rustle_domain::{
     AccountId, Folder, FolderId, FolderRole, MessageId, MessageSummary, NewMail, Rule, RuleAction, actions_for,
@@ -10,7 +10,7 @@ use rustle_domain::{
 use rustle_storage::Store;
 use tracing::{info, warn};
 
-use crate::actions::{FlagChange, SessionPool};
+use crate::actions::{FlagChange, RuleMove, SessionPool};
 
 /// Keep only a batch of message summaries in memory while running manual rules.
 const RULE_BATCH: u32 = 500;
@@ -99,83 +99,97 @@ fn active_rules(store: &Store, account: AccountId) -> rustle_storage::Result<Act
 
 /// Run the account's rules on a single batch of mail.
 async fn run(pool: &SessionPool, inbox: &Folder, active: &ActiveRules, mail: &[MessageSummary]) -> RulesReport {
-    let rules = &active.rules;
     let account = inbox.account_id;
-    if rules.is_empty() || mail.is_empty() {
+    if active.rules.is_empty() || mail.is_empty() {
         return RulesReport::default();
     }
-    let (mut read, mut flag) = (Vec::new(), Vec::new());
-    let mut moves: BTreeMap<FolderId, Vec<MessageId>> = BTreeMap::new();
-    for m in mail {
-        for action in actions_for(rules, m) {
-            let to = match action {
-                RuleAction::MarkRead if !m.flags.seen => {
-                    read.push(m.id);
-                    continue;
-                }
-                RuleAction::Flag if !m.flags.flagged => {
-                    flag.push(m.id);
-                    continue;
-                }
-                RuleAction::Move(to) => Some(to),
-                _ => None,
-            };
-            if let Some(to) = to.filter(|to| *to != m.folder_id) {
-                moves.entry(to).or_default().push(m.id);
-            }
-        }
-    }
     let mut report = RulesReport::default();
-    let mut succeeded = std::collections::HashSet::new();
+    let mut succeeded = HashSet::new();
     let mut failed = false;
-    if !read.is_empty() {
-        let r = pool.set_flags_many(&read, FlagChange { seen: Some(true), ..Default::default() }).await;
-        match r.error {
-            Some(e) => {
-                warn!(%account, error = %e, "a rule could not mark mail read");
-                report.error.get_or_insert_with(|| e.to_string());
-                failed = true;
-            }
-            None => {
-                succeeded.extend(read.iter().copied());
-                report.read = read;
-            }
-        }
-    }
-    if !flag.is_empty() {
-        let r = pool.set_flags_many(&flag, FlagChange { flagged: Some(true), ..Default::default() }).await;
-        match r.error {
-            Some(e) => {
-                warn!(%account, error = %e, "a rule could not flag mail");
-                report.error.get_or_insert_with(|| e.to_string());
-                failed = true;
-            }
-            None => {
-                succeeded.extend(flag.iter().copied());
-            }
-        }
-    }
-    for (to, mut ids) in moves {
-        let Some(&generation) = active.destinations.get(&to) else { continue };
-        match pool.move_for_rule(inbox, &mut ids, to, generation).await {
-            Ok(_) if ids.is_empty() => continue,
-            Ok(_) => {
-                succeeded.extend(ids.iter().copied());
-                report.moved.extend(ids);
-                report.look_again(to);
-            }
-            Err(e) => {
-                warn!(%account, folder = %to, error = %e, "a rule could not move mail");
-                report.error.get_or_insert_with(|| e.to_string());
-                if e.move_may_have_applied() {
-                    report.look_again(to);
-                } else {
-                    report.retry.extend(ids.iter().copied());
+    let mut rules = active.rules.clone();
+    let mut pending: Vec<_> = mail.iter().collect();
+    let (mut tried_read, mut tried_flag) = (HashSet::new(), HashSet::new());
+    // Each further pass removes at least one unavailable destination. Only
+    // unattempted moves can continue, without repeating earlier flag changes.
+    while !pending.is_empty() {
+        let (mut read, mut flag) = (Vec::new(), Vec::new());
+        let mut moves: BTreeMap<FolderId, Vec<MessageId>> = BTreeMap::new();
+        for m in &pending {
+            for action in actions_for(&rules, m) {
+                let to = match action {
+                    RuleAction::MarkRead if !m.flags.seen && tried_read.insert(m.id) => {
+                        read.push(m.id);
+                        continue;
+                    }
+                    RuleAction::Flag if !m.flags.flagged && tried_flag.insert(m.id) => {
+                        flag.push(m.id);
+                        continue;
+                    }
+                    RuleAction::Move(to) => Some(to),
+                    _ => None,
+                };
+                if let Some(to) = to.filter(|to| *to != m.folder_id) {
+                    moves.entry(to).or_default().push(m.id);
                 }
-                report.failed.extend(ids);
-                failed = true;
             }
         }
+        if !read.is_empty() {
+            let r = pool.set_flags_many(&read, FlagChange { seen: Some(true), ..Default::default() }).await;
+            match r.error {
+                Some(e) => {
+                    warn!(%account, error = %e, "a rule could not mark mail read");
+                    report.error.get_or_insert_with(|| e.to_string());
+                    failed = true;
+                }
+                None => {
+                    succeeded.extend(read.iter().copied());
+                    report.read.extend(read);
+                }
+            }
+        }
+        if !flag.is_empty() {
+            let r = pool.set_flags_many(&flag, FlagChange { flagged: Some(true), ..Default::default() }).await;
+            match r.error {
+                Some(e) => {
+                    warn!(%account, error = %e, "a rule could not flag mail");
+                    report.error.get_or_insert_with(|| e.to_string());
+                    failed = true;
+                }
+                None => {
+                    succeeded.extend(flag.iter().copied());
+                }
+            }
+        }
+        let mut remaining = HashSet::new();
+        for (to, mut ids) in moves {
+            let Some(&generation) = active.destinations.get(&to) else { continue };
+            match pool.move_for_rule(inbox, &mut ids, to, generation).await {
+                Ok(_) if ids.is_empty() => continue,
+                Ok(RuleMove::Unavailable(e)) => {
+                    warn!(%account, folder = %to, error = %e, "skipping an unavailable rule destination");
+                    report.error.get_or_insert_with(|| e.to_string());
+                    rules.retain(|rule| rule.action != RuleAction::Move(to));
+                    remaining.extend(ids);
+                }
+                Ok(RuleMove::Applied) => {
+                    succeeded.extend(ids.iter().copied());
+                    report.moved.extend(ids);
+                    report.look_again(to);
+                }
+                Err(e) => {
+                    warn!(%account, folder = %to, error = %e, "a rule could not move mail");
+                    report.error.get_or_insert_with(|| e.to_string());
+                    if e.move_may_have_applied() {
+                        report.look_again(to);
+                    } else {
+                        report.retry.extend(ids.iter().copied());
+                    }
+                    report.failed.extend(ids);
+                    failed = true;
+                }
+            }
+        }
+        pending.retain(|m| remaining.contains(&m.id));
     }
     report.acted = succeeded.len();
     if failed {

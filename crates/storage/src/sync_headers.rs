@@ -97,12 +97,13 @@ impl Store {
             // Only renumbering needs restoration. An ordinary removal (including a
             // server-side move) ends the snooze no matter which folder syncs first.
             tx.execute(
-                "INSERT INTO snoozed_kept (folder_id, message_id_header, until)
-                 SELECT m.folder_id, m.message_id_header, max(s.until)
+                "INSERT INTO snoozed_kept (folder_id, message_id_header, headers, until)
+                 SELECT m.folder_id, m.message_id_header,
+                        json_array(m.subject, m.from_name, m.from_email, m.to_json, m.date, m.size), max(s.until)
                  FROM snoozed s JOIN messages m ON m.id = s.message_id
                  WHERE m.folder_id = ?1 AND m.message_id_header IS NOT NULL
-                 GROUP BY m.folder_id, m.message_id_header
-                 ON CONFLICT (folder_id, message_id_header) DO UPDATE SET until = excluded.until",
+                 GROUP BY 1, 2, 3
+                 ON CONFLICT (folder_id, message_id_header, headers) DO UPDATE SET until = excluded.until",
                 [folder.0],
             )?;
             let n = tx.execute("DELETE FROM messages WHERE folder_id = ?1", [folder.0])?;
@@ -455,13 +456,63 @@ impl Store {
         validity: u32,
         msgs: &[MessageHeaders],
     ) -> Result<Vec<(u32, MessageId)>> {
-        self.write_headers(expected.id, Some((expected, validity)), msgs)
+        self.write_headers(expected.id, Some((expected, validity)), msgs, u32::MAX)
+    }
+
+    /// Save a normal sync's headers and queue deliveries in the same transaction.
+    /// The caller sets the boundary above all UIDs for a first sync or a rebuild.
+    pub fn save_sync_batch(
+        &self,
+        expected: &Folder,
+        validity: u32,
+        msgs: &[MessageHeaders],
+        newest_before: u32,
+    ) -> Result<()> {
+        self.write_headers(expected.id, Some((expected, validity)), msgs, newest_before)?;
+        Ok(())
+    }
+
+    /// Only a sync that can return a report may consume the pending arrivals.
+    /// A concurrent watch and a full sync cannot both report the same delivery.
+    pub fn take_inbox_arrivals(&self, inboxes: &[FolderId]) -> Result<Vec<rustle_domain::MessageSummary>> {
+        let mut mail = Vec::new();
+        let pending = "SELECT EXISTS(SELECT 1 FROM pending_inbox_arrivals)";
+        if inboxes.is_empty() || !self.conn().query_row(pending, [], |row| row.get::<_, bool>(0))? {
+            return Ok(mail);
+        }
+        let mut conn = self.conn();
+        let tx = write_tx(&mut conn)?;
+        {
+            let mut take = tx.prepare(
+                "DELETE FROM pending_inbox_arrivals WHERE message_id IN (
+                     SELECT p.message_id FROM pending_inbox_arrivals p
+                     JOIN messages m ON m.id = p.message_id WHERE m.folder_id = ?1
+                 ) RETURNING message_id",
+            )?;
+            let mut find = tx.prepare(&format!(
+                "SELECT {} FROM messages WHERE id = ?1 AND (flags & 8) = 0
+                 AND folder_id IN (SELECT id FROM folders WHERE role = 'inbox')
+                 AND id NOT IN (SELECT message_id FROM hidden_messages)
+                 AND id NOT IN (SELECT message_id FROM snoozed)",
+                crate::SUMMARY_COLUMNS
+            ))?;
+            for folder in inboxes {
+                let ids = take.query_map([folder.0], |row| row.get::<_, i64>(0))?;
+                for id in ids {
+                    if let Some(summary) = find.query_row([id?], crate::summary_row).optional()? {
+                        mail.push(summary);
+                    }
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(mail)
     }
 
     /// Insert or update message headers in one transaction.
     /// Returns the messages that were not in the folder before, as (UID, id).
     pub fn upsert_messages(&self, folder: FolderId, msgs: &[MessageHeaders]) -> Result<Vec<(u32, MessageId)>> {
-        self.write_headers(folder, None, msgs)
+        self.write_headers(folder, None, msgs, u32::MAX)
     }
 
     fn write_headers(
@@ -469,6 +520,7 @@ impl Store {
         folder: FolderId,
         expected: Option<(&Folder, u32)>,
         msgs: &[MessageHeaders],
+        newest_before: u32,
     ) -> Result<Vec<(u32, MessageId)>> {
         let mut conn = self.conn();
         let tx = write_tx(&mut conn)?;
@@ -540,6 +592,14 @@ impl Store {
         if let Some(last) = msgs.iter().map(|m| m.uid).max() {
             if expected.is_some_and(|(f, _)| f.role == Some(FolderRole::Inbox)) {
                 returns::exclude(&tx, folder, last, msgs, &mut added)?;
+                if last > newest_before {
+                    let mut queue = tx.prepare("INSERT INTO pending_inbox_arrivals (message_id) VALUES (?1)")?;
+                    for &(uid, id) in &added {
+                        if uid > newest_before {
+                            queue.execute([id.0])?;
+                        }
+                    }
+                }
             }
             tx.execute(
                 "UPDATE folders SET highest_seen_uid = max(coalesce(highest_seen_uid, 0), ?2) WHERE id = ?1",

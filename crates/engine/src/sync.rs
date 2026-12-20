@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use rustle_accounts::CredentialSource;
 use rustle_domain::folder_label;
-use rustle_domain::{Account, NewMail};
+use rustle_domain::{Account, FolderId, NewMail};
 use rustle_protocol::RemoteFolderStatus;
 use rustle_storage::Store;
 use tracing::{Instrument, debug, info, info_span, warn};
@@ -123,16 +123,33 @@ impl SyncReport {
     }
 
     /// Add one folder's numbers. Only an Inbox announces its new mail.
-    fn add_folder(&mut self, folder: &rustle_domain::Folder, r: SyncReport) {
+    fn add_folder(&mut self, folder: &rustle_domain::Folder, r: SyncReport, inboxes: &mut Vec<FolderId>) {
         self.folders += 1;
         self.unchanged_folders += r.unchanged_folders;
         self.new_messages += r.new_messages;
         self.flag_changes += r.flag_changes;
         self.removed_messages += r.removed_messages;
         if folder.role == Some(rustle_domain::FolderRole::Inbox) {
-            self.new_mail.extend(r.new_mail);
-            self.read_arrivals.extend(r.read_arrivals);
+            inboxes.push(folder.id);
         }
+    }
+
+    /// Claim only after the last operation that can discard this report.
+    pub(crate) fn collect_arrivals(&mut self, store: &Store, inboxes: &[FolderId]) -> Result<(), EngineError> {
+        for m in store.take_inbox_arrivals(inboxes)? {
+            let arrival = NewMail {
+                message: m.id,
+                folder: m.folder_id,
+                from: m.from.as_ref().map(|a| a.display().to_string()).unwrap_or_default(),
+                subject: m.subject,
+            };
+            if m.flags.seen {
+                self.read_arrivals.push(arrival);
+            } else {
+                self.new_mail.push(arrival);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -250,7 +267,21 @@ pub async fn sync_folders_on(
     folders: &[rustle_domain::FolderId],
     opts: &SyncOptions,
 ) -> Result<SyncReport, EngineError> {
+    let (mut report, inboxes) = refresh_on(store, session, folders, opts).await?;
+    report.collect_arrivals(store, &inboxes)?;
+    Ok(report)
+}
+
+/// A pooled refresh can still fail while opening a later folder on another
+/// connection. Its caller owns the final report and claims the arrivals.
+pub(crate) async fn refresh_on(
+    store: &Store,
+    session: &mut dyn MailSession,
+    folders: &[FolderId],
+    opts: &SyncOptions,
+) -> Result<(SyncReport, Vec<FolderId>), EngineError> {
     let mut report = SyncReport::default();
+    let mut inboxes = Vec::new();
     for id in folders {
         let folder = match store.folder(*id) {
             Ok(folder) => folder,
@@ -266,7 +297,7 @@ pub async fn sync_folders_on(
         }
         let span = info_span!("folder", path = %folder_label(&folder.path));
         match sync_folder(store, session, folder.id, &folder.path, opts).instrument(span).await {
-            Ok(r) => report.add_folder(&folder, r),
+            Ok(r) => report.add_folder(&folder, r, &mut inboxes),
             Err(e) if e.is_auth() || e.connection_lost() => return Err(e),
             Err(e) => {
                 warn!(folder = %folder_label(&folder.path), error = %e, "folder sync failed");
@@ -288,7 +319,7 @@ pub async fn sync_folders_on(
         errors = report.folder_errors.len(),
         "folder sync finished"
     );
-    Ok(report)
+    Ok((report, inboxes))
 }
 
 /// What one "load older mail" request did.
@@ -350,7 +381,7 @@ async fn older_batch(
         let r = sync_folder_locked(store, session, folder.id, &folder.path, opts).await?;
         return Ok(OlderReport { loaded: r.new_messages, remaining: store.older_on_server(folder.id)? as usize });
     }
-    let watch = opts.leaving.watch(folder.id);
+    let watch = opts.leaving.watch(folder.id).in_generation(status.uid_validity);
     let server_uids = session.all_uids().await?;
     // When the whole local window has moved away, the last known UID still
     // separates backfill from deliveries that need rules and notifications.
@@ -383,6 +414,7 @@ async fn sync_folders(
     opts: &SyncOptions,
 ) -> Result<(SyncReport, bool), EngineError> {
     let mut report = SyncReport::default();
+    let mut inboxes = Vec::new();
     let mut deferred = Vec::new();
     let seen = recover_folder_renames(session.as_mut(), store, account, &opts.leaving, &mut deferred).await?;
     let mut remote = session.list_folders().await?;
@@ -419,7 +451,7 @@ async fn sync_folders(
         let span = info_span!("folder", path = %folder_label(&rf.path));
         let error = match sync_folder(store, session.as_mut(), local.id, &rf.path, opts).instrument(span).await {
             Ok(r) => {
-                report.add_folder(local, r);
+                report.add_folder(local, r, &mut inboxes);
                 continue;
             }
             Err(e) if e.is_auth() => return Err(e),
@@ -478,6 +510,7 @@ async fn sync_folders(
             }
         }
     }
+    report.collect_arrivals(store, &inboxes)?;
     Ok((report, session_healthy))
 }
 
@@ -514,6 +547,7 @@ async fn sync_folder_locked(
         return Err(EngineError::Invalid("Folder changed. Sync again first.".into()));
     }
     let status = session.examine(path).await?;
+    let leaving = leaving.in_generation(status.uid_validity);
     let renumbered = store.set_sync_validity(&expected, status.uid_validity)?;
     if renumbered {
         info!("UIDVALIDITY changed; refetching folder");
@@ -648,8 +682,18 @@ async fn sync_folder_locked(
     if left_out > 0 {
         debug!(count = left_out, "mail on its way out left out");
     }
+    // Limit only the backfill. Even a completely empty cache can belong to
+    // a previously synced Inbox whose entire new batch still needs rules.
+    let previous = store.highest_seen_uid(folder)?;
+    let known_empty = local_uids.is_empty() && store.older_on_server(folder)? == 0;
+    let newest_before = if synced_before && !renumbered && expected.role == Some(rustle_domain::FolderRole::Inbox) {
+        previous.unwrap_or(if known_empty { 0 } else { u32::MAX })
+    } else {
+        u32::MAX
+    };
     if local_uids.is_empty() && missing.len() > opts.initial_window {
-        let skip = missing.len() - opts.initial_window;
+        let old = missing.partition_point(|&uid| uid <= newest_before);
+        let skip = old.min(missing.len() - opts.initial_window);
         debug!(skipped = skip, "first sync: only fetching newest messages");
         missing.drain(..skip);
     } else if let Some(&oldest_local) = local_uids.first() {
@@ -662,9 +706,6 @@ async fn sync_folder_locked(
     let floor = local_uids.first().copied().into_iter().chain(missing.first().copied()).min();
     // Mail on its way out is not older mail to offer: "Load older" would bring it back.
     let older = floor.map_or(0, |f| server_uids.iter().filter(|u| **u < f && !leaving_now.contains(u)).count());
-    let previous = store.highest_seen_uid(folder)?;
-    // An upgrade may find an empty cache with older mail and no watermark yet.
-    let known_empty = local_uids.is_empty() && store.older_on_server(folder)? == 0;
 
     // Finish network reads before committing new mail. A failing flag request must leave
     // these headers missing, so the next successful sync still runs rules and notifications.
@@ -679,27 +720,8 @@ async fn sync_folder_locked(
 
     if !missing.is_empty() {
         let headers = session.fetch_headers(&missing).await?;
-        let added = store.save_sync_headers(&expected, status.uid_validity, &headers)?;
+        store.save_sync_batch(&expected, status.uid_validity, &headers, newest_before)?;
         report.new_messages = headers.len();
-        if synced_before && !renumbered {
-            // Only mail above everything we had: a gap filled in later is old mail.
-            let newest_before = previous.unwrap_or(if known_empty { 0 } else { u32::MAX });
-            let added_by_uid: HashMap<u32, rustle_domain::MessageId> = added.into_iter().collect();
-            for h in headers.iter().filter(|h| h.uid > newest_before && !h.flags.deleted) {
-                let Some(&message) = added_by_uid.get(&h.uid) else { continue };
-                let arrival = NewMail {
-                    message,
-                    folder,
-                    from: h.from.as_ref().map(|a| a.display().to_string()).unwrap_or_default(),
-                    subject: h.subject.clone(),
-                };
-                if h.flags.seen {
-                    report.read_arrivals.push(arrival);
-                } else {
-                    report.new_mail.push(arrival);
-                }
-            }
-        }
     }
 
     store.set_older_on_server(folder, older as u32)?;

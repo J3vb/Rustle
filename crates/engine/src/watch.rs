@@ -140,6 +140,7 @@ impl Watcher {
             // Look first, then wait: mail that came in while we were not waiting is not missed.
             let mut report =
                 sync_folder(&self.store, session.as_mut(), inbox.id, &inbox.path, &self.sync_options).await?;
+            report.collect_arrivals(&self.store, &[inbox.id])?;
             if report.new_messages + report.flag_changes + report.removed_messages > 0 {
                 debug!(
                     new = report.new_messages,
@@ -185,6 +186,7 @@ impl Watcher {
                     }
                     match sync_folder(&self.store, session.as_mut(), *folder, &path, &self.sync_options).await {
                         Ok(mut refreshed) if *folder == inbox.id => {
+                            refreshed.collect_arrivals(&self.store, &[inbox.id])?;
                             pending.extend(
                                 refreshed
                                     .take_arrivals()
