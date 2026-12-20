@@ -49,6 +49,7 @@ enum Flag {
     Strike,
     AtomicInline,
     FontSize,
+    LineHeight,
     MinWidth,
     MinHeight,
     TinyWidth,
@@ -179,16 +180,24 @@ impl Clip {
         start >= self.end || !self.uncertain && height > 0.0 && self.start.is_some_and(|edge| start + height <= edge)
     }
 
-    fn past(&mut self, top: f64, height: f64, bottom: f64, offset: Option<f64>, definite: bool) -> bool {
+    fn past(
+        &mut self,
+        top: f64,
+        outer_height: f64,
+        paint_height: f64,
+        bottom: f64,
+        offset: Option<f64>,
+        definite: bool,
+    ) -> bool {
         // An unknown height, including one with only a minimum, can move
         // this box's bottom or a later box down into the visible area.
         self.uncertain |= !definite;
         let gap = self.margin.max(top);
         // Relative positioning moves the painted box, leaving the space
         // occupied by the block in normal flow unchanged for its siblings.
-        let past = offset.is_some_and(|dy| self.outside(self.cursor + gap + dy, height));
-        if height > 0.0 {
-            self.cursor += gap + height;
+        let past = offset.is_some_and(|dy| self.outside(self.cursor + gap + dy, paint_height));
+        if outer_height > 0.0 {
+            self.cursor += gap + outer_height;
             self.margin = bottom;
         } else {
             self.margin = gap.max(bottom);
@@ -312,7 +321,9 @@ fn prune_for(dom: &RcDom, medium: &str) -> Resolved {
             if let Some(names) = attr(&attrs, "class") {
                 keys.extend(names.split_ascii_whitespace().map(|name| format!(".{name}")));
             }
-            let style = rules.visibility(&name.local, &keys, &ancestors, &attrs, &mut parent);
+            let text_only = parent.clip.is_some()
+                && !child.children.borrow().iter().any(|node| matches!(node.data, NodeData::Element { .. }));
+            let style = rules.visibility(&name.local, &keys, &ancestors, &attrs, &mut parent, text_only);
             let Some(show) = style else { return false };
             if !show.visible && child.children.borrow().is_empty() {
                 return false;
@@ -442,6 +453,7 @@ impl PrintRules {
         ancestors: &[Element],
         attrs: &[Attribute],
         parent: &mut Visibility,
+        text_only: bool,
     ) -> Option<Visibility> {
         use Flag::*;
 
@@ -505,10 +517,21 @@ impl PrintRules {
         let minimum = pixels(MinHeight);
         let used = height.min(limit).max(minimum.unwrap_or_default());
         let padding = top_padding.zip(bottom_padding).map(|(top, bottom)| top + bottom);
-        // Height normally measures the content box, while the cursor and clip use the outer box.
         let outer_height =
             if yes(BorderBox) { used.max(padding.unwrap_or_default()) } else { used + padding.unwrap_or_default() };
         let known_height = height > 0.0 && minimum.is_some() && padding.is_some();
+        // Bottom padding still advances the cursor. Ignore it for the clip's
+        // upper edge when the direct text's line fits inside the content box.
+        let content_end = outer_height - bottom_padding.unwrap_or_default();
+        let line_fits = value(LineHeight)
+            .and_then(|v| v.resolve(font))
+            .is_some_and(|line| line > 0.0 && top_padding.unwrap_or_default() + line.max(font.em) <= content_end);
+        let paint_height =
+            if known_height && text_only && line_fits && !replaced && !clipped && !yes(Flex) && !yes(Grid) {
+                content_end
+            } else {
+                outer_height
+            };
         // Top-aligned items in a flex row share an origin. Only this item's
         // margin counts, never the height or margin of the previous item.
         if item
@@ -518,13 +541,13 @@ impl PrintRules {
             && clip.top_aligned_items
             && pixels(TopMargin)
                 .zip(offset)
-                .is_some_and(|(top, dy)| clip.outside(top + dy, if known_height { outer_height } else { 0.0 }))
+                .is_some_and(|(top, dy)| clip.outside(top + dy, if known_height { paint_height } else { 0.0 }))
         {
             return None;
         }
         if let Some(clip) = parent.clip.as_mut().filter(|_| block && !replaced) {
             if let Some((top, bottom)) = pixels(TopMargin).zip(pixels(BottomMargin)) {
-                if clip.past(top, outer_height, bottom, offset, known_height) {
+                if clip.past(top, outer_height, paint_height, bottom, offset, known_height) {
                     return None;
                 }
             } else {
@@ -840,6 +863,7 @@ fn declarations(css: &str) -> Declarations {
             "font" | "font-size" => {
                 let value = if name == "font" {
                     let Some(size) = shorthand_size(value) else { continue };
+                    assign(&mut values[LineHeight as usize], Value::Pixels(None));
                     size
                 } else {
                     value
@@ -851,6 +875,7 @@ fn declarations(css: &str) -> Declarations {
                 };
                 assign(&mut values[FontSize as usize], size);
             }
+            "line-height" => assign(&mut values[LineHeight as usize], dimension(value)),
             "opacity" => {
                 let n = value.strip_suffix('%').unwrap_or(value).parse::<f32>();
                 set(Transparent, n.is_ok_and(|v| v.is_finite() && v <= 0.0));

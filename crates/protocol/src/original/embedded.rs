@@ -14,19 +14,29 @@ impl Budget {
     }
 }
 
-/// Return the CIDs whose local bytes can be shown, without exceeding the
-/// verification budget shared by the candidates in one message.
+/// Return the CIDs whose local bytes pass verification within the message budget.
 pub(crate) fn readable_cids<'a>(
     images: impl Iterator<Item = (&'a str, impl AsRef<[u8]>)>,
 ) -> impl Iterator<Item = &'a str> {
-    images
-        .take(64)
-        .scan(Budget::new(), |budget, (src, bytes)| {
-            let bytes = bytes.as_ref();
-            budget.encoded = budget.encoded.checked_sub(bytes.len())?;
-            Some(raster(bytes, budget).is_some().then_some(src))
-        })
-        .flatten()
+    cid_checks(images).filter_map(|(src, result)| matches!(result, Some(Raster::Readable(_))).then_some(src))
+}
+
+/// CID bytes that were checked and found unusable. A candidate skipped for
+/// lack of verification budget can still be passed to the image renderer.
+pub(crate) fn unusable_cids<'a>(
+    images: impl Iterator<Item = (&'a str, impl AsRef<[u8]>)>,
+) -> impl Iterator<Item = &'a str> {
+    cid_checks(images).filter_map(|(src, result)| result.is_none().then_some(src))
+}
+
+fn cid_checks<'a>(
+    images: impl Iterator<Item = (&'a str, impl AsRef<[u8]>)>,
+) -> impl Iterator<Item = (&'a str, Option<Raster>)> {
+    images.take(64).scan(Budget::new(), |budget, (src, bytes)| {
+        let bytes = bytes.as_ref();
+        budget.encoded = budget.encoded.checked_sub(bytes.len())?;
+        Some((src, raster(bytes, budget)))
+    })
 }
 
 pub(super) enum Picture {
@@ -103,7 +113,7 @@ fn embedded_raster(src: &str, budget: &mut Budget) -> Option<ImageType> {
         return None;
     }
     let mime = header.split(';').next().unwrap_or_default();
-    let kind = raster(&bytes, budget)?;
+    let Raster::Readable(kind) = raster(&bytes, budget)? else { return None };
     let matches_type = match kind {
         ImageType::Png => mime == "data:image/png",
         ImageType::Jpeg => matches!(mime, "data:image/jpeg" | "data:image/jpg"),
@@ -115,22 +125,25 @@ fn embedded_raster(src: &str, budget: &mut Budget) -> Option<ImageType> {
     matches_type.then_some(kind)
 }
 
-fn raster(bytes: &[u8], budget: &mut Budget) -> Option<ImageType> {
+enum Raster {
+    Readable(ImageType),
+    Unchecked,
+}
+
+fn raster(bytes: &[u8], budget: &mut Budget) -> Option<Raster> {
     let (kind, size) = crate::raster::drawable_type(bytes)?;
-    let area = size.width.saturating_mul(size.height);
-    if area > budget.pixels {
-        return None;
-    }
     if matches!(kind, ImageType::Png) {
         if size.width.max(size.height) > 32768 {
             return None;
         }
-        budget.pixels -= area;
+        let area = size.width.saturating_mul(size.height);
+        let Some(remaining) = budget.pixels.checked_sub(area) else { return Some(Raster::Unchecked) };
+        budget.pixels = remaining;
         if !readable_png(bytes) {
             return None;
         }
     }
-    Some(kind)
+    Some(Raster::Readable(kind))
 }
 
 /// A complete header and trailer can still surround unusable IDAT bytes.

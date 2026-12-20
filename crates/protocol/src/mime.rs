@@ -95,10 +95,12 @@ pub fn open_mail(raw: &[u8], preview_limit: usize) -> OpenedMail {
     }
     let candidates =
         inline.iter().filter(|(src, _, _)| missing.contains(src.as_str())).map(|(src, _, data)| (src.as_str(), data));
-    let available: Vec<_> = crate::original::readable_cids(candidates).collect();
-    for src in available {
-        missing.remove(src);
+    // Collected sources keep their image and alt unless verification found them unusable.
+    let unusable: Vec<_> = crate::original::unusable_cids(candidates).collect();
+    for (src, _, _) in &inline {
+        missing.remove(src.as_str());
     }
+    missing.extend(unusable);
     let original = html.map(|mut parts| {
         if !missing.is_empty() {
             for part in &mut parts {
