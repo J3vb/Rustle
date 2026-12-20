@@ -151,8 +151,12 @@ impl MailView {
     }
 
     /// ? or F1: show or hide the list of keys.
-    pub(super) fn show_keys(&mut self, _: &ShowKeys, _: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn show_keys(&mut self, _: &ShowKeys, window: &mut Window, cx: &mut Context<Self>) {
         self.keys_open = !self.keys_open;
+        if self.keys_open {
+            self.pending_focus = Some(self.focus.clone());
+            window.focus(&self.focus, cx);
+        }
         cx.notify();
     }
 

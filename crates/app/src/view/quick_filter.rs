@@ -162,7 +162,7 @@ impl MailView {
     }
 
     pub(super) fn focus_quick_filter(&mut self, _: &FocusQuickFilter, window: &mut Window, cx: &mut Context<Self>) {
-        if self.reader || self.screen != super::Screen::Mail || self.state.search.is_some() {
+        if self.reader || !self.shows_actions() || self.state.search.is_some() {
             return;
         }
         let handle = self.quick_text.read(cx).focus_handle(cx);

@@ -73,6 +73,7 @@ impl MailView {
         // The concern kinds only: no address, it can carry personal tokens.
         tracing::info!(concerns = ?check.concerns.iter().map(concern_name).collect::<Vec<_>>(), "link held back for a check");
         self.link_warning = Some(LinkWarning { url: check.open.clone(), check });
+        self.pending_focus = Some(self.focus.clone());
         cx.notify();
         None
     }

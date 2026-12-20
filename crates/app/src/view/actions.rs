@@ -219,12 +219,11 @@ impl MailView {
 
     /// Is the pane with the open mail and its row of buttons on screen?
     pub(super) fn shows_actions(&self) -> bool {
-        self.reader
-            || (self.screen == Screen::Mail
-                && self.compose.is_none()
-                && !self.show_drafts
-                && !self.show_outbox
-                && !self.show_snoozed)
+        (self.reader || self.screen == Screen::Mail)
+            && self.compose.is_none()
+            && !self.show_drafts
+            && !self.show_outbox
+            && !self.show_snoozed
     }
 
     /// Once per frame, before drawing: build the row and see how much of it fits in

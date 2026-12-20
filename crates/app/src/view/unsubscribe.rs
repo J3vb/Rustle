@@ -140,6 +140,7 @@ impl MailView {
                 .child(hint_button("unsubscribe", "Unsubscribe", "").debug_selector(|| "unsubscribe".into()).on_click(
                     cx.listener(move |this, _, _, cx| {
                         this.unsubscribe_ask = Some((id, way.clone()));
+                        this.pending_focus = Some(this.focus.clone());
                         cx.notify();
                     }),
                 )),
