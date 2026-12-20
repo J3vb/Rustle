@@ -7,6 +7,32 @@ fn base() -> Url {
 }
 
 #[test]
+fn calendar_data_preserves_text_across_comments() {
+    let ics = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:one\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    for offset in [0, 9] {
+        let mut data = ics.replace("\r\n", "&#13;&#10;");
+        data.insert_str(offset, "<!-- note -->");
+        let objects = calendar_objects(&calendar_data_response(&data), &base()).unwrap();
+        assert_eq!(objects[0].ics.as_deref(), Some(ics));
+    }
+}
+
+#[test]
+fn calendar_data_rejects_child_elements_in_a_snapshot() {
+    let xml = calendar_data_response("<unexpected/>BEGIN:VCALENDAR&#10;END:VCALENDAR");
+    assert!(calendar_objects(&xml, &base()).is_err());
+}
+
+fn calendar_data_response(data: &str) -> String {
+    format!(
+        r#"<multistatus xmlns="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+        <response><href>/dav/calendars/me/1.ics</href><propstat><prop><getetag>e1</getetag>
+        <c:calendar-data>{data}</c:calendar-data></prop><status>HTTP/1.1 200 OK</status>
+        </propstat></response></multistatus>"#
+    )
+}
+
+#[test]
 fn propfind_needs_the_requested_collection_even_if_there_are_children() {
     let home = "<response><href>/dav/calendars/me</href><propstat><prop>
                 <resourcetype><collection/></resourcetype></prop>

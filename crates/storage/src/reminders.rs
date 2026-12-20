@@ -7,6 +7,19 @@ use rusqlite::params;
 
 use crate::{Result, Store};
 
+#[test]
+fn a_long_snooze_cleans_up_only_expired_deadlines() {
+    let store = Store::open_in_memory().unwrap();
+    let now = chrono::Utc::now().timestamp();
+    store.snooze_reminder("expired", now - 90_000).unwrap();
+    store.snooze_reminder("soon", now + 3_600).unwrap();
+    store.snooze_reminder("later", now + 172_800).unwrap();
+    let saved = store.reminder_snoozes().unwrap();
+    assert_eq!(saved.get("soon"), Some(&(now + 3_600)));
+    assert_eq!(saved.get("later"), Some(&(now + 172_800)));
+    assert!(!saved.contains_key("expired"));
+}
+
 impl Store {
     /// Remember that these reminders are dealt with. `now` is Unix seconds.
     pub fn reminders_mark_done(&self, keys: &[String], now: i64) -> Result<()> {
@@ -41,7 +54,7 @@ impl Store {
     pub fn snooze_reminders(&self, events: &[&str], until_at: i64) -> Result<()> {
         let mut conn = self.conn();
         let tx = crate::write_tx(&mut conn)?;
-        tx.execute("DELETE FROM reminder_snooze WHERE until_at < ?1", params![until_at.saturating_sub(86_400)])?;
+        tx.execute("DELETE FROM reminder_snooze WHERE until_at < unixepoch() - 86400", [])?;
         for event in events {
             tx.execute(
                 "INSERT OR REPLACE INTO reminder_snooze (event, until_at) VALUES (?1, ?2)",

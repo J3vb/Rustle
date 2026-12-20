@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use rustle_domain::{
     AccountId, DraftAttachment, DraftContent, DraftId, OutboxId, OutboxItem, OutboxState, OutgoingAttachment,
     OutgoingDraft,
@@ -240,7 +240,7 @@ impl Store {
             (deadline, grace)
         });
         let id = self.durable(|conn| {
-            let tx = conn.unchecked_transaction()?;
+            let tx = crate::durable_write_tx(conn)?;
             let id = insert_outbox(&tx, account, draft, source, attachments)?;
             // A slow commit can outlast the entire grace period. No worker,
             // including one on another connection, may claim this row yet.
@@ -266,7 +266,7 @@ impl Store {
 
     fn start_undo_delay(&self, id: OutboxId, deadline: i64, grace: i64, started: Instant) -> Result<()> {
         self.durable(|conn| {
-            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            let tx = crate::durable_write_tx(conn)?;
             let changed = tx.execute(
                 "UPDATE outbox SET state = 'waiting', last_error = NULL, send_at = ?2, next_try_at = ?3
                  WHERE id = ?1 AND state = 'stopped' AND last_error = ?4",
@@ -290,7 +290,7 @@ impl Store {
             return Ok(());
         }
         self.durable(|conn| {
-            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            let tx = crate::durable_write_tx(conn)?;
             {
                 let mut set = tx.prepare(
                     "UPDATE outbox SET send_at = ?2, next_try_at = 0, draft = json_set(draft, '$.send_at', ?2)
@@ -428,7 +428,7 @@ impl Store {
     /// The mail server has the message: it leaves the outbox.
     pub fn outbox_sent(&self, id: OutboxId) -> Result<()> {
         self.durable(|conn| {
-            let tx = conn.unchecked_transaction()?;
+            let tx = crate::durable_write_tx(conn)?;
             tx.execute(
                 "INSERT INTO invite_answers
                     (account_id, uid, sequence, answer, answered_at, reply_id, calendar_request, calendar_sender)
@@ -463,7 +463,7 @@ impl Store {
     /// or `None` when it is gone or being sent this very moment.
     pub fn outbox_take(&self, id: OutboxId) -> Result<Option<OutboxItem>> {
         self.durable(|conn| {
-            let tx = conn.unchecked_transaction()?;
+            let tx = crate::durable_write_tx(conn)?;
             let item = take(&tx, id)?;
             tx.commit()?;
             Ok(item)
@@ -480,7 +480,7 @@ impl Store {
         self.durable(|conn| {
             // Acquire the write lock before reading. The worker cannot claim
             // this row while we copy its parts, or observe half a transfer.
-            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            let tx = crate::durable_write_tx(conn)?;
             let sql = format!("SELECT {COLUMNS}, attachment_count FROM outbox WHERE id = ?1 AND state <> 'sending'");
             let row = tx.query_row(&sql, [id.0], |r| Ok((read_row(r)?, r.get(10)?))).optional()?;
             let Some((row, count)) = row else { return Ok(None) };

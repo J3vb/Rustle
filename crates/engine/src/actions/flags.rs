@@ -243,6 +243,15 @@ impl OnItsWay {
         Ok(ids)
     }
 
+    /// Clicks made while the sync waited have already been shown. Leave their
+    /// wake pending until STORE confirms the click, even for a non-optimistic rule.
+    fn wakes_without_clicks(&self, store: &Store, account: AccountId) -> rustle_storage::Result<Vec<MessageId>> {
+        let all = self.all();
+        let mut ids = store.pending_wakes(account)?;
+        ids.retain(|id| !all.per_mail.get(id).is_some_and(|list| list.iter().any(|c| c.change.seen.is_some())));
+        Ok(ids)
+    }
+
     /// Settle the flags from one STORE under the queue lock. A later click
     /// keeps its displayed flags and inherits the server's value for rollback.
     fn settle_locked(
@@ -595,6 +604,7 @@ pub struct StartedBulkFlags {
 pub(super) enum BulkMails {
     These(Vec<MessageId>),
     Rule(Vec<MessageId>),
+    Wake(AccountId),
     UnreadIn(rustle_domain::FolderId),
 }
 
@@ -686,16 +696,15 @@ impl SessionPool {
 
     /// A sync can follow an offline wake, including after a restart. Read the
     /// queue again in turn, so a newer explicit mark-read takes precedence.
-    pub(crate) async fn retry_wakes(&self, account: AccountId) -> Result<(), EngineError> {
+    #[doc(hidden)]
+    pub async fn retry_wakes(&self, account: AccountId) -> Result<(), EngineError> {
         if self.store.pending_wakes(account)?.is_empty() {
             return Ok(());
         }
-        let on_its_way = self.flag_change_on_its_way(FlagChange { seen: Some(false), ..Default::default() });
-        on_its_way.goes_to(vec![account]);
-        on_its_way.show_turn().await;
-        on_its_way.my_turn().await;
-        let mails = BulkMails::These(self.store.pending_wakes(account)?);
-        let report = self.send_flags_many(StartedBulkFlags { on_its_way, mails }).await;
+        // Never hold the global display queue while waiting on this account's network.
+        self.wait_for_flags(account).await;
+        let change = FlagChange { seen: Some(false), ..Default::default() };
+        let report = self.send_flags_many(self.start_bulk(BulkMails::Wake(account), change)).await;
         report.error.map_or(Ok(()), Err)
     }
 
@@ -753,6 +762,10 @@ impl SessionPool {
             let optimistic = !matches!(&mails, BulkMails::Rule(_));
             let messages = match mails {
                 BulkMails::These(ids) | BulkMails::Rule(ids) => ids,
+                BulkMails::Wake(account) => on_its_way.wakes_without_clicks(&self.store, account).unwrap_or_else(|e| {
+                    error = Some(e.into());
+                    Vec::new()
+                }),
                 // A mail shown read only because a "read" is still on its way is in it
                 // too: should that one fail, this one still makes it read.
                 BulkMails::UnreadIn(folder) => {
