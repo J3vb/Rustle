@@ -62,26 +62,17 @@ impl EventTime {
                     return Some(EventTime::Zoned { local: after_days, tzid: tzid.clone() });
                 }
                 if let Some(z) = crate::recur::known_zone(tzid) {
-                    let base = z.from_local_datetime(&after_days).earliest().or_else(|| {
-                        after_days
-                            .checked_add_signed(Duration::hours(1))
-                            .and_then(|t| z.from_local_datetime(&t).earliest())
+                    let base = crate::recur::resolve_local_in_zone(after_days, z);
+                    let end = base.with_timezone(&Utc).checked_add_signed(Duration::seconds(d.exact_secs))?;
+                    let in_zone = end.with_timezone(&z);
+                    let end_local = in_zone.naive_local();
+                    // If `end_local` falls in the second pass of a repeated DST hour,
+                    // `.earliest()` would snap it back an hour; keep the exact UTC instant.
+                    return Some(if z.from_local_datetime(&end_local).earliest() == Some(in_zone) {
+                        EventTime::Zoned { local: end_local, tzid: tzid.clone() }
+                    } else {
+                        EventTime::Utc(end)
                     });
-                    if let Some(base) = base {
-                        return base.with_timezone(&Utc).checked_add_signed(Duration::seconds(d.exact_secs)).map(
-                            |end| {
-                                let in_zone = end.with_timezone(&z);
-                                let end_local = in_zone.naive_local();
-                                // If `end_local` falls in the second pass of a repeated DST hour,
-                                // `.earliest()` would snap it back an hour; keep the exact UTC instant.
-                                if z.from_local_datetime(&end_local).earliest() == Some(in_zone) {
-                                    EventTime::Zoned { local: end_local, tzid: tzid.clone() }
-                                } else {
-                                    EventTime::Utc(end)
-                                }
-                            },
-                        );
-                    }
                 }
                 after_days
                     .checked_add_signed(Duration::seconds(d.exact_secs))
@@ -208,7 +199,7 @@ pub fn complete_calendar_file(ics: &str) -> bool {
     let mut blocks: Vec<String> = Vec::new();
     let mut has_component = false;
     let mut event_count = 0;
-    let lines = unfold(ics.trim_start_matches('\u{feff}'));
+    let lines = unfold(ics);
     for line in &lines {
         let event = blocks.last().is_some_and(|kind| kind == "VEVENT");
         let Some((name, params, value)) = split_line(line) else {
@@ -460,13 +451,19 @@ fn parse_trigger(value: &str, params: &Params) -> Option<Alarm> {
     }
 }
 
-/// The original time frame before the writer changes an event or its alarm.
-pub(crate) fn start_time(line: &str) -> Option<EventTime> {
-    let (name, params, value) = split_line(line)?;
-    if name != "DTSTART" {
-        return None;
-    }
-    parse_time(value, &params)
+/// Find the event's own DTSTART, even when a nested component like VALARM precedes it.
+pub(crate) fn start_time(lines: &[String]) -> Option<EventTime> {
+    let mut depth = 0usize;
+    lines.iter().find_map(|line| {
+        let (name, params, value) = split_line(line)?;
+        match name.as_str() {
+            "BEGIN" => depth += 1,
+            "END" => depth = depth.saturating_sub(1),
+            "DTSTART" if depth == 0 => return parse_time(value, &params),
+            _ => {}
+        }
+        None
+    })
 }
 
 /// Keep the parameters and distinguish calendar days from exact hours.
@@ -528,7 +525,7 @@ pub fn name_and_value(line: &str) -> Option<(String, &str)> {
 /// Join folded lines (a line that starts with a space or tab continues the one before).
 /// Treats `\r\n`, `\n`, and bare `\r` as line breaks so bare `\r` cannot smuggle properties.
 pub(crate) fn unfold(text: &str) -> Vec<String> {
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let normalized = text.trim_start_matches('\u{feff}').replace("\r\n", "\n").replace('\r', "\n");
     let mut lines: Vec<String> = Vec::new();
     for raw in normalized.split('\n') {
         if let (Some(rest), Some(last)) = (raw.strip_prefix([' ', '\t']), lines.last_mut()) {
@@ -755,6 +752,13 @@ BEGIN:VEVENT\nUID:2\nDTSTART:20261201T080000Z\nDURATION:PT1H30M\nEND:VEVENT\n";
         assert_eq!(evs[0].end_or_default(), Some(EventTime::Date(day.succ_opt().unwrap())));
         let EventTime::Utc(end) = evs[1].end.clone().unwrap() else { panic!() };
         assert_eq!(end.format("%H:%M").to_string(), "09:30");
+    }
+
+    #[test]
+    fn a_leading_bom_does_not_hide_the_first_property() {
+        let event = "\u{feff}BEGIN:VEVENT\r\nUID:u\r\nDTSTART:20261214T090000Z\r\nEND:VEVENT\r\n";
+        assert_eq!(parse_events(event, false).len(), 1);
+        assert_eq!(method("\u{feff}METHOD:REQUEST\r\n").as_deref(), Some("REQUEST"));
     }
 
     #[test]

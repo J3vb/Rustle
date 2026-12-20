@@ -264,21 +264,33 @@ pub fn update_exception_ics(
     now: DateTime<Utc>,
 ) -> Option<String> {
     let lines = crate::ics::unfold(existing);
-    let mut start = None;
+    let mut components = Vec::new();
     let mut found = None;
     for (i, line) in lines.iter().enumerate() {
-        if line.trim().eq_ignore_ascii_case("BEGIN:VEVENT") {
-            start = Some(i);
-        } else if line.trim().eq_ignore_ascii_case("END:VEVENT") {
-            let begin = start.take()?;
-            let block = lines[begin..=i].join("\r\n");
-            let event = crate::parse(&block).into_iter().next()?;
-            if event.uid == uid && event.recurrence_id.as_ref() == Some(recurrence) {
-                if found.is_some() || event.recurrence_this_and_future || event.cancelled {
-                    return None;
-                }
-                found = Some((begin, i, update_event_ics(&block, fields, false, now)));
+        let Some((name, value)) = crate::ics::name_and_value(line) else { continue };
+        if name == "BEGIN" {
+            components.push((value.trim(), i));
+        }
+        if name != "END" {
+            continue;
+        }
+        let (kind, begin) = components.pop()?;
+        if !kind.eq_ignore_ascii_case(value.trim()) {
+            return None;
+        }
+        // Only a standalone VEVENT or a direct child of VCALENDAR can be edited.
+        let top_level = components.is_empty()
+            || matches!(components.as_slice(), [(parent, _)] if parent.eq_ignore_ascii_case("VCALENDAR"));
+        if !top_level || !kind.eq_ignore_ascii_case("VEVENT") {
+            continue;
+        }
+        let block = lines[begin..=i].join("\r\n");
+        let Some(event) = crate::parse(&block).into_iter().next() else { continue };
+        if event.uid == uid && event.recurrence_id.as_ref() == Some(recurrence) {
+            if found.is_some() || event.recurrence_this_and_future || event.cancelled {
+                return None;
             }
+            found = Some((begin, i, update_event_ics(&block, fields, false, now)));
         }
     }
     let (begin, end, changed) = found?;
@@ -346,8 +358,7 @@ pub fn update_event_ics(existing: &str, fields: &EventFields, change_times: bool
         .find_map(|l| crate::ics::name_and_value(l).filter(|(n, _)| n == "SEQUENCE").map(|(_, v)| v))
         .and_then(|n| n.trim().parse::<u32>().ok())
         .unwrap_or(0);
-    // Only lines at the top level of the event, not inside an alarm.
-    let start = lines[b + 1..e].iter().take_while(|l| name_of(l) != "BEGIN").find_map(|l| crate::ics::start_time(l));
+    let start = crate::ics::start_time(&lines[b + 1..e]);
     let floating = !change_times && matches!(start, Some(crate::EventTime::Floating(_)));
     let zone = match start {
         Some(crate::EventTime::Floating(_)) => match fields.reminder {
@@ -462,6 +473,56 @@ mod tests {
         };
         let ev = &parse(&new_event_ics("x", &f, now()))[0];
         assert!(ev.start.as_ref().unwrap().is_date());
+    }
+
+    #[test]
+    fn moving_a_zoned_event_keeps_a_day_alarm_before_dtstart() {
+        let old = "BEGIN:VEVENT\nUID:a\nBEGIN:VALARM\nACTION:DISPLAY\nTRIGGER:-P1D\nEND:VALARM\n\
+                   DTSTART;TZID=Europe/Brussels:20261214T100000\nEND:VEVENT";
+        let moved = update_event_ics(old, &fields("Moved"), true, now());
+        assert!(moved.contains("X-RUSTLE-DAY-ALARM:Europe/Brussels -1 -P1D"), "{moved}");
+    }
+
+    #[test]
+    fn replacing_an_alarm_before_a_floating_dtstart_keeps_nominal_days() {
+        let old = "BEGIN:VEVENT\nUID:a\nBEGIN:VALARM\nACTION:DISPLAY\nTRIGGER:-PT15M\nEND:VALARM\n\
+                   DTSTART:20260329T100000\nRRULE:FREQ=WEEKLY\nEND:VEVENT";
+        let mut edit = fields("Weekly");
+        edit.reminder =
+            ReminderChoice::BeforeDays { days: 1, minutes: 1380, zone: DisplayZone::Zone(chrono_tz::Europe::Brussels) };
+        let changed = update_event_ics(old, &edit, false, now());
+        assert!(changed.contains("TRIGGER:-P1D\r\n"), "{changed}");
+    }
+
+    #[test]
+    fn changing_an_exception_skips_an_earlier_undated_event() {
+        let old = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:other\nSUMMARY:Untouched\nEND:VEVENT\n\
+                   BEGIN:VEVENT\nUID:one\nRECURRENCE-ID:20261215T090000Z\nDTSTART:20261215T100000Z\n\
+                   SUMMARY:Old\nEND:VEVENT\nEND:VCALENDAR";
+        let id = EventTime::Utc(Utc.with_ymd_and_hms(2026, 12, 15, 9, 0, 0).unwrap());
+        let changed = update_exception_ics(old, "one", &id, &fields("Edited"), now()).unwrap();
+        assert!(changed.contains("UID:other\r\nSUMMARY:Untouched\r\nEND:VEVENT"));
+        assert_eq!(parse(&changed)[0].summary, "Edited");
+    }
+
+    #[test]
+    fn changing_an_exception_ignores_nested_event_blocks() {
+        let event = "BEGIN:VEVENT\nUID:one\nRECURRENCE-ID:20261215T090000Z\nDTSTART:20261215T100000Z\n\
+                     SUMMARY:Old\nEND:VEVENT";
+        let old = format!("BEGIN:VCALENDAR\nBEGIN:X-DATA\n{event}\nEND:X-DATA\n{event}\nEND:VCALENDAR");
+        let id = EventTime::Utc(Utc.with_ymd_and_hms(2026, 12, 15, 9, 0, 0).unwrap());
+        let changed = update_exception_ics(&old, "one", &id, &fields("Edited"), now()).unwrap();
+        assert!(changed.contains("SUMMARY:Old\r\nEND:VEVENT\r\nEND:X-DATA"));
+        assert!(changed.contains("SUMMARY:Edited"));
+    }
+
+    #[test]
+    fn changing_an_exception_recognizes_parameterized_event_boundaries() {
+        let old = "BEGIN:VCALENDAR\nBEGIN;X=\"a:b\":VEVENT\nUID:one\nRECURRENCE-ID:20261215T090000Z\n\
+                   DTSTART:20261215T100000Z\nSUMMARY:Old\nEND;X=\"a:b\":VEVENT\nEND:VCALENDAR";
+        let id = EventTime::Utc(Utc.with_ymd_and_hms(2026, 12, 15, 9, 0, 0).unwrap());
+        let changed = update_exception_ics(old, "one", &id, &fields("Edited"), now()).unwrap();
+        assert_eq!(parse(&changed)[0].summary, "Edited");
     }
 
     #[test]

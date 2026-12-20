@@ -2,10 +2,10 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use chrono::{DateTime, Datelike, Duration, Months, NaiveDateTime, TimeZone};
+use chrono::{DateTime, Datelike, Duration, Months, NaiveDateTime};
 use rrule::{Frequency, RRule, Tz as RTz, Unvalidated};
 
-use super::{Frame, MAX_STEPS, Selection, parse_until, rule_dates};
+use super::{Frame, MAX_STEPS, Selection, parse_until, resolve_local_in_zone, rule_dates};
 
 const CHECKED_INTERVAL_THRESHOLD: i64 = 10_000;
 
@@ -100,12 +100,11 @@ impl RepeatRule {
                     if local > latest_local {
                         return None;
                     }
-                    // Month arithmetic clamps invalid dates. Skip them and gaps in the local clock.
+                    // Month arithmetic clamps invalid dates. Skip those, but count a shifted time in a gap.
                     if matches!(step, Step::Months(_)) && local.day() != local_start.day() {
                         continue;
                     }
-                    let Some(date) = start.timezone().from_local_datetime(&local).earliest() else { continue };
-                    date
+                    resolve_local_in_zone(local, start.timezone())
                 };
                 if date > until {
                     return None;

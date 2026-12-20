@@ -183,14 +183,14 @@ fn frame_of(t: &EventTime) -> Frame {
     }
 }
 
-fn resolve_local_in_zone(local: NaiveDateTime, zone: chrono_tz::Tz) -> DateTime<RTz> {
-    let rz = RTz::Tz(zone);
+pub(crate) fn resolve_local_in_zone(local: NaiveDateTime, zone: impl Into<RTz>) -> DateTime<RTz> {
+    let rz = zone.into();
     // A time the clock skips is read with the offset from before the jump (RFC 5545
     // §3.3.5), so it moves on by the real jump: 02:30 becomes 03:30 when 02:00 jumps to 03:00.
     rz.from_local_datetime(&local)
         .earliest()
         .or_else(|| {
-            let before = zone.from_local_datetime(&(local - Duration::hours(6))).earliest()?;
+            let before = rz.from_local_datetime(&local.checked_sub_signed(Duration::hours(6))?).earliest()?;
             let offset = Duration::seconds(i64::from(before.offset().fix().local_minus_utc()));
             local.checked_sub_signed(offset).map(|utc| rz.from_utc_datetime(&utc))
         })
@@ -205,17 +205,7 @@ fn in_frame(t: &EventTime, frame: Frame) -> DateTime<RTz> {
         Frame::Real(z) => match t {
             EventTime::Utc(u) => u.with_timezone(&RTz::Tz(z)),
             EventTime::Zoned { local, tzid } => match known_zone(tzid) {
-                Some(own) if own != z => {
-                    let resolved = own.from_local_datetime(local).earliest().or_else(|| {
-                        local
-                            .checked_add_signed(Duration::hours(1))
-                            .and_then(|t| own.from_local_datetime(&t).earliest())
-                    });
-                    match resolved {
-                        Some(d) => d.with_timezone(&RTz::Tz(z)),
-                        None => resolve_local_in_zone(*local, z),
-                    }
-                }
+                Some(own) if own != z => resolve_local_in_zone(*local, own).with_timezone(&RTz::Tz(z)),
                 _ => resolve_local_in_zone(*local, z),
             },
             other => resolve_local_in_zone(other.naive(), z),
@@ -938,14 +928,9 @@ fn parse_until(value: &str, frame: Frame) -> Option<DateTime<RTz>> {
         Frame::Clock => RTz::Tz(chrono_tz::UTC),
         Frame::Real(z) => RTz::Tz(z),
     };
-    let resolve_local = |t: NaiveDateTime| {
-        rz.from_local_datetime(&t)
-            .earliest()
-            .or_else(|| t.checked_add_signed(Duration::hours(1)).and_then(|t| rz.from_local_datetime(&t).earliest()))
-    };
     if value.len() == 8 {
         let d = chrono::NaiveDate::parse_from_str(value, "%Y%m%d").ok()?;
-        return resolve_local(d.and_time(NaiveTime::from_hms_opt(23, 59, 59)?));
+        return Some(resolve_local_in_zone(d.and_time(NaiveTime::from_hms_opt(23, 59, 59)?), rz));
     }
     if let Some(utc) = value.strip_suffix(['Z', 'z']) {
         let t = NaiveDateTime::parse_from_str(utc, "%Y%m%dT%H%M%S").ok()?;
@@ -955,7 +940,7 @@ fn parse_until(value: &str, frame: Frame) -> Option<DateTime<RTz>> {
         });
     }
     let t = NaiveDateTime::parse_from_str(value, "%Y%m%dT%H%M%S").ok()?;
-    resolve_local(t)
+    Some(resolve_local_in_zone(t, rz))
 }
 
 #[cfg(test)]
