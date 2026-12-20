@@ -64,6 +64,7 @@ pub(crate) fn write_draft(
         // a delete. The new sender may never manage to read the files.
         // Any disk selection can have its only complete copy in the pending upload.
         if content.attachments_from.is_some() || !content.files.is_empty() {
+            recovery::bind_disk_snapshot(conn, previous)?;
             conn.execute(
                 "INSERT OR REPLACE INTO draft_forward_copies (draft_id, raw, forward_layout)
                  SELECT d.id, j.raw, j.forward_layout FROM drafts d
@@ -499,7 +500,10 @@ mod tests {
             let job = store.queue_draft_copy(account, token, &outgoing, b"complete").unwrap().unwrap();
             if before_upgrade {
                 // Earlier versions stored no layout for a disk-only selection.
-                store.conn().execute("UPDATE server_draft_jobs SET forward_layout = NULL WHERE id = ?1", [job]).unwrap();
+                store
+                    .conn()
+                    .execute("UPDATE server_draft_jobs SET forward_layout = NULL WHERE id = ?1", [job])
+                    .unwrap();
             }
             std::fs::remove_file(&path).unwrap();
             store.save_draft_with_revision(Some(id), account, &content, Some("second")).unwrap();

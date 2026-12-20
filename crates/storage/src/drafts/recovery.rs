@@ -41,6 +41,42 @@ pub(super) fn layout(draft: &OutgoingDraft) -> Result<Option<String>> {
     serde_json::to_string(&layout).map(Some).map_err(|_| StoreError::InvalidInput("Invalid draft attachments."))
 }
 
+/// Prior versions omitted the layout on jobs containing only disk picks.
+/// Only a live, revision-bound job still has its original selection in the
+/// stored draft. Capture it before any replacement changes those tokens.
+pub(super) fn bind_disk_snapshot(conn: &Connection, id: DraftId) -> Result<()> {
+    let row: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT j.id, d.data FROM drafts d JOIN queued_server_drafts j ON CASE WHEN json_valid(d.data) THEN
+                j.account_id = coalesce(json_extract(d.data, '$.server_account'), d.account_id)
+                AND j.token = json_extract(d.data, '$.server_token')
+             ELSE 0 END
+             WHERE d.id = ?1 AND d.upload_revision IS NOT NULL AND d.local_only = 0
+               AND j.raw IS NOT NULL AND j.forward_layout IS NULL",
+            [id.0],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((job, data)) = row else { return Ok(()) };
+    let Ok(pick) = serde_json::from_str::<DraftContent>(&data) else { return Ok(()) };
+    if pick.files.is_empty()
+        || pick.attachments_from.is_some()
+        || !pick.attachment_names.is_empty()
+        || !pick.saved_attachments.is_empty()
+        || !pick.file_placements.is_empty()
+    {
+        return Ok(());
+    }
+    let disk = OutgoingDraft {
+        files: pick.files,
+        file_selection: pick.file_selection,
+        file_tokens: pick.file_tokens,
+        ..Default::default()
+    };
+    conn.execute("UPDATE server_draft_jobs SET forward_layout = ?2 WHERE id = ?1", params![job, layout(&disk)?])?;
+    Ok(())
+}
+
 /// Changing A's IMAP server drops the original even if the draft belongs to B.
 /// Preserve the local copy before B can finish or supersede its upload. Its
 /// token still belongs to B and must continue to work for updates and deletes.
@@ -331,7 +367,7 @@ impl Store {
                             SELECT 1 FROM queued_server_drafts j
                              WHERE j.account_id = coalesce(json_extract(d.data, '$.server_account'), d.account_id)
                                AND j.token = json_extract(d.data, '$.server_token')
-                               AND j.raw IS NOT NULL AND j.forward_layout IS NOT NULL
+                               AND j.raw IS NOT NULL AND (j.forward_layout IS NOT NULL OR d.upload_revision IS NOT NULL)
                         )
                     ELSE 0 END
                  )",
@@ -374,6 +410,9 @@ impl Store {
             let missing = unavailable.as_ref().filter(|(before, _)| before == &draft.content).map(|(_, files)| files);
             if (present || source.is_none()) && missing.is_none() {
                 return Ok(Some(draft));
+            }
+            if source.is_none() {
+                bind_disk_snapshot(&tx, id)?;
             }
             let owner = draft.content.server_account.unwrap_or(draft.account);
             let copy: Option<(Vec<u8>, Option<String>)> = tx
