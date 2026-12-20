@@ -2,6 +2,7 @@
 
 use rustle_domain::{Address, MessageId, MessageSummary, OutgoingDraft};
 use rustle_protocol::mime::ThreadInfo;
+use rustle_protocol::smtp::mailbox_without_trailing_comments;
 
 use crate::rich::{Spans, to_html, wants_html};
 
@@ -85,7 +86,7 @@ pub fn fmt(a: &Address) -> String {
 
 /// The email inside "Name <email>" or a bare address, lowercased.
 pub fn email_of(entry: &str) -> String {
-    let e = entry.trim();
+    let e = mailbox_without_trailing_comments(entry);
     match (e.rfind('<'), e.rfind('>')) {
         (Some(a), Some(b)) if a < b => e[a + 1..b].trim().to_lowercase(),
         _ => e.to_lowercase(),
@@ -97,10 +98,11 @@ pub fn email_of(entry: &str) -> String {
 pub fn parse_aliases(text: &str, own: &str) -> Result<Vec<Address>, String> {
     let mut out: Vec<Address> = Vec::new();
     for entry in text.lines().flat_map(split_recipients) {
-        let email = email_of(&entry);
+        let entry = mailbox_without_trailing_comments(&entry);
+        let email = email_of(entry);
         let ok = matches!(email.split_once('@'), Some((u, d)) if !u.is_empty() && d.contains('.') && !d.starts_with('.'))
             && !email.chars().any(|c| c.is_whitespace() || matches!(c, '<' | '>' | ',' | ';' | '"'));
-        if !ok || !is_address(&entry) {
+        if !ok || !is_address(entry) {
             return Err(format!("\"{entry}\" is not an email address."));
         }
         if email == own.trim().to_lowercase() || out.iter().any(|a| a.email == email) {
@@ -343,7 +345,7 @@ pub fn to_draft(seed: &Seed, typed: &Typed) -> Result<OutgoingDraft, String> {
 /// `name@domain`, with or without a name in front.
 fn is_address(entry: &str) -> bool {
     // Never let the last pair of brackets hide a second pasted recipient.
-    let entry = entry.trim();
+    let entry = mailbox_without_trailing_comments(entry);
     if let Some((name, rest)) = entry.rsplit_once('<') {
         let name = name.trim();
         let Some(address) = rest.strip_suffix('>') else { return false };
@@ -402,8 +404,8 @@ pub fn to_server_draft(seed: &Seed, typed: &Typed) -> OutgoingDraft {
     // Only what the mail builder takes: one half-typed address ("anna@example.") must
     // not cost the whole copy.
     let ok = |e: &String| is_address(e) && rustle_protocol::smtp::parse_recipient(e).is_ok();
-    // A half-typed comment may contain a pasted separator. Only recover
-    // complete later recipients for the server copy. Send still rejects it.
+    // An unfinished comment is not an address list. Only retain a single
+    // complete trailing mailbox, never an address embedded in a longer note.
     let usable = |text: &str| {
         let mut list = Vec::new();
         for entry in split_recipients(text) {
@@ -415,7 +417,10 @@ pub fn to_server_draft(seed: &Seed, typed: &Typed) -> OutgoingDraft {
             if let Some((start, '(')) = boundary
                 && let Some((_, rest)) = entry[start..].split_once([',', ';', '\n'])
             {
-                list.extend(split_recipients(rest).into_iter().filter(ok));
+                let tail = rest.trim().to_owned();
+                if separators(rest).next().is_none() && ok(&tail) {
+                    list.push(tail);
+                }
             }
         }
         list
@@ -458,8 +463,9 @@ pub fn mentions_attachment(subject: &str, body: &str, tail: &str) -> bool {
     };
     let postscript = signed.lines().skip_while(|line| {
         let line = line.trim_start().to_ascii_lowercase();
-        !["p.s.", "p.s", "ps", "p.s.:", "ps:"].iter().any(|prefix| {
-            line.strip_prefix(*prefix).is_some_and(|s| s.is_empty() || s.starts_with(char::is_whitespace))
+        !["p.s.", "p.s", "ps.", "ps"].iter().any(|prefix| {
+            line.strip_prefix(*prefix)
+                .is_some_and(|s| s.is_empty() || s.starts_with(':') || s.starts_with(char::is_whitespace))
         })
     });
     let lines = before.lines().chain(postscript);

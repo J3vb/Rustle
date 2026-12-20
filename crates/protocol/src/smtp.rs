@@ -41,7 +41,7 @@ pub fn build(d: &Draft<'_>) -> Result<Message, ProtocolError> {
 /// display names are stripped so headers cannot be corrupted or split.
 pub fn parse_recipient(entry: &str) -> Result<Mailbox, ProtocolError> {
     let bad = |e: &dyn std::fmt::Display| ProtocolError::Smtp(format!("bad address {entry}: {e}"));
-    let e = entry.trim();
+    let e = mailbox_without_trailing_comments(entry);
     let (name, addr) = match split_angle_recipient(e) {
         Some((n, a)) => (n, a),
         None => ("", e),
@@ -71,6 +71,37 @@ pub fn parse_recipient(entry: &str) -> Result<Mailbox, ProtocolError> {
     let address = addr.parse().map_err(|err| bad(&err))?;
     let name = (!name.is_empty() && !name.eq_ignore_ascii_case(addr)).then_some(name);
     Ok(Mailbox::new(name, address))
+}
+
+/// Remove complete comments after an angle address, never part of a name or
+/// a second address. Sharing this boundary keeps aliases and delivery in sync.
+pub fn mailbox_without_trailing_comments(entry: &str) -> &str {
+    let entry = entry.trim();
+    if !entry.ends_with(')') {
+        return entry;
+    }
+    let (mut depth, mut quoted, mut escaped) = (0usize, false, false);
+    let mut end = None;
+    for (i, ch) in entry.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if quoted || depth > 0 => escaped = true,
+            '(' if !quoted => depth += 1,
+            ')' if depth > 0 => depth -= 1,
+            _ if depth > 0 => {}
+            _ if end.is_some() && !ch.is_whitespace() => return entry,
+            '"' => quoted = !quoted,
+            '>' if !quoted => end = Some(i + 1),
+            _ => {}
+        }
+    }
+    match end {
+        Some(i) if depth == 0 && entry[..i].contains('<') => &entry[..i],
+        _ => entry,
+    }
 }
 
 fn split_angle_recipient(entry: &str) -> Option<(&str, &str)> {
