@@ -101,7 +101,7 @@ pub(super) fn keep_cross_account_copies(conn: &Connection, account: AccountId) -
 pub(super) fn keep_uploaded_files(conn: &Connection, account: AccountId, job: i64) -> Result<()> {
     conn.execute(
         "INSERT OR REPLACE INTO draft_forward_copies (draft_id, raw, forward_layout)
-         SELECT d.id, j.raw, j.forward_layout FROM server_draft_jobs j
+         SELECT d.id, j.raw, json_set(j.forward_layout, '$.uploaded', 1) FROM server_draft_jobs j
          JOIN drafts d ON CASE WHEN json_valid(d.data) THEN
              j.token = json_extract(d.data, '$.server_token')
              AND j.account_id = coalesce(json_extract(d.data, '$.server_account'), d.account_id)
@@ -399,16 +399,20 @@ fn restore_parts(
 
 impl Store {
     /// Check paths outside the writer transaction. After partial recovery a
-    /// live upload can be newer than the editor's optional copies, even when
-    /// the user edited a file in place without selecting it again.
+    /// live or completed upload can be newer than the editor's optional copies.
+    /// A retained backup from an unfinished edit still follows the local-only
+    /// gate while the forwarded source is available.
     fn unavailable_files(&self, id: DraftId) -> Result<Option<(DraftContent, HashSet<usize>)>> {
         let row = self
             .conn()
             .query_row(
                 "SELECT id, account_id, updated_at, data FROM drafts d
                  WHERE id = ?1 AND (
-                    EXISTS (SELECT 1 FROM draft_forward_copies WHERE draft_id = ?1)
-                    OR (local_only = 1 AND EXISTS (
+                    EXISTS (
+                        SELECT 1 FROM draft_forward_copies WHERE draft_id = ?1
+                          AND (d.local_only = 1 OR CASE WHEN json_valid(forward_layout) THEN
+                              json_extract(forward_layout, '$.uploaded') = 1 ELSE 0 END)
+                    ) OR (local_only = 1 AND EXISTS (
                         SELECT 1 FROM server_draft_jobs WHERE retired_for = ?1 AND raw IS NOT NULL
                     )) OR CASE WHEN json_valid(d.data) THEN
                         json_extract(d.data, '$.attachments_from') IS NULL AND EXISTS (
