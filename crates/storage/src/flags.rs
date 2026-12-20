@@ -287,9 +287,9 @@ impl Store {
 }
 
 fn settle_legacy_label_wakes(tx: &rusqlite::Transaction<'_>, id: MessageId) -> Result<usize> {
-    // Pre-Cc caches can only identify a Gmail copy by the fields they have.
-    // Settle a pending wake on a confirmed read if those fields pick one
-    // delivery per folder. Leave known Cc differences and ambiguous copies alone.
+    // Keep the pre-Cc match for two legacy headers if the old fields pick one
+    // delivery per folder. A missing Cc on just one side could hide a different
+    // recipient list, so wait for both headers to have Cc before matching them.
     let mut read = tx.prepare_cached(
         "UPDATE messages SET flags = flags | 1, flags_changed_at = unixepoch()
          WHERE id IN (
@@ -300,7 +300,7 @@ fn settle_legacy_label_wakes(tx: &rusqlite::Transaction<'_>, id: MessageId) -> R
              JOIN folders sf ON sf.id = src.folder_id
              WHERE cf.account_id = sf.account_id AND cf.id != sf.id
                AND trim(src.message_id_header) != '' AND copy.message_id_header = src.message_id_header
-               AND (copy.cc_json IS NULL OR src.cc_json IS NULL)
+               AND copy.cc_json IS NULL AND src.cc_json IS NULL
                AND (copy.subject, copy.from_name, copy.from_email, copy.to_json, copy.date, copy.size) IS
                    (src.subject, src.from_name, src.from_email, src.to_json, src.date, src.size)
                AND NOT EXISTS (

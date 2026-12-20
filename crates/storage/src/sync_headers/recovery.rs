@@ -16,18 +16,16 @@ const SAME_DELIVERY: &str = "m.folder_id = k.folder_id
          OR k.headers = json_array(m.subject, m.from_name, m.from_email, m.to_json, m.date, m.size)
          OR k.headers = '')";
 
-/// An explicit new timer supersedes any timer or wake waiting for this delivery.
+/// Remember which live row the user snoozed. A matching row can disappear
+/// before the last page, so leave the preserved action intact until recovery.
 pub(crate) fn supersede_snooze(tx: &Transaction<'_>, id: MessageId) -> Result<()> {
     tx.execute(
         &format!(
-            "UPDATE snoozed_kept AS k SET until = NULL, origins = '[]', wake = 0
-             WHERE EXISTS (SELECT 1 FROM messages m WHERE m.id = ?1 AND {SAME_DELIVERY})"
+            "INSERT OR IGNORE INTO snooze_replacements (message_id, folder_id, message_id_header, headers)
+             SELECT m.id, k.folder_id, k.message_id_header, k.headers
+             FROM messages m JOIN snoozed_kept k ON {SAME_DELIVERY}
+             WHERE m.id = ?1 AND (k.until IS NOT NULL OR k.wake != 0)"
         ),
-        [id.0],
-    )?;
-    tx.execute(
-        "DELETE FROM snoozed_kept WHERE folder_id = (SELECT folder_id FROM messages WHERE id = ?1)
-         AND until IS NULL AND wake = 0 AND arrival = 0",
         [id.0],
     )?;
     Ok(())
@@ -78,9 +76,13 @@ fn restore(tx: &Transaction<'_>, folder: FolderId) -> Result<()> {
     if !tx.query_row(PENDING, [folder.0], |r| r.get::<_, bool>(0))? {
         return Ok(());
     }
+    // A replacement row still counts toward ambiguity.
     let mut find = tx.prepare(&format!(
-        "SELECT min(m.id), k.until, k.origins, k.wake, k.arrival
+        "SELECT min(m.id), CASE WHEN r.message_id IS NULL THEN k.until END,
+                 k.origins, k.wake AND r.message_id IS NULL, k.arrival
          FROM snoozed_kept k JOIN messages m ON {SAME_DELIVERY}
+         LEFT JOIN snooze_replacements r ON r.message_id = m.id
+             AND (r.folder_id, r.message_id_header, r.headers) = (k.folder_id, k.message_id_header, k.headers)
          WHERE k.folder_id = ?1
          GROUP BY k.message_id_header, k.headers HAVING count(*) = 1"
     ))?;
@@ -149,7 +151,7 @@ mod tests {
     use rustle_domain::{Flags, FolderRole, MessageHeaders};
 
     use super::*;
-    use crate::tests::sample_config;
+    use crate::{DbKey, tests::sample_config, vault::KEY_LEN};
 
     fn delivery(uid: u32) -> MessageHeaders {
         MessageHeaders {
@@ -160,15 +162,14 @@ mod tests {
             cc: Vec::new(),
             date: 100,
             flags: Flags { seen: true, ..Default::default() },
-            size: 25,
+            size: 23,
             message_id_header: None,
             has_attachments: false,
             references: Vec::new(),
         }
     }
 
-    fn start_rebuild(wake: bool) -> (Store, FolderId, MessageId) {
-        let store = Store::open_in_memory().unwrap();
+    fn start_rebuild(store: &Store, wake: bool) -> (FolderId, MessageId) {
         let account = store.insert_account(&sample_config("me@example.com")).unwrap();
         let folder = store.upsert_folder(account, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
         store.set_uid_validity(folder, 1).unwrap();
@@ -183,12 +184,13 @@ mod tests {
         store.set_older_on_server(folder, 1).unwrap();
         store.mark_folder_synced(folder).unwrap();
         assert!(store.has_pending_folder_actions(folder).unwrap());
-        (store, folder, original)
+        (folder, original)
     }
 
     #[test]
     fn snoozing_a_deleted_copy_during_rebuild_preserves_the_original_timer() {
-        let (store, folder, original) = start_rebuild(false);
+        let store = Store::open_in_memory().unwrap();
+        let (folder, original) = start_rebuild(&store, false);
         let copy = store.upsert_messages(folder, &[delivery(12)]).unwrap()[0].1;
         store.save_body(copy, b"Subject: Receipt\r\n\r\nB\r\n").unwrap();
         store.snooze(&[copy], 1000).unwrap();
@@ -206,20 +208,65 @@ mod tests {
 
     #[test]
     fn replacing_an_action_on_the_only_match_during_rebuild_cancels_the_old_action() {
-        for wake in [false, true] {
-            let (store, folder, _) = start_rebuild(wake);
+        for (wake, cancel) in [(false, true), (true, true), (true, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("rustle.db");
+            let key = DbKey::from_bytes([7; KEY_LEN]);
+            let store = Store::open(&path, &key).unwrap();
+            let (folder, _) = start_rebuild(&store, wake);
             let restored = store.upsert_messages(folder, &[delivery(12)]).unwrap()[0].1;
             store.snooze(&[restored], 1000).unwrap();
-            assert_eq!(store.unsnooze(&[restored]).unwrap(), 1);
-            store.finish_wakes(&[restored]).unwrap();
+            if cancel {
+                assert_eq!(store.unsnooze(&[restored]).unwrap(), 1);
+                store.finish_wakes(&[restored]).unwrap();
+            }
+            drop(store);
 
+            let store = Store::open(&path, &key).unwrap();
             let mut older = delivery(11);
             older.subject = "Other mail".into();
             store.upsert_messages(folder, &[older]).unwrap();
             store.set_older_on_server(folder, 0).unwrap();
 
             assert!(!store.has_pending_wake(restored).unwrap());
+            assert!(store.take_due_snoozes(500).unwrap().is_empty());
+            let due = if cancel { vec![] } else { vec![restored] };
+            assert_eq!(store.take_due_snoozes(1000).unwrap(), due);
+        }
+    }
+
+    #[test]
+    fn a_second_reset_during_rebuild_does_not_restore_a_canceled_replacement() {
+        for wake in [false, true] {
+            let store = Store::open_in_memory().unwrap();
+            let (folder, _) = start_rebuild(&store, wake);
+            let restored = store.upsert_messages(folder, &[delivery(12)]).unwrap()[0].1;
+            store.snooze(&[restored], 1000).unwrap();
+            assert_eq!(store.unsnooze(&[restored]).unwrap(), 1);
+            store.finish_wakes(&[restored]).unwrap();
+
+            assert!(store.set_uid_validity(folder, 3).unwrap());
+            let mut older = delivery(21);
+            older.subject = "Other mail".into();
+            let rebuilt = store.upsert_messages(folder, &[older, delivery(22)]).unwrap()[1].1;
+            store.mark_folder_synced(folder).unwrap();
+
+            assert!(!store.has_pending_wake(rebuilt).unwrap());
             assert!(store.take_due_snoozes(1000).unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn a_snoozed_match_still_counts_when_another_match_arrives_late() {
+        let store = Store::open_in_memory().unwrap();
+        let (folder, _) = start_rebuild(&store, false);
+        let copy = store.upsert_messages(folder, &[delivery(12)]).unwrap()[0].1;
+        store.snooze(&[copy], 1000).unwrap();
+
+        store.upsert_messages(folder, &[delivery(11)]).unwrap();
+        store.set_older_on_server(folder, 0).unwrap();
+
+        assert!(store.take_due_snoozes(500).unwrap().is_empty());
+        assert_eq!(store.take_due_snoozes(1000).unwrap(), [copy]);
     }
 }

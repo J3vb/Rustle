@@ -972,4 +972,17 @@ pub const MIGRATIONS: &[&str] = &[
     DROP TABLE old_snoozes;
     UPDATE folders SET sync_mark = NULL WHERE id IN (SELECT folder_id FROM snoozed_kept);
     "#,
+    // 63: Keep replacement snoozes tied to their live message during recovery.
+    r#"
+    CREATE TABLE snooze_replacements (
+        message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+        folder_id INTEGER NOT NULL,
+        message_id_header TEXT NOT NULL,
+        headers TEXT NOT NULL,
+        PRIMARY KEY (folder_id, message_id_header, headers, message_id),
+        FOREIGN KEY (folder_id, message_id_header, headers)
+            REFERENCES snoozed_kept(folder_id, message_id_header, headers) ON DELETE CASCADE
+    ) WITHOUT ROWID;
+    CREATE INDEX snooze_replacements_message ON snooze_replacements(message_id);
+    "#,
 ];
