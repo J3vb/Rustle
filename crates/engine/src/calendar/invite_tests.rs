@@ -47,7 +47,7 @@ async fn cancelling_during_calendar_login_prevents_both_add_and_update() {
             store.upsert_calendar_object(calendar, &format!("{url}u.ics"), "etag", &ics).unwrap();
         }
         let id = store.queue_invite_answer(account, &draft, "u", &choice).unwrap().unwrap();
-        let reply = QueuedReply { id, key: "u".into(), sender: me.email.clone() };
+        let reply = QueuedReply { id, key: "u".into(), sender: me.email.clone(), recovering: false };
         let login = CancelDuringLogin { store: store.clone(), id };
         let result = write_invite_answer_as(&store, &server, &login, account, invite, Answer::Accept, Some(&reply));
         assert_eq!(result.await.unwrap(), AnswerWritten::Skipped);
