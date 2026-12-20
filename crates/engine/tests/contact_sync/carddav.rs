@@ -30,7 +30,7 @@ const BOOK: &str = "<propstat><prop><resourcetype><collection/><c:addressbook/><
     <propstat><prop><displayname/></prop><status>HTTP/1.1 404 Missing</status></propstat>";
 const NEW: &str = "BEGIN:VCARD\nVERSION:3.0\nFN:Test\nEMAIL:new@example.org\nEND:VCARD\n";
 
-async fn serve(server: &TcpListener, book: &str, data: Option<&str>) {
+async fn serve(server: &TcpListener, book: &str, etag: &str, data: Option<&str>) {
     let books = format!(
         r#"<multistatus xmlns="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav">
           <response><href>/home/</href><propstat><prop><resourcetype><collection/></resourcetype></prop>
@@ -43,7 +43,7 @@ async fn serve(server: &TcpListener, book: &str, data: Option<&str>) {
     let cards = format!(
         r#"<multistatus xmlns="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav">
           <response><href>/home/book/</href>{BOOK}</response>
-          <response><href>/home/book/1.vcf</href><propstat><prop><resourcetype/><getetag>v2</getetag></prop>
+          <response><href>/home/book/1.vcf</href><propstat><prop><resourcetype/><getetag>{etag}</getetag></prop>
            <status>HTTP/1.1 200 OK</status></propstat></response>
         </multistatus>"#
     );
@@ -51,7 +51,7 @@ async fn serve(server: &TcpListener, book: &str, data: Option<&str>) {
     let reply = format!(
         r#"<multistatus xmlns="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav">
           <response><href>/home/book/1.vcf</href><propstat><prop>
-           <getetag>v2</getetag><c:address-data>{data}</c:address-data>
+           <getetag>{etag}</getetag><c:address-data>{data}</c:address-data>
           </prop><status>HTTP/1.1 200 OK</status></propstat></response>
         </multistatus>"#
     );
@@ -63,10 +63,11 @@ async fn sync(
     server: &TcpListener,
     now: i64,
     book: &str,
+    etag: &str,
     data: Option<&str>,
 ) -> Result<Option<ContactReport>, EngineError> {
     let sync = sync_contacts_at(&s.store, &ImapBackend, &LoopbackLogin, &s.account, now);
-    let run = async { tokio::join!(sync, serve(server, book, data)) };
+    let run = async { tokio::join!(sync, serve(server, book, etag, data)) };
     tokio::time::timeout(Duration::from_secs(10), run).await.unwrap().0
 }
 
@@ -82,12 +83,12 @@ async fn check_retry(book: &str, data: Option<&str>) {
     s.store.upsert_contact(id, &source, "v1", "Test", &["old@example.org".into()]).unwrap();
     let previous = s.store.contact_etags(id).unwrap();
 
-    let result = sync(&s, &server, 1100, book, data).await;
+    let result = sync(&s, &server, 1100, book, "v2", data).await;
     assert!(matches!(result, Err(EngineError::Server(e)) if e.contains("incomplete address book response")));
     assert_eq!(s.store.contact_etags(id).unwrap(), previous);
     assert_eq!(s.suggested("test"), vec!["old@example.org"]);
 
-    let retry = sync(&s, &server, 1100 + CONTACTS_EVERY_SECS, BOOK, Some(NEW)).await.unwrap().unwrap();
+    let retry = sync(&s, &server, 1100 + CONTACTS_EVERY_SECS, BOOK, "v2", Some(NEW)).await.unwrap().unwrap();
     assert_eq!((retry.fetched, retry.removed), (1, 0));
     assert_eq!(s.store.contact_etags(id).unwrap()[&source], "v2");
     assert_eq!(s.suggested("test"), vec!["new@example.org"]);
@@ -106,4 +107,26 @@ async fn conflicting_resource_type_statuses_preserve_stored_contacts() {
 async fn two_cards_in_one_property_do_not_advance_the_etag() {
     let old = NEW.replace("new@example.org", "old@example.org");
     check_retry(BOOK, Some(&format!("{old}{NEW}"))).await;
+}
+
+#[tokio::test]
+async fn split_etags_preserve_the_suffix_and_detect_a_changed_card() {
+    let mut s = setup();
+    s.account.config.imap.host = "127.0.0.1".into();
+    s.account.config.auth = AuthKind::OAuth2;
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let home = format!("http://{}/home/", server.local_addr().unwrap());
+    let source = format!("{home}book/1.vcf");
+    let id = s.account.id;
+    s.store.set_dav_endpoint(id, CARDDAV, Some(&home), 1000).unwrap();
+    let mut now = 1100;
+    for (version, email) in [(1, "old@example.org"), (2, "new@example.org")] {
+        let etag = format!(r#""v<!-- part -->{version}""#);
+        let card = NEW.replace("new@example.org", email);
+        let report = sync(&s, &server, now, BOOK, &etag, Some(&card)).await.unwrap().unwrap();
+        assert_eq!((report.fetched, report.removed), (1, 0));
+        assert_eq!(s.store.contact_etags(id).unwrap()[&source], format!(r#""v{version}""#));
+        assert_eq!(s.suggested("test"), vec![email]);
+        now += CONTACTS_EVERY_SECS;
+    }
 }

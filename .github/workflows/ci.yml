@@ -50,7 +50,7 @@ jobs:
             libfontconfig-dev libfreetype-dev libwayland-dev libx11-xcb-dev \
             libxkbcommon-dev libxkbcommon-x11-dev libvulkan1
       - run: cargo clippy --locked --workspace --all-targets
-      - run: cargo test --locked -p rustle-app -p rustle-webpane
+      - run: cargo test --locked -p rustle-app -p rustle-webpane --no-fail-fast
 
   test-linux:
     name: Tests (Linux, with real mail server)
@@ -74,7 +74,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Unit and regression tests
-        run: cargo test --locked
+        run: cargo test --locked --no-fail-fast
       - name: Exercise the normally ignored storage speed check
         run: cargo test --locked -p rustle-storage --lib tests::speed_check -- --ignored --exact --nocapture
       - name: End-to-end tests against GreenMail
@@ -102,7 +102,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo clippy --locked --workspace --all-targets
-      - run: cargo test --locked --workspace
+      - run: cargo test --locked --workspace --no-fail-fast
       - name: The real web view (WebView2) shows a mail and runs nothing in it
         run: cargo test --locked -p rustle-webpane -- --ignored --nocapture
       - run: cargo build --locked --release -p rustle-app -p rustle-cli

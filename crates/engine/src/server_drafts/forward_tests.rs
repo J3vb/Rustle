@@ -273,3 +273,45 @@ async fn an_ambiguous_legacy_pick_never_sends_the_old_bytes_automatically() {
     std::fs::write(&path, [3]).unwrap();
     f.check_delivery(f.owner, &[1, 3]).await;
 }
+
+#[tokio::test]
+async fn a_new_selection_after_partial_recovery_keeps_its_latest_offline_bytes() {
+    let (_dir, first, second) = same_named_files();
+    let files = vec![first.clone(), second.clone()];
+    let f = Forward::queued(files, vec!["first".into(), "second".into()]).await;
+    let store = &f.pool.store;
+
+    // Closing with a missing file saves locally without queuing a replacement.
+    std::fs::remove_file(&second).unwrap();
+    store.save_draft_with_revision(Some(f.id), f.owner, &f.reopen(), Some("missing2")).unwrap();
+    let partial = f.reopen();
+    assert_eq!(partial.files, std::slice::from_ref(&first));
+    f.close(f.owner, partial, "partial").await.unwrap().unwrap();
+
+    // Explicitly reselect the first file, invalidating the optional older copy.
+    std::fs::write(&second, [3]).unwrap();
+    let mut editor = f.reopen();
+    std::fs::write(&first, [4]).unwrap();
+    editor.file_selection += 1;
+    editor.file_tokens[0] = "replacement".into();
+    editor.file_placements[0].older_copy = None;
+    let job = f.close(f.owner, editor, "updated").await.unwrap().unwrap();
+    let raw = store.server_draft_job(f.owner, job).unwrap().unwrap().1.unwrap();
+    let parts = all_attachments(&raw);
+    assert_eq!(parts.into_iter().map(|p| p.data).collect::<Vec<_>>(), [vec![1], vec![4], vec![3]]);
+
+    std::fs::remove_file(&first).unwrap();
+    store.save_draft_with_revision(Some(f.id), f.owner, &f.reopen(), Some("missing1")).unwrap();
+    f.change_imap();
+    let mut opened = f.reopen();
+    if !opened.files.is_empty() {
+        assert_eq!(opened.files, [first]);
+        let choice = opened.file_placements.remove(0);
+        let latest = choice.older_copy.expect("the complete replacement must still be recoverable");
+        opened.saved_attachments.insert(choice.saved_before, latest);
+        opened.files.clear();
+        opened.file_tokens.clear();
+        store.save_draft(Some(f.id), f.owner, &opened).unwrap();
+    }
+    f.check_delivery(f.owner, &[1, 4, 3]).await;
+}
