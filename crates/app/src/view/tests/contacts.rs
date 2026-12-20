@@ -347,3 +347,52 @@ fn writing_from_contacts_explains_why_an_open_draft_blocks_a_new_message(cx: &mu
     assert_eq!(current.entity_id(), draft.entity_id());
     assert_eq!(current.read_with(cx, |c, cx| c.to_text(cx)), "Ann Janssens <ann@home.example>");
 }
+
+#[gpui::test]
+fn enter_after_an_address_change_stays_with_the_selected_server_card(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let account = store.list_accounts().unwrap()[0].id;
+    let shared = "team@example.org";
+    store.upsert_contact(account, "ada", "1", "Ada", &["ada@example.org".into(), shared.into()]).unwrap();
+    store.upsert_contact(account, "zoe", "1", "Zoe", &[shared.into()]).unwrap();
+    let (view, rec, cx) = open_with(cx, store.clone());
+    cx.simulate_keystrokes("ctrl-3 down");
+    assert_eq!(contact_names(&view, cx), ["Ada", "Zoe"]);
+    assert_eq!(selected_contact(&view, cx).as_deref(), Some("Zoe"));
+
+    store.upsert_contact(account, "zoe", "2", "Zoe", &["zoe@example.org".into()]).unwrap();
+    store.upsert_contact(account, "ben", "1", "Ben", &["ben@example.org".into()]).unwrap();
+    rec.events.try_send(Event::ContactsSynced { account, changed: true }).unwrap();
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    compose_of(&view, cx).unwrap().read_with(cx, |c, cx| {
+        assert_eq!(c.to_text(cx), "Zoe <zoe@example.org>");
+        assert_eq!(c.sender().unwrap().account, account);
+    });
+}
+
+#[gpui::test]
+fn closing_the_draft_clears_the_contact_write_warning(cx: &mut TestAppContext) {
+    let (view, _store, _rec, cx) = open_contacts(cx);
+    click(cx, "contact-write-1");
+    assert!(compose_of(&view, cx).is_some());
+    click(cx, "screen-contacts");
+    cx.simulate_keystrokes("down");
+    assert_eq!(selected_contact(&view, cx).as_deref(), Some("Bob Peeters"));
+    click(cx, "contact-write-0");
+    assert!(cx.debug_bounds("contact-error").is_some());
+
+    cx.simulate_keystrokes("ctrl-1");
+    click(cx, "compose-close");
+    cx.simulate_keystrokes("ctrl-3");
+    assert!(compose_of(&view, cx).is_none());
+    assert!(cx.debug_bounds("contact-error").is_none());
+    click(cx, "contact-write-0");
+    assert_eq!(
+        compose_of(&view, cx).unwrap().read_with(cx, |c, cx| c.to_text(cx)),
+        "Bob Peeters <bob@example.org>"
+    );
+    cx.simulate_keystrokes("ctrl-3");
+    assert!(cx.debug_bounds("contact-error").is_none());
+}

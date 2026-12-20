@@ -331,3 +331,25 @@ fn about_explains_why_a_changed_contact_blocks_restart(cx: &mut TestAppContext) 
     open_about(&view, cx);
     assert!(about_status(&view, cx).contains("Restart to finish"));
 }
+
+#[gpui::test]
+fn restart_explains_why_unconfirmed_group_input_blocks_it(cx: &mut TestAppContext) {
+    let (view, store, _rec, cx) = open_contacts(cx);
+    click(cx, "contacts-new-group");
+    cx.simulate_input("Team");
+    view.update(cx, |v, _| {
+        v.state.update = Update::Ready { version: "0.9.0".into(), path: "test.exe".into() };
+    });
+
+    open_about(&view, cx);
+    click(cx, "about-update-button");
+    assert!(about_status(&view, cx).contains("group"));
+    assert!(store.groups().unwrap().is_empty());
+
+    cx.simulate_keystrokes("escape");
+    click(cx, "group-new");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(store.groups().unwrap()[0].name, "Team");
+    open_about(&view, cx);
+    assert!(about_status(&view, cx).contains("Restart to finish"));
+}

@@ -708,6 +708,15 @@ fn recover_group_input(app: &mut TestAppContext, member: bool) {
     assert_eq!(groups.len(), before.len() + 1);
     assert!(groups.iter().all(|g| g.members.is_empty()));
     assert!(cx.debug_bounds(if member { "group-add" } else { "group-new" }).is_some());
+    view.update(cx, |v, cx| {
+        assert!(!v.prepare_main_close(cx));
+        v.quit_app(cx);
+        assert!(!v.has_quit);
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("groups-error").is_some());
+    assert_eq!(store.groups().unwrap(), groups);
+    click(cx, if member { "group-add" } else { "group-new" });
     cx.simulate_keystrokes("enter");
     let groups = store.groups().unwrap();
     assert_eq!(groups.len(), 2);
@@ -716,4 +725,5 @@ fn recover_group_input(app: &mut TestAppContext, member: bool) {
     if member {
         assert_eq!(groups[1].members[0].1, "alex@example.org");
     }
+    assert!(view.update(cx, |v, cx| v.keep_drafts_before_closing(cx)));
 }

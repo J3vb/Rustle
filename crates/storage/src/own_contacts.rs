@@ -672,4 +672,37 @@ mod tests {
         store.save_own_contact(Some(id), "Alex", &["new@example.org".into()], 2).unwrap();
         assert_eq!(store.groups().unwrap()[0].members, [("Alex".into(), "new@example.org".into())]);
     }
+
+    #[test]
+    fn following_both_spellings_keeps_one_group_member_when_the_card_changes() {
+        let store = Store::open_in_memory().unwrap();
+        let group = store.add_group("Team").unwrap().unwrap();
+        let other_group = store.add_group("Other").unwrap().unwrap();
+        let legacy = "team@mÜller.de";
+        let normal = "team@müller.de";
+        let id = store.save_own_contact(None, "Alex", &[normal.into()], 1).unwrap();
+        for group in [group, other_group] {
+            store
+                .conn()
+                .execute(
+                    "INSERT INTO contact_group_members (group_id, email, needs_review) VALUES (?1, ?2, 1)",
+                    params![group, legacy],
+                )
+                .unwrap();
+        }
+        store.keep_group_address(other_group, legacy).unwrap();
+        assert!(store.add_contact_to_group(group, id, normal).unwrap());
+        assert!(store.add_contact_to_group(group, id, legacy).unwrap());
+        store.save_own_contact(Some(id), "Alex Updated", &["new@example.org".into()], 2).unwrap();
+
+        let groups = store.groups().unwrap();
+        let team = groups.iter().find(|g| g.id == group).unwrap();
+        assert!(team.unconfirmed.is_empty());
+        assert_eq!(team.members, [("Alex Updated".into(), "new@example.org".into())]);
+        assert_eq!(team.linked.get("new@example.org"), Some(&id));
+        let other = groups.iter().find(|g| g.id == other_group).unwrap();
+        assert_eq!(other.members, [(String::new(), legacy.into())]);
+        assert!(other.linked.is_empty());
+        assert_eq!(store.own_contact(id).unwrap().unwrap().1, ["new@example.org"]);
+    }
 }
