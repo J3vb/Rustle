@@ -1,5 +1,4 @@
-//! A restored forward has saved files instead of an original message to scan.
-//! Check those exact copies before sending, even after another restart.
+//! Check immutable attachment copies before sending, even after another restart.
 
 use gpui::Context;
 use rustle_domain::DraftAttachment;
@@ -8,7 +7,7 @@ use rustle_storage::Store;
 use super::{ComposeKind, ComposeView};
 use crate::scan;
 
-const CHECKING: &str = "Rustle is still checking the forwarded attachments. Press Send again in a moment.";
+const CHECKING: &str = "Rustle is still checking the saved attachments. Press Send again in a moment.";
 
 pub(super) enum Check {
     Waiting,
@@ -26,7 +25,7 @@ fn check(store: &Store, copies: &[DraftAttachment]) -> anyhow::Result<()> {
 
 impl ComposeView {
     fn has_saved_forward(&self) -> bool {
-        self.kind == ComposeKind::Forward && !self.saved_attachments.is_empty()
+        self.saved_attachments.iter().any(|part| self.kind == ComposeKind::Forward || part.source_path.is_some())
     }
 
     pub fn check_saved_forward(&mut self, cx: &mut Context<Self>) {
@@ -58,7 +57,7 @@ impl ComposeView {
                         Check::Passed
                     }
                     Err(e) => {
-                        let why = format!("Could not send the forwarded attachments. {e}");
+                        let why = format!("Could not send the saved attachments. {e}");
                         view.error = Some(why.clone());
                         Check::Refused(why)
                     }

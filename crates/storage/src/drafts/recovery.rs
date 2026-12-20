@@ -1,5 +1,4 @@
-//! Recover a forward without confusing files from the original message with
-//! files the user attached to the draft, even if they have the same names.
+//! Recover draft copies while keeping disk selections and forwarded parts distinct.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -28,8 +27,7 @@ struct Layout {
 
 pub(super) fn layout(draft: &OutgoingDraft) -> Result<Option<String>> {
     let source = draft.attachments_from;
-    let detached = !draft.saved_attachments.is_empty() || !draft.file_placements.is_empty();
-    if source.is_none() && (!detached || draft.files.is_empty()) {
+    if source.is_none() && draft.files.is_empty() {
         return Ok(None);
     }
     let layout = Layout {
@@ -40,7 +38,7 @@ pub(super) fn layout(draft: &OutgoingDraft) -> Result<Option<String>> {
         file_tokens: draft.file_tokens.clone(),
         placements: draft.file_placements.clone(),
     };
-    serde_json::to_string(&layout).map(Some).map_err(|_| StoreError::InvalidInput("Invalid forward attachments."))
+    serde_json::to_string(&layout).map(Some).map_err(|_| StoreError::InvalidInput("Invalid draft attachments."))
 }
 
 /// Changing A's IMAP server drops the original even if the draft belongs to B.
@@ -300,7 +298,9 @@ fn restore_parts(
     content.saved_attachments = restored;
     content.attachment_names.clear();
     content.attachments_from = None;
-    content.kind = "forward".into();
+    if originals > 0 {
+        content.kind = "forward".into();
+    }
     // Materializing the same content is not a new edit. Saving via write_draft
     // would cancel a still-valid upload on the other account.
     let data = serde_json::to_string(content).map_err(|_| StoreError::InvalidInput("Invalid draft."))?;
@@ -341,9 +341,6 @@ impl Store {
             .optional()?;
         let Some(row) = row else { return Ok(None) };
         let content = super::to_draft(row)?.content;
-        if content.attachments_from.is_none() && content.kind != "forward" {
-            return Ok(None);
-        }
         let mut missing = HashSet::new();
         for (i, path) in content.files.iter().enumerate() {
             if !path.is_file() {
@@ -353,8 +350,7 @@ impl Store {
         Ok((!missing.is_empty()).then_some((content, missing)))
     }
 
-    /// Opening a detached forward never schedules an upload. Resolve its parts while
-    /// the editor, snapshot and source still belong to the same database transaction.
+    /// Resolve attachment snapshots against the saved selection without scheduling an upload.
     pub fn resume_draft(
         &self,
         id: DraftId,
@@ -395,15 +391,17 @@ impl Store {
                 )
                 .optional()?;
             if source.is_none() {
-                // A newer snapshot of a detached forward may refresh the
-                // explicit choices, not append a second copy of the original.
+                // Never attach a disk snapshot without asking the user first.
                 if let Some((raw, Some(json))) = copy
                     && let Ok(layout) = serde_json::from_str::<Layout>(&json)
                     && layout.source.is_none()
                     && draft.content.attachment_names.is_empty()
                 {
                     let parts = decode(&raw);
-                    let choices = recovered_picks(layout, &draft.content, &parts);
+                    let choices: Vec<_> = recovered_picks(layout, &draft.content, &parts)
+                        .into_iter()
+                        .filter(|(index, _)| missing.is_some_and(|files| files.contains(index)))
+                        .collect();
                     if !choices.is_empty() {
                         restore_parts(&tx, &mut draft, &parts, &Recovery { disk: Vec::new(), choices })?;
                         tx.commit()?;

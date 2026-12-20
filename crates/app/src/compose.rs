@@ -611,6 +611,11 @@ impl ComposeView {
         if self.missing_copies() {
             return self.set_error(MISSING_COPIES.into(), cx);
         }
+        // A missing disk selection needs a new pick or an explicit recovery choice.
+        // Permit retry when a disconnected volume has become available again.
+        if self.files.iter().any(|(path, size)| size.is_none() && !path.is_file()) {
+            return self.set_error("Unavailable file(s): restore or remove them before sending.".into(), cx);
+        }
         if let Some(reason) = self.saved_forward_blocked(cx) {
             return self.set_error(reason, cx);
         }

@@ -62,9 +62,8 @@ pub(crate) fn write_draft(
         // A close can change sender before the first autosave. Read the owner
         // from the stored draft before drafts_move_copy turns its upload into
         // a delete. The new sender may never manage to read the files.
-        // A partially recovered forward no longer has a source. Its next
-        // complete upload can still be the only copy of a reselected file.
-        if content.attachments_from.is_some() || (content.kind == "forward" && !content.files.is_empty()) {
+        // Any disk selection can have its only complete copy in the pending upload.
+        if content.attachments_from.is_some() || !content.files.is_empty() {
             conn.execute(
                 "INSERT OR REPLACE INTO draft_forward_copies (draft_id, raw, forward_layout)
                  SELECT d.id, j.raw, j.forward_layout FROM drafts d
@@ -464,6 +463,15 @@ mod tests {
 
     #[test]
     fn an_unchanged_offline_close_keeps_disk_picks_available_for_review() {
+        check_disk_recovery(false);
+    }
+
+    #[test]
+    fn upgrading_a_pending_upload_without_a_layout_preserves_the_original_pick() {
+        check_disk_recovery(true);
+    }
+
+    fn check_disk_recovery(before_upgrade: bool) {
         for kind in ["new", "reply", "forward"] {
             let store = Store::open_in_memory().unwrap();
             let account = store.insert_account(&sample_config("me@example.org")).unwrap();
@@ -488,7 +496,11 @@ mod tests {
                 upload_revision: Some("first".into()),
                 ..Default::default()
             };
-            store.queue_draft_copy(account, token, &outgoing, b"complete").unwrap().unwrap();
+            let job = store.queue_draft_copy(account, token, &outgoing, b"complete").unwrap().unwrap();
+            if before_upgrade {
+                // Earlier versions stored no layout for a disk-only selection.
+                store.conn().execute("UPDATE server_draft_jobs SET forward_layout = NULL WHERE id = ?1", [job]).unwrap();
+            }
             std::fs::remove_file(&path).unwrap();
             store.save_draft_with_revision(Some(id), account, &content, Some("second")).unwrap();
             assert!(store.server_draft_jobs(account).unwrap().is_empty());
