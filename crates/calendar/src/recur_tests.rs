@@ -165,11 +165,9 @@ BEGIN:VEVENT\nUID:y9999\nSUMMARY:LastDay\nDTSTART;VALUE=DATE:99991231\nEND:VEVEN
 
 #[test]
 fn simple_intervals_beyond_the_rrule_range_keep_count_and_exclusions() {
-    let events = cal(
-        "BEGIN:VEVENT\nUID:long-seconds\nDTSTART:20261205T100000Z\n\
+    let events = cal("BEGIN:VEVENT\nUID:long-seconds\nDTSTART:20261205T100000Z\n\
          RRULE:FREQ=SECONDLY;INTERVAL=604801;COUNT=3\n\
-         EXDATE:20261212T100001Z\nEND:VEVENT",
-    );
+         EXDATE:20261212T100001Z\nEND:VEVENT");
     let (from, to) = month(2026, 12);
     let zone = DisplayZone::Zone(chrono_tz::UTC);
     let full = expand_with_status(&events, from, to, &zone);
@@ -184,11 +182,20 @@ fn simple_intervals_beyond_the_rrule_range_keep_count_and_exclusions() {
 }
 
 #[test]
+fn large_monthly_intervals_keep_the_second_occurrence() {
+    let events = cal("BEGIN:VEVENT\nUID:long-months\nDTSTART:20260115T100000Z\n\
+         RRULE:FREQ=MONTHLY;INTERVAL=65535;COUNT=2\nEND:VEVENT");
+    let (from, to) = month(7487, 4);
+    let found = expand_with_status(&events, from, to, &DisplayZone::Zone(chrono_tz::UTC));
+    assert_eq!(found.occurrences.len(), 1);
+    assert_eq!(found.occurrences[0].start, at(7487, 4, 15, 10, 0));
+    assert!(!found.truncated);
+}
+
+#[test]
 fn unsupported_large_intervals_report_incomplete_expansion() {
-    let events = cal(
-        "BEGIN:VEVENT\nUID:filtered-long-seconds\nDTSTART:20261205T100000Z\n\
-         RRULE:FREQ=SECONDLY;INTERVAL=65537;BYSECOND=0;COUNT=2\nEND:VEVENT",
-    );
+    let events = cal("BEGIN:VEVENT\nUID:filtered-long-seconds\nDTSTART:20261205T100000Z\n\
+         RRULE:FREQ=SECONDLY;INTERVAL=65537;BYSECOND=0;COUNT=2\nEND:VEVENT");
     let (from, to) = month(2026, 12);
     let found = expand_with_status(&events, from, to, &DisplayZone::Zone(chrono_tz::UTC));
     assert!(found.truncated);

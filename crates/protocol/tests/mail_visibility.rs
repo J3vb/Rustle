@@ -181,9 +181,9 @@ fn grayscale_png(width: u32, height: u32) -> Vec<u8> {
     let mut encoder = png::Encoder::new(&mut bytes, width, height);
     encoder.set_color(png::ColorType::Grayscale);
     encoder.set_depth(png::BitDepth::One);
-    let mut writer = encoder.write_header().unwrap();
-    writer.write_image_data(&vec![0; (width.div_ceil(8) * height) as usize]).unwrap();
-    writer.finish().unwrap();
+    let mut writer = encoder.write_header().expect("PNG header");
+    writer.write_image_data(&vec![0; (width.div_ceil(8) * height) as usize]).expect("PNG data");
+    writer.finish().expect("PNG trailer");
     bytes
 }
 

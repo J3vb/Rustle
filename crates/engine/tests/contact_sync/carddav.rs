@@ -259,7 +259,7 @@ async fn refresh_after_partial_discovery(unauthorized: bool, home_rejects: bool)
     let result = tokio::time::timeout(Duration::from_secs(10), sync).await.unwrap();
     if home_rejects {
         assert!(result.unwrap_err().is_auth());
-        replies.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), replies).await.unwrap().unwrap();
         return;
     }
     let etags = s.store.contact_etags(id).unwrap();

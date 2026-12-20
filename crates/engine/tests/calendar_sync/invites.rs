@@ -503,6 +503,42 @@ async fn a_broken_calendar_does_not_block_a_mailed_decline_for_a_known_meeting()
 }
 
 #[tokio::test]
+async fn a_mailed_decline_waits_for_a_meeting_in_an_unreadable_calendar() {
+    use rustle_calendar::Answer;
+    use rustle_engine::calendar::{AnswerWritten, event_url};
+
+    const PERSONAL: &str = "https://dav.example.org/cal/me/personal/";
+    let s = setup();
+    let account = s.account.id;
+    let uid = "unlocated";
+    let url = event_url(PERSONAL, uid);
+    let stored = invite(uid).replace("METHOD:REQUEST\r\n", "");
+    s.server.serve_calendars(HOME);
+    s.server.add_calendar(WORK, "Work");
+    s.server.add_calendar(PERSONAL, "Personal");
+    s.sync_at(1000).await.unwrap();
+    s.server.put_event(PERSONAL, &url, &stored);
+    s.server.break_calendar(PERSONAL, true);
+
+    let handle = calendar_engine(&s);
+    let id = queue(&s, &handle, uid, Answer::Decline).await;
+    assert!(s.store.outbox_retry_now(id).unwrap());
+    handle.send(Command::SendOutbox);
+    assert!(matches!(calendar_result(&handle).await, Event::InviteAnswerNotWritten { .. }));
+    assert_eq!(s.store.delivered_calendar_replies().unwrap(), [id]);
+    assert_eq!(s.server.calendar_writes(), 0);
+
+    s.server.break_calendar(PERSONAL, false);
+    handle.send(Command::SyncAccount(account));
+    while !matches!(next_event(&handle).await, Event::InviteAnswerWritten { written: AnswerWritten::Updated, .. }) {}
+    handle.shutdown();
+    assert!(s.server.event_file(PERSONAL, &url).unwrap().contains("PARTSTAT=DECLINED"));
+    assert_eq!(s.server.calendar_writes(), 1);
+    assert_eq!(s.server.sent().len(), 1);
+    assert!(s.store.delivered_calendar_replies().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn a_decline_recovers_when_refresh_after_a_lost_accept_acknowledgement_also_fails() {
     use rustle_calendar::Answer;
     use rustle_engine::calendar::{AnswerWritten, event_url};

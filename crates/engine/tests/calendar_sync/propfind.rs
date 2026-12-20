@@ -251,6 +251,72 @@ async fn a_broken_calendar_does_not_block_deletions_in_an_independent_calendar()
 }
 
 #[tokio::test]
+async fn a_calendar_with_no_readable_snapshot_does_not_block_deletion_in_its_home() {
+    const PERSONAL: &str = "https://dav.example.org/cal/me/personal/";
+    let s = setup();
+    let deleted = format!("{WORK}deleted.ics");
+    s.server.serve_calendars(HOME);
+    s.server.add_calendar(WORK, "Work");
+    s.server.add_calendar(PERSONAL, "Personal");
+    s.server.put_event(WORK, &deleted, &ics("deleted", "Deleted"));
+    s.server.break_calendar(PERSONAL, true);
+    assert_eq!(s.sync_at(1000).await.unwrap().failed, 1);
+
+    s.server.delete_event(WORK, &deleted);
+    let partial = s.sync_at(1100).await.unwrap();
+    assert_eq!((partial.failed, partial.removed), (1, 1));
+    assert!(s.work_events().is_empty());
+}
+
+#[tokio::test]
+async fn an_event_can_reappear_after_a_partial_sync_removed_its_old_location() {
+    const PERSONAL: &str = "https://dav.example.org/cal/me/personal/";
+    for returns in [false, true] {
+        let s = setup();
+        let original = ics("move", "Standup");
+        let from = format!("{WORK}move.ics");
+        let to = format!("{PERSONAL}move.ics");
+        s.server.serve_calendars(HOME);
+        s.server.add_calendar(WORK, "Work");
+        s.server.add_calendar(PERSONAL, "Personal");
+        s.server.put_event(WORK, &from, &original);
+        s.sync_at(1000).await.unwrap();
+
+        s.server.delete_event(WORK, &from);
+        s.server.put_event(PERSONAL, &to, &original);
+        s.server.break_calendar(PERSONAL, true);
+        let partial = s.sync_at(1100).await.unwrap();
+        assert_eq!((partial.failed, partial.removed), (1, 1));
+        assert!(s.work_events().is_empty());
+        assert!(!s.store.calendar_has_uid(s.account.id, "move").unwrap());
+
+        let replacement = ics("replacement", "Review");
+        if returns {
+            s.server.delete_event(PERSONAL, &to);
+            s.server.put_event(WORK, &from, &original);
+        } else {
+            s.server.put_event(WORK, &from, &replacement);
+        }
+        let partial = s.sync_at(1200).await.unwrap();
+        assert_eq!((partial.failed, partial.fetched, partial.removed), (1, 1, 0));
+        s.server.break_calendar(PERSONAL, false);
+        let complete = s.sync_at(1300).await.unwrap();
+        assert_eq!((complete.failed, complete.fetched, complete.removed), (0, usize::from(!returns), 0));
+
+        let (id, url, _, file) = s.store.event_by_uid(s.account.id, "move").unwrap().unwrap();
+        assert_eq!(file, original);
+        if returns {
+            assert_eq!(id, s.work_id());
+            assert_eq!(url, from);
+        } else {
+            assert_ne!(id, s.work_id());
+            assert_eq!(url, to);
+            assert_eq!(s.work_events(), [replacement]);
+        }
+    }
+}
+
+#[tokio::test]
 async fn incomplete_discovery_can_refresh_a_known_calendar_without_pruning_other_homes() {
     refresh_after_partial_discovery(false, false).await;
 }
@@ -300,7 +366,7 @@ async fn refresh_after_partial_discovery(unauthorized: bool, home_rejects: bool)
     let result = tokio::time::timeout(Duration::from_secs(10), sync).await.unwrap();
     if home_rejects {
         assert!(result.unwrap_err().is_auth());
-        replies.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), replies).await.unwrap().unwrap();
         return;
     }
     let calendars = s.store.list_calendars(account).unwrap();
