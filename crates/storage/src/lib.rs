@@ -648,7 +648,9 @@ impl Store {
                 "(rustle_lower(m.from_email) = ? OR EXISTS (
                     SELECT 1 FROM json_each(CASE WHEN json_valid(m.to_json) THEN
                         CASE WHEN json_type(m.to_json) = 'array' THEN m.to_json END END) j
-                    WHERE CASE WHEN j.type = 'object' THEN rustle_lower(j.value ->> 'email') END = ?
+                    WHERE CASE WHEN j.type != 'object' THEN NULL
+                               WHEN json_type(j.value, '$.email') = 'text'
+                               THEN rustle_lower(j.value ->> 'email') END = ?
                 ))",
             );
             args.extend([address.clone().into(), address.into()]);

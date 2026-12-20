@@ -32,6 +32,8 @@ pub fn key_bindings() -> Vec<KeyBinding> {
 
 /// What the main window is asked to do.
 pub enum ContactsEvent {
+    /// A local card was saved or deleted.
+    BookChanged,
     /// Start a new mail to this recipient (`Name <address>`).
     Write(String, Option<AccountId>),
     /// Show the mail that went back and forth with this address.

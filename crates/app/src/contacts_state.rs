@@ -75,15 +75,22 @@ impl ContactsState {
 
     /// Read everybody again (after a contact sync or new mail). The selected person stays selected.
     pub fn reload(&mut self) {
-        let keep = self.selected().map(|p| (p.own, p.emails.clone()));
+        let keep = self.selected().cloned();
         self.people = self.store.contact_lists().unwrap_or_else(|e| {
             warn!(error = %e, "could not read the contacts");
             ContactLists::default()
         });
         self.refresh();
-        if let Some((own, emails)) = keep {
-            self.selected = self.shown.iter().position(|p| p.own == own && p.emails == emails).or(self.selected);
-            self.clamp();
+        if let Some(old) = keep {
+            // Different people, even in one address book, can share every address.
+            let same = |p: &Person| match old.own {
+                Some(id) => p.own == Some(id),
+                None => p.own.is_none() && p.books == old.books && p.emails == old.emails,
+            };
+            let matches = self.shown.iter().enumerate().filter(|(_, p)| same(p));
+            if let Some((ix, _)) = matches.min_by_key(|(_, p)| p.name != old.name) {
+                self.selected = Some(ix);
+            }
         }
     }
 

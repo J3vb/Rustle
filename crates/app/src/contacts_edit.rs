@@ -311,6 +311,7 @@ impl ContactsView {
                 info!(new = id.is_none(), "contact saved from the form");
                 self.state.reload();
                 self.state.select_own(saved);
+                cx.emit(ContactsEvent::BookChanged);
                 self.own.reload_groups(cx);
                 if self.state.query().is_empty() && !self.search.read(cx).text().is_empty() {
                     self.search.update(cx, |s, cx| s.set_text("", cx));
@@ -335,6 +336,7 @@ impl ContactsView {
             Ok(()) => {
                 self.state.reload();
                 self.own.reload_groups(cx);
+                cx.emit(ContactsEvent::BookChanged);
             }
             Err(e) => self.own.failed("Deleting the contact", e),
         }
@@ -437,9 +439,14 @@ impl ContactsView {
         }
         let mut chips = div().flex().flex_wrap().gap_1();
         for (ix, g) in self.own.groups.iter().enumerate() {
-            // In the group under any of their addresses.
-            let inside: Vec<String> =
-                g.members.iter().filter(|(_, e)| p.emails.contains(e)).map(|(_, e)| e.clone()).collect();
+            // A shared address can be linked to a different local card.
+            let contact = p.own;
+            let inside: Vec<String> = g
+                .members
+                .iter()
+                .filter(|(_, e)| p.emails.contains(e) && g.linked.get(e).copied() == contact)
+                .map(|(_, e)| e.clone())
+                .collect();
             let member = !inside.is_empty();
             let (group, name, email) = (g.id, p.name.clone(), email.clone());
             chips = chips.child(
@@ -453,10 +460,10 @@ impl ContactsView {
                         }
                         if member {
                             for e in &inside {
-                                this.toggle_member(group, &name, e, true, cx);
+                                this.toggle_member(group, contact, &name, e, true, cx);
                             }
                         } else {
-                            this.toggle_member(group, &name, &email, false, cx);
+                            this.toggle_member(group, contact, &name, &email, false, cx);
                         }
                     })),
             );
@@ -464,10 +471,18 @@ impl ContactsView {
         col.child(div().text_xs().text_color(Theme::muted()).child("In groups")).child(chips)
     }
 
-    fn toggle_member(&mut self, group: i64, name: &str, email: &str, member: bool, cx: &mut Context<Self>) {
+    fn toggle_member(
+        &mut self,
+        group: i64,
+        contact: Option<i64>,
+        name: &str,
+        email: &str,
+        member: bool,
+        cx: &mut Context<Self>,
+    ) {
         let r = if member {
-            self.own.store.remove_from_group(group, email).map(|()| true)
-        } else if let Some(id) = self.state.selected().and_then(|p| p.own) {
+            self.own.store.remove_group_member(group, email, contact).map(|()| true)
+        } else if let Some(id) = contact {
             self.own.store.add_contact_to_group(group, id, email)
         } else {
             self.own.store.add_to_group(group, name, email)
@@ -687,6 +702,7 @@ impl ContactsView {
         for (n, (name, email)) in g.members.iter().enumerate() {
             let label = if name.is_empty() { email.clone() } else { name.clone() };
             let remove = email.clone();
+            let contact = g.linked.get(email).copied();
             list = list.child(
                 div()
                     .flex()
@@ -727,7 +743,7 @@ impl ContactsView {
                             .child(icon(Icon::WinClose, 12., Theme::muted()))
                             .on_click(cx.listener(move |this, ev, _, cx| {
                                 if single(ev) {
-                                    this.toggle_member(id, "", &remove, true, cx);
+                                    this.toggle_member(id, contact, "", &remove, true, cx);
                                 }
                             })),
                     ),
@@ -907,6 +923,7 @@ mod tests {
         let mut g = Group {
             id: 1,
             name: "Family".into(),
+            linked: Default::default(),
             unconfirmed: Vec::new(),
             members: vec![("Peeters, Bob".into(), "bob@example.org".into()), (String::new(), "c@example.org".into())],
         };

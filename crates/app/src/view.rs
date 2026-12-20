@@ -530,6 +530,10 @@ impl MailView {
             .subscribe(&calendar, |this: &mut Self, _, ev: &OpenEventForm, cx| this.open_event_form(ev.0.clone(), cx));
         let contacts = cx.new(|cx| ContactsView::new(store.clone(), cx));
         let contacts_sub = cx.subscribe(&contacts, |this: &mut Self, _, ev: &ContactsEvent, cx| match ev {
+            ContactsEvent::BookChanged => {
+                this.state.refresh_contact_filter();
+                cx.notify();
+            }
             ContactsEvent::Write(to, account) => {
                 this.show_screen(Screen::Mail, cx);
                 this.compose_from(ComposeKind::New, Some(to.clone()), *account, cx);

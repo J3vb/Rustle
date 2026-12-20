@@ -22,6 +22,13 @@ impl MailState {
         self.list_order
     }
 
+    /// The filter itself stays the same when an address book changes.
+    pub fn refresh_contact_filter(&mut self) {
+        if self.quick.contacts && self.search.is_none() {
+            self.reload_messages();
+        }
+    }
+
     /// Show only the folder's mail that passes `filter`.
     pub fn set_quick_filter(&mut self, filter: QuickFilter) {
         if filter == self.quick && !self.quick_pending {
@@ -189,6 +196,20 @@ mod tests {
     use rustle_storage::{ListOrder, SortBy, Store};
 
     use super::*;
+
+    #[test]
+    fn a_changed_address_book_refreshes_the_contacts_filter() {
+        let store = crate::contacts_state::tests::store_with_people();
+        let account = store.list_accounts().unwrap()[0].id;
+        let mut state = MailState::new(store.clone());
+        state.set_quick_filter(QuickFilter { contacts: true, ..Default::default() });
+        assert!(state.messages.is_empty());
+
+        store.upsert_contact(account, "c3", "e", "Carl", &["carl@example.org".into()]).unwrap();
+        state.apply_event(&rustle_engine::Event::ContactsSynced { account, changed: true });
+        assert_eq!(state.messages.len(), 1);
+        assert_eq!(state.messages[0].subject, "Subject 3");
+    }
 
     /// Rows arranged again in memory (after a move, a conversation opened) must lie
     /// as the store gives them, for every column and both ways.

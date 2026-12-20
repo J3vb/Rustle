@@ -84,9 +84,10 @@ impl MailState {
                     self.status = Status::Error(format!("Update: {error}"));
                 }
             }
+            Event::ContactsSynced { changed: true, .. } => self.refresh_contact_filter(),
             Event::CalendarSynced { .. }
             | Event::DraftCopyChanged
-            | Event::ContactsSynced { .. }
+            | Event::ContactsSynced { changed: false, .. }
             | Event::WebCalendarAdded { .. }
             | Event::WebCalendarsChanged { .. }
             | Event::WebCalendarFailed { .. } => {}

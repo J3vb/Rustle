@@ -1,6 +1,8 @@
 //! Contacts and groups made in Rustle. They live on this PC only: the address
 //! books of Google, Outlook and CardDAV servers stay read-only.
 
+use std::collections::HashMap;
+
 use rusqlite::{OptionalExtension, params};
 use tracing::{info, instrument};
 
@@ -17,8 +19,10 @@ pub const MAX_MEMBERS: usize = 500;
 pub struct Group {
     pub id: i64,
     pub name: String,
-    /// (name, address), the address in lower case.
+    /// (name, address) with the exact spelling stored in older groups.
     pub members: Vec<(String, String)>,
+    /// Addresses linked to a local card, keyed by their stored spelling.
+    pub linked: HashMap<String, i64>,
     /// Addresses carried over from versions that could guess the wrong contact.
     pub unconfirmed: Vec<String>,
 }
@@ -180,7 +184,7 @@ impl Store {
     pub fn groups(&self) -> Result<Vec<Group>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT g.id, g.name, m.name, m.email, m.needs_review FROM contact_groups g
+            "SELECT g.id, g.name, m.name, m.email, m.needs_review, m.contact_id FROM contact_groups g
                LEFT JOIN contact_group_members m ON m.group_id = g.id
               ORDER BY g.name COLLATE NOCASE, g.id, m.email",
         )?;
@@ -189,12 +193,21 @@ impl Store {
         while let Some(r) = rows.next()? {
             let id: i64 = r.get(0)?;
             if groups.last().is_none_or(|g| g.id != id) {
-                groups.push(Group { id, name: r.get(1)?, members: Vec::new(), unconfirmed: Vec::new() });
+                groups.push(Group {
+                    id,
+                    name: r.get(1)?,
+                    members: Vec::new(),
+                    linked: HashMap::new(),
+                    unconfirmed: Vec::new(),
+                });
             }
             if let (Some(name), Some(email)) = (r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?) {
                 let group = groups.last_mut().expect("pushed above");
                 if r.get::<_, bool>(4)? {
                     group.unconfirmed.push(email.clone());
+                }
+                if let Some(contact) = r.get::<_, Option<i64>>(5)? {
+                    group.linked.insert(email.clone(), contact);
                 }
                 group.members.push((name, email));
             }
@@ -310,11 +323,27 @@ impl Store {
         Ok(())
     }
 
+    /// Prefer the exact stored address. A legacy spelling and a normalized address may coexist.
     pub fn remove_from_group(&self, group: i64, email: &str) -> Result<()> {
-        self.conn().execute(
-            "DELETE FROM contact_group_members WHERE group_id = ?1 AND email = ?2",
-            params![group, email.trim().to_lowercase()],
+        let email = email.trim();
+        let (stored, contact) = self.conn().query_row(
+            "SELECT email, contact_id FROM contact_group_members
+              WHERE group_id = ?1 AND email IN (?2, ?3) ORDER BY email = ?2 DESC LIMIT 1",
+            params![group, email, email.to_lowercase()],
+            |r| Ok((r.get::<_, String>(0)?, r.get(1)?)),
         )?;
+        self.remove_group_member(group, &stored, contact)
+    }
+
+    /// The button belongs to the exact address and card displayed when it was drawn.
+    pub fn remove_group_member(&self, group: i64, email: &str, contact: Option<i64>) -> Result<()> {
+        let removed = self.conn().execute(
+            "DELETE FROM contact_group_members WHERE group_id = ?1 AND email = ?2 AND contact_id IS ?3",
+            params![group, email, contact],
+        )?;
+        if removed == 0 {
+            return Err(crate::StoreError::InvalidInput("The group changed. Check this address again."));
+        }
         Ok(())
     }
 }
@@ -576,6 +605,21 @@ mod tests {
         }
         assert!(!s.add_to_group(g, "", "one-more@example.org").unwrap());
         assert!(s.add_to_group(g, "Renamed", "p0@example.org").unwrap(), "a member already in can still be renamed");
+    }
+
+    #[test]
+    fn a_stale_group_button_cannot_remove_another_cards_link() {
+        let s = Store::open_in_memory().unwrap();
+        let group = s.add_group("Team").unwrap().unwrap();
+        let email = "shared@example.org";
+        let ann = s.save_own_contact(None, "Ann", &[email.into()], 1).unwrap();
+        let bob = s.save_own_contact(None, "Bob", &[email.into()], 2).unwrap();
+        assert!(s.add_contact_to_group(group, ann, email).unwrap());
+        assert!(s.remove_group_member(group, email, Some(bob)).is_err());
+        assert!(s.remove_group_member(group, email, None).is_err());
+        assert_eq!(s.groups().unwrap()[0].linked[email], ann);
+        s.remove_group_member(group, email, Some(ann)).unwrap();
+        assert!(s.groups().unwrap()[0].members.is_empty());
     }
 
     #[test]
