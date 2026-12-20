@@ -383,6 +383,22 @@ impl FutureRule<'_> {
         })
     }
 
+    fn unshift(&self, target: DateTime<RTz>, frame: Frame) -> Option<DateTime<RTz>> {
+        let shift = if self.own_frame.is_some() {
+            self.own_shift
+        } else if self.local_shift == Duration::zero() {
+            return target.checked_sub_signed(self.utc_shift);
+        } else {
+            self.local_shift
+        };
+        let local = target.naive_local().checked_sub_signed(shift)?;
+        let zone = match frame {
+            Frame::Clock => chrono_tz::UTC,
+            Frame::Real(z) => z,
+        };
+        Some(resolve_local_in_zone(local, zone))
+    }
+
     fn shift_bounds(&self) -> (Duration, Duration) {
         let (low, high) = (self.local_shift.min(self.utc_shift), self.local_shift.max(self.utc_shift));
         // Another clock can be up to a day off the master's, on top of its own move.
@@ -495,44 +511,45 @@ impl<'a> Overrides<'a> {
         out
     }
 
-    /// Original-time windows that can produce occurrences overlapping `[from, to)`:
-    /// the unshifted window plus one inverse-shifted window per non-cancelled `THISANDFUTURE` rule.
+    /// Original-time windows for overlaps and scheduled alarms, including shifted overrides.
     fn repeat_windows(
         &self,
-        uid: &str,
         frame: Frame,
-        master_len: Duration,
-        from: NaiveDateTime,
-        to: NaiveDateTime,
+        master: &VEvent,
+        length: Duration,
+        (from, to): (NaiveDateTime, NaiveDateTime),
         zone: &DisplayZone,
+        selection: Selection,
     ) -> Vec<(DateTime<RTz>, DateTime<RTz>)> {
         let mut windows = Vec::new();
-        if let Some(w) = make_repeat_window(from, to, Duration::zero(), Duration::zero(), master_len, frame, zone) {
-            windows.push(w);
-        }
-        let push_rule = |windows: &mut Vec<_>, rule: &FutureRule<'_>| {
-            if !rule.ev.cancelled {
-                let (min_s, max_s) = rule.shift_bounds();
-                let own = rule.own_frame.unwrap_or(frame);
-                let len = rule.length.map_or(master_len, |d| repeat_lookback(rule.ev, own, d));
-                if let Some(w) = make_repeat_window(from, to, min_s, max_s, len, frame, zone) {
-                    windows.push(w);
+        let master_len = repeat_lookback(master, frame, length);
+        let mut push = |(min, max), len, event: &VEvent, duration, rule: Option<&FutureRule<'_>>| {
+            if let Some(window) = make_repeat_window(from, to, min, max, len, frame, zone) {
+                windows.push(window);
+                if let Selection::Earliest(now) = selection {
+                    alarm_windows(&mut windows, window, event, duration, (frame, rule), zone, now);
                 }
             }
         };
+        push((Duration::zero(), Duration::zero()), master_len, master, length, None);
+
+        let mut push_rule = |rule: &FutureRule<'a>| {
+            if !rule.ev.cancelled {
+                let own = rule.own_frame.unwrap_or(frame);
+                let len = rule.length.map_or(master_len, |d| repeat_lookback(rule.ev, own, d));
+                push(rule.shift_bounds(), len, rule.ev, rule.length.unwrap_or(length), Some(rule));
+            }
+        };
+        let uid = master.uid.as_str();
         match frame {
             Frame::Real(_) => {
-                if let Some(list) = self.future_utc.get(uid) {
-                    for (_, rule) in list {
-                        push_rule(&mut windows, rule);
-                    }
+                for (_, rule) in self.future_utc.get(uid).into_iter().flatten() {
+                    push_rule(rule);
                 }
             }
             Frame::Clock => {
-                if let Some(list) = self.future_clock.get(uid) {
-                    for (_, rule) in list {
-                        push_rule(&mut windows, rule);
-                    }
+                for (_, rule) in self.future_clock.get(uid).into_iter().flatten() {
+                    push_rule(rule);
                 }
             }
         }
@@ -599,18 +616,19 @@ pub fn expand_for_reminders(
 /// Allow for clock changes between the alarm and the meeting and the next planning tick.
 fn alarm_windows(
     windows: &mut Vec<(DateTime<RTz>, DateTime<RTz>)>,
+    (first, last): (DateTime<RTz>, DateTime<RTz>),
     ev: &VEvent,
     length: Duration,
-    frame: Frame,
+    (frame, rule): (Frame, Option<&FutureRule<'_>>),
     zone: &DisplayZone,
     now: NaiveDateTime,
 ) {
-    let Some(&(first, last)) = windows.first() else { return };
-    let clock = match frame {
+    let own = rule.and_then(|r| r.own_frame).unwrap_or(frame);
+    let clock = match own {
         Frame::Clock => now,
         Frame::Real(_) => zone.to_utc(now).map_or(now, |t| t.naive_utc()),
     };
-    let current = window_in_frame(clock, frame);
+    let current = window_in_frame(clock, own);
     let margin = Duration::hours(6);
     for alarm in &ev.alarms {
         let (offset, from_end) = match alarm {
@@ -622,11 +640,16 @@ fn alarm_windows(
             }
             Alarm::At(_) => continue,
         };
-        let lead = if from_end { -offset - length } else { -offset };
-        if lead <= Duration::zero() {
+        let Some(target) = current
+            .checked_sub_signed(offset)
+            .and_then(|t| t.checked_sub_signed(if from_end { length } else { Duration::zero() }))
+            .and_then(|t| match rule {
+                Some(r) => r.unshift(t, frame),
+                None => Some(t),
+            })
+        else {
             continue;
-        }
-        let Some(target) = current.checked_add_signed(lead) else { continue };
+        };
         let after = target.checked_sub_signed(margin).unwrap_or(first).max(first);
         let before = target.checked_add_signed(margin).unwrap_or(last).min(last);
         if after <= before {
@@ -665,11 +688,7 @@ fn expand_selected(
 
         let starts: Vec<DateTime<RTz>> = match (&ev.rrule, &ev.recurrence_id) {
             (Some(rule), None) => {
-                let lookback = repeat_lookback(ev, frame, length);
-                let mut windows = overrides.repeat_windows(ev.uid.as_str(), frame, lookback, from, to, zone);
-                if let Selection::Earliest(now) = selection {
-                    alarm_windows(&mut windows, ev, length, frame, zone, now);
-                }
+                let windows = overrides.repeat_windows(frame, ev, length, (from, to), zone, selection);
                 match repeat(ev, rule, start_f, frame, &windows, &periods, selection) {
                     Ok((dates, limited)) => {
                         truncated |= limited;
@@ -914,17 +933,24 @@ fn valid_interval(value: &str) -> bool {
     matches!(value.trim().parse::<u32>(), Ok(1..=MAX_INTERVAL))
 }
 
-/// Check recurrence limits before replacing a cached calendar, just as on expansion.
-pub(crate) fn valid_rule_limits(rule: &str) -> bool {
+/// Validate recurrence input independently of the local expansion budget.
+pub(crate) fn valid_downloaded_rule(rule: &str) -> bool {
+    let mut frequency = false;
     rule.split(';').all(|part| {
         let (key, value) = part.split_once('=').unwrap_or((part, ""));
-        let key = key.trim();
-        if key.eq_ignore_ascii_case("UNTIL") {
-            parse_until(value, Frame::Clock).is_some()
-        } else {
-            !key.eq_ignore_ascii_case("INTERVAL") || valid_interval(value)
+        match key.trim().to_ascii_uppercase().as_str() {
+            "FREQ" => {
+                !std::mem::replace(&mut frequency, true)
+                    && matches!(
+                        value.trim().to_ascii_uppercase().as_str(),
+                        "SECONDLY" | "MINUTELY" | "HOURLY" | "DAILY" | "WEEKLY" | "MONTHLY" | "YEARLY"
+                    )
+            }
+            "UNTIL" => parse_until(value, Frame::Clock).is_some(),
+            "INTERVAL" => value.trim().parse::<i32>().is_ok_and(|n| n > 0),
+            _ => true,
         }
-    })
+    }) && frequency
 }
 
 fn parse_until(value: &str, frame: Frame) -> Option<DateTime<RTz>> {

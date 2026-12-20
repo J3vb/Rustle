@@ -223,7 +223,7 @@ pub fn complete_calendar_file(ics: &str) -> bool {
                 "DTSTART" | "DTEND" | "RECURRENCE-ID" => parse_time(value, &params).is_some(),
                 "EXDATE" => value.split(',').all(|entry| parse_time(entry, &params).is_some()),
                 "RDATE" => value.split(',').all(|entry| parse_rdate(entry, &params).is_some()),
-                "RRULE" => crate::recur::valid_rule_limits(value),
+                "RRULE" => crate::recur::valid_downloaded_rule(value),
                 _ => true,
             };
             if !readable {

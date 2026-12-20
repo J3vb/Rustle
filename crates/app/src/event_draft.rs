@@ -200,6 +200,14 @@ impl FormValues {
         if unchanged && self.exact_reminder {
             return ReminderChoice::Keep;
         }
+        // Untouched alarms still need their calendar days when floating times are saved in UTC.
+        if unchanged
+            && let Some(original) = self.original_floating
+            && let When::Timed { start, end } = when
+            && (zone.show(start), zone.show(end)) != original
+        {
+            return ReminderChoice::KeepFloating(*zone);
+        }
         let Some(shown) = self.reminder else {
             return if unchanged { ReminderChoice::Keep } else { ReminderChoice::Off };
         };
@@ -209,13 +217,6 @@ impl FormValues {
                 return ReminderChoice::BeforeDays { days: shown / 1440, minutes, zone: *zone };
             }
             return ReminderChoice::Before(minutes);
-        }
-        // A shorter alarm can hide another day alarm. Let the writer check each saved trigger.
-        if let Some(original) = self.original_floating
-            && let When::Timed { start, end } = when
-            && (zone.show(start), zone.show(end)) != original
-        {
-            return ReminderChoice::KeepFloating(*zone);
         }
         // Keep custom alarms intact. Only retime the displayed day reminder
         // if the move changed the number of minutes between local dates.

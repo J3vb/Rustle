@@ -3,7 +3,7 @@
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 
-use crate::DisplayZone;
+use crate::{DisplayZone, IcsDuration};
 
 /// What the event form edits.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,7 +116,7 @@ fn alarm_lines(f: &EventFields, floating: bool) -> Vec<String> {
         format!("TRIGGER:{elapsed}"),
     ];
     if let ReminderChoice::BeforeDays { days, zone, .. } = f.reminder {
-        lines.push(day_marker(zone, -i64::from(days), &elapsed));
+        lines.push(day_marker(zone, IcsDuration { nominal_days: -i64::from(days), exact_secs: 0 }, &elapsed));
     }
     lines.push("END:VALARM".to_string());
     lines
@@ -127,15 +127,20 @@ fn alarm_lines(f: &EventFields, floating: bool) -> Vec<String> {
 // Other clients can use the standard TRIGGER without knowing this property.
 const DAY_ALARM: &str = "X-RUSTLE-DAY-ALARM:";
 
-fn day_marker(zone: DisplayZone, days: i64, elapsed: &str) -> String {
+fn day_marker(zone: DisplayZone, offset: IcsDuration, elapsed: &str) -> String {
     let name = match zone {
         DisplayZone::Local => "LOCAL",
         DisplayZone::Zone(tz) => tz.name(),
     };
-    format!("{DAY_ALARM}{name} {days} {elapsed}")
+    let IcsDuration { nominal_days: days, exact_secs: seconds } = offset;
+    if seconds == 0 {
+        format!("{DAY_ALARM}{name} {days} {elapsed}")
+    } else {
+        format!("{DAY_ALARM}{name} {days} {elapsed} {seconds}")
+    }
 }
 
-fn saved_day(value: &str, trigger: &str) -> Option<(DisplayZone, i64)> {
+fn saved_day(value: &str, trigger: &str) -> Option<(DisplayZone, IcsDuration)> {
     let mut parts = value.split_ascii_whitespace();
     let zone = match parts.next()? {
         "LOCAL" => DisplayZone::Local,
@@ -144,7 +149,9 @@ fn saved_day(value: &str, trigger: &str) -> Option<(DisplayZone, i64)> {
     let days = parts.next()?.parse::<i64>().ok()?;
     // Another client can replace P1D with PT24H without removing the marker.
     let unchanged = parts.next()? == trigger.trim();
-    (unchanged && days < 0 && parts.next().is_none()).then_some((zone, days))
+    let seconds = parts.next().map(str::parse::<i64>).transpose().ok()?.unwrap_or(0);
+    (unchanged && days < 0 && seconds <= 0 && parts.next().is_none())
+        .then_some((zone, IcsDuration { nominal_days: days, exact_secs: seconds }))
 }
 
 fn retime_alarm(block: &mut Vec<String>, fields: &EventFields, zone: Option<DisplayZone>, rustle: bool) {
@@ -155,20 +162,36 @@ fn retime_alarm(block: &mut Vec<String>, fields: &EventFields, zone: Option<Disp
     let value = &block[index][prefix.len()..];
     let day = match saved.as_deref() {
         Some(marker) => saved_day(marker, value),
-        None if offset.nominal_days < 0 && offset.exact_secs == 0 => zone.map(|z| (z, offset.nominal_days)),
+        None if offset.nominal_days < 0 => zone.map(|z| (z, offset)),
         None => None,
     };
-    if let Some((tz, days)) = day {
+    if let Some((tz, offset)) = day {
+        let days = offset.nominal_days;
         match fields.when {
             When::Timed { start, end } => {
                 let base = if from_end { end } else { start };
-                let Some(at) = tz.shift_days(base, days) else { return };
-                let Ok(minutes) = u32::try_from((base - at).num_minutes()) else { return };
-                let elapsed = trigger(minutes);
+                let Some(at) = tz
+                    .shift_days(base, days)
+                    .and_then(|at| at.checked_add_signed(Duration::try_seconds(offset.exact_secs)?))
+                else {
+                    return;
+                };
+                let seconds = (base - at).num_seconds();
+                let elapsed = match u32::try_from(seconds / 60) {
+                    Ok(minutes) if seconds % 60 == 0 => trigger(minutes),
+                    _ => format!("-PT{seconds}S"),
+                };
                 block[index] = format!("{prefix}{elapsed}");
-                block.insert(block.len() - 1, day_marker(tz, days, &elapsed));
+                block.insert(block.len() - 1, day_marker(tz, offset, &elapsed));
             }
-            When::AllDay { .. } => block[index] = format!("{prefix}-P{}D", days.unsigned_abs()),
+            When::AllDay { .. } => {
+                let exact = offset.exact_secs.unsigned_abs();
+                block[index] = if exact == 0 {
+                    format!("{prefix}-P{}D", days.unsigned_abs())
+                } else {
+                    format!("{prefix}-P{}DT{exact}S", days.unsigned_abs())
+                };
+            }
         }
         return;
     }
