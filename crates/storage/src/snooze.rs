@@ -77,6 +77,45 @@ impl Store {
         Ok(())
     }
 
+    /// End exactly the timer shown by "Back now". A UIDVALIDITY reset can replace the
+    /// row. Only a unique copy with the same delivery headers in this folder can take
+    /// its place. Check and consume it in the same transaction as the unread update.
+    pub fn unsnooze_row(&self, mail: &MessageSummary, until: i64) -> Result<Option<MessageId>> {
+        let mut conn = self.conn();
+        let tx = write_tx(&mut conn)?;
+        let from = mail.from.as_ref();
+        let id = tx
+            .query_row(
+                "DELETE FROM snoozed WHERE until = ?1 AND message_id = coalesce(
+                     (SELECT id FROM messages WHERE id = ?2 AND folder_id = ?3),
+                     (SELECT min(id) FROM messages
+                      WHERE folder_id = ?3 AND message_id_header = ?4 AND trim(message_id_header) != ''
+                        AND subject = ?5 AND from_name IS ?6 AND from_email IS ?7 AND to_json = ?8
+                        AND date = ?9 AND size = ?10 AND NOT EXISTS (SELECT 1 FROM messages WHERE id = ?2)
+                      GROUP BY folder_id HAVING count(*) = 1)
+                 ) RETURNING message_id",
+                params![
+                    until,
+                    mail.id.0,
+                    mail.folder_id.0,
+                    mail.message_id_header,
+                    mail.subject,
+                    from.and_then(|a| a.name.as_deref()),
+                    from.map(|a| a.email.as_str()),
+                    serde_json::to_string(&mail.to).ok(),
+                    mail.date,
+                    mail.size,
+                ],
+                |r| r.get(0).map(MessageId),
+            )
+            .optional()?;
+        if let Some(id) = id {
+            wake(&tx, &[id])?;
+        }
+        tx.commit()?;
+        Ok(id)
+    }
+
     /// Show these messages again now. Returns how many were snoozed.
     pub fn unsnooze(&self, ids: &[MessageId]) -> Result<usize> {
         if ids.is_empty() {
@@ -348,6 +387,28 @@ mod tests {
         assert!(store.has_pending_wake(restored).unwrap());
         assert!(!store.message_flags(restored).unwrap().seen);
         assert!(store.take_due_snoozes(103).unwrap().is_empty());
+    }
+
+    #[test]
+    fn back_now_skips_changed_timers_and_ambiguous_or_different_deliveries() {
+        let (store, inbox, ids) = store_with_three();
+        store.set_uid_validity(inbox, 1).unwrap();
+        let old = store.message_summary(ids[0]).unwrap().unwrap();
+        store.snooze(&[old.id], 200).unwrap();
+        assert_eq!(store.unsnooze_row(&old, 100).unwrap(), None);
+        store.set_uid_validity(inbox, 2).unwrap();
+
+        let mut other = mail(13, 3);
+        other.to.push(Address { name: None, email: "other@example.org".into() });
+        let unrelated = store.upsert_messages(inbox, &[other]).unwrap()[0].1;
+        store.snooze(&[unrelated], 200).unwrap();
+        assert_eq!(store.unsnooze_row(&old, 200).unwrap(), None);
+        assert!(!store.has_pending_wake(unrelated).unwrap());
+
+        let rows = store.upsert_messages(inbox, &[mail(14, 3), mail(15, 3)]).unwrap();
+        store.snooze(&[rows[0].1], 200).unwrap();
+        assert_eq!(store.unsnooze_row(&old, 200).unwrap(), None);
+        assert!(!store.has_pending_wake(rows[0].1).unwrap());
     }
 
     #[test]

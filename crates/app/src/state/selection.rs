@@ -190,9 +190,11 @@ impl MailState {
         self.clear_marks();
         // A closed conversation whose unread mail is inside: open it and go to that mail.
         let found = if self.folded_unread(row) {
+            // The chosen head may still be unread while its read timer runs.
+            let start = if self.selected_message == Some(row) { row + 1 } else { row };
             self.set_thread_open(row, true);
             let key = thread_key(&self.messages[row]);
-            (row..self.messages.len())
+            (start..self.messages.len())
                 .take_while(|&i| thread_key(&self.messages[i]) == key)
                 .find(|&i| !self.messages[i].flags.seen && !self.lives_elsewhere(&self.messages[i]))
                 .unwrap_or(row)

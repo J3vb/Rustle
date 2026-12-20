@@ -151,7 +151,8 @@ impl MailState {
                 self.status = Status::Error(format!("Could not load older mail: {error}"));
             }
             Event::BodyReady { message } => {
-                if self.body == BodyView::Loading(*message) {
+                // A download in another window may succeed after our request failed.
+                if matches!(&self.body, BodyView::Loading(id) | BodyView::Failed(id, _) if id == message) {
                     if !self.show_cached(*message) {
                         self.body = BodyView::Failed(*message, "downloaded message could not be read".into());
                     }

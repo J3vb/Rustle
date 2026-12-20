@@ -7,7 +7,7 @@ use gpui::{Context, FontWeight, SystemNotification, Window, div, px};
 use rustle_domain::{MessageId, NewMail};
 use rustle_engine::{Command, FlagChange};
 
-use super::{MailView, OpenSnoozeMenu, Screen, format_date, hint_button};
+use super::{MailView, OpenSnoozeMenu, Screen, Status, format_date, hint_button};
 use crate::icons::Icon;
 use crate::snooze::{choices, from_unix, to_unix, when};
 use crate::theme::{Theme, scaled};
@@ -69,14 +69,23 @@ impl MailView {
 
     /// The "Back now" button of one snoozed mail.
     fn unsnooze(&mut self, id: MessageId, cx: &mut Context<Self>) {
-        match self.state.store().unsnooze(&[id]) {
-            Ok(n) if n > 0 => {
+        let Some((mail, until)) = self.snoozed.iter().find(|(mail, _)| mail.id == id) else { return };
+        match self.state.store().unsnooze_row(mail, *until) {
+            Ok(Some(current)) => {
                 tracing::info!("snooze ended by hand");
-                self.bring_back(vec![id], false, cx);
+                self.bring_back(vec![current], false, cx);
+                return;
             }
-            Ok(_) => {}
-            Err(e) => tracing::error!(error = %e, "could not end the snooze"),
+            Ok(None) => {
+                self.state.status = Status::Error("The snoozed mail changed. Check the refreshed list.".into());
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "could not end the snooze");
+                self.state.status = Status::Error(format!("Could not bring the mail back: {e}"));
+            }
         }
+        self.refresh_snoozed();
+        cx.notify();
     }
 
     fn bring_back(&mut self, ids: Vec<MessageId>, notice: bool, cx: &mut Context<Self>) {

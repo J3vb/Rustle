@@ -78,6 +78,7 @@ impl MailView {
         }
         self.notice_mail.remove(tag);
         let Some(mail) = self.noticed.remove(tag) else { return };
+        let pending_focus = self.pending_focus.take();
         self.show_screen(Screen::Mail, cx);
         self.show_drafts = false;
         self.show_outbox = false;
@@ -94,7 +95,7 @@ impl MailView {
             self.after_selection(ix, cx);
             if self.compose.is_some() {
                 // Leave the live editor in place, even mid-send. Its pane covers the selected mail.
-                self.pop_out(mail.message, cx);
+                self.open_reader(mail.message, true, cx);
             }
         } else {
             // Nothing selected, and the list may be another one now: start at its top.
@@ -102,6 +103,9 @@ impl MailView {
         }
         if self.compose.is_none() && self.form.is_none() {
             window.focus(&self.focus, cx);
+        } else {
+            // Do not let show_screen move the keyboard out of the editor on the next frame.
+            self.pending_focus = pending_focus;
         }
         cx.notify();
     }

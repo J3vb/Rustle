@@ -67,20 +67,38 @@ impl MailView {
         let cmds = view.state.set_ask_before_web_pictures(settings.ask_before_web_pictures);
         view.send_all(cmds);
         view.settings = settings;
-        view.after_selection(None, cx);
+        // Check the cache first. If the main window is still fetching this mail, its result
+        // will reach both windows, even when the user has left the editor by then.
+        let mut cmds = view.state.open_selected();
+        if main.upgrade().is_some_and(|v| v.read(cx).state.body == BodyView::Loading(message)) {
+            cmds.retain(|cmd| !matches!(cmd, Command::FetchBody(id) if *id == message));
+        }
+        view.send_all(cmds);
         view.main = Some(main);
         view
     }
 
     /// Open a mail in its own window. A mail that already has one gets that window in front.
     pub(super) fn pop_out(&mut self, message: MessageId, cx: &mut Context<Self>) {
+        self.open_reader(message, false, cx);
+    }
+
+    /// A notice needs the mail itself. Leave a reply covering it in its own window.
+    pub(super) fn open_reader(&mut self, message: MessageId, show_body: bool, cx: &mut Context<Self>) {
         if self.reader {
             return;
         }
-        self.readers.retain(|(_, w)| w.update(cx, |_, _, _| ()).is_ok());
-        if let Some((_, open)) = self.readers.iter().find(|(id, _)| *id == message)
-            && open.update(cx, |_, window, _| window.activate_window()).is_ok()
-        {
+        let mut activated = false;
+        self.readers.retain(|(id, w)| {
+            w.update(cx, |reader, window, _| {
+                if *id == message && !activated && (!show_body || reader.compose.is_none()) {
+                    window.activate_window();
+                    activated = true;
+                }
+            })
+            .is_ok()
+        });
+        if activated {
             return;
         }
         let mail = match self.state.store().message_summary(message) {

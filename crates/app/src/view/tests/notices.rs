@@ -205,13 +205,14 @@ fn a_notice_reader_shows_a_late_download_after_an_earlier_failure(cx: &mut TestA
     let mut windows = own_windows(&view, cx);
     let (opened, reader, own) = &mut windows[0];
     assert_eq!(*opened, message);
-    assert!(rec.take().contains(&Command::FetchBody(message)));
+    let downloads = rec.take().into_iter().filter(|cmd| *cmd == Command::FetchBody(message)).count();
+    assert_eq!(downloads, 1, "the reader joins the main window's download");
 
     rec.events.try_send(Event::BodyFailed { message, error: "timeout".into() }).unwrap();
     cx.run_until_parked();
     reader.read_with(own, |r, _| assert_eq!(r.state.body, BodyView::Failed(message, "timeout".into())));
 
-    // Both windows requested this body. The second download arrived after the first timed out.
+    // Another request already in flight can still finish after this one timed out.
     store.save_body(message, b"Subject: Incoming message\r\n\r\nArrived").unwrap();
     rec.events.try_send(Event::BodyReady { message }).unwrap();
     cx.run_until_parked();
