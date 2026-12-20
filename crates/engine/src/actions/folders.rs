@@ -1,13 +1,12 @@
 //! Folder creation, renaming, deletion, and emptying on [`SessionPool`].
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
 
 use rustle_domain::{AccountId, Folder, FolderId, FolderRole, folder_label};
 use rustle_storage::Store;
 use tracing::{Instrument, info, info_span, warn};
 
-use super::{SessionPool, UIDS_PER_COMMAND};
+use super::{Arc, SessionPool, UIDS_PER_COMMAND};
 use crate::{EngineError, MailSession};
 
 /// What a folder change did, for the status line.
@@ -336,10 +335,7 @@ impl SessionPool {
                 let recovered = self
                     .run_alone(f.account_id, |s| {
                         let (job, store) = (job.clone(), self.store.clone());
-                        Box::pin(async move {
-                            let subscribed = job.subscribed.get().copied();
-                            recover_rename(s, &store, &job.source, &job.temporary, subscribed).await
-                        })
+                        Box::pin(async move { recover_rename(s, &store, &job.source, &job.temporary).await })
                     })
                     .await;
                 match recovered {
@@ -385,7 +381,6 @@ struct Removal {
     trash: Option<rustle_domain::Folder>,
     inbox: String,
     temporary: String,
-    subscribed: OnceLock<bool>,
     count: AtomicUsize,
     moving: AtomicBool,
     renaming: AtomicBool,
@@ -402,7 +397,6 @@ impl Removal {
             trash,
             inbox,
             temporary,
-            subscribed: OnceLock::new(),
             count: AtomicUsize::new(0),
             moving: AtomicBool::new(false),
             renaming: AtomicBool::new(false),
@@ -520,17 +514,18 @@ impl Removal {
     /// recheck the mailbox and its contents before deleting the temporary path.
     async fn rename_for_removal(&self, s: &mut dyn MailSession, store: &Store) -> Result<(), EngineError> {
         // Some servers stop listing the subscription once the original name is gone.
-        match s.is_subscribed(&self.source.path).await {
-            Ok(subscribed) => {
-                let _ = self.subscribed.set(subscribed);
-            }
+        let subscribed = match s.is_subscribed(&self.source.path).await {
+            Ok(subscribed) => Some(subscribed),
             Err(e) if e.connection_lost() || e.is_auth() => return Err(e),
-            Err(_) => warn!(folder = %self.source.id, "could not check folder subscription"),
-        }
+            Err(_) => {
+                warn!(folder = %self.source.id, "could not check folder subscription");
+                None
+            }
+        };
         same_mailbox(self.source.uid_validity, s.examine(&self.source.path).await?.uid_validity)?;
         s.examine(&self.inbox).await?;
         self.require_leaf(s, &self.source.path).await?;
-        store.begin_folder_rename(&self.source, &self.temporary)?;
+        store.begin_folder_rename_with_subscription(&self.source, &self.temporary, subscribed)?;
         self.renaming.store(true, Ordering::SeqCst);
         if let Err(e) = s.rename_only(&self.source.path, &self.temporary).await {
             if !e.connection_lost() {
@@ -618,7 +613,6 @@ async fn recover_rename(
     store: &Store,
     source: &Folder,
     temporary: &str,
-    subscribed: Option<bool>,
 ) -> Result<Recovery, EngineError> {
     check_source(store, source)?;
     let folders = s.list_folders().await?;
@@ -669,6 +663,7 @@ async fn recover_rename(
         if identify_mailbox(s, source, candidate).await? != MailboxMatch::Original {
             return defer();
         }
+        let subscribed = store.rename_subscription(source.id, temporary)?;
         if let Err(e) = follow_subscription(s, &source.path, temporary, subscribed).await {
             if e.connection_lost() || e.is_auth() {
                 return Err(e);
@@ -688,7 +683,7 @@ async fn follow_subscription(
 ) -> Result<(), EngineError> {
     let subscribed = match subscribed {
         Some(known) => known,
-        // Resuming a pending rename after a restart.
+        // Older jobs and failed initial LSUB attempts have no recorded state.
         None => s.is_subscribed(original).await?,
     };
     if subscribed {
@@ -722,7 +717,7 @@ pub(crate) async fn recover_folder_renames(
         if source.account_id != account.id || store.get_account(account.id)?.config.imap != account.config.imap {
             return Err(EngineError::Invalid("Incoming server changed during recovery.".into()));
         }
-        if matches!(recover_rename(s, store, &source, &temporary, None).await?, Recovery::Deferred) {
+        if matches!(recover_rename(s, store, &source, &temporary).await?, Recovery::Deferred) {
             deferred.push((source.path, temporary));
         }
     }

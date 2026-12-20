@@ -47,30 +47,34 @@ async fn closed_pool_refuses_checkout() {
 enum RemovalCase {
     RefusedMove,
     RefusedRestore { subscribed: bool },
+    Restart,
     ReusedName,
     FailedList,
     Gone,
 }
 
-async fn remove_work(case: RemovalCase) -> Vec<String> {
-    use rustle_accounts::{MemorySecrets, OAuthClients, SecretKind, SecretStore, StoredCredentials, preset};
+async fn serve_removal(listener: tokio::net::TcpListener, case: RemovalCase) -> (String, Vec<String>) {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let server = tokio::spawn(async move {
+    let mut work = "Work".to_string();
+    let mut changes = Vec::new();
+    let mut subscriptions = std::collections::BTreeSet::new();
+    if !matches!(case, RemovalCase::RefusedRestore { subscribed: false }) {
+        subscriptions.insert(work.clone());
+    }
+    let mut moved = false;
+    let mut deleted = false;
+    let restart = matches!(case, RemovalCase::Restart);
+    let connections = if restart { 2 } else { 1 };
+    for attempt in 0..connections {
+        if attempt == 1 {
+            // The server stopped listing the subscription when Work disappeared.
+            subscriptions.clear();
+        }
         let (socket, _) = listener.accept().await.unwrap();
         let (read, mut write) = socket.into_split();
         let mut lines = BufReader::new(read).lines();
         write.write_all(b"* OK ready\r\n").await.unwrap();
-        let mut work = "Work".to_string();
-        let mut changes = Vec::new();
-        let mut subscriptions = std::collections::BTreeSet::new();
-        if !matches!(case, RemovalCase::RefusedRestore { subscribed: false }) {
-            subscriptions.insert(work.clone());
-        }
-        let mut moved = false;
-        let mut deleted = false;
         while let Some(line) = lines.next_line().await.unwrap() {
             let (tag, command) = line.split_once(' ').unwrap();
             let mut words = command.split_whitespace();
@@ -98,6 +102,9 @@ async fn remove_work(case: RemovalCase) -> Vec<String> {
                 "LIST" => format!(
                     "* LIST () \"/\" INBOX\r\n* LIST () \"/\" Trash\r\n* LIST () \"/\" {work}\r\n{tag} OK done\r\n"
                 ),
+                "EXAMINE" if restart && attempt == 0 && command.contains("Work-Rustle-") => {
+                    format!("{tag} NO try later\r\n")
+                }
                 "SELECT" | "EXAMINE" => {
                     let count = u32::from(!moved);
                     format!("* {count} EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n{tag} OK done\r\n")
@@ -106,7 +113,7 @@ async fn remove_work(case: RemovalCase) -> Vec<String> {
                 "UID" if command == "UID SEARCH ALL" => format!("* SEARCH 1\r\n{tag} OK done\r\n"),
                 "UID" if command.starts_with("UID MOVE ") => {
                     changes.push(command.to_string());
-                    if matches!(case, RemovalCase::RefusedMove | RemovalCase::RefusedRestore { .. }) {
+                    if restart || matches!(case, RemovalCase::RefusedMove | RemovalCase::RefusedRestore { .. }) {
                         format!("{tag} NO move refused\r\n")
                     } else {
                         moved = true;
@@ -117,7 +124,7 @@ async fn remove_work(case: RemovalCase) -> Vec<String> {
                     assert_eq!(words.next().unwrap().trim_matches('"'), work);
                     changes.push(verb.to_string());
                     let to = words.next().unwrap().trim_matches('"');
-                    if to == "Work" && matches!(case, RemovalCase::RefusedRestore { .. }) {
+                    if to == "Work" && (restart || matches!(case, RemovalCase::RefusedRestore { .. })) {
                         format!("{tag} NO restore refused\r\n")
                     } else {
                         work = to.to_string();
@@ -147,12 +154,27 @@ async fn remove_work(case: RemovalCase) -> Vec<String> {
             };
             write.write_all(reply.as_bytes()).await.unwrap();
         }
-        (work, changes)
-    });
+    }
+    (work, changes)
+}
+
+async fn remove_work(case: RemovalCase) -> Vec<String> {
+    use rustle_accounts::{MemorySecrets, OAuthClients, SecretKind, SecretStore, StoredCredentials, preset};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(serve_removal(listener, case));
 
     let mut cfg = preset(Provider::Telenet, "me@telenet.be", "Me");
     cfg.imap = ServerConfig { host: "127.0.0.1".into(), port, security: rustle_domain::Security::Plain };
-    let store = Store::open_in_memory().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("folders.db");
+    let key = rustle_storage::DbKey::generate().unwrap();
+    let mut store = if matches!(case, RemovalCase::Restart) {
+        Store::open(&path, &key).unwrap()
+    } else {
+        Store::open_in_memory().unwrap()
+    };
     let account = store.insert_account(&cfg).unwrap();
     let work = store.upsert_folder(account, "Work", Some("/"), None).unwrap();
     let trash = store.upsert_folder(account, "Trash", Some("/"), Some(FolderRole::Trash)).unwrap();
@@ -161,10 +183,28 @@ async fn remove_work(case: RemovalCase) -> Vec<String> {
     let secrets = Arc::new(MemorySecrets::default());
     secrets.set(account, SecretKind::Password, "pw").unwrap();
     let creds = Arc::new(StoredCredentials::new(secrets, OAuthClients::default()));
-    let pool = SessionPool::new(store.clone(), Arc::new(crate::ImapBackend), creds);
+    let mut pool = SessionPool::new(store.clone(), Arc::new(crate::ImapBackend), creds.clone());
     let timeout = std::time::Duration::from_secs(5);
     let result = tokio::time::timeout(timeout, pool.delete_folder(work)).await.unwrap();
-    if matches!(case, RemovalCase::RefusedMove) {
+    if matches!(case, RemovalCase::Restart) {
+        assert!(result.unwrap_err().to_string().contains("Sync will retry recovery"));
+        let temporary = store.pending_folder_renames(account).unwrap().remove(0).1;
+        drop(pool);
+        drop(store);
+        store = Store::open(&path, &key).unwrap();
+        pool = SessionPool::new(store.clone(), Arc::new(crate::ImapBackend), creds);
+        let recover = pool.run_once(account, |s| {
+            let (store, leaving) = (store.clone(), pool.leaving.clone());
+            let temporary = temporary.clone();
+            Box::pin(async move {
+                let acc = store.get_account(account)?;
+                folders::recover_folder_renames(s, &store, &acc, &leaving, &mut Vec::new()).await?;
+                s.is_subscribed(&temporary).await
+            })
+        });
+        assert!(tokio::time::timeout(timeout, recover).await.unwrap().unwrap());
+        assert_eq!(store.folder(work).unwrap().path, temporary);
+    } else if matches!(case, RemovalCase::RefusedMove) {
         let error = result.unwrap_err();
         assert!(error.to_string().contains("restored"), "{error}");
     } else if let RemovalCase::RefusedRestore { subscribed } = case {
@@ -206,6 +246,12 @@ async fn a_failed_move_and_restore_keep_the_subscription_with_the_verified_mailb
         }
         assert_eq!(changes, expected);
     }
+}
+
+#[tokio::test]
+async fn a_restart_keeps_the_subscription_even_if_lsub_forgot_the_old_name() {
+    let changes = remove_work(RemovalCase::Restart).await;
+    assert_eq!(changes, ["RENAME", "UID MOVE 1 \"Trash\"", "RENAME", "SUBSCRIBE temporary", "UNSUBSCRIBE Work"]);
 }
 
 #[tokio::test]

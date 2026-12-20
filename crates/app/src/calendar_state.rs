@@ -85,6 +85,8 @@ pub struct CalendarState {
     parsed: std::collections::HashMap<(CalendarId, String), ParsedFile>,
     /// How many files the last reload had to read (for tests and the log).
     files_read: usize,
+    /// At least one visible calendar hit its recurrence limit in the current grid.
+    pub truncated: bool,
     /// Events by day for the six weeks on screen.
     by_day: BTreeMap<NaiveDate, Vec<DayEvent>>,
     /// The agenda next to the mail: one day's events, worked out once per
@@ -127,6 +129,7 @@ impl CalendarState {
             sources: Default::default(),
             parsed: Default::default(),
             files_read: 0,
+            truncated: false,
             by_day: BTreeMap::new(),
             agenda: Default::default(),
         };
@@ -245,6 +248,7 @@ impl CalendarState {
         let from = first.and_time(NaiveTime::MIN);
         let to = (last + Duration::days(1)).and_time(NaiveTime::MIN);
         self.by_day.clear();
+        self.truncated = false;
         let mut by_calendar: BTreeMap<CalendarId, Vec<VEvent>> = BTreeMap::new();
         for (cal, ev) in &self.events {
             if !self.hidden.contains(cal) {
@@ -252,7 +256,9 @@ impl CalendarState {
             }
         }
         for (cal, events) in by_calendar {
-            for occ in rustle_calendar::expand(&events, from, to, &self.zone) {
+            let grid = rustle_calendar::expand_with_status(&events, from, to, &self.zone);
+            self.truncated |= grid.truncated;
+            for occ in grid.occurrences {
                 // An event shows on every day it covers. One that ends at midnight
                 // doesn't spill into the next day.
                 let last_moment = if occ.end > occ.start { occ.end - Duration::seconds(1) } else { occ.start };

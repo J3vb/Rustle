@@ -13,5 +13,5 @@ pub use ics::{
     unfold_lines,
 };
 pub use invite::{Answer, Invite, Method, answer_key, read_invite, reply_ics};
-pub use recur::{DisplayZone, Occurrence, expand};
+pub use recur::{DisplayZone, Expansion, Occurrence, expand, expand_with_status};
 pub use write::{EventFields, ReminderChoice, When, new_event_ics, update_event_ics, update_exception_ics};

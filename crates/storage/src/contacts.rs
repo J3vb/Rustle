@@ -107,6 +107,8 @@ pub struct Person {
     pub emails: Vec<String>,
     /// The accounts whose address book has this person. Empty: only seen in mail.
     pub books: Vec<AccountId>,
+    /// For people in several books only. A shared address can occur in more than one book.
+    pub email_books: Vec<(String, AccountId)>,
     /// How many address book entries were joined into this person (0: only seen in mail).
     pub entries: usize,
     /// The contact made in Rustle that is part of this person, if any: that one can be changed.
@@ -120,6 +122,31 @@ impl Person {
     pub fn label(&self) -> &str {
         let name = self.name.trim();
         if name.is_empty() { self.emails.first().map(String::as_str).unwrap_or("") } else { name }
+    }
+
+    /// A search may reorder the addresses. Use the actual address to find its sender.
+    pub fn book_for(&self, email: &str) -> Option<AccountId> {
+        if let [book] = self.books.as_slice() {
+            return self.emails.iter().any(|e| e == email).then_some(*book);
+        }
+        let mut books = self.email_books.iter().filter(|(e, _)| e == email).map(|(_, id)| *id);
+        let first = books.next()?;
+        books.all(|id| id == first).then_some(first)
+    }
+
+    fn add_book(&mut self, book: AccountId, emails: &[String]) {
+        if let [first] = self.books.as_slice()
+            && *first != book
+        {
+            // The first cross-account join. Everything so far came from the first book.
+            self.email_books.extend(self.emails.iter().cloned().map(|e| (e, *first)));
+        }
+        if !self.books.contains(&book) {
+            self.books.push(book);
+        }
+        if self.books.len() > 1 {
+            self.email_books.extend(emails.iter().cloned().map(|e| (e, book)));
+        }
     }
 
     pub fn in_book(&self) -> bool {
@@ -236,15 +263,13 @@ fn join_duplicates(cards: Vec<Card>) -> Vec<Person> {
         match place.get(&head) {
             Some(at) => {
                 let p = &mut people[*at];
+                if let Some(account) = card.account {
+                    p.add_book(account, &card.emails);
+                }
                 for email in card.emails {
                     if !p.emails.contains(&email) {
                         p.emails.push(email);
                     }
-                }
-                if let Some(account) = card.account
-                    && !p.books.contains(&account)
-                {
-                    p.books.push(account);
                 }
                 p.entries += 1;
                 if rank > best[*at] {
@@ -259,6 +284,7 @@ fn join_duplicates(cards: Vec<Card>) -> Vec<Person> {
                     name: card.name,
                     emails: card.emails,
                     books: card.account.into_iter().collect(),
+                    email_books: Vec::new(),
                     entries: 1,
                     score: 0,
                     own: card.own,
@@ -338,7 +364,15 @@ fn all_people(conn: &rusqlite::Connection, cards: Vec<Card>) -> Result<Vec<Perso
             Some(ix) => people[*ix].score += score,
             None => {
                 let emails = vec![email];
-                people.push(Person { name, emails, books: Vec::new(), entries: 0, score, own: None });
+                people.push(Person {
+                    name,
+                    emails,
+                    books: Vec::new(),
+                    email_books: Vec::new(),
+                    entries: 0,
+                    score,
+                    own: None,
+                });
             }
         }
     }
@@ -504,6 +538,23 @@ mod tests {
     use super::*;
     use crate::tests::sample_config;
     use rustle_domain::{Flags, FolderRole, MessageHeaders};
+
+    #[test]
+    fn merged_addresses_keep_their_book_unless_shared_across_accounts() {
+        let store = Store::open_in_memory().unwrap();
+        let home = store.insert_account(&sample_config("home@example.net")).unwrap();
+        let work = store.insert_account(&sample_config("work@example.net")).unwrap();
+        let name = "Test Contact";
+        let shared = "team@example.org";
+        store.upsert_contact(home, "a", "e", name, &["first@example.org".into(), shared.into()]).unwrap();
+        store.upsert_contact(work, "b", "e", name, &["second@example.org".into(), shared.into()]).unwrap();
+        store.upsert_contact(work, "c", "e", name, &["second@example.org".into()]).unwrap();
+        let people = store.list_people().unwrap();
+        assert_eq!(people.len(), 1);
+        assert_eq!(people[0].book_for("first@example.org"), Some(home));
+        assert_eq!(people[0].book_for("second@example.org"), Some(work));
+        assert_eq!(people[0].book_for(shared), None);
+    }
 
     #[test]
     fn accented_queries_match_each_card_before_shared_addresses_are_grouped() {

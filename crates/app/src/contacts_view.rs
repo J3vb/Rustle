@@ -223,14 +223,6 @@ impl ContactsView {
         self.moved(cx);
     }
 
-    fn book_account(&self, person: &Person) -> Option<AccountId> {
-        match (self.state.show, person.books.as_slice()) {
-            (Show::Account(id), _) => Some(id),
-            (Show::Book | Show::All, [id]) => Some(*id),
-            _ => None,
-        }
-    }
-
     fn write_to_person(&mut self, _: &WriteToPerson, _: &mut Window, cx: &mut Context<Self>) {
         if self.is_groups() {
             return self.write_to_group(cx);
@@ -238,7 +230,7 @@ impl ContactsView {
         if let Some(p) = self.state.selected()
             && let Some(email) = p.emails.first()
         {
-            cx.emit(ContactsEvent::Write(recipient(&p.name, email), self.book_account(p)));
+            cx.emit(ContactsEvent::Write(recipient(&p.name, email), p.book_for(email)));
         }
     }
 
@@ -446,8 +438,8 @@ impl ContactsView {
                     .text_color(Theme::muted())
                     .child(if many { "Addresses" } else { "Address" }),
             );
-        let account = self.book_account(p);
         for (n, email) in p.emails.iter().enumerate() {
+            let account = p.book_for(email);
             let to = recipient(&p.name, email);
             let (for_copy, for_mail) = (email.clone(), email.clone());
             let copied = self.copied.as_deref() == Some(email.as_str());
@@ -606,6 +598,7 @@ mod tests {
             name: "Ann".into(),
             emails: vec!["ann@example.net".into()],
             books: books.iter().map(|b| AccountId(*b)).collect(),
+            email_books: Vec::new(),
             entries,
             score: 0,
             own: None,

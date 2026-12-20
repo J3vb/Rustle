@@ -69,6 +69,19 @@ impl Forward {
         self.pool.store.resume_draft(self.id, all_attachments).unwrap().unwrap().content
     }
 
+    async fn close(
+        &self,
+        account: AccountId,
+        mut editor: DraftContent,
+        revision: &str,
+    ) -> Result<Option<i64>, EngineError> {
+        editor.server_account = Some(account);
+        self.pool.store.save_draft_with_revision(Some(self.id), account, &editor, Some(revision)).unwrap();
+        let mut upload = outgoing(&editor);
+        upload.upload_revision = Some(revision.into());
+        self.pool.queue_draft_change(account, TOKEN, Some(upload)).await
+    }
+
     async fn check_delivery(&self, account: AccountId, expected: &[u8]) {
         let mut opened = self.reopen();
         assert!(opened.attachments_from.is_none() && opened.attachment_names.is_empty());
@@ -122,15 +135,11 @@ async fn change_sender(reopen_before_switch: bool) {
     std::fs::write(&path, [2]).unwrap();
     let f = Forward::queued(vec![path.clone()], vec!["first".into()]).await;
     let store = &f.pool.store;
-    let mut editor = f.reopen();
+    let editor = f.reopen();
     assert_eq!(editor, f.content);
     std::fs::rename(&path, dir.path().join("moved.pdf")).unwrap();
-    editor.server_account = Some(f.other);
-    store.save_draft_with_revision(Some(f.id), f.other, &editor, Some("changed")).unwrap();
+    let error = f.close(f.other, editor, "changed").await.unwrap_err();
     assert!(store.queued_server_delete(f.owner, TOKEN).unwrap().is_some());
-    let mut upload = outgoing(&editor);
-    upload.upload_revision = Some("changed".into());
-    let error = f.pool.queue_draft_change(f.other, TOKEN, Some(upload)).await.unwrap_err();
     assert!(error.to_string().contains("note.pdf"));
     assert!(store.server_draft_jobs(f.other).unwrap().is_empty());
     assert!(store.local_only_drafts().unwrap().contains(&f.id));
@@ -143,8 +152,7 @@ async fn change_sender(reopen_before_switch: bool) {
     f.check_delivery(f.other, &[1, 2]).await;
 }
 
-#[tokio::test]
-async fn a_new_first_file_precedes_a_recovered_second_file_with_the_same_name() {
+fn same_named_files() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let first = dir.path().join("note.pdf");
     let other = dir.path().join("other");
@@ -152,6 +160,58 @@ async fn a_new_first_file_precedes_a_recovered_second_file_with_the_same_name() 
     let second = other.join("note.pdf");
     std::fs::write(&first, [2]).unwrap();
     std::fs::write(&second, [3]).unwrap();
+    (dir, first, second)
+}
+
+#[tokio::test]
+async fn moving_files_one_at_a_time_keeps_their_order_across_two_sender_changes() {
+    let (dir, first, second) = same_named_files();
+    let paths = vec![first.clone(), second.clone()];
+    let f = Forward::queued(paths, vec!["first".into(), "second".into()]).await;
+    let store = &f.pool.store;
+
+    // The second file disappears after opening. Only that path should
+    // become a saved attachment, even though the names are identical.
+    let editor = f.reopen();
+    std::fs::rename(second, dir.path().join("moved-second.pdf")).unwrap();
+    let error = f.close(f.other, editor, "changed").await.unwrap_err();
+    assert!(error.to_string().contains("note.pdf"));
+    let partial = f.reopen();
+    assert_eq!(partial.files, std::slice::from_ref(&first));
+    assert_eq!(partial.saved_attachments.len(), 2);
+    assert!(partial.attachments_from.is_none());
+
+    // A complete offline copy on the second account releases the original backup.
+    let job = f.close(f.other, partial, "complete").await.unwrap().unwrap();
+    let raw = store.server_draft_job(f.other, job).unwrap().unwrap().1.unwrap();
+    let parts = all_attachments(&raw);
+    assert_eq!(parts.into_iter().map(|p| p.data).collect::<Vec<_>>(), [vec![1], vec![2], vec![3]]);
+    assert!(!store.local_only_drafts().unwrap().contains(&f.id));
+
+    let editor = f.reopen();
+    std::fs::rename(&first, dir.path().join("moved-first.pdf")).unwrap();
+    let error = f.close(f.owner, editor, "back").await.unwrap_err();
+    assert!(error.to_string().contains("note.pdf"));
+    assert!(store.queued_server_delete(f.other, TOKEN).unwrap().is_some());
+    f.change_imap();
+
+    // The first file could have changed on disk. Wait for "Use older copy".
+    let mut opened = f.reopen();
+    assert_eq!(opened.files, [first]);
+    assert!(f.pool.send(f.owner, outgoing(&opened)).await.is_err());
+    assert!(f.server.sent().is_empty());
+    let choice = opened.file_placements.remove(0);
+    assert_eq!(choice.saved_before, 1);
+    opened.saved_attachments.insert(choice.saved_before, choice.older_copy.unwrap());
+    opened.files.clear();
+    opened.file_tokens.clear();
+    store.save_draft(Some(f.id), f.owner, &opened).unwrap();
+    f.check_delivery(f.owner, &[1, 2, 3]).await;
+}
+
+#[tokio::test]
+async fn a_new_first_file_precedes_a_recovered_second_file_with_the_same_name() {
+    let (_dir, first, second) = same_named_files();
     let paths = vec![first.clone(), second.clone()];
     let f = Forward::queued(paths, vec!["first".into(), "second".into()]).await;
     let mut editor = f.reopen();

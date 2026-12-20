@@ -145,6 +145,7 @@ mod tests {
             end,
             all_day,
             reminders: Vec::new(),
+            exact_reminder_minutes: None,
             reminder_utc: Vec::new(),
             utc_bounds: None,
         };

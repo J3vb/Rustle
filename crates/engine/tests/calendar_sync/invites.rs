@@ -239,7 +239,7 @@ async fn a_reply_cannot_be_cancelled_during_or_after_its_calendar_put() {
     handle.shutdown();
     s.sync_at(1100).await.unwrap();
     let file = s.server.event_file(WORK, &event_url(WORK, "held")).unwrap();
-    assert!(file.contains("SCHEDULE-AGENT=CLIENT"));
+    assert!(!file.contains("SCHEDULE-AGENT=CLIENT"), "keep the calendar’s default for other clients");
     assert!(file.contains("PARTSTAT=ACCEPTED"));
     let (choice, queued) = s.store.invite_answer_status(account, "held").unwrap().unwrap();
     assert!(!queued);

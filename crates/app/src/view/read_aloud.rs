@@ -11,7 +11,11 @@ use std::time::Duration;
 
 use gpui::{Context, EntityId, KeyBinding, Window, actions};
 use rustle_domain::MessageId;
-use rustle_winshell::speech::{AVAILABLE, Voice, mail_text};
+#[cfg(not(test))]
+use rustle_winshell::speech::Voice;
+use rustle_winshell::speech::{AVAILABLE, mail_text};
+#[cfg(test)]
+use tests::FakeVoice as Voice;
 
 use super::actions::{Act, Button};
 use super::{MailView, Screen};
@@ -35,6 +39,7 @@ pub(super) trait Speaker {
     fn take_error(&self) -> Option<String>;
 }
 
+#[cfg(not(test))]
 impl Speaker for Voice {
     fn speak(&self, text: &str) -> Result<(), String> {
         Voice::speak(self, text)
@@ -272,6 +277,28 @@ impl MailView {
     }
 }
 
+/// Verify the same utterance is still playing, without a stop or restart.
+#[cfg(test)]
+pub(super) fn assert_reading(id: MessageId, text: &str) {
+    READING.with_borrow(|r| {
+        let voice = r.voice.as_ref().expect("test voice was started");
+        assert!(r.reads(id));
+        assert!(voice.is_speaking());
+        assert_eq!(voice.said.borrow().as_slice(), [text]);
+    });
+}
+
+#[cfg(test)]
+pub(super) fn assert_stopped(text: &str) {
+    READING.with_borrow(|r| {
+        let voice = r.voice.as_ref().expect("test voice was started");
+        assert!(r.now.is_none());
+        assert!(!voice.is_speaking());
+        assert_eq!(voice.said.borrow().as_slice(), [text, "<stop>"]);
+    });
+    let_go_of_voice();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,11 +307,17 @@ mod tests {
 
     /// A voice that writes down what it was told.
     #[derive(Default)]
-    struct FakeVoice {
-        said: Rc<Log<Vec<String>>>,
+    pub(super) struct FakeVoice {
+        pub(super) said: Rc<Log<Vec<String>>>,
         speaking: Rc<Cell<bool>>,
         error: Rc<Log<Option<String>>>,
         fail_to_start: bool,
+    }
+
+    impl FakeVoice {
+        pub(super) fn new() -> Option<Self> {
+            Some(Self::default())
+        }
     }
 
     impl Speaker for FakeVoice {

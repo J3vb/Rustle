@@ -250,3 +250,30 @@ fn the_only_populated_book_supplies_the_sender_even_from_the_combined_list(cx: &
     let compose = compose_of(&view, cx).unwrap();
     assert_eq!(compose.read_with(cx, |c, _| c.sender().unwrap().account), work);
 }
+
+#[gpui::test]
+fn a_merged_contact_uses_the_book_of_the_chosen_address(cx: &mut TestAppContext) {
+    let store = crate::contacts_state::tests::store_with_people();
+    let home = store.list_accounts().unwrap()[0].id;
+    let work = store.insert_account(&preset(Provider::Custom, "work@example.org", "Work")).unwrap();
+    store.upsert_folder(work, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+    store.upsert_contact(work, "c1", "e", "Ann Janssens", &["ann@work.example".into()]).unwrap();
+    let (view, _rec, cx) = open_with(cx, store);
+    cx.simulate_keystrokes("down ctrl-3");
+    view.read_with(cx, |v, _| assert_eq!(v.state.sender_account(v.state.selected()), Some(home)));
+    click(cx, "contacts-show-all");
+    cx.simulate_input("ann@work.example");
+    view.read_with(cx, |v, cx| assert_eq!(v.contacts.read(cx).state.selected().unwrap().entries, 2));
+    click(cx, "contact-write-0");
+    let compose = compose_of(&view, cx).unwrap();
+    compose.read_with(cx, |c, cx| {
+        assert_eq!(c.to_text(cx), "Ann Janssens <ann@work.example>");
+        assert_eq!(c.sender().unwrap().account, work);
+    });
+
+    // Enter uses the same address after the search put it first.
+    cx.simulate_keystrokes("escape ctrl-3 enter");
+    cx.run_until_parked();
+    let compose = compose_of(&view, cx).unwrap();
+    assert_eq!(compose.read_with(cx, |c, _| c.sender().unwrap().account), work);
+}

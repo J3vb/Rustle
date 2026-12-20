@@ -2,6 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::{App, Entity, SystemNotification, Window};
 use rustle_webpane::HasWindowHandle;
@@ -37,19 +38,10 @@ pub fn start(view: &Entity<MailView>, show: fn(&mut App), cx: &mut App) {
     remove();
     let unread = view.read(cx).inbox_unread();
     let Some((tray, events)) = Tray::new(&tooltip(unread)) else { return };
-    TRAY.with(|t| *t.borrow_mut() = Some(Rc::new(tray)));
-    cx.spawn(async move |cx| {
-        while let Ok(event) = events.recv().await {
-            tracing::debug!(?event, "tray icon used");
-            cx.update(|cx| match event {
-                TrayEvent::Show => show(cx),
-                TrayEvent::Lost if HIDDEN.get() => show(cx),
-                TrayEvent::Lost => {}
-                TrayEvent::Quit => crate::view::quit_from_anywhere(cx),
-            });
-        }
-    })
-    .detach();
+    let tray = Rc::new(tray);
+    let weak = Rc::downgrade(&tray);
+    TRAY.with(|t| *t.borrow_mut() = Some(tray));
+    listen(events, show, move || weak.upgrade().is_none_or(|icon| icon.retry_registration()), cx);
     let mut shown = unread;
     cx.observe(view, move |view, cx| {
         let unread = view.read(cx).inbox_unread();
@@ -60,6 +52,48 @@ pub fn start(view: &Entity<MailView>, show: fn(&mut App), cx: &mut App) {
             if let Some(tray) = tray {
                 tray.set_tooltip(&tooltip(unread));
             }
+        }
+    })
+    .detach();
+}
+
+const FIRST_RETRY: Duration = Duration::from_secs(1);
+const MAX_RETRY: Duration = Duration::from_secs(30);
+
+/// An Explorer restart can be announced before the taskbar accepts icons. Keep
+/// listening for normal events while a single task waits between attempts.
+fn listen(
+    events: async_channel::Receiver<TrayEvent>,
+    show: fn(&mut App),
+    register: impl Fn() -> bool + 'static,
+    cx: &mut App,
+) {
+    let register = Rc::new(register);
+    cx.spawn(async move |cx| {
+        // A later loss replaces the task. Dropping the icon closes the channel and cancels it.
+        let mut _retry = None;
+        while let Ok(event) = events.recv().await {
+            tracing::debug!(?event, "tray icon used");
+            cx.update(|cx| match event {
+                TrayEvent::Show => show(cx),
+                TrayEvent::Lost => {
+                    if hidden() {
+                        show(cx);
+                    }
+                    let register = register.clone();
+                    _retry = Some(cx.spawn(async move |cx| {
+                        let mut delay = FIRST_RETRY;
+                        loop {
+                            cx.background_executor().timer(delay).await;
+                            if register() {
+                                break;
+                            }
+                            delay = (delay * 2).min(MAX_RETRY);
+                        }
+                    }));
+                }
+                TrayEvent::Quit => crate::view::quit_from_anywhere(cx),
+            });
         }
     })
     .detach();
@@ -111,5 +145,62 @@ pub fn bring_back(window: &mut Window) {
         // Shown already, or minimized (which draws nothing): activate now, as before.
         // GPUI's activate restores a minimized window.
         window.activate_window();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::TestAppContext;
+
+    use super::*;
+
+    #[gpui::test]
+    fn one_lost_event_restores_the_window_and_retries_until_registered(cx: &mut TestAppContext) {
+        let (send, events) = async_channel::unbounded();
+        let attempts = Rc::new(Cell::new(0));
+        let count = attempts.clone();
+        let register = move || {
+            count.set(count.get() + 1);
+            count.get() == 1
+        };
+        HIDDEN.set(true);
+        cx.update(|cx| listen(events, |_| HIDDEN.set(false), register, cx));
+        send.try_send(TrayEvent::Lost).unwrap();
+        cx.run_until_parked();
+        assert!(!hidden());
+        assert_eq!(attempts.get(), 0, "no busy loop while Explorer is starting");
+        cx.executor().advance_clock(FIRST_RETRY);
+        cx.run_until_parked();
+        assert_eq!(attempts.get(), 1, "no second taskbar event needed");
+        cx.executor().advance_clock(MAX_RETRY);
+        cx.run_until_parked();
+        assert_eq!(attempts.get(), 1, "stop once registered");
+    }
+
+    #[gpui::test]
+    fn tray_retries_back_off_and_end_when_the_icon_is_removed(cx: &mut TestAppContext) {
+        let (send, events) = async_channel::unbounded();
+        let attempts = Rc::new(Cell::new(0));
+        let count = attempts.clone();
+        let register = move || {
+            count.set(count.get() + 1);
+            false
+        };
+        cx.update(|cx| listen(events, |_| {}, register, cx));
+        send.try_send(TrayEvent::Lost).unwrap();
+        cx.run_until_parked();
+        for (i, seconds) in [1, 2, 4, 8, 16, 30, 30].into_iter().enumerate() {
+            cx.executor().advance_clock(Duration::from_secs(seconds) - Duration::from_millis(1));
+            cx.run_until_parked();
+            assert_eq!(attempts.get(), i);
+            cx.executor().advance_clock(Duration::from_millis(1));
+            cx.run_until_parked();
+            assert_eq!(attempts.get(), i + 1);
+        }
+        drop(send);
+        cx.run_until_parked();
+        cx.executor().advance_clock(MAX_RETRY);
+        cx.run_until_parked();
+        assert_eq!(attempts.get(), 7);
     }
 }

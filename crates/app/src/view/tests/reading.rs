@@ -281,7 +281,11 @@ fn read_aloud_follows_the_open_mail_after_the_unread_row_disappears(cx: &mut Tes
     let message = open_first_with_body(&view, cx, b"Subject: Test\r\n\r\nKeep reading this text");
     let text = view.read_with(cx, |v, _| v.voice_text().unwrap());
     assert!(text.contains("Keep reading this text"));
+    view.update(cx, MailView::toggle_read_aloud);
+    cx.run_until_parked();
+    read_aloud::assert_reading(message, &text);
     acknowledge_read(&view, &rec, cx);
+    read_aloud::assert_reading(message, &text);
     view.read_with(cx, |v, _| {
         assert!(v.voice_can_read(message));
         assert_eq!(v.voice_text().unwrap(), text);
@@ -290,6 +294,7 @@ fn read_aloud_follows_the_open_mail_after_the_unread_row_disappears(cx: &mut Tes
     assert_eq!(cx.debug_bounds("read-aloud").is_some(), rustle_winshell::speech::AVAILABLE);
     click(cx, "message-0");
     assert!(!view.read_with(cx, |v, _| v.voice_can_read(message)));
+    read_aloud::assert_stopped(&text);
 }
 
 #[gpui::test]
@@ -386,4 +391,24 @@ fn a_link_in_a_removed_message_cannot_pick_another_sender(cx: &mut TestAppContex
     store.delete_uids(at.folder, &[at.uid]).unwrap();
     view.update(cx, |v, cx| v.open_link("mailto:help@example.org", cx));
     assert!(compose_of(&view, cx).is_none());
+}
+
+#[gpui::test]
+fn down_at_the_last_row_keeps_the_original_read_deadline(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    cache_for_reading(&view, cx, 29);
+    cx.simulate_keystrokes("end");
+    let id = view.read_with(cx, |v, _| v.state.selected().unwrap().id);
+    assert!(cx.debug_bounds("body").is_some());
+    cx.executor().advance_clock(READ_DELAY / 2);
+    cx.simulate_keystrokes("down down");
+    assert!(rec.take().is_empty());
+    cx.executor().advance_clock(READ_DELAY / 2);
+    cx.run_until_parked();
+    assert!(matches!(&rec.take()[..], [Command::SetFlags { message, .. }] if *message == id));
+    view.read_with(cx, |v, _| assert!(v.state.selected().unwrap().flags.seen));
+    cx.simulate_keystrokes("down");
+    cx.executor().advance_clock(READ_DELAY);
+    cx.run_until_parked();
+    assert!(rec.take().is_empty());
 }

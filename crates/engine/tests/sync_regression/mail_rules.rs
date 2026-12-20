@@ -408,7 +408,8 @@ async fn a_recreated_rule_destination_is_paused_even_without_a_pending_rename() 
         let account = s.account.id;
         let work = folder_id(&s, "Work");
         rule(&s, RuleField::Subject, "plan", RuleAction::Move(work));
-        let saved = s.store.rules(account).unwrap()[0].id.unwrap();
+        let (shown, generation) = s.store.rules_with_validity(account).unwrap().remove(0);
+        let saved = shown.id.unwrap();
 
         // Another client replaces the mailbox between syncs, reusing its name.
         s.server.remove_folder("Work");
@@ -435,6 +436,9 @@ async fn a_recreated_rule_destination_is_paused_even_without_a_pending_rename() 
         assert_eq!(paused.action, RuleAction::DetachedMove);
         assert!(!paused.enabled);
         assert_eq!(s.store.detached_move_paths(account).unwrap()[&saved], "Work");
+        // An open editor must not overwrite the pause, even if the cached
+        // destination still has the old generation after an Inbox-only sync.
+        assert!(s.store.save_rule_as_shown(&shown, generation, false).is_err());
         let manual = rustle_engine::rules::on_folder(&s.store, &pool, inbox).await.unwrap();
         assert!(manual.moved.is_empty());
         assert_eq!(s.server.uids("INBOX"), [uid]);

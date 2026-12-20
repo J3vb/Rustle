@@ -99,35 +99,81 @@ fn a_notice_for_mail_that_is_gone_again_still_brings_the_inbox(cx: &mut TestAppC
 
 #[gpui::test]
 fn notice_click_reveals_the_message_and_replacing_its_pane_stops_speech(cx: &mut TestAppContext) {
+    use rustle_domain::{DraftContent, OutgoingDraft};
+
     let store = store_with_mail();
     let account = store.list_accounts().unwrap()[0].id;
+    store.save_draft(None, account, &DraftContent { subject: "Draft".into(), ..Default::default() }).unwrap();
+    let queued = OutgoingDraft { to: vec!["test@example.org".into()], subject: "Queued".into(), ..Default::default() };
+    store.outbox_add(account, &queued, None).unwrap();
+    let later = deliver_new(&store, 31, "Test", "Later");
+    store.snooze(&[later.message], 4_102_444_800).unwrap();
     cx.update(crate::notify::identify);
     let (view, rec, cx) = open_with(cx, store.clone());
-    for uid in 31..=33 {
+    cx.update(|window, cx| crate::notify::open_on_click(window, &view, cx));
+    let panes = [(32, "drafts-button", "drafts"), (33, "outbox-button", "outbox"), (34, "snoozed-button", "snoozed")];
+    for (uid, button, pane) in panes {
         let mail = deliver_new(&store, uid, "Bart", "Quote");
         let id = mail.message;
         store.save_body(id, b"Subject: Quote\r\n\r\nHello").unwrap();
         rec.events.try_send(Event::NewMail { account, mail: vec![mail] }).unwrap();
         cx.run_until_parked();
         let tag = cx.shown_system_notifications().last().unwrap().tag.clone();
-        let cover = |v: &mut MailView| {
-            v.show_drafts = uid == 31;
-            v.show_outbox = uid == 32;
-            v.show_snoozed = uid == 33;
-        };
-        cx.update(|window, cx| {
-            view.update(cx, |v, cx| {
-                cover(v);
-                v.open_from_notice(&tag, None, window, cx);
-            });
-        });
+        click(cx, button);
+        assert!(cx.debug_bounds(pane).is_some());
+        cx.simulate_system_notification_response(gpui::SystemNotificationResponse { tag, action_id: None });
         cx.run_until_parked();
         assert!(cx.debug_bounds("body").is_some());
-        view.update(cx, |v, _| {
+        let text = view.read_with(cx, |v, _| {
             assert_eq!(v.state.selected().map(|m| m.id), Some(id));
-            assert!(v.voice_can_read(id));
-            cover(v);
+            v.voice_text().unwrap()
+        });
+        assert!(text.contains("Hello"));
+        view.update(cx, MailView::toggle_read_aloud);
+        cx.run_until_parked();
+        read_aloud::assert_reading(id, &text);
+
+        click(cx, button);
+        assert!(cx.debug_bounds(pane).is_some());
+        assert!(cx.debug_bounds("body").is_none());
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.state.reading().unwrap().id, id);
             assert!(!v.voice_can_read(id));
         });
+        read_aloud::assert_stopped(&text);
     }
+}
+
+#[gpui::test]
+fn a_notice_opens_a_reader_without_replacing_the_unfinished_message(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let account = store.list_accounts().unwrap()[0].id;
+    cx.update(crate::notify::identify);
+    let (view, rec, cx) = open_with(cx, store.clone());
+    cx.update(|window, cx| crate::notify::open_on_click(window, &view, cx));
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("draft@example.org");
+    let compose = compose_of(&view, cx).unwrap();
+    compose.update(cx, |c, cx| c.set_body_for_test("Still editing", cx));
+
+    let mail = deliver_new(&store, 31, "Test", "Incoming message");
+    let id = mail.message;
+    store.save_body(id, b"Subject: Incoming message\r\n\r\nNew body").unwrap();
+    rec.events.try_send(Event::NewMail { account, mail: vec![mail] }).unwrap();
+    cx.run_until_parked();
+    let tag = cx.shown_system_notifications()[0].tag.clone();
+    cx.simulate_system_notification_response(gpui::SystemNotificationResponse { tag, action_id: None });
+    cx.run_until_parked();
+
+    let mut windows = own_windows(&view, cx);
+    assert_eq!(windows.len(), 1);
+    let (opened, reader, own) = &mut windows[0];
+    assert_eq!(*opened, id);
+    assert!(own.debug_bounds("body").is_some());
+    reader.read_with(own, |r, _| assert_eq!(r.state.reading().unwrap().id, id));
+    assert_eq!(compose_of(&view, cx).as_ref(), Some(&compose));
+    compose.read_with(cx, |c, cx| {
+        assert_eq!(c.to_text(cx), "draft@example.org");
+        assert_eq!(c.fields(cx).3, "Still editing");
+    });
 }

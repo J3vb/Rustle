@@ -43,7 +43,7 @@ impl MailView {
         let own_folder_order = !self.state.order.folders.is_empty();
         let own_account_order = !self.state.order.accounts.is_empty();
         let log_dir = self.log_dir.clone();
-        let about = self.about_update();
+        let about = self.about_update(cx);
         let oauth_file = self.oauth_file.clone();
         let view = cx.new(|cx| {
             let mut view = SettingsView::new(settings, fonts, trusted, cx).with_lock(lock);
@@ -95,14 +95,18 @@ impl MailView {
         cx.notify();
     }
 
-    fn about_update(&self) -> crate::settings_view::AboutUpdate {
-        crate::settings_view::AboutUpdate { update: self.state.update.clone(), check: self.state.update_check.clone() }
+    fn about_update(&self, cx: &App) -> crate::settings_view::AboutUpdate {
+        crate::settings_view::AboutUpdate {
+            update: self.state.update.clone(),
+            check: self.state.update_check.clone(),
+            unsaved_contact: !self.reader && self.contacts.read(cx).has_unsaved_contact(cx),
+        }
     }
 
     /// Keep the About tab in step with the updates: after an engine event or a click.
     pub(super) fn settings_see_update(&mut self, cx: &mut Context<Self>) {
         let Some(view) = self.settings_view.as_deref().cloned() else { return };
-        let about = self.about_update();
+        let about = self.about_update(cx);
         view.update(cx, |v, cx| {
             if v.about != about {
                 v.about = about;

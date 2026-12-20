@@ -92,6 +92,10 @@ impl MailView {
             let ix = self.state.selected_message;
             self.list_scroll.scroll_to_item(ix.unwrap_or(0), ScrollStrategy::Top);
             self.after_selection(ix, cx);
+            if self.compose.is_some() {
+                // Leave the live editor in place, even mid-send. Its pane covers the selected mail.
+                self.pop_out(mail.message, cx);
+            }
         } else {
             // Nothing selected, and the list may be another one now: start at its top.
             self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);

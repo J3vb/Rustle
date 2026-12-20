@@ -322,7 +322,10 @@ impl Store {
                 let parts = decode(&raw);
                 if let Some(mut recovery) = recoverable(&draft.content, &parts, layout.as_deref()) {
                     if present {
-                        // Leave accessible disk files editable while the source is available.
+                        // Keep accessible paths editable. Once restore_parts detaches the
+                        // source, a later sender change may replace the whole upload.
+                        // Offer these bytes only on explicit request if a path goes missing.
+                        recovery.choices.extend_from_slice(&recovery.disk);
                         recovery.disk.retain(|(i, _)| missing.is_some_and(|files| files.contains(i)));
                         if recovery.disk.is_empty() {
                             return Ok(Some(draft));

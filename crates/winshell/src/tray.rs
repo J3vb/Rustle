@@ -9,7 +9,7 @@ use raw_window_handle::RawWindowHandle;
 pub enum TrayEvent {
     Show,
     Quit,
-    /// Explorer restarted and no longer has the icon.
+    /// Explorer did not accept the icon on startup or after a taskbar restart.
     Lost,
 }
 
@@ -42,6 +42,16 @@ impl Tray {
         }
         #[cfg(not(windows))]
         false
+    }
+
+    /// Try the lost icon again. True when no more attempts are needed.
+    pub fn retry_registration(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.inner.retry_registration()
+        }
+        #[cfg(not(windows))]
+        true
     }
 
     /// The text shown when the mouse rests on the icon.
@@ -249,19 +259,37 @@ mod windows_impl {
                 EVENTS.with(|e| *e.borrow_mut() = Some((id, tx)));
                 TIP.with(|t| *t.borrow_mut() = tooltip.to_string());
                 let icon = Self { hwnd, id, power_notify };
-                if !add(hwnd) {
-                    tracing::warn!("the tray did not take the icon");
-                    drop(icon);
-                    return None;
+                REGISTERED.set(add(hwnd));
+                if REGISTERED.get() {
+                    tracing::info!("tray icon shown");
+                } else {
+                    // Explorer can still be starting at sign-in. Keep the window for retries.
+                    tracing::warn!("waiting for the tray to accept the icon");
+                    send(TrayEvent::Lost);
                 }
-                REGISTERED.set(true);
-                tracing::info!("tray icon shown");
                 Some((icon, rx))
             }
         }
 
+        fn current(&self) -> bool {
+            EVENTS.with_borrow(|slot| slot.as_ref().is_some_and(|(id, _)| *id == self.id))
+        }
+
         pub fn is_registered(&self) -> bool {
-            REGISTERED.get() && EVENTS.with_borrow(|slot| slot.as_ref().is_some_and(|(id, _)| *id == self.id))
+            REGISTERED.get() && self.current()
+        }
+
+        pub fn retry_registration(&self) -> bool {
+            // Another TaskbarCreated may already have restored it, or this window was replaced.
+            if REGISTERED.get() || !self.current() {
+                return true;
+            }
+            if !add(self.hwnd) {
+                return false;
+            }
+            REGISTERED.set(true);
+            tracing::info!("tray icon added after waiting for the taskbar");
+            true
         }
 
         pub fn set_tooltip(&self, text: &str) {

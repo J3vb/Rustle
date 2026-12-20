@@ -262,6 +262,15 @@ impl CalendarView {
                  Gmail and Outlook accounts need to sign in again once to allow calendar access.",
             ));
         }
+        if self.state.truncated {
+            col = col.child(
+                div()
+                    .debug_selector(|| "calendar-repeat-limit".into())
+                    .text_xs()
+                    .text_color(Theme::warn())
+                    .child("This view reached its limit. Some repeating events may be missing."),
+            );
+        }
         for (ix, cal) in self.state.calendars.iter().enumerate() {
             let id = cal.id;
             let hidden = self.state.hidden.contains(&id);

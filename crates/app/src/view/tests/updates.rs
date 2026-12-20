@@ -299,3 +299,35 @@ fn update_card_does_not_cover_undo_send_bar(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("undo-send-button").is_some(), "Undo Send bar is visible");
     assert!(cx.debug_bounds("update-card").is_none(), "update card yields while Undo Send is active");
 }
+
+#[gpui::test]
+fn about_explains_why_a_changed_contact_blocks_restart(cx: &mut TestAppContext) {
+    let (view, store, _rec, cx) = open_contacts(cx);
+    click(cx, "contacts-new");
+    cx.simulate_input("Test Contact");
+    cx.simulate_keystrokes("tab");
+    cx.simulate_input("before@example.org");
+    click(cx, "contact-form-save");
+    click(cx, "contact-edit");
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("Changed Contact");
+    view.update(cx, |v, _| {
+        v.state.update = Update::Ready { version: "0.9.0".into(), path: "test.exe".into() };
+    });
+
+    open_about(&view, cx);
+    click(cx, "about-update-button");
+    assert!(cx.debug_bounds("about-update-status").is_some());
+    assert!(about_status(&view, cx).contains("save or cancel the contact"));
+    view.read_with(cx, |v, cx| {
+        assert!(!v.updating);
+        assert!(v.contacts.read(cx).has_unsaved_contact(cx));
+        assert!(!v.settings_view.as_deref().unwrap().read(cx).about.button().1);
+    });
+    cx.simulate_keystrokes("escape");
+    click(cx, "contact-form-save");
+    let contact = store.list_people().unwrap().into_iter().find(|p| p.own.is_some()).unwrap();
+    assert_eq!(contact.name, "Changed Contact");
+    open_about(&view, cx);
+    assert!(about_status(&view, cx).contains("Restart to finish"));
+}

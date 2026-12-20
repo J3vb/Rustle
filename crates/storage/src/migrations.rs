@@ -899,4 +899,8 @@ pub const MIGRATIONS: &[&str] = &[
         DELETE FROM snoozed_kept WHERE folder_id = NEW.folder_id AND message_id_header = NEW.message_id_header;
     END;
     "#,
+    // 59: Keep the original LSUB result when a temporary rename survives a restart.
+    r#"
+    ALTER TABLE pending_folder_renames ADD COLUMN subscribed INTEGER;
+    "#,
 ];

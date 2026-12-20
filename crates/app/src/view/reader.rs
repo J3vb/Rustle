@@ -448,6 +448,12 @@ impl MailView {
             .child(div().flex().flex_1().min_h_0().child(self.render_reading_pane(cx)))
             .children(self.render_undo_send(cx))
             .when_some(trouble, |d, (text, color)| {
+                let message = div().truncate();
+                #[cfg(test)]
+                let message = {
+                    let label = text.clone();
+                    message.debug_selector(move || format!("reader-status-{label}"))
+                };
                 d.child(
                     div()
                         .debug_selector(|| "reader-status".into())
@@ -464,7 +470,7 @@ impl MailView {
                         .text_xs()
                         .text_color(Theme::muted())
                         .child(div().text_color(color).child("●"))
-                        .child(div().truncate().child(text)),
+                        .child(message.child(text)),
                 )
             });
         div()

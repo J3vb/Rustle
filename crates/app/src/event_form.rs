@@ -187,6 +187,7 @@ impl EventForm {
             notes: self.notes.read(cx).text().to_string(),
             reminder: self.reminder,
             reminder_was: self.reminder_was,
+            exact_reminder: self.initial.exact_reminder,
             original_utc: self.initial.original_utc,
         }
     }

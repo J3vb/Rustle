@@ -36,7 +36,10 @@ impl MailView {
         }
         let cmds = self.state.open_selected();
         self.send_all(cmds);
-        self.read_timer = None;
+        // A key at the end of the list can select the same visible message again.
+        if self.read_timer.as_ref().map(|(id, _)| *id) != self.visible_unread() {
+            self.read_timer = None;
+        }
         self.tell_main_when_gone(cx);
         cx.notify();
     }

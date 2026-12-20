@@ -216,17 +216,36 @@ impl Store {
     /// Record the exact temporary name before sending RENAME. The marker belongs
     /// to this path and generation only, and is dropped if either changes.
     pub fn begin_folder_rename(&self, source: &Folder, temporary: &str) -> Result<()> {
+        self.begin_folder_rename_with_subscription(source, temporary, None)
+    }
+
+    /// Keep a known subscription (including an explicit no) with the recovery marker.
+    pub fn begin_folder_rename_with_subscription(
+        &self,
+        source: &Folder,
+        temporary: &str,
+        subscribed: Option<bool>,
+    ) -> Result<()> {
         let added = self.conn().execute(
-            "INSERT INTO pending_folder_renames (folder_id, temporary)
-             SELECT id, ?1 FROM folders WHERE id = ?2 AND account_id = ?3 AND path = ?4
+            "INSERT INTO pending_folder_renames (folder_id, temporary, subscribed)
+             SELECT id, ?1, ?6 FROM folders WHERE id = ?2 AND account_id = ?3 AND path = ?4
                AND uid_validity = ?5 AND selectable AND role IS NULL
              ON CONFLICT(folder_id) DO NOTHING",
-            params![temporary, source.id.0, source.account_id.0, source.path, source.uid_validity],
+            params![temporary, source.id.0, source.account_id.0, source.path, source.uid_validity, subscribed],
         )?;
         if added == 0 {
             return Err(StoreError::InvalidInput("Folder changed or awaiting recovery. Sync and try again."));
         }
         Ok(())
+    }
+
+    /// NULL means the initial LSUB failed or the job predates the subscription column.
+    pub fn rename_subscription(&self, id: FolderId, temporary: &str) -> Result<Option<bool>> {
+        Ok(self.conn().query_row(
+            "SELECT subscribed FROM pending_folder_renames WHERE folder_id = ?1 AND temporary = ?2",
+            params![id.0, temporary],
+            |r| r.get(0),
+        )?)
     }
 
     pub fn pending_folder_renames(&self, account: AccountId) -> Result<Vec<(FolderId, String)>> {

@@ -35,6 +35,7 @@ pub struct Draft {
     pub field: RuleField,
     pub action: Option<RuleAction>,
     pub enabled: bool,
+    was_detached: bool,
 }
 
 /// One line in plain words: `If the sender has "shop.example": move to News`.
@@ -61,7 +62,7 @@ pub struct RulesDialog {
     rules: Vec<Rule>,
     previous_paths: HashMap<RuleId, String>,
     /// Folders a rule can move mail to (not Inbox, Trash, Drafts or Sent).
-    targets: Vec<(FolderId, String)>,
+    targets: Vec<(FolderId, String, Option<u32>)>,
     inbox: Option<FolderId>,
     draft: Option<Draft>,
     text: Entity<TextInput>,
@@ -70,7 +71,7 @@ pub struct RulesDialog {
 }
 
 /// Use the same decoded full path for the choices and the saved rule.
-fn rule_targets(folders: &[Folder]) -> Vec<(FolderId, String)> {
+fn rule_targets(folders: &[Folder]) -> Vec<(FolderId, String, Option<u32>)> {
     folders
         .iter()
         .filter(|f| {
@@ -80,7 +81,7 @@ fn rule_targets(folders: &[Folder]) -> Vec<(FolderId, String)> {
                     Some(FolderRole::Inbox | FolderRole::Trash | FolderRole::Drafts | FolderRole::Sent)
                 )
         })
-        .map(|f| (f.id, f.display_path()))
+        .map(|f| (f.id, f.display_path(), f.uid_validity))
         .collect()
 }
 
@@ -115,7 +116,7 @@ impl RulesDialog {
         };
         dialog.reload();
         if let Some((field, value)) = start {
-            dialog.draft = Some(Draft { id: None, field, action: None, enabled: true });
+            dialog.draft = Some(Draft { id: None, field, action: None, enabled: true, was_detached: false });
             dialog.text.update(cx, |t, cx| t.set_text(value, cx));
         }
         dialog
@@ -142,11 +143,11 @@ impl RulesDialog {
     }
 
     fn folder_name(&self, id: FolderId) -> String {
-        self.targets.iter().find(|(f, _)| *f == id).map(|(_, n)| n.clone()).unwrap_or_else(|| "a folder".into())
+        self.targets.iter().find(|t| t.0 == id).map(|t| t.1.clone()).unwrap_or_else(|| "a folder".into())
     }
 
     fn start_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.draft = Some(Draft { id: None, field: RuleField::From, action: None, enabled: true });
+        self.draft = Some(Draft { id: None, field: RuleField::From, action: None, enabled: true, was_detached: false });
         self.problem = None;
         self.text.update(cx, |t, cx| t.set_text("", cx));
         window.focus(&self.text.read(cx).focus_handle(cx), cx);
@@ -154,13 +155,25 @@ impl RulesDialog {
     }
 
     fn edit(&mut self, rule: &Rule, window: &mut Window, cx: &mut Context<Self>) {
-        let action = (rule.action != RuleAction::DetachedMove).then_some(rule.action);
-        self.draft = Some(Draft { id: rule.id, field: rule.field, action, enabled: rule.enabled });
+        let was_detached = rule.action == RuleAction::DetachedMove;
+        let action = (!was_detached).then_some(rule.action);
+        self.draft = Some(Draft { id: rule.id, field: rule.field, action, enabled: rule.enabled, was_detached });
         self.problem = None;
         let text = rule.contains.clone();
         self.text.update(cx, |t, cx| t.set_text(text, cx));
         window.focus(&self.text.read(cx).focus_handle(cx), cx);
         cx.notify();
+    }
+
+    fn persist(&self, rule: &Rule, was_detached: bool) -> rustle_storage::Result<RuleId> {
+        let validity = match rule.action {
+            RuleAction::Move(id) => {
+                let missing = rustle_storage::StoreError::InvalidInput("Reopen Mail rules and choose a destination.");
+                self.targets.iter().find(|t| t.0 == id).ok_or(missing)?.2
+            }
+            _ => None,
+        };
+        self.store.save_rule_as_shown(rule, validity, was_detached)
     }
 
     fn save(&mut self, _: &SaveRule, window: &mut Window, cx: &mut Context<Self>) {
@@ -186,7 +199,7 @@ impl RulesDialog {
             action: draft.action.unwrap_or(RuleAction::Flag),
             enabled: draft.enabled,
         };
-        match self.store.save_rule(&rule) {
+        match self.persist(&rule, draft.was_detached) {
             Ok(_) => {
                 tracing::info!(field = rule.field.name(), new = rule.id.is_none(), "mail rule saved");
                 self.draft = None;
@@ -201,7 +214,7 @@ impl RulesDialog {
 
     fn toggle(&mut self, rule: &Rule, cx: &mut Context<Self>) {
         let flipped = Rule { enabled: !rule.enabled, ..rule.clone() };
-        match self.store.save_rule(&flipped) {
+        match self.persist(&flipped, rule.action == RuleAction::DetachedMove) {
             Ok(_) => {
                 if let Some(d) = &mut self.draft
                     && d.id == rule.id
@@ -289,7 +302,7 @@ impl RulesDialog {
             );
         }
         let mut folders = div().flex().flex_wrap().gap_1().child(div().text_xs().pr_1().child("or move to"));
-        for (ix, (id, name)) in self.targets.iter().enumerate() {
+        for (ix, (id, name, _)) in self.targets.iter().enumerate() {
             let id = *id;
             folders = folders.child(
                 div()

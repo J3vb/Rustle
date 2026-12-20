@@ -28,6 +28,28 @@ fn calendar_tab_shows_the_month_and_the_chosen_day(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_dense_series_shows_a_warning_until_its_calendar_is_hidden(cx: &mut TestAppContext) {
+    let (store, work, _) = crate::calendar_state::tests::store_with_events();
+    let file = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:many\nSUMMARY:Pulse\nDTSTART:20261130T000000\n\
+                RRULE:FREQ=MINUTELY;INTERVAL=5;COUNT=12096\nEND:VEVENT\nEND:VCALENDAR";
+    store.upsert_calendar_object(work, "https://x/work/many.ics", "v1", file).unwrap();
+    let (view, _rec, cx) = open_with(cx, store);
+    let calendar = view.read_with(cx, |v, _| v.calendar.clone());
+    calendar.update(cx, |c, cx| {
+        c.state.today = chrono::NaiveDate::from_ymd_opt(2026, 12, 12).unwrap();
+        c.state.go_today();
+        cx.notify();
+    });
+    let tab = center(cx, "screen-calendar");
+    cx.simulate_click(tab, Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("calendar-repeat-limit").is_some());
+    let work = center(cx, "calendar-1");
+    cx.simulate_click(work, Modifiers::none());
+    assert!(cx.debug_bounds("calendar-repeat-limit").is_none());
+}
+
+#[gpui::test]
 fn month_buttons_and_hiding_a_calendar(cx: &mut TestAppContext) {
     let (view, _rec, cx) = open_calendar(cx);
     let next = center(cx, "next-month");

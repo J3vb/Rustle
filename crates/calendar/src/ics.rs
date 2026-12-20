@@ -172,6 +172,8 @@ pub struct VEvent {
     pub cancelled: bool,
     /// Reminders to show. Email reminders and switched-off ones are left out.
     pub alarms: Vec<Alarm>,
+    /// Graph supplies one exact lead time, even if it happens to span a local day.
+    pub exact_reminder_minutes: Option<u32>,
     /// Older Rustle files saved wall-clock day reminders against UTC start times.
     pub local_day_alarms: bool,
     /// Who sent the invitation, if the event is a meeting.
@@ -195,6 +197,10 @@ impl VEvent {
     }
 }
 
+fn is_event_date(name: &str) -> bool {
+    matches!(name.to_ascii_uppercase().as_str(), "DTSTART" | "DTEND" | "RECURRENCE-ID" | "EXDATE" | "RDATE")
+}
+
 /// Check a downloaded resource before replacing the cached copy. A complete
 /// calendar may include tasks or undated cancellations, but the normal reader
 /// must be able to read every other event, including individual overrides.
@@ -204,14 +210,24 @@ pub fn complete_calendar_file(ics: &str) -> bool {
     let mut event_count = 0;
     let lines = unfold(ics.trim_start_matches('\u{feff}'));
     for line in &lines {
-        let Some((name, params, value)) = split_line(line) else { continue };
-        // A missing end is optional. Silently losing a supplied end shortens
-        // the cached event, and losing a recurrence ID changes its identity.
-        if blocks.last().is_some_and(|kind| kind == "VEVENT")
-            && matches!(name.as_str(), "DTSTART" | "DTEND" | "RECURRENCE-ID")
-            && parse_time(value, &params).is_none()
-        {
-            return false;
+        let event = blocks.last().is_some_and(|kind| kind == "VEVENT");
+        let Some((name, params, value)) = split_line(line) else {
+            if event && line.split(';').next().is_some_and(|n| is_event_date(n.trim())) {
+                return false;
+            }
+            continue;
+        };
+        // Losing any one member of a list can restore a skipped meeting or erase an extra one.
+        if event {
+            let readable = match name.as_str() {
+                "DTSTART" | "DTEND" | "RECURRENCE-ID" => parse_time(value, &params).is_some(),
+                "EXDATE" => value.split(',').all(|entry| parse_time(entry, &params).is_some()),
+                "RDATE" => value.split(',').all(|entry| parse_rdate(entry, &params).is_some()),
+                _ => true,
+            };
+            if !readable {
+                return false;
+            }
         }
         match name.as_str() {
             "BEGIN" => {
@@ -262,7 +278,7 @@ pub(crate) fn parse_events(text: &str, allow_undated: bool) -> Vec<VEvent> {
 fn parse_event_lines(lines: Vec<String>, allow_undated: bool) -> Vec<VEvent> {
     let mut events = Vec::new();
     let mut current: Option<VEvent> = None;
-    let mut rustle = false;
+    let (mut rustle, mut graph) = (false, false);
     let mut duration: Option<IcsDuration> = None;
     // Blocks inside a VEVENT. Only a VALARM is read; anything else is skipped.
     let mut nested = 0usize;
@@ -270,8 +286,14 @@ fn parse_event_lines(lines: Vec<String>, allow_undated: bool) -> Vec<VEvent> {
     for line in lines {
         let Some((name, params, value)) = split_line(&line) else { continue };
         match (name.as_str(), value.trim()) {
-            ("BEGIN", kind) if current.is_none() && kind.eq_ignore_ascii_case("VCALENDAR") => rustle = false,
-            ("PRODID", value) if current.is_none() => rustle = value == "-//Rustle//Rustle//EN",
+            ("BEGIN", kind) if current.is_none() && kind.eq_ignore_ascii_case("VCALENDAR") => {
+                rustle = false;
+                graph = false;
+            }
+            ("PRODID", value) if current.is_none() => {
+                rustle = value == "-//Rustle//Rustle//EN";
+                graph = value == "-//Rustle//Graph//EN";
+            }
             ("BEGIN", kind) if current.is_none() && kind.eq_ignore_ascii_case("VEVENT") => {
                 current = Some(VEvent::default());
                 duration = None;
@@ -280,6 +302,12 @@ fn parse_event_lines(lines: Vec<String>, allow_undated: bool) -> Vec<VEvent> {
             }
             ("END", kind) if nested == 0 && kind.eq_ignore_ascii_case("VEVENT") => {
                 if let Some(mut ev) = current.take() {
+                    if graph {
+                        ev.exact_reminder_minutes = match ev.alarms.as_slice() {
+                            [Alarm::FromStart(offset)] => u32::try_from(-offset.num_minutes()).ok(),
+                            _ => None,
+                        };
+                    }
                     ev.local_day_alarms = rustle
                         && matches!(ev.start, Some(EventTime::Utc(_)))
                         && ev.alarms.iter().any(|a| matches!(a, Alarm::CalendarDays { .. }));
@@ -379,21 +407,28 @@ impl AlarmDraft {
     }
 }
 
-fn read_rdates(event: &mut VEvent, value: &str, params: &Params) {
-    for entry in value.split(',') {
-        if let Some((start, end)) = entry.split_once('/') {
-            let Some(start) = parse_time(start, params) else { continue };
-            let end = parse_time(end, params).or_else(|| start.plus_ics(parse_duration_parts(end)?));
-            if let Some(end) = end
-                && !start.is_date()
-                && !end.is_date()
-            {
-                event.periods.push((start.clone(), end));
-                event.rdates.push(start);
-            }
-        } else if let Some(time) = parse_time(entry, params) {
-            event.rdates.push(time);
+/// Use the same parser for each list member in the cache check and the ordinary reader.
+fn parse_rdate(entry: &str, params: &Params) -> Option<(EventTime, Option<EventTime>)> {
+    let Some((start, end)) = entry.split_once('/') else {
+        if param(params, "VALUE").is_some_and(|kind| kind.eq_ignore_ascii_case("PERIOD")) {
+            return None;
         }
+        return Some((parse_time(entry, params)?, None));
+    };
+    let start = parse_time(start, params)?;
+    let end = parse_time(end, params).or_else(|| start.plus_ics(parse_duration_parts(end)?))?;
+    if start.is_date() || end.is_date() || !crate::recur::positive_period(&start, &end) {
+        return None;
+    }
+    Some((start, Some(end)))
+}
+
+fn read_rdates(event: &mut VEvent, value: &str, params: &Params) {
+    for (time, end) in value.split(',').filter_map(|entry| parse_rdate(entry, params)) {
+        if let Some(end) = end {
+            event.periods.push((time.clone(), end));
+        }
+        event.rdates.push(time);
     }
 }
 
@@ -414,14 +449,13 @@ fn parse_trigger(value: &str, params: &Params) -> Option<Alarm> {
     }
 }
 
-/// The named zone that will be lost when a timed event is rewritten in UTC.
-pub(crate) fn start_zone(line: &str) -> Option<crate::DisplayZone> {
+/// The original time frame before the writer changes an event or its alarm.
+pub(crate) fn start_time(line: &str) -> Option<EventTime> {
     let (name, params, value) = split_line(line)?;
     if name != "DTSTART" {
         return None;
     }
-    let EventTime::Zoned { tzid, .. } = parse_time(value, &params)? else { return None };
-    crate::recur::known_zone(&tzid).map(crate::DisplayZone::Zone)
+    parse_time(value, &params)
 }
 
 /// Keep the parameters and distinguish calendar days from exact hours.

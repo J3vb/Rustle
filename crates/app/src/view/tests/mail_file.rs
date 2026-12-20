@@ -101,15 +101,39 @@ fn text_window_is_read_only(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn saved_file_status_is_visible_in_a_separate_reader(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("reader.eml");
     let (view, _rec, cx) = open_with(cx, store_with_mail());
     open_first_with_body(&view, cx, RAW_WITH_ATTACHMENT);
     double_click(cx, "message-0");
     let mut windows = own_windows(&view, cx);
     let (_, reader, own) = &mut windows[0];
-    reader.update(own, |v, cx| {
-        v.state.status = Status::Ok("Saved in Downloads".into());
-        cx.notify();
+
+    // A narrow reader puts Save as .eml behind More.
+    own.simulate_resize(gpui::size(px(300.), px(750.)));
+    own.run_until_parked();
+    click(own, "more-actions");
+    click(own, "menu-save-eml");
+    assert!(own.did_prompt_for_new_path());
+    assert!(!target.exists());
+    own.simulate_new_path_selection({
+        let target = target.clone();
+        move |_| Some(target)
     });
     own.run_until_parked();
-    assert!(own.debug_bounds("reader-status").is_some());
+
+    assert_eq!(std::fs::read(&target).unwrap(), RAW_WITH_ATTACHMENT);
+    let status = reader.read_with(own, |v, _| match &v.state.status {
+        Status::Ok(text) => text.clone(),
+        other => panic!("expected a successful save, got {other:?}"),
+    });
+    // Windows may add a note when no virus scanner answered.
+    let saved = format!("Saved {}", target.display());
+    let unchecked = format!("{saved} (not checked for viruses: no virus scanner answered)");
+    assert!(status == saved || (cfg!(windows) && status == unchecked), "{status}");
+    own.simulate_resize(gpui::size(px(1400.), px(750.)));
+    own.run_until_parked();
+    assert!(height(own, "reader-status") > 0.);
+    let label = format!("reader-status-{status}");
+    assert!(height(own, Box::leak(label.into_boxed_str())) > 0.);
 }

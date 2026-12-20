@@ -27,24 +27,6 @@ fn answered_line(line: &str, emails: &[String], answer: Answer) -> Option<String
     Some(out)
 }
 
-/// RFC 6638: for an attendee's copy, the ORGANIZER parameter decides who
-/// sends replies. SMTP has done that already. Preserve the address and name,
-/// including quoted parameters containing colons and semicolons.
-fn client_scheduled(line: &str, value: &str) -> String {
-    let head = &line[..line.len() - value.len() - 1];
-    let mut out = String::from("ORGANIZER");
-    for p in crate::ics::split_outside_quotes(head, ';').into_iter().skip(1) {
-        let key = p.split('=').next().unwrap_or("").trim();
-        if !key.eq_ignore_ascii_case("SCHEDULE-AGENT") && !key.eq_ignore_ascii_case("SCHEDULE-FORCE-SEND") {
-            out.push(';');
-            out.push_str(p);
-        }
-    }
-    out.push_str(";SCHEDULE-AGENT=CLIENT:");
-    out.push_str(value);
-    out
-}
-
 /// The event file with the user's answer on their own guest line(s). `None` when
 /// none of `emails` is a guest: then there is nothing to answer in this file.
 pub fn with_my_answer(ics: &str, emails: &[String], answer: Answer) -> Option<String> {
@@ -54,10 +36,6 @@ pub fn with_my_answer(ics: &str, emails: &[String], answer: Answer) -> Option<St
     for line in unfold(ics) {
         if let Some((name, value)) = crate::ics::name_and_value(&line) {
             let upper = value.trim().to_ascii_uppercase();
-            if name == "ORGANIZER" && stack.len() == 2 && stack[0] == "VCALENDAR" && stack[1] == "VEVENT" {
-                out.push_str(&fold(&client_scheduled(&line, value)));
-                continue;
-            }
             if name == "BEGIN" {
                 stack.push(upper);
                 out.push_str(&fold(&line));
@@ -254,12 +232,16 @@ mod tests {
     }
 
     #[test]
-    fn updating_an_answer_leaves_reply_delivery_to_the_mail_client() {
-        let invite = INVITE.replace("CN=Ann:", "CN=\"Ann: a;b\";schedule-agent=SERVER;SCHEDULE-FORCE-SEND=REPLY:");
-        let first = with_my_answer(&invite, &me(), Answer::Accept).unwrap();
-        let again = with_my_answer(&first, &me(), Answer::Maybe).unwrap();
-        let organizer = "ORGANIZER;CN=\"Ann: a;b\";SCHEDULE-AGENT=CLIENT:mailto:ann@example.org";
-        assert!(unfold(&again).iter().any(|line| line == organizer));
+    fn changing_our_answer_does_not_change_reply_delivery_on_other_devices() {
+        for setting in ["", ";SCHEDULE-AGENT=SERVER", ";SCHEDULE-AGENT=CLIENT", ";SCHEDULE-AGENT=NONE"] {
+            let organizer = format!("ORGANIZER;CN=\"Ann: a;b\"{setting}:mailto:ann@example.org");
+            let invite = INVITE.replace("ORGANIZER;CN=Ann:mailto:ann@example.org", &organizer);
+            let accepted = invite_to_store(&invite, &me(), Answer::Accept).unwrap();
+            assert!(unfold(&accepted).iter().any(|line| line == &organizer));
+            let changed = with_my_answer(&accepted, &me(), Answer::Maybe).unwrap();
+            assert!(unfold(&changed).iter().any(|line| line == &organizer));
+            assert!(changed.contains("PARTSTAT=TENTATIVE"));
+        }
     }
 
     #[test]
@@ -275,7 +257,7 @@ mod tests {
         let dates: Vec<String> = (0..101).map(|i| format!("20261216T{:02}{:02}00Z", i / 60, i % 60)).collect();
         let many = INVITE.replace("SUMMARY:Planning", &format!("RDATE:{}\r\nSUMMARY:Planning", dates.join(",")));
         assert!(invite_to_store(&many, &me(), Answer::Accept).is_none(), "a flood of extra dates");
-        assert!(out.contains("ORGANIZER;CN=Ann;SCHEDULE-AGENT=CLIENT:mailto:ann@example.org"), "{out}");
+        assert!(out.contains("ORGANIZER;CN=Ann:mailto:ann@example.org"), "{out}");
         assert!(invite_to_store("BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n", &me(), Answer::Accept).is_none());
     }
 

@@ -319,7 +319,7 @@ impl Store {
         let mut children = Vec::new();
         {
             let mut stmt = tx.prepare(
-                "SELECT f.id, f.path, p.temporary, p.retry_later FROM pending_folder_renames p
+                "SELECT f.id, f.path, p.temporary, p.retry_later, p.subscribed FROM pending_folder_renames p
                  JOIN folders f ON f.id = p.folder_id WHERE f.account_id = ?1",
             )?;
             let mut rows = stmt.query([account.0])?;
@@ -334,7 +334,8 @@ impl Store {
                     if let Some(suffix) = temporary.strip_prefix(&prefix) {
                         temporary = format!("{to}{delimiter}{suffix}");
                     }
-                    children.push((row.get::<_, i64>(0)?, temporary, row.get::<_, bool>(3)?));
+                    let subscribed: Option<bool> = row.get(4)?;
+                    children.push((row.get::<_, i64>(0)?, temporary, row.get::<_, bool>(3)?, subscribed));
                 }
             }
         }
@@ -344,10 +345,11 @@ impl Store {
                AND (path = ?2 OR (?4 <> '' AND substr(path, 1, length(?2) + length(?4)) = ?2 || ?4))",
             params![account.0, from, to, delimiter],
         )?;
-        for (id, temporary, deferred) in children {
+        for (id, temporary, deferred, subscribed) in children {
             tx.execute(
-                "INSERT INTO pending_folder_renames (folder_id, temporary, retry_later) VALUES (?1, ?2, ?3)",
-                params![id, temporary, deferred],
+                "INSERT INTO pending_folder_renames (folder_id, temporary, retry_later, subscribed)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![id, temporary, deferred, subscribed],
             )?;
         }
         tx.commit()?;

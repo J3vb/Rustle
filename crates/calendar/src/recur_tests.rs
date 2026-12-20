@@ -356,7 +356,9 @@ RRULE:FREQ=MINUTELY\nRDATE:20261203T003030Z\nEND:VEVENT");
     let start_f = in_frame(&start, frame);
     let day = |d: u32, h: u32, m: u32| start_f + (at(2026, 12, d, h, m) - at(2026, 12, 1, 0, 0));
     let windows = [(day(1, 0, 0), day(1, 23, 59)), (day(3, 0, 0), day(3, 1, 0))];
-    let found = repeat(ev, ev.rrule.as_deref().unwrap(), start_f, frame, &windows, &HashMap::new()).unwrap();
+    let rule = ev.rrule.as_deref().unwrap();
+    let (found, limited) = repeat(ev, rule, start_f, frame, &windows, &HashMap::new()).unwrap();
+    assert!(limited);
     assert_eq!(found.iter().filter(|t| **t <= windows[0].1).count(), BASE_WINDOW_LIMIT);
     assert_eq!(found.iter().filter(|t| **t >= windows[1].0).count(), 62, "the later window still gets its times");
 }
@@ -513,4 +515,34 @@ RDATE:20261201T235930\nEND:VEVENT");
     assert_eq!(day.len(), BASE_WINDOW_LIMIT + 1);
     assert_eq!(day.last().unwrap().start, from + Duration::days(1) - Duration::seconds(30));
     assert_eq!(window_limit(Duration::days(1_000_000)), MAX_WINDOW_LIMIT);
+}
+
+#[test]
+fn ten_minute_repeats_fill_the_december_grid_and_match_january_tenth() {
+    let from = at(2026, 11, 30, 0, 0);
+    let to = at(2027, 1, 11, 0, 0);
+    for rule in ["FREQ=MINUTELY;INTERVAL=10", "FREQ=HOURLY;BYMINUTE=0,10,20,30,40,50"] {
+        let events = cal(&format!("BEGIN:VEVENT\nUID:m\nDTSTART:20261130T000000\nRRULE:{rule}\nEND:VEVENT"));
+        let grid = expand_with_status(&events, from, to, &BRUSSELS);
+        let last = expand_with_status(&events, to - Duration::days(1), to, &BRUSSELS);
+        assert!(!grid.truncated && !last.truncated, "{rule}");
+        assert_eq!(grid.occurrences.len(), 6048, "{rule}");
+        assert_eq!(last.occurrences.len(), 144, "{rule}");
+        assert_eq!(&grid.occurrences[41 * 144..], last.occurrences);
+    }
+}
+
+#[test]
+fn dense_months_keep_both_ends_and_report_the_limit() {
+    let from = at(2026, 11, 30, 0, 0);
+    let to = at(2027, 1, 11, 0, 0);
+    let events = cal("BEGIN:VEVENT\nUID:m\nDTSTART:20261130T000000\nRRULE:FREQ=MINUTELY\nEND:VEVENT");
+    let grid = expand_with_status(&events, from, to, &BRUSSELS);
+    assert!(grid.truncated);
+    assert!(grid.occurrences.len() <= MAX_WINDOW_LIMIT);
+    assert_eq!(grid.occurrences[0].start, from);
+    assert_eq!(grid.occurrences.last().unwrap().start.date(), at(2027, 1, 10, 0, 0).date());
+    let last = expand_with_status(&events, to - Duration::days(1), to, &BRUSSELS);
+    assert!(last.truncated);
+    assert_eq!(last.occurrences.len(), BASE_WINDOW_LIMIT);
 }

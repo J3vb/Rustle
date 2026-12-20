@@ -65,19 +65,21 @@ pub struct Occurrence {
     pub all_day: bool,
     /// When to remind of this occurrence, in the display zone, earliest first.
     pub reminders: Vec<NaiveDateTime>,
+    /// The original minute field when the provider uses an exact interval.
+    pub exact_reminder_minutes: Option<u32>,
     /// Exact instants disambiguate the repeated local hour when daylight saving ends.
     pub utc_bounds: Option<(DateTime<Utc>, DateTime<Utc>)>,
     /// One instant per reminder. Floating times use the display zone.
     pub reminder_utc: Vec<Option<DateTime<Utc>>>,
 }
 
-/// Small windows keep the original limit. A longer grid gets room for every quarter hour
-/// of its padded span, with a hard ceiling even for excessive durations or display ranges.
+/// The six-week grid must fit ten-minute repeats, including any padding for
+/// offsets and earlier starts. Bound each series even for very long events.
 const BASE_WINDOW_LIMIT: usize = 1_200;
 const MAX_WINDOW_LIMIT: usize = 8_192;
 
 fn window_limit(span: Duration) -> usize {
-    let count = span.num_minutes() / 15 + 1;
+    let count = span.num_minutes() / 10 + 1;
     count.clamp(BASE_WINDOW_LIMIT as i64, MAX_WINDOW_LIMIT as i64) as usize
 }
 
@@ -214,6 +216,12 @@ fn in_frame(t: &EventTime, frame: Frame) -> DateTime<RTz> {
             other => resolve_local_in_zone(other.naive(), z),
         },
     }
+}
+
+/// Compare a period on its own clock, including durations that cross a repeated hour.
+pub(crate) fn positive_period(start: &EventTime, end: &EventTime) -> bool {
+    let frame = frame_of(start);
+    in_frame(end, frame) > in_frame(start, frame)
 }
 
 fn event_length(ev: &VEvent, start: &EventTime, start_f: DateTime<RTz>, end: &EventTime, frame: Frame) -> Duration {
@@ -387,7 +395,11 @@ fn make_repeat_window(
 ) -> Option<(DateTime<RTz>, DateTime<RTz>)> {
     let min_dt = chrono::NaiveDate::from_ymd_opt(1, 1, 1)?.and_time(NaiveTime::MIN);
     let max_dt = chrono::NaiveDate::from_ymd_opt(9999, 12, 31)?.and_hms_opt(23, 59, 59)?;
-    let base_after = from.checked_sub_signed(Duration::days(1)).unwrap_or(min_dt);
+    // A floating series is already on the display clock. Padding by a whole day
+    // would spend a small window's entire allowance on the preceding day.
+    let unshifted = min_shift == Duration::zero() && max_shift == Duration::zero();
+    let padding = if frame == Frame::Clock && unshifted { Duration::zero() } else { Duration::days(1) };
+    let base_after = from.checked_sub_signed(padding).unwrap_or(min_dt);
     let after_naive = match base_after.checked_sub_signed(max_shift) {
         Some(t) => t.clamp(min_dt, max_dt),
         None if max_shift > Duration::zero() => min_dt,
@@ -395,7 +407,7 @@ fn make_repeat_window(
     };
     let after = window_in_frame(after_naive, frame);
     let after = after.checked_sub_signed(len).unwrap_or(after);
-    let base_before = to.checked_add_signed(Duration::days(1)).unwrap_or(max_dt);
+    let base_before = to.checked_add_signed(padding).unwrap_or(max_dt);
     let before_naive = match base_before.checked_sub_signed(min_shift) {
         Some(t) => t.clamp(min_dt, max_dt),
         None if min_shift < Duration::zero() => max_dt,
@@ -510,9 +522,20 @@ impl<'a> Overrides<'a> {
     }
 }
 
-/// Every occurrence that overlaps `[from, to)` in the display zone, sorted by start.
+/// Occurrences overlapping `[from, to)` in the display zone, sorted by start.
 pub fn expand(events: &[VEvent], from: NaiveDateTime, to: NaiveDateTime, zone: &DisplayZone) -> Vec<Occurrence> {
+    expand_with_status(events, from, to, zone).occurrences
+}
+
+/// A bounded result so a calendar can warn when it cannot show every repeat.
+pub struct Expansion {
+    pub occurrences: Vec<Occurrence>,
+    pub truncated: bool,
+}
+
+pub fn expand_with_status(events: &[VEvent], from: NaiveDateTime, to: NaiveDateTime, zone: &DisplayZone) -> Expansion {
     let overrides = Overrides::collect(events);
+    let mut truncated = false;
     let mut out = Vec::new();
     for ev in events {
         if ev.cancelled {
@@ -523,6 +546,7 @@ pub fn expand(events: &[VEvent], from: NaiveDateTime, to: NaiveDateTime, zone: &
         let start_f = in_frame(&start, frame);
         let length = event_length(ev, &start, start_f, &end, frame);
         let all_day = start.is_date();
+        truncated |= ev.periods.len() > MAX_STEPS || ev.rdates.len() > MAX_STEPS;
         let periods: HashMap<_, _> = ev
             .periods
             .iter()
@@ -534,10 +558,16 @@ pub fn expand(events: &[VEvent], from: NaiveDateTime, to: NaiveDateTime, zone: &
         let starts: Vec<DateTime<RTz>> = match (&ev.rrule, &ev.recurrence_id) {
             (Some(rule), None) => {
                 let windows = overrides.repeat_windows(ev.uid.as_str(), frame, length, from, to);
-                repeat(ev, rule, start_f, frame, &windows, &periods).unwrap_or_else(|e| {
-                    debug!(uid = %ev.uid, error = %e, "repeat rule not understood; showing the first time only");
-                    vec![start_f]
-                })
+                match repeat(ev, rule, start_f, frame, &windows, &periods) {
+                    Ok((dates, limited)) => {
+                        truncated |= limited;
+                        dates
+                    }
+                    Err(e) => {
+                        debug!(uid = %ev.uid, error = %e, "repeat rule not understood; showing the first time only");
+                        vec![start_f]
+                    }
+                }
             }
             _ => {
                 let mut seen: HashSet<_> = ev.exdates.iter().map(|d| in_frame(d, frame)).collect();
@@ -624,6 +654,7 @@ pub fn expand(events: &[VEvent], from: NaiveDateTime, to: NaiveDateTime, zone: &
                     end: shown_end,
                     all_day: eff_all_day,
                     reminders,
+                    exact_reminder_minutes: eff_ev.exact_reminder_minutes,
                     reminder_utc,
                     utc_bounds,
                 });
@@ -631,7 +662,7 @@ pub fn expand(events: &[VEvent], from: NaiveDateTime, to: NaiveDateTime, zone: &
         }
     }
     out.sort_by(|a, b| (!a.all_day, a.start, &a.summary).cmp(&(!b.all_day, b.start, &b.summary)));
-    out
+    Expansion { occurrences: out, truncated }
 }
 
 const MAX_INTERVAL: u32 = 10_000;
@@ -646,7 +677,7 @@ fn repeat(
     frame: Frame,
     windows: &[(DateTime<RTz>, DateTime<RTz>)],
     periods: &HashMap<DateTime<RTz>, DateTime<RTz>>,
-) -> Result<Vec<DateTime<RTz>>, String> {
+) -> Result<(Vec<DateTime<RTz>>, bool), String> {
     // UNTIL is applied here, so its zone can never clash with DTSTART's.
     let mut until = None;
     let mut kept = Vec::new();
@@ -672,22 +703,13 @@ fn repeat(
         set = set.exdate(*d);
     }
     let Some(max_before) = windows.iter().map(|&(_, b)| b).max() else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     };
     let rule_before = until.map_or(max_before, |u| u.min(max_before));
     // Each inverse-shifted window keeps its own quota. A long explicit PERIOD never
     // expands the rule's lookback or spends the quota needed for ordinary occurrences.
-    let mut rule_slots: Vec<_> = windows.iter().map(|&(a, b)| window_limit(b - a)).collect();
-    let mut explicit_slots = rule_slots.clone();
-    let mut dates = BTreeSet::new();
-    for dt in set.into_iter().take(MAX_STEPS).take_while(|dt| rule_before >= start && *dt <= rule_before) {
-        if reserve(windows, &mut rule_slots, dt, dt) {
-            dates.insert(dt);
-        }
-        if rule_slots.iter().all(|n| *n == 0) {
-            break;
-        }
-    }
+    let mut explicit_slots: Vec<_> = windows.iter().map(|&(a, b)| window_limit(b - a)).collect();
+    let (mut dates, mut truncated) = rule_dates(set.into_iter(), windows, rule_before);
 
     // UNTIL limits RRULE only. Check each RDATE with its own end, including periods
     // starting before all regular windows. The final overlap check also applies overrides.
@@ -699,9 +721,58 @@ fn repeat(
         let end = periods.get(&dt).copied().unwrap_or(dt);
         if reserve(windows, &mut explicit_slots, dt, end) {
             dates.insert(dt);
+        } else if windows.iter().any(|&(after, before)| after <= end && dt <= before) {
+            truncated = true;
         }
     }
-    Ok(dates.into_iter().collect())
+    Ok((dates.into_iter().collect(), truncated))
+}
+
+/// Keep at most MAX_STEPS timestamps before allocating any occurrence text.
+/// For a dense grid spread each window's allowance over its whole range, so
+/// later weeks remain visible. Short queries retain the first events in order.
+fn rule_dates(
+    iter: impl Iterator<Item = DateTime<RTz>>,
+    windows: &[(DateTime<RTz>, DateTime<RTz>)],
+    until: DateTime<RTz>,
+) -> (BTreeSet<DateTime<RTz>>, bool) {
+    let first = windows.iter().map(|&(a, _)| a).min().unwrap_or(until);
+    let short = matches!(windows, [(a, b)] if window_limit(*b - *a) == BASE_WINDOW_LIMIT);
+    let mut candidates = Vec::new();
+    let mut truncated = false;
+    for (index, dt) in iter.take(MAX_STEPS).enumerate() {
+        if dt > until {
+            break;
+        }
+        if index + 1 == MAX_STEPS && dt < until {
+            truncated = true;
+        }
+        if dt >= first {
+            if short && candidates.len() == BASE_WINDOW_LIMIT {
+                truncated = true;
+                break;
+            }
+            candidates.push(dt);
+        }
+    }
+    candidates.sort_unstable();
+    candidates.dedup();
+    let mut dates = BTreeSet::new();
+    for &(after, before) in windows {
+        let start = candidates.partition_point(|&dt| dt < after);
+        let end = candidates.partition_point(|&dt| dt <= before);
+        let times = &candidates[start..end];
+        let limit = window_limit(before - after);
+        if times.len() <= limit {
+            dates.extend(times.iter().copied());
+        } else {
+            truncated = true;
+            for slot in 0..limit {
+                dates.insert(times[slot * (times.len() - 1) / (limit - 1)]);
+            }
+        }
+    }
+    (dates, truncated)
 }
 
 /// Admit the date once, charging every matching window with space left.

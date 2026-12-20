@@ -100,12 +100,13 @@ fn trigger(minutes: u32) -> String {
     }
 }
 
-fn alarm_lines(f: &EventFields) -> Vec<String> {
-    let minutes = match f.reminder {
-        ReminderChoice::Before(minutes) | ReminderChoice::BeforeDays { minutes, .. } => minutes,
+fn alarm_lines(f: &EventFields, floating: bool) -> Vec<String> {
+    let elapsed = match f.reminder {
+        // A floating DTSTART has no offset change. Preserve the nominal day until a move writes UTC.
+        ReminderChoice::BeforeDays { days, .. } if floating => format!("-P{days}D"),
+        ReminderChoice::Before(minutes) | ReminderChoice::BeforeDays { minutes, .. } => trigger(minutes),
         ReminderChoice::Keep | ReminderChoice::Off | ReminderChoice::MoveDay { .. } => return Vec::new(),
     };
-    let elapsed = trigger(minutes);
     let mut lines = vec![
         "BEGIN:VALARM".to_string(),
         "ACTION:DISPLAY".to_string(),
@@ -216,7 +217,7 @@ pub fn new_event_ics(uid: &str, fields: &EventFields, now: DateTime<Utc>) -> Str
     for l in time_lines(&fields.when) {
         out.push_str(&fold(&l));
     }
-    for l in text_lines(fields).into_iter().chain(alarm_lines(fields)) {
+    for l in text_lines(fields).into_iter().chain(alarm_lines(fields, false)) {
         out.push_str(&fold(&l));
     }
     out.push_str("END:VEVENT\r\nEND:VCALENDAR\r\n");
@@ -316,10 +317,13 @@ pub fn update_event_ics(existing: &str, fields: &EventFields, change_times: bool
         .and_then(|n| n.trim().parse::<u32>().ok())
         .unwrap_or(0);
     // Only lines at the top level of the event, not inside an alarm.
-    let zone = if change_times && matches!(fields.when, When::Timed { .. }) {
-        lines[b + 1..e].iter().find_map(|l| crate::ics::start_zone(l))
-    } else {
-        None
+    let start = lines[b + 1..e].iter().take_while(|l| name_of(l) != "BEGIN").find_map(|l| crate::ics::start_time(l));
+    let floating = !change_times && matches!(start, Some(crate::EventTime::Floating(_)));
+    let zone = match start {
+        Some(crate::EventTime::Zoned { tzid, .. }) if change_times && matches!(fields.when, When::Timed { .. }) => {
+            crate::recur::known_zone(&tzid).map(DisplayZone::Zone)
+        }
+        _ => None,
     };
     let rustle = lines[..b].iter().any(|l| {
         crate::ics::name_and_value(l).is_some_and(|(n, v)| n == "PRODID" && v.trim() == "-//Rustle//Rustle//EN")
@@ -368,7 +372,7 @@ pub fn update_event_ics(existing: &str, fields: &EventFields, change_times: bool
         .cloned()
         .chain(fresh)
         .chain(kept[nested_at..].iter().cloned())
-        .chain(alarm_lines(fields))
+        .chain(alarm_lines(fields, floating))
         .collect();
 
     let mut out = String::new();

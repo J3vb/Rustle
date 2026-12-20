@@ -145,7 +145,42 @@ impl Store {
     /// Store a rule: a new one goes last, a known one keeps its place. A rule that
     /// moves mail must name a folder of its own account.
     pub fn save_rule(&self, rule: &Rule) -> Result<RuleId> {
-        let conn = self.conn();
+        Self::write_rule(&self.conn(), rule)
+    }
+
+    /// The rule editor may stay open during a sync. Check both the displayed
+    /// generation and whether the user started from a detached rule under the
+    /// same writer lock as the update. An Inbox-only sync can detach a rule
+    /// before the destination folder itself has been refreshed.
+    pub fn save_rule_as_shown(&self, rule: &Rule, validity: Option<u32>, was_detached: bool) -> Result<RuleId> {
+        let mut conn = self.conn();
+        let tx = write_tx(&mut conn)?;
+        if let RuleAction::Move(folder) = rule.action
+            && !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM folders WHERE id = ?1 AND account_id = ?2
+                 AND selectable AND uid_validity IS ?3)",
+                params![folder.0, rule.account.0, validity],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Err(StoreError::InvalidInput("Destination changed. Reopen Mail rules and choose a folder."));
+        }
+        if let Some(id) = rule.id
+            && !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM rules WHERE id = ?1 AND account_id = ?2
+                 AND (action = 'move' AND folder_id IS NULL) = ?3)",
+                params![id.0, rule.account.0, was_detached],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Err(StoreError::InvalidInput("Rule changed. Reopen Mail rules and review the destination."));
+        }
+        let id = Self::write_rule(&tx, rule)?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    fn write_rule(conn: &rusqlite::Connection, rule: &Rule) -> Result<RuleId> {
         if let RuleAction::Move(folder) = rule.action {
             let owner: Option<i64> = rusqlite::OptionalExtension::optional(conn.query_row(
                 "SELECT account_id FROM folders WHERE id = ?1",
@@ -236,6 +271,36 @@ mod tests {
         assert_eq!(store.rules(acc).unwrap().iter().map(|r| r.id).collect::<Vec<_>>(), [Some(b)]);
         store.delete_rule(b).unwrap();
         assert!(store.rules(acc).unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_a_reviewed_destination_can_reattach_a_move_after_sync() {
+        let store = Store::open_in_memory().unwrap();
+        let account = store.insert_account(&sample_config("me@example.com")).unwrap();
+        let work = store.upsert_folder(account, "Work", Some("/"), None).unwrap();
+        store.set_uid_validity(work, 7).unwrap();
+        let mut rule = Rule {
+            id: None,
+            account,
+            field: RuleField::Subject,
+            contains: "plan".into(),
+            action: RuleAction::Move(work),
+            enabled: true,
+        };
+        let id = store.save_rule_as_shown(&rule, Some(7), false).unwrap();
+        rule.id = Some(id);
+        rule.contains = "new plan".into();
+        store.pause_moves_to(&store.folder(work).unwrap()).unwrap();
+        assert!(store.save_rule_as_shown(&rule, Some(7), false).is_err());
+        store.set_uid_validity(work, 8).unwrap();
+        assert!(store.save_rule_as_shown(&rule, Some(7), true).is_err());
+        let paused = &store.rules(account).unwrap()[0];
+        assert!(!paused.enabled);
+        assert_eq!(paused.action, RuleAction::DetachedMove);
+        assert_eq!(paused.contains, "plan");
+        assert_eq!(store.detached_move_paths(account).unwrap()[&id], "Work");
+        assert_eq!(store.save_rule_as_shown(&rule, Some(8), true).unwrap(), id);
+        assert_eq!(store.rules(account).unwrap(), [rule]);
     }
 
     #[test]

@@ -13,6 +13,7 @@ use crate::theme::{Theme, scaled};
 pub struct AboutUpdate {
     pub update: Update,
     pub check: UpdateCheck,
+    pub unsaved_contact: bool,
 }
 
 impl AboutUpdate {
@@ -20,6 +21,9 @@ impl AboutUpdate {
     pub fn status(&self) -> (String, Hsla) {
         let c = &self.check;
         match &self.update {
+            Update::Ready { .. } if self.unsaved_contact => {
+                return ("Close Settings and save or cancel the contact before restarting.".into(), Theme::warn());
+            }
             Update::Ready { version, .. } => {
                 return (format!("Rustle {version} is downloaded. Restart to finish."), Theme::accent());
             }
@@ -50,7 +54,7 @@ impl AboutUpdate {
     /// The big button: what it says, and whether it does anything now.
     pub fn button(&self) -> (String, bool) {
         match &self.update {
-            Update::Ready { .. } => ("Restart now".into(), true),
+            Update::Ready { .. } => ("Restart now".into(), !self.unsaved_contact),
             Update::Downloading(_) => ("Downloading…".into(), false),
             Update::Available(v) => (format!("Download {v}"), true),
             Update::None if self.check.checking => ("Checking…".into(), false),
