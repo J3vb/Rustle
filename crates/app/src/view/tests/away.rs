@@ -211,6 +211,13 @@ fn recover_contact_form(app: &mut TestAppContext, existing: bool) {
     cx.run_until_parked();
     assert!(cx.debug_bounds("contact-form").is_some());
     view.read_with(cx, |v, cx| assert!(v.contacts.read(cx).has_unsaved_contact(cx)));
+    view.update(cx, |v, cx| {
+        assert!(!v.prepare_main_close(cx));
+        v.quit_app(cx);
+        assert!(!v.has_quit);
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("contact-form-error").is_some());
     if let Some(id) = original {
         assert_eq!(store.own_contact(id).unwrap().unwrap().0, "Original");
     } else {
@@ -225,6 +232,33 @@ fn recover_contact_form(app: &mut TestAppContext, existing: bool) {
     let (name, emails) = store.own_contact(ids[0]).unwrap().unwrap();
     assert_eq!(name, "Alex");
     assert_eq!(emails, ["alex@example.org"]);
+    assert!(view.update(cx, |v, cx| v.keep_drafts_before_closing(cx)));
+}
+
+#[gpui::test]
+fn recovered_contact_survives_an_update_request_and_a_second_lock(cx: &mut TestAppContext) {
+    let security = security_with_password();
+    let contact = security.key.lock_contact(None, "Alex", "alex@example.org").unwrap();
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let into = seen.clone();
+    cx.update(|window, cx| {
+        cx.subscribe(&view, move |_, l: &Locked, _| into.borrow_mut().push(l.clone())).detach();
+        view.update(cx, |v, cx| {
+            v.use_security(Some(security.clone()), cx);
+            v.recover_contact(&contact, window, cx);
+            let ready = crate::state::Update::Ready { version: "0.9.0".into(), path: "r.exe".into() };
+            v.state.update = ready.clone();
+            v.update_clicked(&ready, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("contact-form-error").is_some());
+    view.update(cx, |v, cx| v.lock_now(Why::Asked, cx));
+    cx.run_until_parked();
+    let locked = seen.borrow();
+    let saved = locked[0].contact.as_ref().unwrap();
+    assert_eq!(security.key.unlock_contact(saved).unwrap(), (None, "Alex".into(), "alex@example.org".into()));
 }
 
 /// Setting a password in Settings turns locking on at once, without a restart.

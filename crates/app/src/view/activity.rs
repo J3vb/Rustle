@@ -179,6 +179,9 @@ impl MailView {
                 self.send_all(cmds);
             }
             crate::state::Update::Ready { path, version } => {
+                if self.contact_blocks_exit(cx) {
+                    return;
+                }
                 let reader_editing = self.readers.iter().any(|(_, w)| {
                     w.read(cx).is_ok_and(|r| {
                         r.compose.as_deref().is_some_and(|c| {

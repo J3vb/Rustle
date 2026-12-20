@@ -75,9 +75,23 @@ impl MailView {
         ready
     }
 
+    /// Contacts have no autosave. Let the user save or cancel the live form
+    /// before an exit or an update. Locking has its own encrypted recovery path.
+    pub(super) fn contact_blocks_exit(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.reader || !self.contacts.read(cx).has_unsaved_contact(cx) {
+            return false;
+        }
+        self.show_screen(super::Screen::Contacts, cx);
+        self.contacts.update(cx, |c, cx| c.finish_contact_first(cx));
+        true
+    }
+
     /// The main window closes for good: what is being written in it (or in a window of its
     /// own) is kept as a draft now, not after the next pause in typing that never comes.
     pub fn keep_drafts_before_closing(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.contact_blocks_exit(cx) {
+            return false;
+        }
         for compose in self.draft_editors(cx) {
             if !compose.update(cx, |c, cx| c.can_close(cx)) {
                 self.state.status = crate::state::Status::Error("A draft could not be saved. Check its window.".into());

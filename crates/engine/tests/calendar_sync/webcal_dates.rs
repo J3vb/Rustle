@@ -1,3 +1,5 @@
+//! A web calendar refresh must retain the previous file when a date cannot be read.
+
 use super::{FEED, feed, setup};
 
 #[tokio::test]

@@ -629,11 +629,7 @@ fn body_html(dom: &RcDom) -> String {
         }
     }
     let content = String::from_utf8(out).unwrap_or_default();
-    if struck {
-        format!(r#"<div style="text-decoration:line-through">{content}</div>"#)
-    } else {
-        content
-    }
+    if struck { format!(r#"<div style="text-decoration:line-through">{content}</div>"#) } else { content }
 }
 
 fn normalized_inline_style(attrs: &[html5ever::Attribute]) -> String {
