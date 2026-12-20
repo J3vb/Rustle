@@ -463,6 +463,58 @@ mod tests {
     }
 
     #[test]
+    fn an_unchanged_offline_close_keeps_disk_picks_available_for_review() {
+        for kind in ["new", "reply", "forward"] {
+            let store = Store::open_in_memory().unwrap();
+            let account = store.insert_account(&sample_config("me@example.org")).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("gone.pdf");
+            std::fs::write(&path, [42]).unwrap();
+            let token = "offline1";
+            let content = DraftContent {
+                kind: kind.into(),
+                files: vec![path.clone()],
+                file_tokens: vec!["first-pick".into()],
+                file_selection: 1,
+                server_account: Some(account),
+                server_token: Some(token.into()),
+                ..Default::default()
+            };
+            let id = store.save_draft_with_revision(None, account, &content, Some("first")).unwrap();
+            let outgoing = OutgoingDraft {
+                files: content.files.clone(),
+                file_tokens: content.file_tokens.clone(),
+                file_selection: content.file_selection,
+                upload_revision: Some("first".into()),
+                ..Default::default()
+            };
+            store.queue_draft_copy(account, token, &outgoing, b"complete").unwrap().unwrap();
+            std::fs::remove_file(&path).unwrap();
+            store.save_draft_with_revision(Some(id), account, &content, Some("second")).unwrap();
+            assert!(store.server_draft_jobs(account).unwrap().is_empty());
+            let reopened = store
+                .resume_draft(id, |raw| {
+                    assert_eq!(raw, b"complete");
+                    vec![OutgoingAttachment {
+                        filename: "gone.pdf".into(),
+                        mime: "application/pdf".into(),
+                        data: vec![42],
+                    }]
+                })
+                .unwrap()
+                .unwrap()
+                .content;
+            assert_eq!(reopened.kind, kind);
+            assert_eq!(reopened.files, [path]);
+            assert!(reopened.saved_attachments.is_empty());
+            let choice = reopened.file_placements.first().and_then(|slot| slot.older_copy.as_ref());
+            let copy = choice.expect("keep an explicit recovery choice for the missing file");
+            assert_eq!(store.draft_attachments(std::slice::from_ref(copy)).unwrap()[0].data, [42]);
+            assert!(store.server_draft_jobs(account).unwrap().is_empty());
+        }
+    }
+
+    #[test]
     fn only_a_complete_replacement_supersedes_the_local_forward_backup() {
         let store = Store::open_in_memory().unwrap();
         let account = store.insert_account(&sample_config("me@example.org")).unwrap();

@@ -114,6 +114,30 @@ fn addressbook_discovery_keeps_the_entire_split_href() {
     assert_eq!(home, Some("https://dav.example.org/dav/addressbooks/me/"));
 }
 
+#[test]
+fn calendar_home_set_keeps_each_resolved_href_in_order() {
+    let xml = r#"<multistatus xmlns="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+        <response><href>/p/</href><propstat><prop>
+            <c:calendar-home-set><href>/empty/</href><href>/da<!--split-->ta/</href></c:calendar-home-set>
+        </prop><status>HTTP/1.1 200 OK</status></propstat></response>
+    </multistatus>"#;
+    let rows = parse_multistatus(xml, &base()).unwrap();
+    let homes = rows[0].calendar_home.as_slice();
+    assert_eq!(homes, ["https://dav.example.org/empty/", "https://dav.example.org/data/"]);
+}
+
+#[test]
+fn addressbook_home_set_keeps_each_resolved_href_in_order() {
+    let xml = r#"<multistatus xmlns="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav">
+        <response><href>/p/</href><propstat><prop>
+            <c:addressbook-home-set><href>/empty/</href><href>/da<!--split-->ta/</href></c:addressbook-home-set>
+        </prop><status>HTTP/1.1 200 OK</status></propstat></response>
+    </multistatus>"#;
+    let rows = parse_multistatus(xml, &base()).unwrap();
+    let homes = rows[0].addressbook_home.as_slice();
+    assert_eq!(homes, ["https://dav.example.org/empty/", "https://dav.example.org/data/"]);
+}
+
 fn calendar_with(properties: &str) -> Result<Vec<RemoteCalendar>, ProtocolError> {
     let xml = format!(
         r#"<multistatus xmlns="DAV:" xmlns:c="{CALDAV}">

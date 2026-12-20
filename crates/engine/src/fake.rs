@@ -137,6 +137,8 @@ impl State {
 struct FakeContacts {
     /// `None`: no address book server.
     home: Option<String>,
+    homes: Vec<String>,
+    broken_homes: BTreeSet<String>,
     reject: bool,
     deny_old_home: bool,
     /// source → contact
@@ -157,6 +159,8 @@ struct FakeCalendar {
 struct FakeDav {
     /// The calendar home, found from any start URL. `None`: no calendar server.
     home: Option<String>,
+    homes: Vec<String>,
+    broken_homes: BTreeSet<String>,
     reject: bool,
     fail_writes: bool,
     held_put: Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>,
@@ -213,7 +217,24 @@ impl FakeBackend {
 
     /// Give the fake account a calendar server whose home is `home`.
     pub fn serve_contacts(&self, home: &str) {
-        self.state.lock().unwrap().contacts.home = Some(home.into());
+        let mut st = self.state.lock().unwrap();
+        st.contacts.home = Some(home.into());
+        st.contacts.homes.clear();
+    }
+
+    pub fn serve_contact_homes(&self, homes: &[&str]) {
+        let mut st = self.state.lock().unwrap();
+        st.contacts.home = homes.first().map(|home| (*home).into());
+        st.contacts.homes = homes.iter().map(|home| (*home).into()).collect();
+    }
+
+    pub fn break_contact_home(&self, home: &str, broken: bool) {
+        let mut st = self.state.lock().unwrap();
+        if broken {
+            st.contacts.broken_homes.insert(home.into());
+        } else {
+            st.contacts.broken_homes.remove(home);
+        }
     }
 
     /// A moved address book denies access to its old home, but discovery still works.
@@ -250,7 +271,24 @@ impl FakeBackend {
     }
 
     pub fn serve_calendars(&self, home: &str) {
-        self.state.lock().unwrap().dav.home = Some(home.into());
+        let mut st = self.state.lock().unwrap();
+        st.dav.home = Some(home.into());
+        st.dav.homes.clear();
+    }
+
+    pub fn serve_calendar_homes(&self, homes: &[&str]) {
+        let mut st = self.state.lock().unwrap();
+        st.dav.home = homes.first().map(|home| (*home).into());
+        st.dav.homes = homes.iter().map(|home| (*home).into()).collect();
+    }
+
+    pub fn break_calendar_home(&self, home: &str, broken: bool) {
+        let mut st = self.state.lock().unwrap();
+        if broken {
+            st.dav.broken_homes.insert(home.into());
+        } else {
+            st.dav.broken_homes.remove(home);
+        }
     }
 
     /// Run `f` once, the next time the calendar list is asked for.
@@ -268,7 +306,9 @@ impl FakeBackend {
 
     /// No calendar server any more: discovery finds nothing.
     pub fn stop_serving_calendars(&self) {
-        self.state.lock().unwrap().dav.home = None;
+        let mut st = self.state.lock().unwrap();
+        st.dav.home = None;
+        st.dav.homes.clear();
     }
 
     /// The calendar server refuses the login (like Google without calendar access).

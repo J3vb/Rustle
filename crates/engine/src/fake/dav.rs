@@ -27,14 +27,18 @@ impl DavSession for FakeBackend {
         })
     }
 
-    async fn list_calendars(&self, _home: &str) -> Result<Vec<RemoteCalendar>, EngineError> {
+    async fn list_calendars(&self, home: &str) -> Result<Vec<RemoteCalendar>, EngineError> {
         let hook = self.during_calendar_list.lock().unwrap().take();
         if let Some(f) = hook {
             f();
         }
         self.dav_state(|d| {
+            if d.broken_homes.contains(home) {
+                return Err(EngineError::Server("503: calendar home temporarily unavailable".into()));
+            }
             Ok(d.calendars
                 .iter()
+                .filter(|(url, _)| d.homes.is_empty() || url.starts_with(home))
                 .map(|(url, c)| RemoteCalendar {
                     url: url.clone(),
                     name: c.name.clone(),
@@ -188,13 +192,22 @@ impl crate::contacts::ContactSession for FakeBackend {
         if st.contacts.reject {
             return Err(EngineError::Auth("fake address book said 403".into()));
         }
-        if st.contacts.home.as_deref() != Some(home) {
+        if st.contacts.broken_homes.contains(home) {
+            return Err(EngineError::Server("503: address book home temporarily unavailable".into()));
+        }
+        if st.contacts.home.as_deref() != Some(home) && !st.contacts.homes.iter().any(|url| url == home) {
             if st.contacts.deny_old_home {
                 return Err(EngineError::Auth("403: old address book".into()));
             }
             return Err(EngineError::Server("404: address book moved".into()));
         }
-        Ok(st.contacts.cards.values().map(|c| (c.source.clone(), c.etag.clone())).collect())
+        Ok(st
+            .contacts
+            .cards
+            .values()
+            .filter(|card| st.contacts.homes.is_empty() || card.source.starts_with(home))
+            .map(|card| (card.source.clone(), card.etag.clone()))
+            .collect())
     }
 
     async fn fetch_contacts(&self, sources: &[String]) -> Result<Vec<RemoteContact>, EngineError> {

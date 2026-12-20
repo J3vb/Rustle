@@ -306,6 +306,121 @@ fn an_uncertain_older_file_needs_an_explicit_choice_after_reopening(cx: &mut Tes
 }
 
 #[gpui::test]
+fn new_mail_can_restore_an_offline_file_after_restart(cx: &mut TestAppContext) {
+    offline_disk_attachment(cx, false, false);
+}
+
+#[gpui::test]
+fn a_reply_can_restore_an_offline_file_after_restart(cx: &mut TestAppContext) {
+    offline_disk_attachment(cx, true, false);
+}
+
+#[gpui::test]
+fn reselecting_the_same_path_does_not_restore_the_previous_offline_file(cx: &mut TestAppContext) {
+    offline_disk_attachment(cx, false, true);
+}
+
+fn offline_disk_attachment(cx: &mut TestAppContext, reply: bool, reselected: bool) {
+    use rustle_domain::OutgoingAttachment;
+    use rustle_protocol::{mime::all_attachments, smtp::compose_draft};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("mail.db");
+    let file = dir.path().join("notes.txt");
+    let key = rustle_storage::DbKey::generate().unwrap();
+    std::fs::write(&file, b"original").unwrap();
+    let (account, id, replying_to) = {
+        let store = Store::open(&db, &key).unwrap();
+        let account = store.insert_account(&preset(Provider::Telenet, "me@telenet.be", "Me")).unwrap();
+        store.upsert_folder(account, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+        deliver_new(&store, 1, "Anna", "Original message");
+        let (view, rec, cx) = open_with(cx, store.clone());
+        let replying_to = if reply {
+            let message = open_first_with_body(&view, cx, RAW_WITH_ATTACHMENT);
+            cx.simulate_keystrokes("ctrl-r");
+            cx.simulate_input("Thanks!");
+            Some(message)
+        } else {
+            cx.simulate_keystrokes("ctrl-n");
+            cx.simulate_input("anna@example.be");
+            None
+        };
+        compose_of(&view, cx).unwrap().update(cx, |c, cx| c.add_files([file.clone()], cx));
+        rec.take();
+        cx.simulate_keystrokes("escape");
+        let id = store.list_drafts().unwrap()[0].id;
+        let commands = rec.take();
+        let [Command::SaveDraftOnServer { draft, token, .. }] = commands.as_slice() else {
+            panic!("{commands:?}");
+        };
+        assert_eq!(draft.files.as_slice(), std::slice::from_ref(&file));
+        assert!(draft.attachments_from.is_none());
+        let part = OutgoingAttachment {
+            filename: "notes.txt".into(),
+            mime: "text/plain".into(),
+            data: std::fs::read(&file).unwrap(),
+        };
+        let raw = compose_draft("Me", "me@telenet.be", draft, &[part], token).unwrap();
+        let upload = store.queue_draft_copy(account, token, draft, &raw).unwrap().unwrap();
+        assert_eq!(store.server_draft_job(account, upload).unwrap(), Some((token.clone(), Some(raw))));
+        if reselected {
+            view.update(cx, |v, cx| v.resume_draft(id, cx));
+            cx.run_until_parked();
+            std::fs::write(&file, b"revision").unwrap();
+            compose_of(&view, cx).unwrap().update(cx, |c, cx| c.add_files([file.clone()], cx));
+            cx.simulate_keystrokes("escape");
+            assert_eq!(server_token(&rec.take()), (account, token.clone()));
+        }
+        std::fs::remove_file(&file).unwrap();
+        view.update(cx, |v, cx| v.resume_draft(id, cx));
+        cx.run_until_parked();
+        assert!(compose_of(&view, cx).is_some());
+        rec.take();
+        cx.simulate_keystrokes("escape");
+        assert!(compose_of(&view, cx).is_none());
+        assert!(rec.take().is_empty());
+        assert!(store.server_draft_jobs(account).unwrap().is_empty());
+        cx.update(|window, _| window.remove_window());
+        cx.run_until_parked();
+        (account, id, replying_to)
+    };
+
+    let store = Store::open(&db, &key).unwrap();
+    let (view, rec, cx) = open_with(cx, store.clone());
+    view.update(cx, |v, cx| v.resume_draft(id, cx));
+    cx.run_until_parked();
+    let content = store.get_draft(id).unwrap().unwrap().content;
+    assert_eq!(content.kind, if reply { "reply" } else { "new" });
+    assert_eq!(content.replying_to, replying_to);
+    assert!(content.saved_attachments.is_empty());
+    assert_eq!(content.files, [file]);
+    assert!(store.server_draft_jobs(account).unwrap().is_empty());
+    rec.take();
+    if reselected {
+        assert!(cx.debug_bounds("restore-file-0").is_none());
+        cx.simulate_keystrokes("ctrl-enter escape");
+        assert!(rec.take().is_empty());
+    } else {
+        assert!(cx.debug_bounds("restore-file-0").is_some());
+        click(cx, "restore-file-0");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape");
+        let commands = rec.take();
+        let [Command::SaveDraftOnServer { draft, token, .. }] = commands.as_slice() else {
+            panic!("{commands:?}");
+        };
+        assert_eq!(draft.replying_to, replying_to);
+        assert!(draft.files.is_empty());
+        let parts = store.draft_attachments(&draft.saved_attachments).unwrap();
+        let raw = compose_draft("Me", "me@telenet.be", draft, &parts, token).unwrap();
+        let restored = all_attachments(&raw);
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].filename, "notes.txt");
+        assert_eq!(restored[0].data, b"original");
+    }
+}
+
+#[gpui::test]
 fn a_kept_draft_goes_to_the_server_and_its_copy_goes_when_sent(cx: &mut TestAppContext) {
     let (view, rec, cx) = open_with(cx, store_with_mail());
     cx.simulate_keystrokes("ctrl-n");

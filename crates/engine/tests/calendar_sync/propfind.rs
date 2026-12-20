@@ -126,3 +126,47 @@ async fn check_statuses(statuses: &str) {
     assert_eq!(s.store.calendar_ctag(id).unwrap().as_deref(), Some("c2"));
     assert_eq!(s.store.calendar_object(id, &url).unwrap(), Some(("v2".into(), changed)));
 }
+
+#[tokio::test]
+async fn a_moved_calendar_keeps_cached_events_until_its_new_home_is_read() {
+    const MOVED_HOME: &str = "https://dav.example.org/cal/moved/";
+    const MOVED: &str = "https://dav.example.org/cal/moved/work/";
+    let s = setup();
+    let account = s.account.id;
+    let old_event = format!("{WORK}1.ics");
+    let moved_event = format!("{MOVED}1.ics");
+    let original = ics("1", "Standup");
+    s.server.serve_calendars(HOME);
+    s.server.add_calendar(WORK, "Work");
+    s.server.put_event(WORK, &old_event, &original);
+    assert_eq!(s.sync_at(1000).await.unwrap().fetched, 1);
+    assert_eq!(s.store.dav_endpoint(account, CALDAV).unwrap().unwrap().url.as_deref(), Some(HOME));
+    let old_id = s.work_id();
+    let previous = s.store.calendar_object(old_id, &old_event).unwrap();
+
+    s.server.remove_calendar(WORK);
+    s.server.serve_calendar_homes(&[HOME, MOVED_HOME]);
+    s.server.add_calendar(MOVED, "Work");
+    s.server.put_event(MOVED, &moved_event, &original);
+    s.server.break_calendar_home(MOVED_HOME, true);
+    let sync = |now| sync_calendars_at(&s.store, &s.server, s.creds.as_ref(), &s.account, now);
+    let failed = sync(1100).await;
+    assert_eq!(s.store.calendar_object(old_id, &old_event).unwrap(), previous);
+    assert!(failed.is_err());
+
+    s.server.break_calendar_home(MOVED_HOME, false);
+    s.server.break_calendar(MOVED, true);
+    assert_eq!(s.sync_at(1200).await.unwrap().failed, 1);
+    assert_eq!(s.store.calendar_object(old_id, &old_event).unwrap(), previous);
+    s.server.break_calendar(MOVED, false);
+    assert_eq!(s.sync_at(1300).await.unwrap().fetched, 1);
+    let calendars = s.store.list_calendars(account).unwrap();
+    assert_eq!(calendars.len(), 1);
+    assert_eq!(calendars[0].url, MOVED);
+    let moved_id = calendars[0].id;
+    assert_eq!(s.store.calendar_objects(moved_id).unwrap(), [original]);
+
+    s.server.delete_event(MOVED, &moved_event);
+    assert_eq!(s.sync_at(1400).await.unwrap().removed, 1);
+    assert!(s.store.calendar_objects(moved_id).unwrap().is_empty());
+}
