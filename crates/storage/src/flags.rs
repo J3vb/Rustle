@@ -133,6 +133,7 @@ impl Store {
         let mut changed = 0;
         {
             const COPIES: &str = "id != ?1 AND message_id_header IS NOT NULL
+                AND folder_id != (SELECT folder_id FROM messages WHERE id = ?1)
                 AND message_id_header = (SELECT message_id_header FROM messages WHERE id = ?1)
                 AND folder_id IN (SELECT id FROM folders WHERE account_id =
                     (SELECT f.account_id FROM messages m JOIN folders f ON f.id = m.folder_id WHERE m.id = ?1))";

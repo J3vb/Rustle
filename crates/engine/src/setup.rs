@@ -15,6 +15,9 @@ mod attempt;
 mod password;
 pub use attempt::SetupAttempt;
 
+pub const ACCOUNT_REMOVAL_WARNING: &str =
+    "Removal permanently deletes local drafts and all Outbox mail, including scheduled messages.";
+
 pub struct AccountSetup<'a> {
     pub store: &'a Store,
     pub backend: &'a dyn MailBackend,
@@ -219,10 +222,20 @@ impl AccountSetup<'_> {
         .await
     }
 
-    /// Delete the account, its mail cache and its secrets.
+    /// Delete the account, its mail cache and its secrets after confirmation in the app.
     pub fn remove(&self, account: AccountId) -> Result<(), EngineError> {
+        self.remove_with_confirmation(account, || Ok(()))
+    }
+
+    /// If there is local mail to lose, check for explicit consent before changing anything.
+    /// The callback runs under the writer lock and must not prompt or re-enter the store.
+    pub fn remove_with_confirmation(
+        &self,
+        account: AccountId,
+        confirm_loss: impl FnOnce() -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
         let existing = self.store.get_account(account)?;
-        self.store.delete_account_with(account, &existing.config, || {
+        self.store.delete_account_after_check(account, &existing.config, confirm_loss, || {
             // Stop a pending token refresh before touching the keyring.
             self.credentials.invalidate(account);
             password::stage_removal(self.secrets, account)

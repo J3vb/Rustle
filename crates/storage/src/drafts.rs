@@ -59,16 +59,20 @@ pub(crate) fn write_draft(
     // superseded version after a restart. Leave offline deletes untouched.
     if let (Some(previous), Some(token)) = (id, &content.server_token) {
         let owner = content.server_account.unwrap_or(account);
-        // A missing file can prevent a new snapshot even on an unchanged close.
-        // Keep a complete forward available for local recovery only. Its layout
-        // still has to match before any disk attachment can be restored.
+        // A close can change sender before the first autosave. Read the owner
+        // from the stored draft before drafts_move_copy turns its upload into
+        // a delete. The new sender may never manage to read the files.
         if content.attachments_from.is_some() {
             conn.execute(
                 "INSERT OR REPLACE INTO draft_forward_copies (draft_id, raw, forward_layout)
-                 SELECT ?3, raw, forward_layout FROM queued_server_drafts
-                  WHERE account_id = ?1 AND token = ?2 AND raw IS NOT NULL
-                    AND EXISTS (SELECT 1 FROM drafts WHERE id = ?3 AND (data <> ?4 OR ?5 IS NOT NULL))",
-                params![owner.0, token, previous.0, data, revision],
+                 SELECT d.id, j.raw, j.forward_layout FROM drafts d
+                 JOIN queued_server_drafts j ON CASE WHEN json_valid(d.data) THEN
+                    j.account_id = coalesce(json_extract(d.data, '$.server_account'), d.account_id)
+                    AND j.token = json_extract(d.data, '$.server_token')
+                 ELSE 0 END
+                 WHERE d.id = ?1 AND j.token = ?2 AND j.raw IS NOT NULL
+                   AND (d.data <> ?3 OR ?4 IS NOT NULL OR d.account_id <> ?5)",
+                params![previous.0, token, data, revision, account.0],
             )?;
         }
         conn.execute(

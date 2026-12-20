@@ -1,47 +1,26 @@
 //! Exercise the real CalDAV parser before calendar reconciliation touches the store.
 
 use rustle_engine::{EngineError, ImapBackend};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
 use super::*;
 
-async fn partial_listing(server: TcpListener, properties: &str) {
-    let (stream, _) = server.accept().await.unwrap();
-    let mut request = BufReader::new(stream);
-    let mut line = String::new();
-    request.read_line(&mut line).await.unwrap();
-    assert!(line.starts_with("PROPFIND /home/ "));
-    let mut length = 0;
-    loop {
-        line.clear();
-        assert_ne!(request.read_line(&mut line).await.unwrap(), 0);
-        if line == "\r\n" {
-            break;
-        }
-        if let Some((key, value)) = line.split_once(':')
-            && key.eq_ignore_ascii_case("content-length")
-        {
-            length = value.trim().parse().unwrap();
-        }
-    }
-    let mut body = vec![0; length];
-    request.read_exact(&mut body).await.unwrap();
-    assert!(String::from_utf8(body).unwrap().contains("supported-calendar-component-set"));
+#[path = "../support/dav.rs"]
+mod dav;
 
+async fn listing(server: &TcpListener, properties: &str) {
     let xml = format!(
         r#"<multistatus xmlns="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
       <response><href>/home/</href><propstat><prop>
        <resourcetype><collection/></resourcetype>
+       <c:supported-calendar-component-set> <!-- empty --> </c:supported-calendar-component-set>
       </prop><status>HTTP/1.1 200 OK</status></propstat></response>
       <response><href>/home/work/</href><propstat><prop>
        {properties}
       </prop><status>HTTP/1.1 200 OK</status></propstat></response>
     </multistatus>"#
     );
-    let len = xml.len();
-    let reply = format!("HTTP/1.1 207 Multi-Status\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{xml}");
-    request.get_mut().write_all(reply.as_bytes()).await.unwrap();
+    dav::reply(server, "PROPFIND /home/ ", "supported-calendar-component-set", &xml).await;
 }
 
 #[tokio::test]
@@ -68,6 +47,8 @@ async fn contradictory_resource_types_cannot_remove_an_existing_calendar() {
         check_preserved(&properties).await;
     }
     check_preserved("<resourcetype><collection/><calendar/></resourcetype>").await;
+    let text = "<c:supported-calendar-component-set> VEVENT </c:supported-calendar-component-set>";
+    check_preserved(&format!("<resourcetype><collection/></resourcetype>{text}")).await;
 }
 
 async fn check_preserved(properties: &str) {
@@ -86,10 +67,21 @@ async fn check_preserved(properties: &str) {
     let before = s.store.list_calendars(account).unwrap();
 
     let sync = sync_calendars_at(&s.store, &ImapBackend, s.creds.as_ref(), &s.account, 1100);
-    let run = async { tokio::join!(sync, partial_listing(server, properties)) };
+    let run = async { tokio::join!(sync, listing(&server, properties)) };
     let (result, ()) = tokio::time::timeout(Duration::from_secs(10), run).await.unwrap();
     assert!(matches!(result, Err(EngineError::Server(s)) if s.contains("incomplete calendar listing")));
     assert_eq!(s.store.list_calendars(account).unwrap(), before);
     assert_eq!(s.store.calendar_ctag(id).unwrap().as_deref(), Some("c1"));
-    assert_eq!(s.store.calendar_object(id, &url).unwrap(), Some(("v1".into(), file)));
+    let previous = Some(("v1".into(), file));
+    assert_eq!(s.store.calendar_object(id, &url).unwrap(), previous);
+
+    let valid = r#"<resourcetype><collection/><c:calendar/></resourcetype>
+        <displayname>Work</displayname><getctag xmlns="http://calendarserver.org/ns/">c1</getctag>
+        <c:supported-calendar-component-set><c:comp name="VEVENT"/></c:supported-calendar-component-set>"#;
+    let retry = sync_calendars_at(&s.store, &ImapBackend, s.creds.as_ref(), &s.account, 1200);
+    let run = async { tokio::join!(retry, listing(&server, valid)) };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(10), run).await.unwrap();
+    let report = result.unwrap().unwrap();
+    assert_eq!((report.calendars, report.failed, report.fetched), (1, 0, 0));
+    assert_eq!(s.store.calendar_object(id, &url).unwrap(), previous);
 }

@@ -279,6 +279,8 @@ fn engine_syncs_calendars_after_mail() {
 fn check_calendar_round(mail_offline: bool, calendar_broken: bool) {
     let s = setup();
     s.server.unreachable(mail_offline);
+    s.server.serve_contacts("https://dav.example.org/contacts/");
+    s.server.put_contact("1", "Ann Janssens", &["ann@example.net"]);
     s.server.break_calendar(WORK, calendar_broken);
     s.server.serve_calendars(HOME);
     s.server.add_calendar(WORK, "Work");
@@ -300,6 +302,12 @@ fn check_calendar_round(mail_offline: bool, calendar_broken: bool) {
     } else {
         assert_eq!(seen.last(), Some(&Event::CalendarSynced { account: s.account.id, changed: true }));
     }
+    let contacts = rt
+        .block_on(async { tokio::time::timeout(Duration::from_secs(5), handle.events.recv()).await })
+        .expect("contacts event after calendar even when mail failed")
+        .unwrap();
+    assert_eq!(contacts, Event::ContactsSynced { account: s.account.id, changed: true });
+    assert!(s.store.suggest_addresses("ann").unwrap().iter().any(|a| a.email == "ann@example.net"));
     handle.shutdown();
 }
 

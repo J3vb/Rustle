@@ -48,7 +48,102 @@ impl Drop for PendingMove {
     }
 }
 
+// Hold the writer lock between checking the mailbox and mutating its cache.
+fn check_folder(tx: &rusqlite::Transaction<'_>, f: &Folder, validity: Option<u32>) -> Result<()> {
+    if !tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM folders
+         WHERE id = ?1 AND account_id = ?2 AND path = ?3 AND (?4 IS NULL OR uid_validity = ?4))",
+        params![f.id.0, f.account_id.0, f.path, validity],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Err(StoreError::NotFound("folder changed during sync".into()));
+    }
+    Ok(())
+}
+
 impl Store {
+    /// Record the server's UIDVALIDITY. If it changed, every cached UID is
+    /// meaningless, so the folder's messages are dropped. Returns true if they were.
+    #[tracing::instrument(skip(self))]
+    pub fn set_uid_validity(&self, folder: FolderId, uid_validity: u32) -> Result<bool> {
+        self.record_validity(folder, None, uid_validity)
+    }
+
+    /// Reject a late EXAMINE for a path that no longer names this local folder.
+    pub fn set_sync_validity(&self, expected: &Folder, uid_validity: u32) -> Result<bool> {
+        self.record_validity(expected.id, Some(expected), uid_validity)
+    }
+
+    fn record_validity(&self, folder: FolderId, expected: Option<&Folder>, uid_validity: u32) -> Result<bool> {
+        let mut conn = self.conn();
+        let tx = write_tx(&mut conn)?;
+        if let Some(f) = expected {
+            check_folder(&tx, f, None)?;
+        }
+        // A targeted refresh can bypass LIST. A reused name must not reset
+        // the cached mailbox before its temporary name has been checked.
+        let (old, pending): (Option<i64>, bool) = tx.query_row(
+            "SELECT uid_validity, EXISTS(SELECT 1 FROM pending_folder_renames WHERE folder_id = ?1)
+             FROM folders WHERE id = ?1",
+            [folder.0],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if pending {
+            return Err(StoreError::InvalidInput("Folder recovery pending. Sync and try again."));
+        }
+        let reset = matches!(old, Some(v) if v as u32 != uid_validity);
+        if reset {
+            // Only renumbering needs restoration. An ordinary removal (including a
+            // server-side move) ends the snooze no matter which folder syncs first.
+            tx.execute(
+                "INSERT INTO snoozed_kept (folder_id, message_id_header, until)
+                 SELECT m.folder_id, m.message_id_header, max(s.until)
+                 FROM snoozed s JOIN messages m ON m.id = s.message_id
+                 WHERE m.folder_id = ?1 AND m.message_id_header IS NOT NULL
+                 GROUP BY m.folder_id, m.message_id_header
+                 ON CONFLICT (folder_id, message_id_header) DO UPDATE SET until = excluded.until",
+                [folder.0],
+            )?;
+            let n = tx.execute("DELETE FROM messages WHERE folder_id = ?1", [folder.0])?;
+            tx.execute(
+                "UPDATE folders SET uid_validity = ?2, highest_seen_uid = NULL, last_synced = NULL,
+                    sync_mark = NULL, older_on_server = 0 WHERE id = ?1",
+                params![folder.0, uid_validity as i64],
+            )?;
+            tracing::info!(old = ?old, new = uid_validity, dropped = n, "UIDVALIDITY changed, folder cache reset");
+        } else {
+            tx.execute("UPDATE folders SET uid_validity = ?2 WHERE id = ?1", params![folder.0, uid_validity as i64])?;
+        }
+        tx.commit()?;
+        Ok(reset)
+    }
+
+    pub fn delete_uids(&self, folder: FolderId, uids: &[u32]) -> Result<usize> {
+        self.remove_uids(folder, None, uids)
+    }
+
+    /// A UID list is authoritative only for the mailbox and generation we examined.
+    pub fn delete_sync_uids(&self, expected: &Folder, validity: u32, uids: &[u32]) -> Result<usize> {
+        self.remove_uids(expected.id, Some((expected, validity)), uids)
+    }
+
+    fn remove_uids(&self, folder: FolderId, expected: Option<(&Folder, u32)>, uids: &[u32]) -> Result<usize> {
+        let mut conn = self.conn();
+        let tx = write_tx(&mut conn)?;
+        if let Some((f, validity)) = expected {
+            check_folder(&tx, f, Some(validity))?;
+        }
+        let mut n = 0;
+        {
+            let mut stmt = tx.prepare("DELETE FROM messages WHERE folder_id = ?1 AND uid = ?2")?;
+            for uid in uids {
+                n += stmt.execute(params![folder.0, *uid as i64])?;
+            }
+        }
+        tx.commit()?;
+        Ok(n)
+    }
+
     /// The engine calls this once on startup, in case the previous run ended mid-move.
     pub fn clear_pending_moves(&self) -> Result<()> {
         self.conn().execute("DELETE FROM pending_moves", [])?;
@@ -300,15 +395,8 @@ impl Store {
     ) -> Result<Vec<(u32, MessageId)>> {
         let mut conn = self.conn();
         let tx = write_tx(&mut conn)?;
-        if let Some((f, validity)) = expected
-            && !tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM folders
-                 WHERE id = ?1 AND account_id = ?2 AND path = ?3 AND uid_validity = ?4)",
-                params![folder.0, f.account_id.0, f.path, validity],
-                |r| r.get::<_, bool>(0),
-            )?
-        {
-            return Err(StoreError::NotFound("folder changed during sync".into()));
+        if let Some((f, validity)) = expected {
+            check_folder(&tx, f, Some(validity))?;
         }
         let mut added = Vec::new();
         {

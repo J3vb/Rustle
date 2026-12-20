@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rustle_domain::{AccountId, CalendarId};
+use rustle_domain::{AccountId, CalendarId, OutboxId};
 use tracing::{info, warn};
 
 use super::{Engine, Event};
@@ -144,7 +144,7 @@ impl Engine {
         invite: &str,
         answer: rustle_calendar::Answer,
         mut draft: rustle_domain::OutgoingDraft,
-    ) -> Result<QueuedReply, EngineError> {
+    ) -> Result<OutboxId, EngineError> {
         let request = rustle_calendar::read_invite(invite)
             .filter(|i| i.method == rustle_calendar::Method::Request)
             .ok_or_else(|| EngineError::Invalid("not a meeting invitation".into()))?;
@@ -162,28 +162,25 @@ impl Engine {
             answered_at: chrono::Utc::now().timestamp(),
         };
         let key = rustle_calendar::answer_key(&request.event);
-        let id = self.cfg.store.queue_invite_answer(account, &draft, &key, &choice)?.ok_or_else(|| {
+        let calendar = Some((invite, sender.as_str()));
+        self.cfg.store.queue_invite_reply(account, &draft, &key, &choice, calendar)?.ok_or_else(|| {
             EngineError::Invalid("another reply is being sent or you already answered a newer invitation".into())
-        })?;
-        let key = rustle_storage::InviteAnswer::key_for(&key, draft.from.as_ref());
-        Ok(QueuedReply { id, key, sender })
+        })
     }
 
     /// The attachment-free validation and transaction are local. Finish them in command
-    /// order, before accepting another answer or shutting down. Only CalDAV can wait.
+    /// order, before accepting another answer or shutting down.
     pub(super) async fn queue_invite_answer(
-        self: &Arc<Self>,
+        &self,
         account: AccountId,
         invite: String,
         answer: rustle_calendar::Answer,
         draft: rustle_domain::OutgoingDraft,
-        busy: &mut tokio::task::JoinSet<()>,
     ) {
         match self.queue_reply(account, &invite, answer, draft).await {
-            Ok(reply) => {
-                let _ = self.events.send(Event::SendQueued { account, id: reply.id }).await;
+            Ok(id) => {
+                let _ = self.events.send(Event::SendQueued { account, id }).await;
                 self.outbox_wake.notify_one();
-                busy.spawn(self.clone().write_invite_answer(account, invite, answer, reply));
             }
             Err(e) => {
                 warn!(%account, error = %e, "invitation reply refused before queueing");
@@ -193,36 +190,44 @@ impl Engine {
         }
     }
 
-    async fn write_invite_answer(
-        self: Arc<Self>,
-        account: AccountId,
-        invite: String,
-        answer: rustle_calendar::Answer,
-        reply: QueuedReply,
-    ) {
+    /// Called only after SMTP acceptance, including accepted replies recovered on startup.
+    pub(super) async fn write_invite_answer(self: Arc<Self>, id: OutboxId) {
         let cfg = &self.cfg;
-        let result = {
-            let lock = self.calendar_lock(account);
-            let _guard = lock.lock().await;
-            // A reply may have been cancelled or superseded during sync. Even
-            // identical answers in the same second have distinct Outbox IDs.
-            match cfg.store.invite_reply_current(account, &reply.key, reply.id) {
-                Ok(false) => return,
-                Err(e) => Err(EngineError::from(e)),
-                Ok(true) => {
-                    crate::calendar::write_invite_answer_as(
-                        &cfg.store,
-                        cfg.backend.as_ref(),
-                        cfg.credentials.as_ref(),
-                        account,
-                        &invite,
-                        answer,
-                        Some(&reply),
-                    )
-                    .await
-                }
+        let job = match cfg.store.calendar_reply(id) {
+            Ok(Some(job)) => job,
+            // Already completed, superseded or sent by a version without deferred writes.
+            Ok(None) => return,
+            Err(e) => {
+                let failure = Event::InviteAnswerNotWritten { error: e.to_string(), needs_sign_in: false };
+                let _ = self.events.send(failure).await;
+                return;
             }
         };
+        let account = job.account;
+        let result = if job.started {
+            Err(EngineError::Invalid("Rustle closed during the calendar update. Check your calendar.".into()))
+        } else if let Some(answer) = rustle_calendar::Answer::from_name(&job.answer) {
+            let lock = self.calendar_lock(account);
+            let _guard = lock.lock().await;
+            let reply = QueuedReply { id, key: job.key, sender: job.sender };
+            crate::calendar::write_invite_answer_as(
+                &cfg.store,
+                cfg.backend.as_ref(),
+                cfg.credentials.as_ref(),
+                account,
+                &job.invite,
+                answer,
+                Some(&reply),
+            )
+            .await
+        } else {
+            Err(EngineError::Invalid("Unknown invitation answer".into()))
+        };
+        match cfg.store.finish_calendar_reply(id) {
+            Ok(false) => return,
+            Ok(true) => {}
+            Err(e) => warn!(error = %e, "could not retire calendar reply"),
+        }
         match result {
             Ok(written) => {
                 let _ = self.events.send(Event::InviteAnswerWritten { account, written }).await;

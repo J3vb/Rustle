@@ -387,3 +387,46 @@ fn mail_read_on_a_phone_still_runs_rules_without_a_notification() {
     }
     assert!(new_mail_subjects(&events).is_empty());
 }
+
+#[tokio::test]
+async fn late_examine_and_uid_list_preserve_a_renamed_mailbox_and_its_pending_wake() {
+    for late_examine in [true, false] {
+        let s = setup();
+        s.server.add_folder("Work", None);
+        let uid = s.server.deliver("Work", "keep me", "x@example.com", 1);
+        s.sync().await;
+        let work = folder_id(&s, "Work");
+        let id = s.store.list_messages(work, 1, 0).unwrap()[0].id;
+        let validity = s.store.folder_sync_state(work).unwrap().uid_validity;
+        s.store.snooze(&[id], 100).unwrap();
+        s.store.unsnooze(&[id]).unwrap();
+        let store = s.store.clone();
+        let account = s.account.id;
+        let rename = move || {
+            store.rename_folder(account, "Work", "New", "/").unwrap();
+            store.upsert_folder(account, "Work", Some("/"), None).unwrap();
+        };
+        if late_examine {
+            s.server.reset_uid_validity("Work");
+            s.server.before_next_examine(rename);
+            let result = rustle_engine::load_older(
+                &s.store,
+                &s.server,
+                s.creds.as_ref(),
+                &s.account,
+                work,
+                &SyncOptions::default(),
+            )
+            .await;
+            assert!(result.is_err());
+        } else {
+            s.server.expunge("Work", uid);
+            s.server.after_next_uid_list(rename);
+            assert!(!s.sync().await.folder_errors.is_empty());
+        }
+        assert_eq!(s.store.folder(work).unwrap().path, "New");
+        assert_eq!(s.store.folder_sync_state(work).unwrap().uid_validity, validity);
+        assert_eq!(s.store.message_location(id).unwrap().uid, uid);
+        assert!(s.store.has_pending_wake(id).unwrap());
+    }
+}

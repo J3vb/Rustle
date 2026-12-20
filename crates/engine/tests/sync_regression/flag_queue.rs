@@ -537,3 +537,42 @@ async fn an_interrupted_rename_blocks_only_its_own_part_of_a_bulk_change() {
     assert!(pool.set_flags(id, read()).await.unwrap().seen);
     assert!(s.server.flags("Work", work_uid).unwrap().seen);
 }
+
+#[tokio::test]
+async fn same_folder_message_id_collision_cannot_acknowledge_another_wake() {
+    for bulk in [false, true] {
+        let s = setup();
+        s.server.add_folder("All", Some(FolderRole::All));
+        let deliver = |recipient: &str| {
+            let raw = b"Message-ID: <collision@example.org>\r\nSubject: Notice\r\n\r\nHello";
+            let uid = s.server.deliver_with_raw("INBOX", "Notice", "a@example.org", 100, raw.to_vec());
+            s.server.set_recipient("INBOX", uid, recipient);
+            s.server.set_flags("INBOX", uid, Flags { seen: true, ..Default::default() });
+            uid
+        };
+        let a = deliver("first@example.org");
+        let b = deliver("second@example.org");
+        s.sync().await;
+        let mail = s.store.list_messages(s.inbox().id, 10, 0).unwrap();
+        let find = |uid| mail.iter().find(|m| m.uid == uid).unwrap();
+        assert_eq!(find(a).message_id_header.as_deref(), Some("<collision@example.org>"));
+        assert_eq!(find(a).message_id_header, find(b).message_id_header);
+        let (first, second) = (find(a).id, find(b).id);
+        s.store.snooze(&[first], 100).unwrap();
+        s.server.unreachable(true);
+        let due = s.store.take_due_snoozes(100).unwrap();
+        assert!(s.pool().set_flags_many(&due, unread()).await.error.is_some());
+        s.server.unreachable(false);
+        let pool = s.pool();
+        if bulk {
+            assert!(pool.set_flags_many(&[second], unread()).await.error.is_none());
+        } else {
+            pool.set_flags(second, unread()).await.unwrap();
+        }
+        assert!(s.store.has_pending_wake(first).unwrap());
+        assert!(s.server.flags("INBOX", a).unwrap().seen);
+        assert!(pool.set_flags_many(&[first], unread()).await.error.is_none());
+        assert!(!s.store.has_pending_wake(first).unwrap());
+        assert!(!s.server.flags("INBOX", a).unwrap().seen);
+    }
+}

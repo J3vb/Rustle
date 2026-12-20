@@ -1,4 +1,4 @@
-//! Contact sync against the in-memory fake server.
+//! Contact sync against the in-memory fake server and loopback CardDAV.
 
 #![expect(clippy::unwrap_used, reason = "test helpers: a panic is the failure message")]
 
@@ -9,6 +9,9 @@ use rustle_domain::{Account, Provider};
 use rustle_engine::contacts::{CARDDAV, CONTACTS_EVERY_SECS, RETRY_MISSING_SECS, sync_contacts_at};
 use rustle_engine::fake::FakeBackend;
 use rustle_storage::Store;
+
+#[path = "contact_sync/carddav.rs"]
+mod carddav;
 
 struct Setup {
     store: Store,

@@ -93,7 +93,25 @@ fn changed_servers_go_along_with_the_sign_in(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn removing_an_account_warns_about_local_mail_before_sending_the_command(cx: &mut TestAppContext) {
-    let (view, rec, cx) = open_with(cx, store_with_mail());
+    use rustle_accounts::{FakeAuthorizer, SecretKind, SecretStore};
+    use rustle_domain::{DraftContent, OutgoingDraft};
+    use rustle_engine::setup::AccountSetup;
+
+    let store = store_with_mail();
+    let account = store.list_accounts().unwrap()[0].id;
+    let other = store.insert_account(&preset(Provider::Telenet, "other@example.org", "Other")).unwrap();
+    let keep = store.get_account(other).unwrap();
+    let secrets = Arc::new(MemorySecrets::default());
+    let draft = DraftContent { subject: "Unfinished".into(), ..Default::default() };
+    let mail = OutgoingDraft { send_at: Some(4_000_000_000_000), subject: "Later".into(), ..Default::default() };
+    for id in [account, other] {
+        secrets.set(id, SecretKind::Password, "saved").unwrap();
+        store.save_draft(None, id, &draft).unwrap();
+        store.outbox_add(id, &mail, None).unwrap();
+    }
+    let drafts = store.list_drafts().unwrap();
+    let queued = store.outbox_list().unwrap();
+    let (view, rec, cx) = open_with(cx, store.clone());
     open_account_dialog(cx);
     let at = center(cx, "form-remove");
     cx.simulate_click(at, Modifiers::none());
@@ -103,6 +121,25 @@ fn removing_an_account_warns_about_local_mail_before_sending_the_command(cx: &mu
         assert!(warning.contains("drafts") && warning.contains("Outbox") && warning.contains("scheduled"));
     });
     assert!(rec.take().is_empty());
+    assert_eq!(store.list_drafts().unwrap(), drafts);
+    assert_eq!(store.outbox_list().unwrap(), queued);
+
+    let confirm = center(cx, "form-remove");
+    cx.simulate_click(confirm, Modifiers::none());
+    assert_eq!(rec.take(), vec![Command::RemoveAccount(account)]);
+    let setup = AccountSetup {
+        store: &store,
+        backend: &FakeBackend::new(),
+        secrets: secrets.as_ref(),
+        authorizer: &FakeAuthorizer { refuse: true },
+        credentials: &StoredCredentials::new(secrets.clone(), OAuthClients::default()),
+    };
+    setup.remove(account).unwrap();
+    assert_eq!(store.list_accounts().unwrap(), [keep]);
+    assert!(secrets.get(account, SecretKind::Password).unwrap().is_none());
+    assert_eq!(secrets.get(other, SecretKind::Password).unwrap().as_deref(), Some("saved"));
+    assert_eq!(store.list_drafts().unwrap(), [drafts.into_iter().find(|d| d.account == other).unwrap()]);
+    assert_eq!(store.outbox_list().unwrap(), [queued.into_iter().find(|m| m.account == other).unwrap()]);
 }
 
 fn store_with_gmail_app_password() -> (Store, rustle_domain::AccountId) {

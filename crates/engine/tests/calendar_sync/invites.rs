@@ -1,4 +1,4 @@
-//! Replies for different guest addresses of the same account.
+//! Queued and delivered calendar replies, including distinct guest addresses.
 
 use super::*;
 
@@ -63,9 +63,18 @@ fn a_reply_queued_from_the_alias_updates_only_that_guest_when_both_are_invited()
             .expect("event in time")
             .unwrap()
     };
-    assert!(matches!(next(), Event::SendQueued { .. }));
-    assert_eq!(next(), Event::InviteAnswerWritten { account, written: AnswerWritten::Updated });
+    let Event::SendQueued { id, .. } = next() else { panic!("reply not queued") };
     handle.shutdown();
+    assert_eq!(s.server.calendar_writes(), 0);
+    assert!(s.server.sent().is_empty());
+
+    assert!(s.store.outbox_retry_now(id).unwrap());
+    let handle = calendar_engine(&s);
+    let result = rt.block_on(calendar_result(&handle));
+    assert_eq!(result, Event::InviteAnswerWritten { account, written: AnswerWritten::Updated });
+    handle.shutdown();
+    assert_eq!(s.server.sent().len(), 1);
+    assert_eq!(s.server.calendar_writes(), 1);
 
     let updated = s.server.event_file(WORK, file).unwrap();
     assert!(updated.contains(primary));
@@ -116,5 +125,211 @@ fn deleting_a_queued_reply_while_sync_is_blocked_prevents_the_calendar_write() {
     assert_eq!(s.store.invite_answer(account, "cancelled").unwrap(), None);
     release.send(()).unwrap();
     handle.shutdown();
+    assert_eq!(s.server.calendar_writes(), 0);
+}
+
+async fn next_event(handle: &rustle_engine::EngineHandle) -> Event {
+    tokio::time::timeout(Duration::from_secs(5), handle.events.recv()).await.expect("event in time").unwrap()
+}
+
+async fn calendar_result(handle: &rustle_engine::EngineHandle) -> Event {
+    loop {
+        match next_event(handle).await {
+            Event::OutboxChanged | Event::MessageSent { .. } => {}
+            other => return other,
+        }
+    }
+}
+
+async fn queue(
+    s: &Setup,
+    handle: &rustle_engine::EngineHandle,
+    uid: &str,
+    answer: rustle_calendar::Answer,
+) -> rustle_domain::OutboxId {
+    use rustle_calendar::{Person, read_invite, reply_ics};
+    use rustle_domain::{CalendarPart, OutgoingDraft};
+
+    let invite = invite(uid);
+    let account = s.account.id;
+    let me = Person { name: "Me".into(), email: "me@example.org".into() };
+    let ics = reply_ics(&read_invite(&invite).unwrap().event, &me, answer, chrono::Utc::now());
+    let draft = OutgoingDraft {
+        to: vec!["ann@example.org".into()],
+        calendar: Some(CalendarPart { method: "REPLY".into(), ics }),
+        send_at: Some(chrono::Utc::now().timestamp_millis() + 60_000),
+        ..Default::default()
+    };
+    handle.send(Command::WriteInviteAnswer { account, draft: Box::new(draft), invite, answer });
+    let Event::SendQueued { id, .. } = next_event(handle).await else { panic!("reply not queued") };
+    id
+}
+
+#[tokio::test]
+async fn cancelling_after_smtp_failure_leaves_the_server_and_the_card_as_they_were() {
+    use rustle_calendar::Answer;
+
+    for existing in [false, true] {
+        let s = setup();
+        let account = s.account.id;
+        let file = "https://dav.example.org/cal/me/work/offline.ics";
+        s.server.serve_calendars(HOME);
+        s.server.add_calendar(WORK, "Work");
+        if existing {
+            let old = invite("offline").replace("METHOD:REQUEST\r\n", "").replace("NEEDS-ACTION;RSVP=TRUE", "DECLINED");
+            s.server.put_event(WORK, file, &old);
+            s.store.set_invite_answer(account, "offline", 0, "declined", 1).unwrap();
+        }
+        s.sync_at(1000).await.unwrap();
+        let before = s.server.event_file(WORK, file);
+        let previous = s.store.invite_answer(account, "offline").unwrap();
+        s.server.fail_send(true);
+        let handle = calendar_engine(&s);
+        let id = queue(&s, &handle, "offline", Answer::Accept).await;
+        assert!(s.store.outbox_retry_now(id).unwrap());
+        handle.send(Command::SendOutbox);
+        assert!(matches!(next_event(&handle).await, Event::OutboxChanged));
+        assert!(matches!(next_event(&handle).await, Event::SendFailed { .. }));
+        // Allow any writes that started at queue time to finish before cancelling.
+        handle.shutdown();
+        assert_eq!(s.server.calendar_writes(), 0);
+        assert!(s.store.invite_answer_status(account, "offline").unwrap().unwrap().1);
+        assert!(s.store.outbox_take(id).unwrap().is_some());
+        s.sync_at(1100).await.unwrap();
+        assert_eq!(s.store.invite_answer(account, "offline").unwrap(), previous);
+        assert_eq!(s.server.event_file(WORK, file), before);
+        assert_eq!(s.store.event_by_uid(account, "offline").unwrap().map(|row| row.3), before);
+        assert!(s.store.outbox_list().unwrap().is_empty());
+        assert!(s.store.delivered_calendar_replies().unwrap().is_empty());
+        assert!(s.server.sent().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_reply_cannot_be_cancelled_during_or_after_its_calendar_put() {
+    use rustle_calendar::Answer;
+    use rustle_engine::calendar::{AnswerWritten, event_url};
+
+    let s = setup();
+    let account = s.account.id;
+    s.server.serve_calendars(HOME);
+    s.server.add_calendar(WORK, "Work");
+    s.sync_at(1000).await.unwrap();
+    let (arrived, accept) = s.server.hold_next_send();
+    let (written, resume) = s.server.hold_next_calendar_put();
+    let handle = calendar_engine(&s);
+    let id = queue(&s, &handle, "held", Answer::Accept).await;
+    assert!(s.store.outbox_retry_now(id).unwrap());
+    handle.send(Command::SendOutbox);
+    tokio::time::timeout(Duration::from_secs(5), arrived).await.unwrap().unwrap();
+    assert_eq!(s.server.calendar_writes(), 0);
+    assert!(s.store.outbox_take(id).unwrap().is_none());
+    accept.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), written).await.unwrap().unwrap();
+    assert!(matches!(next_event(&handle).await, Event::OutboxChanged));
+    assert!(matches!(next_event(&handle).await, Event::MessageSent { .. }));
+    assert_eq!(s.server.sent().len(), 1);
+    assert!(s.store.outbox_take(id).unwrap().is_none());
+    // Deleting an unsent replacement while the first PUT is in flight restores the sent answer.
+    let replacement = queue(&s, &handle, "held", Answer::Decline).await;
+    assert!(s.store.outbox_take(replacement).unwrap().is_some());
+    resume.send(()).unwrap();
+    assert_eq!(calendar_result(&handle).await, Event::InviteAnswerWritten { account, written: AnswerWritten::Added });
+    assert!(s.store.outbox_take(id).unwrap().is_none());
+    handle.shutdown();
+    s.sync_at(1100).await.unwrap();
+    let file = s.server.event_file(WORK, &event_url(WORK, "held")).unwrap();
+    assert!(file.contains("SCHEDULE-AGENT=CLIENT"));
+    assert!(file.contains("PARTSTAT=ACCEPTED"));
+    let (choice, queued) = s.store.invite_answer_status(account, "held").unwrap().unwrap();
+    assert!(!queued);
+    assert_eq!(choice.answer, "accepted");
+    assert!(s.store.outbox_list().unwrap().is_empty());
+    assert!(s.store.delivered_calendar_replies().unwrap().is_empty());
+    assert_eq!(s.server.calendar_writes(), 1);
+    assert_eq!(s.server.sent().len(), 1);
+}
+
+#[tokio::test]
+async fn a_restart_recovers_an_accepted_reply_without_resending_or_replaying_an_uncertain_put() {
+    use rustle_calendar::Answer;
+    use rustle_engine::calendar::AnswerWritten;
+
+    for interrupted in [false, true] {
+        let s = setup();
+        let account = s.account.id;
+        s.server.serve_calendars(HOME);
+        s.server.add_calendar(WORK, "Work");
+        s.sync_at(1000).await.unwrap();
+        let handle = calendar_engine(&s);
+        let id = queue(&s, &handle, "restart", Answer::Accept).await;
+        handle.shutdown();
+        // Simulate process exit after the SMTP acknowledgement transaction.
+        assert!(s.store.outbox_claim(id).unwrap());
+        s.store.outbox_sent(id).unwrap();
+        if interrupted {
+            assert!(s.store.start_calendar_reply(account, "restart", id).unwrap());
+        }
+        let handle = calendar_engine(&s);
+        let result = calendar_result(&handle).await;
+        if interrupted {
+            assert!(matches!(result, Event::InviteAnswerNotWritten { .. }));
+            assert_eq!(s.server.calendar_writes(), 0);
+        } else {
+            assert_eq!(result, Event::InviteAnswerWritten { account, written: AnswerWritten::Added });
+            assert_eq!(s.server.calendar_writes(), 1);
+        }
+        handle.shutdown();
+        assert!(s.server.sent().is_empty());
+        assert!(s.store.delivered_calendar_replies().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_server_change_while_waiting_for_smtp_is_never_rolled_back() {
+    use rustle_calendar::Answer;
+
+    let s = setup();
+    let file = "https://dav.example.org/cal/me/work/changed.ics";
+    s.server.serve_calendars(HOME);
+    s.server.add_calendar(WORK, "Work");
+    let stored = invite("changed").replace("METHOD:REQUEST\r\n", "");
+    s.server.put_event(WORK, file, &stored);
+    s.sync_at(1000).await.unwrap();
+    let handle = calendar_engine(&s);
+    let id = queue(&s, &handle, "changed", Answer::Accept).await;
+    let newer = stored.replace("SUMMARY:Planning", "SEQUENCE:2\r\nSUMMARY:Rescheduled");
+    s.server.put_event(WORK, file, &newer);
+    assert!(s.store.outbox_retry_now(id).unwrap());
+    handle.send(Command::SendOutbox);
+    assert!(matches!(calendar_result(&handle).await, Event::InviteAnswerNotWritten { .. }));
+    handle.shutdown();
+    assert_eq!(s.server.event_file(WORK, file), Some(newer));
+    assert_eq!(s.server.calendar_writes(), 0);
+    assert_eq!(s.server.sent().len(), 1);
+    assert!(s.store.outbox_list().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_reply_does_not_change_scheduling_for_another_meeting_in_the_same_file() {
+    use rustle_calendar::Answer;
+    use rustle_engine::calendar::{AnswerWritten, write_invite_answer};
+
+    let s = setup();
+    s.server.serve_calendars(HOME);
+    s.server.add_calendar(WORK, "Work");
+    let file = "https://dav.example.org/cal/me/work/bundle.ics";
+    let request = invite("first");
+    let second = invite("second");
+    let event = second.split_once("BEGIN:VEVENT").unwrap().1;
+    let stored = request.replace("METHOD:REQUEST\r\n", "").replace("END:VCALENDAR\r\n", "");
+    let bundle = format!("{stored}BEGIN:VEVENT{event}");
+    s.server.put_event(WORK, file, &bundle);
+    s.sync_at(1000).await.unwrap();
+    let done = write_invite_answer(&s.store, &s.server, s.creds.as_ref(), s.account.id, &request, Answer::Accept)
+        .await
+        .unwrap();
+    assert_eq!(done, AnswerWritten::NotMatching);
+    assert_eq!(s.server.event_file(WORK, file), Some(bundle));
     assert_eq!(s.server.calendar_writes(), 0);
 }

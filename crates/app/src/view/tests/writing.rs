@@ -239,6 +239,28 @@ fn reply_and_forward_wait_for_the_original(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn reply_keeps_an_external_senders_reply_to_even_when_it_is_my_alias(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let account = store.list_accounts().unwrap()[0].id;
+    let alias = Address { name: None, email: "team@example.org".into() };
+    store.set_aliases(account, &[alias]).unwrap();
+    let (view, _rec, cx) = open_with(cx, store);
+    cx.simulate_keystrokes("down");
+    view.update(cx, |v, cx| {
+        let row = v.state.selected_message.unwrap();
+        v.state.messages[row].to.push(Address { name: None, email: "other@example.org".into() });
+        let raw = b"From: Anna <anna@example.be>\r\nReply-To: team@example.org\r\n\
+                    To: me@telenet.be, other@example.org\r\n\r\nHi";
+        v.state.store().save_body(v.state.messages[row].id, raw).unwrap();
+        v.start_compose(ComposeKind::Reply, cx);
+    });
+    let editor = compose_of(&view, cx).unwrap();
+    let (to, cc, _, _) = editor.read_with(cx, |c, cx| c.fields(cx));
+    assert_eq!(to, "team@example.org");
+    assert!(cc.is_empty());
+}
+
+#[gpui::test]
 fn pasted_recipient_lines_stay_separate(cx: &mut TestAppContext) {
     let (_view, rec, cx) = open_with(cx, store_with_mail());
     cx.simulate_keystrokes("ctrl-n");
@@ -247,6 +269,30 @@ fn pasted_recipient_lines_stay_separate(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("ctrl-v ctrl-enter");
     match &rec.take()[..] {
         [Command::Send { draft, .. }] => assert_eq!(draft.to, ["Ann <a@example.org>", "Bart <b@example.org>"]),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[gpui::test]
+fn partially_quoted_name_survives_local_draft_server_copy_and_send(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    let recipients = [r#"Team "Support @ HQ" <help@example.org>"#, "other@example.org"];
+    let to = recipients.join(", ");
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input(&to);
+    cx.simulate_keystrokes("escape");
+    let draft = stored_drafts(&view, cx).remove(0);
+    assert_eq!(draft.content.to, to);
+    match &rec.take()[..] {
+        [Command::SaveDraftOnServer { draft, .. }] => assert_eq!(draft.to, recipients),
+        other => panic!("{other:?}"),
+    }
+
+    view.update(cx, |v, cx| v.resume_draft(draft.id, cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-enter");
+    match &rec.take()[..] {
+        [Command::Send { draft, .. }] => assert_eq!(draft.to, recipients),
         other => panic!("{other:?}"),
     }
 }

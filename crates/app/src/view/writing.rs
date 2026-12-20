@@ -228,6 +228,14 @@ impl MailView {
 
     pub(super) fn compose_sees(&mut self, event: &rustle_engine::Event, cx: &mut Context<Self>) {
         use rustle_engine::Event;
+        if matches!(event, Event::DraftCopyChanged) {
+            // The list might be open in the main window while a separate editor closes.
+            // Keep selection and any pending delete confirmation intact.
+            if let Ok(local) = self.state.store().local_only_drafts() {
+                self.local_only_drafts = local;
+                cx.notify();
+            }
+        }
         if matches!(event, Event::DraftCopyFailed | Event::SignedIn { .. }) {
             self.refresh_drafts(cx);
         }

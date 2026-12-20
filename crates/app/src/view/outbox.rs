@@ -13,7 +13,7 @@ use crate::theme::{Theme, scaled};
 /// What the outbox says about a message, in one line.
 pub fn state_line(item: &OutboxItem) -> String {
     let why = item.last_error.as_deref().unwrap_or("no reason given");
-    let later = item.send_at > chrono::Utc::now().timestamp_millis();
+    let later = item.scheduled_at().is_some_and(|at| at > chrono::Utc::now().timestamp_millis());
     match item.state {
         OutboxState::Sending => "Sending…".into(),
         OutboxState::Waiting if later && item.attempts == 0 => format!("Sends {}", local_time(item.send_at)),
@@ -31,11 +31,9 @@ pub fn state_line(item: &OutboxItem) -> String {
 
 /// The compose screen for a message taken back out of the outbox.
 pub fn as_draft(item: &OutboxItem) -> DraftContent {
-    let send_at = (item.send_at > 0).then_some(item.send_at);
+    let send_at = item.scheduled_at();
     if let Some(source) = &item.source {
-        // The editor recorded the user's choice before the Undo timer was
-        // added to the outgoing mail. Send now can also clear the row's time.
-        return DraftContent { send_at: source.send_at.and(send_at), ..source.clone() };
+        return DraftContent { send_at, ..source.clone() };
     }
     let d = &item.draft;
     DraftContent {
@@ -157,7 +155,7 @@ impl MailView {
         match self.state.store().outbox_take(id) {
             Ok(Some(item)) => Some(item),
             Ok(None) => {
-                self.state.status = Status::Error("That message is being sent right now.".into());
+                self.state.status = Status::Error("That message is being sent or has left the Outbox.".into());
                 None
             }
             Err(e) => {
@@ -209,9 +207,19 @@ impl MailView {
             cx.notify();
             return;
         }
-        if self.take_from_outbox(id).is_some() {
+        // The Outbox ID cannot be reused. On deletion the pending answer
+        // disappears too, so check before taking it. Be cautious on read errors.
+        let deferred = self.state.store().calendar_reply_deferred(id).unwrap_or(false);
+        if let Some(item) = self.take_from_outbox(id) {
             tracing::info!(outbox = id.0, "unsent message deleted");
-            self.state.status = Status::Ok("Deleted. It was not sent.".into());
+            let note = if deferred {
+                "Reply removed. Rustle did not update your calendar for this answer."
+            } else if item.draft.calendar.as_ref().is_some_and(|part| part.method == "REPLY") {
+                "Reply removed. Check your calendar. An earlier version may already have updated it."
+            } else {
+                "Deleted. It was not sent."
+            };
+            self.state.status = Status::Ok(note.into());
             self.refresh_after_change(Some(id), cx);
             return;
         }
@@ -369,6 +377,25 @@ mod tests {
         assert!(
             state_line(&item(OutboxState::SignIn, 1, Some("login failed"))).contains("Sign in to the account again")
         );
+    }
+
+    #[test]
+    fn change_distinguishes_identical_deadlines_even_without_the_editor() {
+        let mut it = item(OutboxState::Waiting, 0, None);
+        let at = chrono::Utc::now().timestamp_millis() + 10_000;
+        it.send_at = at;
+        it.draft.send_at = Some(at);
+        assert_eq!(as_draft(&it).send_at, Some(at));
+
+        it.draft.undo_delay = true;
+        assert_eq!(as_draft(&it).send_at, None);
+        assert_eq!(state_line(&it), "Waiting to be sent");
+
+        // Outbox → Send now clears only the row, leaving both saved times behind.
+        it.send_at = 0;
+        it.draft.undo_delay = false;
+        it.source = Some(DraftContent { send_at: Some(at), ..Default::default() });
+        assert_eq!(as_draft(&it).send_at, None);
     }
 
     #[test]

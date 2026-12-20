@@ -133,6 +133,29 @@ fn upgrading_a_waiting_forward_restores_the_local_only_warning() {
 }
 
 #[test]
+fn upgrading_a_legacy_schedule_keeps_the_queue_time_until_send_now() {
+    let conn = old_database(35);
+    let at = 4_102_444_800_000_i64;
+    conn.execute(
+        r#"INSERT INTO outbox (account_id, draft, source, send_at)
+           VALUES (1, json_object('to', json_array('later@example.org'), 'send_at', ?1),
+                   '{"kind":"new","to":"later@example.org","send_at":null}', ?1)"#,
+        [at],
+    )
+    .unwrap();
+    let store = Store::init(conn).unwrap();
+    let id = OutboxId(1);
+    let item = store.outbox_get(id).unwrap().unwrap();
+    assert_eq!(item.scheduled_at(), Some(at));
+    assert_eq!(item.source.unwrap().send_at, None);
+    assert_eq!(store.outbox_attachments(id).unwrap(), Some(vec![]));
+    assert!(store.outbox_due(at - 1).unwrap().is_empty());
+
+    assert!(store.outbox_retry_now(id).unwrap());
+    assert_eq!(store.outbox_get(id).unwrap().unwrap().scheduled_at(), None);
+}
+
+#[test]
 fn upgrade_reserves_missing_forward_sources_and_assigns_stable_message_ids() {
     let conn = old_database(30);
     conn.execute_batch(

@@ -99,8 +99,12 @@ enum AccountsCmd {
     Signin {
         id: i64,
     },
+    /// Remove an account. Local drafts and queued mail require explicit confirmation.
     Remove {
         id: i64,
+        /// Permanently delete local drafts and all Outbox mail, including scheduled messages.
+        #[arg(long)]
+        discard_local_mail: bool,
     },
 }
 
@@ -360,8 +364,18 @@ async fn accounts(
             setup.sign_in_existing(&acc, prompt(&acc.config)?).await?;
             println!("credentials saved to the system keychain");
         }
-        AccountsCmd::Remove { id } => {
-            setup.remove(AccountId(id))?;
+        AccountsCmd::Remove { id, discard_local_mail } => {
+            setup.remove_with_confirmation(AccountId(id), || {
+                let warning = rustle_engine::setup::ACCOUNT_REMOVAL_WARNING;
+                if !discard_local_mail {
+                    return Err(rustle_engine::EngineError::Invalid(format!(
+                        "Account {id} kept. {warning} To confirm, run \
+                         `rustle-cli accounts remove {id} --discard-local-mail`."
+                    )));
+                }
+                writeln!(std::io::stderr(), "Removing account {id}. {warning}")
+                    .map_err(|e| rustle_engine::EngineError::Invalid(format!("Could not print warning: {e}")))
+            })?;
             println!("removed");
         }
     }
@@ -413,6 +427,18 @@ mod tests {
                 server: FakeBackend::new(),
                 secrets: Arc::new(MemorySecrets::default()),
             }
+        }
+
+        async fn check_refusal(&self, id: &str) {
+            let accounts = self.store.list_accounts().unwrap();
+            let drafts = self.store.list_drafts().unwrap();
+            let pending = self.store.outbox_list().unwrap();
+            let error = self.run(&["remove", id], None).await.unwrap_err().to_string();
+            assert!(error.contains("drafts") && error.contains("Outbox") && error.contains("scheduled"));
+            assert!(error.contains(&format!("accounts remove {id} --discard-local-mail")));
+            assert_eq!(self.store.list_accounts().unwrap(), accounts);
+            assert_eq!(self.store.list_drafts().unwrap(), drafts);
+            assert_eq!(self.store.outbox_list().unwrap(), pending);
         }
 
         async fn run(&self, args: &[&str], input: Option<&str>) -> Result<()> {
@@ -484,6 +510,51 @@ mod tests {
         cli.run(&["remove", "1"], None).await.unwrap();
         assert!(cli.secrets.get(id, SecretKind::Password).unwrap().is_none());
         assert!(cli.store.list_accounts().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn accounts_remove_requires_confirmation_only_for_the_selected_accounts_local_mail() {
+        use rustle_domain::{DraftContent, OutgoingDraft};
+
+        let cli = AccountCli::new();
+        let store = &cli.store;
+        let add = |email, password| {
+            let id = store.insert_account(&preset(Provider::Telenet, email, "Test")).unwrap();
+            cli.secrets.set(id, SecretKind::Password, password).unwrap();
+            id
+        };
+        let target = add("first@example.org", "first");
+        let other = add("second@example.org", "second");
+        let empty = add("empty@example.org", "empty");
+        let password = |id| cli.secrets.get(id, SecretKind::Password).unwrap();
+        let id = target.0.to_string();
+        let mail = OutgoingDraft { send_at: Some(4_000_000_000_000), subject: "Later".into(), ..Default::default() };
+        let draft = DraftContent { subject: "Unfinished".into(), ..Default::default() };
+        let keep = store.get_account(other).unwrap();
+        let queued = store.outbox_add(other, &mail, None).unwrap();
+        let saved = store.save_draft(None, other, &draft).unwrap();
+        let other_mail = store.outbox_get(queued).unwrap().unwrap();
+        let other_draft = store.get_draft(saved).unwrap().unwrap();
+
+        cli.run(&["remove", &empty.0.to_string()], None).await.unwrap();
+        assert!(password(empty).is_none());
+        let scheduled = store.outbox_add(target, &mail, None).unwrap();
+        cli.check_refusal(&id).await;
+        store.outbox_take(scheduled).unwrap().unwrap();
+        store.save_draft(None, target, &draft).unwrap();
+        cli.check_refusal(&id).await;
+        store.outbox_add(target, &mail, None).unwrap();
+        cli.check_refusal(&id).await;
+        assert_eq!(password(target).as_deref(), Some("first"));
+        assert_eq!(password(other).as_deref(), Some("second"));
+
+        cli.run(&["remove", &id, "--discard-local-mail"], None).await.unwrap();
+        assert!(password(target).is_none());
+        assert_eq!(store.list_accounts().unwrap(), [keep]);
+        assert_eq!(password(other).as_deref(), Some("second"));
+        assert_eq!(store.outbox_list().unwrap(), [other_mail]);
+        assert_eq!(store.list_drafts().unwrap(), [other_draft]);
+        assert_eq!(cli.server.connect_count(), 0);
     }
 
     #[test]

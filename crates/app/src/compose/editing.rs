@@ -131,6 +131,9 @@ impl ComposeView {
                     if let Some(i) = self.files.iter().position(|(p, _)| *p == path) {
                         self.files[i].1 = Some(meta.len());
                         self.file_tokens[i] = token;
+                        if let Some(placement) = self.file_placements.get_mut(i) {
+                            placement.older_copy = None;
+                        }
                     } else {
                         self.files.push((path, Some(meta.len())));
                         self.file_tokens.push(token);
@@ -149,8 +152,143 @@ impl ComposeView {
             self.change_files();
             self.files.remove(ix);
             self.file_tokens.remove(ix);
+            if ix < self.file_placements.len() {
+                self.file_placements.remove(ix);
+            }
             self.touched(cx);
         }
+    }
+
+    fn remove_saved(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix < self.saved_attachments.len() {
+            self.saved_attachments.remove(ix);
+            for placement in &mut self.file_placements {
+                if placement.saved_before > ix {
+                    placement.saved_before -= 1;
+                }
+            }
+            self.check_saved_forward(cx);
+            self.touched(cx);
+        }
+    }
+
+    /// Ambiguous legacy bytes stay out of both uploads and sends until chosen.
+    /// Once selected, the copy needs the same check as any recovered forward.
+    fn choose_older_copy(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(placement) = self.file_placements.get(ix) else { return };
+        let Some(part) = placement.older_copy.clone() else { return };
+        let at = placement.saved_before;
+        if at > self.saved_attachments.len() || !matches!(self.files.get(ix), Some((_, None))) {
+            return;
+        }
+        self.change_files();
+        self.files.remove(ix);
+        self.file_tokens.remove(ix);
+        self.file_placements.remove(ix);
+        for later in &mut self.file_placements[ix..] {
+            later.saved_before += 1;
+        }
+        self.saved_attachments.insert(at, part);
+        if self.files.iter().all(|(_, size)| size.is_some())
+            && self.error.as_deref().is_some_and(|e| e.starts_with("Unavailable file(s):"))
+        {
+            self.error = None;
+        }
+        self.check_saved_forward(cx);
+        self.touched(cx);
+    }
+
+    pub(super) fn attachment_chips(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let chip = || {
+            div()
+                .h(scaled(24.))
+                .px_2()
+                .flex()
+                .items_center()
+                .gap_2()
+                .rounded(px(3.))
+                .border_1()
+                .border_color(Theme::border())
+                .bg(Theme::sidebar())
+                .text_xs()
+        };
+        let mut chips = div().flex().flex_wrap().gap_2();
+        for name in &self.seed.attachment_names {
+            let shown = crate::attachments::display_name(name);
+            chips = chips.child(
+                chip()
+                    .child(shown)
+                    .when(self.missing_copies(), |d| d.text_color(Theme::error()).child("(unavailable)")),
+            );
+        }
+        if self.missing_copies() {
+            chips = chips.child(
+                chip()
+                    .id("remove-unavailable")
+                    .debug_selector(|| "remove-unavailable".into())
+                    .cursor_pointer()
+                    .text_color(Theme::bright())
+                    .on_click(cx.listener(|t, _, _, cx| {
+                        t.seed.attachment_names.clear();
+                        if t.error.as_deref() == Some(super::MISSING_COPIES) {
+                            t.error = None;
+                        }
+                        t.touched(cx);
+                    }))
+                    .child("Remove unavailable entries"),
+            );
+        }
+        let mut saved = Vec::new();
+        for (ix, part) in self.saved_attachments.iter().enumerate() {
+            saved.push(
+                chip()
+                    .child(crate::attachments::display_name(&part.filename))
+                    .child(div().text_color(Theme::muted()).child("Saved copy"))
+                    .child(
+                        div()
+                            .id(("remove-copy", ix))
+                            .debug_selector(move || format!("remove-copy-{ix}"))
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(Theme::error()))
+                            .on_click(cx.listener(move |t, _, _, cx| t.remove_saved(ix, cx)))
+                            .child("×"),
+                    ),
+            );
+        }
+        let mut files = Vec::new();
+        for (ix, (path, size)) in self.files.iter().enumerate() {
+            let choice = size.is_none() && self.file_placements.get(ix).is_some_and(|p| p.older_copy.is_some());
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let size = size.map_or_else(|| "Unavailable".into(), |n| crate::view::human_size(n as usize));
+            files.push(
+                chip()
+                    .debug_selector(move || format!("compose-file-{ix}"))
+                    .child(crate::attachments::display_name(&name))
+                    .child(div().text_color(Theme::muted()).child(size))
+                    .when(choice, |d| {
+                        d.child(
+                            div()
+                                .id(("restore-file", ix))
+                                .debug_selector(move || format!("restore-file-{ix}"))
+                                .cursor_pointer()
+                                .text_color(Theme::bright())
+                                .on_click(cx.listener(move |t, _, _, cx| t.choose_older_copy(ix, cx)))
+                                .child("Use older copy"),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id(("remove-file", ix))
+                            .debug_selector(move || format!("compose-remove-file-{ix}"))
+                            .cursor_pointer()
+                            .text_color(Theme::muted())
+                            .hover(|s| s.text_color(Theme::error()))
+                            .on_click(cx.listener(move |t, _, _, cx| t.remove_file(ix, cx)))
+                            .child("×"),
+                    ),
+            );
+        }
+        chips.children(rustle_domain::merge_attachments(saved, files, &self.file_placements))
     }
 
     #[cfg(test)]

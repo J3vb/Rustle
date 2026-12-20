@@ -33,6 +33,34 @@ pub struct DraftAttachment {
     pub filename: String,
 }
 
+/// Place a remaining disk file among the immutable parts of a restored forward.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilePlacement {
+    pub saved_before: usize,
+    /// Only an explicit choice in the editor can turn this into a saved attachment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub older_copy: Option<DraftAttachment>,
+}
+
+/// The editor, server draft and outgoing message must agree, even for equal filenames.
+/// Newly appended files and older drafts have no placement and follow all saved parts.
+pub fn merge_attachments<T>(mut saved: Vec<T>, files: Vec<T>, placements: &[FilePlacement]) -> Vec<T> {
+    if placements.is_empty() {
+        saved.extend(files);
+        return saved;
+    }
+    let count = saved.len();
+    let mut remaining = saved.into_iter();
+    let mut ordered = Vec::with_capacity(count + files.len());
+    for (i, file) in files.into_iter().enumerate() {
+        let before = placements.get(i).map_or(count, |p| p.saved_before);
+        ordered.extend(remaining.by_ref().take(before.saturating_sub(ordered.len() - i)));
+        ordered.push(file);
+    }
+    ordered.extend(remaining);
+    ordered
+}
+
 // An unchanged draft from before file selection tracking must serialize
 // identically: changing its stored JSON would cancel its pending upload.
 fn initial_selection(value: &u64) -> bool {
@@ -74,6 +102,9 @@ pub struct DraftContent {
     /// One identity per file, assigned on selection. Empty for unedited older drafts.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub file_tokens: Vec<String>,
+    /// Order of disk files relative to saved copies after partial recovery.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub file_placements: Vec<FilePlacement>,
     /// Bold, italic and underlined parts of the body: (start, end, marks) in
     /// bytes, marks 1 bold + 2 italic + 4 underline.
     pub marks: Vec<(usize, usize, u8)>,
@@ -791,11 +822,16 @@ pub struct OutgoingDraft {
     /// Only needed to tie a server draft snapshot to the editor's exact file picks.
     #[serde(skip)]
     pub file_tokens: Vec<String>,
+    /// Applied once, before the outbox or a pending upload freezes the ordered parts.
+    #[serde(skip)]
+    pub file_placements: Vec<FilePlacement>,
     /// The answer to a meeting invitation, sent next to the text so the
     /// organizer's calendar program can read it.
     pub calendar: Option<CalendarPart>,
     /// Send no earlier than this (Unix time in milliseconds); `None` sends right away.
     pub send_at: Option<i64>,
+    /// The app added this deadline for Undo when the user chose to send immediately.
+    pub undo_delay: bool,
     /// Send as another address of the account (an alias). `None`: the account's own address.
     pub from: Option<Address>,
     /// Stable Message-ID persisted when queued in the outbox so retries never mint duplicates.
@@ -873,9 +909,17 @@ pub struct OutboxItem {
     pub last_error: Option<String>,
     /// Unix time of the next try (for `Waiting`).
     pub next_try_at: i64,
-    /// Not sent before this time (Unix milliseconds); 0 when it was not sent for later.
+    /// Earliest send time (Unix milliseconds), including Undo. Send now resets this to zero.
     pub send_at: i64,
     pub created_at: i64,
+}
+
+impl OutboxItem {
+    /// The time to restore on Change. In 0.3.0 the editor could omit a real
+    /// schedule. Keep the queue time unless we know it was just an Undo delay.
+    pub fn scheduled_at(&self) -> Option<i64> {
+        (self.send_at > 0 && !self.draft.undo_delay).then_some(self.send_at)
+    }
 }
 
 /// A file to attach to an outgoing message.

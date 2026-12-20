@@ -38,6 +38,7 @@ impl MailView {
         {
             let until = chrono::Utc::now().timestamp_millis() + i64::from(seconds) * 1000;
             draft.send_at = Some(until);
+            draft.undo_delay = true;
             let name = if draft.subject.trim().is_empty() { draft.to.join(", ") } else { draft.subject.clone() };
             pending = Some((*account, until, name));
         }

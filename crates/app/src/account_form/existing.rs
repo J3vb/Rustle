@@ -74,7 +74,7 @@ impl AccountForm {
 
     pub(super) fn remove(&mut self, cx: &mut Context<Self>) {
         let Mode::Existing { account, .. } = self.mode else { return };
-        let warning = "Removal permanently deletes local drafts and all Outbox mail, including scheduled messages.";
+        let warning = rustle_engine::setup::ACCOUNT_REMOVAL_WARNING;
         if !self.confirm_remove || self.error.as_deref() != Some(warning) {
             self.confirm_remove = true;
             self.show_error(warning.into(), cx);

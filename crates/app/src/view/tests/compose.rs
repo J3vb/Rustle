@@ -133,6 +133,29 @@ fn send_later_puts_a_time_on_the_message(cx: &mut TestAppContext) {
     }
 }
 
+#[gpui::test]
+fn changing_a_legacy_message_keeps_the_time_missing_from_its_editor(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let account = store.list_accounts().unwrap()[0].id;
+    let at = chrono::Utc::now().timestamp_millis() + 86_400_000;
+    // 0.3.0 saved the new time on the outgoing message alone.
+    let to = "later@example.org";
+    let draft = rustle_domain::OutgoingDraft { to: vec![to.into()], send_at: Some(at), ..Default::default() };
+    let source = rustle_domain::DraftContent { kind: "new".into(), to: to.into(), ..Default::default() };
+    store.outbox_add(account, &draft, Some(&source)).unwrap();
+
+    let (view, rec, cx) = open_with(cx, store.clone());
+    click(cx, "outbox-button");
+    click(cx, "outbox-edit-0");
+    assert_eq!(store.list_drafts().unwrap()[0].content.send_at, Some(at));
+    assert!(cx.debug_bounds("compose-scheduled").is_some());
+
+    cx.simulate_keystrokes("ctrl-enter");
+    assert_eq!(queue_sent(&view, &rec, cx).send_at, Some(at));
+    assert!(store.outbox_due(at - 1).unwrap().is_empty());
+    assert!(cx.debug_bounds("undo-send").is_none());
+}
+
 /// Review: "Change" on a message set for later must not make Send send it at once.
 #[gpui::test]
 fn a_scheduled_message_taken_back_keeps_its_time(cx: &mut TestAppContext) {
@@ -176,7 +199,8 @@ fn a_scheduled_message_taken_back_keeps_its_time(cx: &mut TestAppContext) {
     match &rec.take()[..] {
         // At once: only the few seconds to undo it.
         [Command::Send { draft, .. }] => {
-            assert!(draft.send_at.is_none_or(|t| t < chrono::Utc::now().timestamp_millis() + 11_000))
+            assert!(draft.undo_delay);
+            assert!(draft.send_at.is_some_and(|t| t < chrono::Utc::now().timestamp_millis() + 11_000));
         }
         other => panic!("{other:?}"),
     }
@@ -276,6 +300,7 @@ fn changing_an_immediate_send_starts_a_fresh_undo_delay(cx: &mut TestAppContext)
     cx.simulate_input("anna@example.be");
     cx.simulate_keystrokes("ctrl-enter");
     let first = queue_sent(&view, &rec, cx).send_at.unwrap();
+    assert_eq!(store.outbox_list().unwrap()[0].scheduled_at(), None);
     assert!(cx.debug_bounds("undo-send").is_some());
     view.read_with(cx, |v, _| assert_eq!(v.state.status, Status::Ok("Sending…".into())));
 

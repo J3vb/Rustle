@@ -8,7 +8,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use rustle_domain::{AccountId, FolderRole, OutboxItem, OutboxState, OutgoingDraft};
+use rustle_domain::{AccountId, FolderRole, OutboxId, OutboxItem, OutboxState, OutgoingDraft};
 use tracing::{debug, error, info, warn};
 
 use crate::EngineError;
@@ -69,7 +69,7 @@ impl Engine {
 
     /// Runs as long as the engine: sends what is due, then sleeps until the
     /// next message is due or somebody calls.
-    pub(crate) async fn run_outbox(self: Arc<Self>) {
+    pub(crate) async fn run_outbox(self: Arc<Self>, delivered: async_channel::Sender<OutboxId>) {
         let store = &self.cfg.store;
         match store.outbox_interrupted() {
             Ok(0) => {}
@@ -96,7 +96,7 @@ impl Engine {
                 if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
                     return;
                 }
-                self.send_from_outbox(item).await;
+                self.send_from_outbox(item, &delivered).await;
             }
             let wait = match store.outbox_next_due() {
                 Ok(Some(at)) => Duration::from_millis((at - now_ms()).clamp(20, 3_600_000) as u64),
@@ -109,7 +109,7 @@ impl Engine {
         }
     }
 
-    async fn send_from_outbox(self: &Arc<Self>, item: OutboxItem) {
+    async fn send_from_outbox(self: &Arc<Self>, item: OutboxItem, delivered: &async_channel::Sender<OutboxId>) {
         let (id, account) = (item.id, item.account);
         let store = &self.cfg.store;
         match store.outbox_claim(id) {
@@ -125,9 +125,13 @@ impl Engine {
         // Out of the outbox as soon as the server has it. The copy in Sent can take a while
         // (it waits for a free connection); closing the app meanwhile must not leave a
         // mail that went out looking unsent, to be sent a second time.
+        let reply = item.draft.calendar.as_ref().is_some_and(|part| part.method == "REPLY");
+        let mut recorded = false;
         let gone_out = || {
             if let Err(e) = store.outbox_sent(id) {
                 error!(error = %e, "sent, but the message could not be taken out of the outbox");
+            } else {
+                recorded = true;
             }
         };
         let sent = async {
@@ -150,6 +154,18 @@ impl Engine {
                         copy_failed: report.copy_failed,
                     })
                     .await;
+                if reply {
+                    if recorded {
+                        // Only the durable, confirmed answer can now be claimed for CalDAV.
+                        let _ = delivered.try_send(id);
+                    } else {
+                        let failure = Event::InviteAnswerNotWritten {
+                            error: "Could not record delivery. Check Sent before retrying.".into(),
+                            needs_sign_in: false,
+                        };
+                        let _ = self.events.send(failure).await;
+                    }
+                }
                 if report.saved_copy {
                     let sent = self.folder_with_role(account, FolderRole::Sent);
                     self.clone().spawn_refresh(account, sent.into_iter().collect());

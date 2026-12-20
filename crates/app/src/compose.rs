@@ -114,6 +114,7 @@ pub struct ComposeView {
     files: Vec<(PathBuf, Option<u64>)>,
     file_selection: u64,
     file_tokens: Vec<String>,
+    file_placements: Vec<rustle_domain::FilePlacement>,
     saved_attachments: Vec<DraftAttachment>,
     saved_check: saved_forward::Check,
     pub busy: bool,
@@ -205,6 +206,7 @@ impl ComposeView {
         view.saved_attachments = c.saved_attachments.clone();
         view.file_selection = c.file_selection;
         view.file_tokens = c.file_tokens.clone();
+        view.file_placements = c.file_placements.clone();
         view.scheduled = c.send_at;
         view.server_token = c.server_token.clone();
         view.server_account = c.server_token.as_ref().map(|_| c.server_account.unwrap_or(draft.account));
@@ -283,6 +285,7 @@ impl ComposeView {
             files: Vec::new(),
             file_selection: 0,
             file_tokens: Vec::new(),
+            file_placements: Vec::new(),
             saved_attachments: Vec::new(),
             saved_check: saved_forward::Check::Waiting,
             busy: false,
@@ -339,6 +342,7 @@ impl ComposeView {
             files: self.files.iter().map(|(p, _)| p.clone()).collect(),
             file_selection: self.file_selection,
             file_tokens: self.file_tokens.clone(),
+            file_placements: self.file_placements.clone(),
             marks: t.marks.to_saved(),
             from: match &self.missing_sender {
                 Some((_, address)) => address.clone(),
@@ -621,6 +625,7 @@ impl ComposeView {
                 draft.files = self.files.iter().map(|(p, _)| p.clone()).collect();
                 draft.saved_attachments = self.saved_attachments.clone();
                 draft.file_selection = self.file_selection;
+                draft.file_placements = self.file_placements.clone();
                 draft.send_at = at;
                 draft.from = sender.alias_address();
                 if at.is_some() {
@@ -769,7 +774,6 @@ fn row(label: &'static str, field: impl IntoElement) -> impl IntoElement {
 }
 
 impl Render for ComposeView {
-    #[expect(clippy::too_many_lines, reason = "one GPUI builder; split when it next grows")]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let from = self
             .sender()
@@ -834,88 +838,7 @@ impl Render for ComposeView {
             .when(suggestions && self.suggest_field == Some(Field::Bcc), |d| d.child(self.render_suggestions(cx)))
             .child(row("Subject", self.subject.clone()));
         if !self.seed.attachment_names.is_empty() || !self.files.is_empty() || !self.saved_attachments.is_empty() {
-            let chip = || {
-                div()
-                    .h(scaled(24.))
-                    .px_2()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .rounded(px(3.))
-                    .border_1()
-                    .border_color(Theme::border())
-                    .bg(Theme::sidebar())
-                    .text_xs()
-            };
-            let mut chips = div().flex().flex_wrap().gap_2();
-            for name in &self.seed.attachment_names {
-                let shown = crate::attachments::display_name(name);
-                chips = chips.child(
-                    chip()
-                        .child(shown)
-                        .when(self.missing_copies(), |d| d.text_color(Theme::error()).child("(unavailable)")),
-                );
-            }
-            if self.missing_copies() {
-                chips = chips.child(
-                    chip()
-                        .id("remove-unavailable")
-                        .debug_selector(|| "remove-unavailable".into())
-                        .cursor_pointer()
-                        .text_color(Theme::bright())
-                        .on_click(cx.listener(|t, _, _, cx| {
-                            t.seed.attachment_names.clear();
-                            if t.error.as_deref() == Some(MISSING_COPIES) {
-                                t.error = None;
-                            }
-                            t.touched(cx);
-                        }))
-                        .child("Remove unavailable entries"),
-                );
-            }
-            for (ix, part) in self.saved_attachments.iter().enumerate() {
-                chips = chips.child(
-                    chip()
-                        .child(crate::attachments::display_name(&part.filename))
-                        .child(div().text_color(Theme::muted()).child("Saved copy"))
-                        .child(
-                            div()
-                                .id(("remove-copy", ix))
-                                .debug_selector(move || format!("remove-copy-{ix}"))
-                                .cursor_pointer()
-                                .hover(|s| s.text_color(Theme::error()))
-                                .on_click(cx.listener(move |t, _, _, cx| {
-                                    if ix < t.saved_attachments.len() {
-                                        t.saved_attachments.remove(ix);
-                                        t.check_saved_forward(cx);
-                                        t.touched(cx);
-                                    }
-                                }))
-                                .child("×"),
-                        ),
-                );
-            }
-            for (ix, (path, size)) in self.files.iter().enumerate() {
-                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                let size = size.map_or_else(|| "Unavailable".into(), |n| crate::view::human_size(n as usize));
-                chips = chips.child(
-                    chip()
-                        .debug_selector(move || format!("compose-file-{ix}"))
-                        .child(crate::attachments::display_name(&name))
-                        .child(div().text_color(Theme::muted()).child(size))
-                        .child(
-                            div()
-                                .id(("remove-file", ix))
-                                .debug_selector(move || format!("compose-remove-file-{ix}"))
-                                .cursor_pointer()
-                                .text_color(Theme::muted())
-                                .hover(|s| s.text_color(Theme::error()))
-                                .on_click(cx.listener(move |t, _, _, cx| t.remove_file(ix, cx)))
-                                .child("×"),
-                        ),
-                );
-            }
-            fields = fields.child(row("Attached", chips));
+            fields = fields.child(row("Attached", self.attachment_chips(cx)));
             if matches!(self.saved_check, saved_forward::Check::Running) {
                 fields = fields.child(
                     div()

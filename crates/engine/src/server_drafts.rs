@@ -100,14 +100,13 @@ impl SessionPool {
     }
 
     async fn local_draft_parts(&self, draft: &OutgoingDraft) -> Result<Vec<OutgoingAttachment>, EngineError> {
-        let mut attachments = self.store.draft_attachments(&draft.saved_attachments)?;
+        let attachments = self.store.draft_attachments(&draft.saved_attachments)?;
         let existing: usize = attachments.iter().map(|a| a.data.len()).sum();
         let budget = MAX_ATTACHMENTS.checked_sub(existing).ok_or_else(attachments_too_big)?;
         let files = read_files(&draft.files, budget)
             .await
             .map_err(|e| if e.to_string().contains("25 MB") { attachments_too_big() } else { e })?;
-        attachments.extend(files);
-        Ok(attachments)
+        Ok(rustle_domain::merge_attachments(attachments, files, &draft.file_placements))
     }
 
     /// Compose using only bytes already here. A queued forward missing the
@@ -303,18 +302,23 @@ impl Engine {
                 return;
             }
         };
+        if uploading {
+            let _ = self.events.send(Event::DraftCopyChanged).await;
+        }
         let turn = self.pool.draft_line.next(account);
         busy.spawn(async move {
             let _done = turn.wait().await;
             match self.pool.apply_draft_job(account, id).await {
-                Ok(true) => self.refresh_server_drafts(account),
+                Ok(true) => self.refresh_server_drafts(account).await,
                 Ok(false) => {}
                 Err(e) => warn!(%account, error = %e, "could not update the draft on the server"),
             }
         });
     }
 
-    fn refresh_server_drafts(self: Arc<Self>, account: AccountId) {
+    async fn refresh_server_drafts(self: Arc<Self>, account: AccountId) {
+        // A deferred forward may only now have acquired its original attachments.
+        let _ = self.events.send(Event::DraftCopyChanged).await;
         if let Some(drafts) = self.folder_with_role(account, FolderRole::Drafts) {
             self.spawn_refresh(account, vec![drafts]);
         }
@@ -345,7 +349,7 @@ impl Engine {
                 }
             }
             if changed {
-                me.refresh_server_drafts(account);
+                me.refresh_server_drafts(account).await;
             }
         });
     }
@@ -382,6 +386,8 @@ impl DraftLine {
     }
 }
 
+#[cfg(test)]
+mod forward_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

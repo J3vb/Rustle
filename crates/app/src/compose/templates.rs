@@ -23,10 +23,27 @@ pub struct Menu {
 
 /// The part of the body the user wrote: without the quoted mail it started
 /// with and without the signature above that.
-pub fn own_text<'a>(body: &'a str, tail: &str, signature: &str) -> &'a str {
+pub fn own_text(body: &str, tail: &str, signature: &str) -> String {
+    let typed = before_quote(body, tail).trim_end();
+    let block = signature_block(signature);
+    if !block.is_empty()
+        && let Some((before, after)) = typed.rsplit_once(&block)
+    {
+        if after.is_empty() {
+            return before.trim_end().to_owned();
+        }
+        // Keep a postscript. A longer name on the same line is an edited signature.
+        if after.starts_with(['\r', '\n']) {
+            return format!("{before}{after}");
+        }
+    }
+    typed.to_owned()
+}
+
+fn before_quote<'a>(body: &'a str, tail: &str) -> &'a str {
     // Prefer the entire known quote. A heading mentioned in the user's
     // own text is not the start of an intact forward.
-    let typed = if let Some(before) = body.strip_suffix(tail) {
+    if let Some(before) = body.strip_suffix(tail) {
         if !tail.is_empty() && before.contains(tail) {
             return "";
         }
@@ -50,13 +67,7 @@ pub fn own_text<'a>(body: &'a str, tail: &str, signature: &str) -> &'a str {
             offset += line.len();
         }
         &body[..boundary.unwrap_or(0)]
-    };
-    let block = signature_block(signature);
-    let typed = match (block.is_empty(), typed.rfind(&block)) {
-        (false, Some(at)) => &typed[..at],
-        _ => typed,
-    };
-    typed.trim_end()
+    }
 }
 
 /// One line about a template, for the list.
@@ -112,7 +123,7 @@ impl ComposeView {
         let name = menu.name.read(cx).text().trim().to_string();
         let signature = self.sender().map(|s| s.signature.clone()).unwrap_or_default();
         let body = self.body.read(cx).text().to_string();
-        let text = own_text(&body, &self.tail, &signature).to_string();
+        let text = own_text(&body, &self.tail, &signature);
         let note = if name.is_empty() {
             "Type a name first.".to_string()
         } else if name.len() > TEMPLATE_NAME_MAX {
@@ -281,6 +292,18 @@ mod tests {
         assert_eq!(own_text(edited, tail, ""), "Thanks!");
         assert_eq!(own_text("Thanks!\n\nEdited header\n> Private", tail, ""), "");
         assert_eq!(own_text("Text\n\n-- \nOld sig", "", "Jeroen"), "Text\n\n-- \nOld sig", "an edited signature stays");
+    }
+
+    #[test]
+    fn postscript_survives_without_the_signature_or_edited_quote() {
+        let own = "Bedankt\n\n-- \nJan\nPS: Tot morgen!";
+        let expected = "Bedankt\nPS: Tot morgen!";
+        assert_eq!(own_text(own, "", "Jan"), expected);
+        let tail = "\n\nOn Monday Anna wrote:\n> hi";
+        let edited = format!("{own}\n\nOn Monday Anna wrote:\n> Private edits");
+        assert_eq!(own_text(&edited, tail, "Jan"), expected);
+        let changed = "Bedankt\n\n-- \nJanine\nPS: Tot morgen!";
+        assert_eq!(own_text(changed, "", "Jan"), changed);
     }
 
     #[test]

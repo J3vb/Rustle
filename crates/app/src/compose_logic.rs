@@ -211,9 +211,10 @@ pub fn seed(
         ComposeKind::Reply | ComposeKind::ReplyAll => {
             let mut reply_target: Vec<String> =
                 if thread.reply_to.is_empty() { m.from.iter().map(fmt).collect() } else { thread.reply_to.clone() };
-            // Replying to mail I sent myself: answer the people I wrote to, like webmail does.
-            let from_me = reply_target.iter().all(|e| me.contains(&email_of(e)));
-            if from_me {
+            // A sender can direct replies to one of my aliases. Only infer the
+            // recipients from my own sent mail when there is no explicit Reply-To.
+            let from_me = m.from.as_ref().is_some_and(|from| me.contains(&from.email.trim().to_lowercase()));
+            if thread.reply_to.is_empty() && from_me {
                 let others: Vec<String> = m.to.iter().map(fmt).filter(|e| !me.contains(&email_of(e))).collect();
                 if !others.is_empty() {
                     reply_target = others;
@@ -333,9 +334,17 @@ fn is_address(entry: &str) -> bool {
     if let Some((name, rest)) = entry.rsplit_once('<') {
         let name = name.trim();
         let Some(address) = rest.strip_suffix('>') else { return false };
-        let syntax = recipient_syntax(name).map(|(_, c)| c);
-        let quoted = name.starts_with('"') && name.ends_with('"') && syntax.eq(['"', '"']);
-        if !quoted && name.contains(['<', '>', '@']) && !name.eq_ignore_ascii_case(address.trim()) {
+        // A display name can mix plain and quoted words. Only unquoted
+        // address syntax suggests another recipient without a separator.
+        let mut quoted = false;
+        for (_, ch) in recipient_syntax(name) {
+            match ch {
+                '"' => quoted = !quoted,
+                '<' | '>' | '@' if !name.eq_ignore_ascii_case(address.trim()) => return false,
+                _ => {}
+            }
+        }
+        if quoted {
             return false;
         }
     }
@@ -360,9 +369,11 @@ fn draft_with(seed: &Seed, typed: &Typed, to: Vec<String>, cc: Vec<String>, bcc:
         saved_attachments: Vec::new(),
         file_selection: 0,
         file_tokens: Vec::new(),
+        file_placements: Vec::new(),
         files: Vec::new(),
         calendar: None,
         send_at: None,
+        undo_delay: false,
         from: None,
         message_id: None,
         upload_revision: None,
@@ -590,6 +601,22 @@ mod tests {
     }
 
     #[test]
+    fn reply_to_my_team_alias_does_not_redirect_to_a_colleague() {
+        let me = ["me@telenet.be", "team@example.org"];
+        let thread = ThreadInfo {
+            reply_to: vec!["Team <TEAM@example.org>".into()],
+            cc: vec!["team@example.org".into(), "carla@example.org".into()],
+            ..Default::default()
+        };
+        let reply = seed(ComposeKind::Reply, Some(&original()), "", &thread, vec![], &me);
+        assert_eq!(reply.to, "Team <TEAM@example.org>");
+        assert!(reply.cc.is_empty());
+        let all = seed(ComposeKind::ReplyAll, Some(&original()), "", &thread, vec![], &me);
+        assert_eq!(all.to, "Bart <bart@example.com>");
+        assert_eq!(all.cc, "carla@example.org");
+    }
+
+    #[test]
     fn reply_all_skips_me_and_duplicates() {
         let t = ThreadInfo {
             message_id: Some("<p1@example.be>".into()),
@@ -728,6 +755,10 @@ mod tests {
         m.to = vec![addr(Some("Anna"), "anna@example.be")];
         let s = seed(ComposeKind::Reply, Some(&m), "", &ThreadInfo::default(), vec![], &["ME@telenet.be"]);
         assert_eq!(s.to, "Anna <anna@example.be>");
+
+        let thread = ThreadInfo { reply_to: vec!["list@example.org".into()], ..Default::default() };
+        let s = seed(ComposeKind::Reply, Some(&m), "", &thread, vec![], &["me@telenet.be"]);
+        assert_eq!(s.to, "list@example.org");
     }
 
     #[test]
@@ -774,6 +805,10 @@ mod tests {
         assert!(!is_address("a@example.org Bill <b@example.org>"));
         assert!(!is_address("Anne <a@example.org> b@example.org"));
         assert!(is_address("\"Jones, Anne\" <a@example.org>"));
+        assert!(is_address(r#"Team "Support @ HQ" West <help@example.org>"#));
+        assert!(!is_address(r#"Team "Support @ HQ" <a@example.org> Bill <b@example.org>"#));
+        assert!(!is_address(r#"a@example.org Team "Support @ HQ" <b@example.org>"#));
+        assert!(!is_address(r#"Team "Support @ HQ <a@example.org>"#));
     }
 
     #[test]

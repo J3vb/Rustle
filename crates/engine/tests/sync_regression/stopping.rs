@@ -131,6 +131,7 @@ fn a_failed_snapshot_reports_the_local_copy_and_an_explicit_retry_freezes_new_by
     assert!(s.store.server_draft_jobs(account).unwrap().is_empty());
     std::fs::write(&file, b"before").unwrap();
     handle.send(close);
+    events_until(&handle, |e| matches!(e, Event::DraftCopyChanged));
     handle.shutdown();
     std::fs::write(&file, b"after").unwrap();
     assert!(s.store.local_only_drafts().unwrap().is_empty());

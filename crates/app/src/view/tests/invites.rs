@@ -141,10 +141,8 @@ fn an_invitation_in_a_mail_shows_a_card_and_accept_sends_the_answer(cx: &mut Tes
         .unwrap();
     cx.run_until_parked();
     view.read_with(cx, |v, _| {
-        assert_eq!(
-            v.state.status,
-            Status::Error("Your answer is in the Outbox, but your calendar was not changed: server said 500".into())
-        )
+        let note = "Your answer was sent. Check your calendar (server said 500).";
+        assert_eq!(v.state.status, Status::Error(note.into()))
     });
 
     // In the outbox an answer can be sent now or deleted, but not opened in the writing
@@ -188,18 +186,24 @@ fn deleting_an_offline_reply_refreshes_the_open_invitation(cx: &mut TestAppConte
     rec.take();
     click(cx, "invite-accept");
     let commands = rec.take();
-    let [Command::WriteInviteAnswer { draft, .. }] = commands.as_slice() else { panic!("no reply") };
+    let [Command::WriteInviteAnswer { invite, draft, .. }] = commands.as_slice() else { panic!("no reply") };
     let choice = rustle_storage::InviteAnswer { answer: "accepted".into(), sequence: 1, answered_at: 20 };
-    let id = store.queue_invite_answer(account, draft, MEETING, &choice).unwrap().unwrap();
+    let calendar = Some((invite.as_str(), "me@telenet.be"));
+    let id = store.queue_invite_reply(account, draft, MEETING, &choice, calendar).unwrap().unwrap();
     rec.events.try_send(Event::SendQueued { account, id }).unwrap();
     cx.run_until_parked();
     assert!(cx.debug_bounds("invite-accept-chosen").is_some());
+    view.read_with(cx, |v, _| assert!(v.invite_shown.borrow().as_ref().unwrap().1.as_ref().unwrap().pending));
     click(cx, "outbox-button");
     click(cx, "outbox-delete-0");
     click(cx, "outbox-delete-0");
     assert!(cx.debug_bounds("invite-accept").is_some());
     assert!(cx.debug_bounds("invite-accept-chosen").is_none());
     assert_eq!(store.invite_answer(account, MEETING).unwrap(), None);
+    view.read_with(cx, |v, _| {
+        let note = "Reply removed. Rustle did not update your calendar for this answer.";
+        assert_eq!(v.state.status, Status::Ok(note.into()))
+    });
 }
 
 #[gpui::test]
@@ -224,6 +228,11 @@ fn deleting_an_offline_answer_clears_the_receipt_in_its_reader(cx: &mut TestAppC
     click(cx, "outbox-delete-0");
     click(cx, "outbox-delete-0");
     reader.read_with(own, |r, _| assert_eq!(r.state.status, Status::Idle));
+    // A reply queued before deferred writes were introduced may already have changed the calendar.
+    view.read_with(cx, |v, _| {
+        let note = "Reply removed. Check your calendar. An earlier version may already have updated it.";
+        assert_eq!(v.state.status, Status::Ok(note.into()))
+    });
     assert!(own.debug_bounds("invite-accept").is_some());
 }
 
@@ -289,5 +298,33 @@ fn a_meeting_that_is_in_the_calendar_can_be_shown_from_the_mail(cx: &mut TestApp
         let day = v.invite_shown.borrow().clone().unwrap().1.unwrap().card.day.unwrap();
         assert_eq!(v.calendar.read(cx).state.selected, day);
         assert_eq!(v.calendar.read(cx).state.day(day).len(), 1, "the meeting is listed on that day");
+    });
+}
+
+#[gpui::test]
+fn outlook_event_matches_its_invitation_by_ical_uid_in_the_open_reader(cx: &mut TestAppContext) {
+    let store = store_with_invites();
+    let account = store.list_accounts().unwrap()[0].id;
+    let (view, rec, cx) = open_with(cx, store.clone());
+    open_first_with_body(&view, cx, &invite_mail("REQUEST", ""));
+    assert!(cx.debug_bounds("invite-show").is_none());
+    let cal = store.upsert_calendar(account, "https://graph.example.org/calendar/", "Work", None).unwrap();
+    let event = serde_json::json!({
+        "id": "AAMk1=", "iCalUId": "meet-1@example.org", "changeKey": "ck", "subject": "Budget, round 2",
+        "start": {"dateTime": "2026-12-14T09:00:00", "timeZone": "UTC"},
+        "end": {"dateTime": "2026-12-14T10:00:00", "timeZone": "UTC"}
+    });
+    let ics = rustle_protocol::graph::event_to_ics(&event).unwrap();
+    store.upsert_calendar_object(cal, "https://graph.example.org/events/AAMk1=", "ck", &ics).unwrap();
+    assert!(!store.calendar_has_uid(account, "AAMk1=").unwrap());
+    assert!(store.calendar_has_uid(account, "meet-1@example.org").unwrap());
+    rec.events.try_send(Event::CalendarSynced { account, changed: true }).unwrap();
+    cx.run_until_parked();
+    let show = center(cx, "invite-show");
+    cx.simulate_click(show, Modifiers::none());
+    view.read_with(cx, |v, cx| {
+        assert_eq!(v.screen, Screen::Calendar);
+        let day = v.invite_shown.borrow().clone().unwrap().1.unwrap().card.day.unwrap();
+        assert_eq!(v.calendar.read(cx).state.day(day).len(), 1);
     });
 }

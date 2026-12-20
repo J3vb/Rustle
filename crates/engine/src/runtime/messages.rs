@@ -294,6 +294,8 @@ pub enum Event {
     },
     /// A locally saved draft could not be prepared for upload. Reopen it to retry.
     DraftCopyFailed,
+    /// Re-read the local-only markers after a durable snapshot or a completed retry.
+    DraftCopyChanged,
     /// The message passed the checks and is in the outbox. It is sent in the background.
     SendQueued {
         account: AccountId,

@@ -242,6 +242,70 @@ fn reattaching_a_rewritten_file_at_the_same_path_survives_forward_recovery(cx: &
 }
 
 #[gpui::test]
+fn an_uncertain_older_file_needs_an_explicit_choice_after_reopening(cx: &mut TestAppContext) {
+    use rustle_domain::{DraftContent, OutgoingAttachment, OutgoingDraft};
+    use rustle_protocol::smtp::compose_draft;
+
+    let store = store_with_mail();
+    let account = store.list_accounts().unwrap().remove(0);
+    let mut cfg = account.config;
+    let inbox = store.list_folders(account.id).unwrap().into_iter().find(|f| f.path == "INBOX").unwrap();
+    let src = store.list_messages(inbox.id, 1, 0).unwrap()[0].id;
+    let dir = tempfile::tempdir().unwrap();
+    let mut content = DraftContent {
+        kind: "forward".into(),
+        to: "anna@example.be".into(),
+        attachments_from: Some(src),
+        attachment_names: vec!["a.pdf".into()],
+        server_token: Some("offline1".into()),
+        files: vec![dir.path().join("b.pdf")],
+        file_selection: 1,
+        ..Default::default()
+    };
+    let id = store.save_draft(None, account.id, &content).unwrap();
+    let draft = OutgoingDraft {
+        attachments_from: Some(src),
+        files: content.files.clone(),
+        file_selection: 1,
+        ..Default::default()
+    };
+    let parts = [
+        OutgoingAttachment { filename: "a.pdf".into(), mime: "application/pdf".into(), data: vec![1] },
+        OutgoingAttachment { filename: "b.pdf".into(), mime: "application/pdf".into(), data: vec![2] },
+    ];
+    let raw = compose_draft("Me", "me@example.org", &draft, &parts, "offline1").unwrap();
+    store.queue_draft_copy(account.id, "offline1", &draft, &raw).unwrap().unwrap();
+    content.file_selection = 4;
+    content.file_tokens = vec!["3:0".into()];
+    store.save_draft(Some(id), account.id, &content).unwrap();
+    cfg.imap.port += 1;
+    store.set_servers(account.id, &cfg.imap, &cfg.smtp).unwrap();
+    store.upsert_folder(account.id, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+
+    let (view, rec, cx) = open_with(cx, store.clone());
+    view.update(cx, |v, cx| v.resume_draft(id, cx));
+    cx.run_until_parked();
+    rec.take();
+    cx.simulate_keystrokes("escape");
+    assert!(rec.take().is_empty());
+    let saved = store.get_draft(id).unwrap().unwrap().content;
+    assert_eq!(saved.files, content.files);
+    assert_eq!(saved.saved_attachments.len(), 1);
+    view.update(cx, |v, cx| v.resume_draft(id, cx));
+    cx.run_until_parked();
+    click(cx, "restore-file-0");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-enter");
+    match &rec.take()[..] {
+        [Command::Send { draft, .. }] => {
+            assert!(draft.files.is_empty());
+            assert_eq!(store.draft_attachments(&draft.saved_attachments).unwrap(), parts);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[gpui::test]
 fn a_kept_draft_goes_to_the_server_and_its_copy_goes_when_sent(cx: &mut TestAppContext) {
     let (view, rec, cx) = open_with(cx, store_with_mail());
     cx.simulate_keystrokes("ctrl-n");
@@ -398,4 +462,28 @@ fn the_copy_is_removed_from_the_account_that_has_it(cx: &mut TestAppContext) {
         [Command::DeleteDraftOnServer { account: a, token: t }] => assert_eq!((a, t), (&elsewhere, &token)),
         other => panic!("{other:?}"),
     }
+}
+
+#[gpui::test]
+fn an_open_list_drops_the_local_only_badge_after_a_delayed_copy(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let (view, rec, cx) = open_with(cx, store.clone());
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("anna@example.be");
+    cx.simulate_keystrokes("escape");
+    let commands = rec.take();
+    let (account, token) = server_token(&commands);
+    let [Command::SaveDraftOnServer { draft, .. }] = &commands[..] else { panic!() };
+    assert!(store.begin_server_upload(account, &token, draft.upload_revision.as_deref()).unwrap());
+    click(cx, "drafts-button");
+    assert!(cx.debug_bounds("draft-copy-warning").is_some());
+
+    // Complete the saved revision only after the list has rendered.
+    let job = store.queue_draft_copy(account, &token, draft, b"Subject: delayed\r\n\r\n").unwrap().unwrap();
+    store.finish_server_draft_job(account, job).unwrap();
+    rec.events.try_send(Event::DraftCopyChanged).unwrap();
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("draft-0").is_some());
+    assert!(cx.debug_bounds("draft-copy-warning").is_none());
+    view.read_with(cx, |v, _| assert!(v.local_only_drafts.is_empty()));
 }

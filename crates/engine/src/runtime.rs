@@ -229,7 +229,18 @@ impl Engine {
                 }
             });
         }
-        let outbox = tokio::spawn(self.clone().run_outbox());
+        // Recover accepted replies before starting SMTP. A shutdown between the
+        // Outbox transaction and the notification below cannot lose the write.
+        let (delivered, replies) = async_channel::unbounded();
+        match self.cfg.store.delivered_calendar_replies() {
+            Ok(ids) => {
+                for id in ids {
+                    let _ = delivered.try_send(id);
+                }
+            }
+            Err(e) => warn!(error = %e, "could not recover delivered calendar replies"),
+        }
+        let outbox = tokio::spawn(self.clone().run_outbox(delivered));
         // The app asks for a sync at startup itself, so the first tick waits a full period.
         let timer = |every: Duration| {
             let mut t = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
@@ -242,15 +253,16 @@ impl Engine {
         loop {
             while busy.try_join_next().is_some() {}
             let mut scheduled = false;
-            let (cmd, form) = match &mut ticker {
-                Some(t) => tokio::select! {
-                    _ = t.tick() => {
-                        scheduled = true;
-                        (Command::SyncAll, None)
-                    },
-                    c = commands.recv() => c.unwrap_or((Command::Shutdown, None)),
+            let (cmd, form) = tokio::select! {
+                Ok(id) = replies.recv() => {
+                    busy.spawn(self.clone().write_invite_answer(id));
+                    continue;
+                }
+                _ = async { if let Some(t) = &mut ticker { t.tick().await; } }, if ticker.is_some() => {
+                    scheduled = true;
+                    (Command::SyncAll, None)
                 },
-                None => commands.recv().await.unwrap_or((Command::Shutdown, None)),
+                c = commands.recv() => c.unwrap_or((Command::Shutdown, None)),
             };
             debug!(cmd = %cmd.summary(), "engine command");
             let permanent = matches!(cmd, Command::Expunge(_) | Command::ExpungeFolder(_));
@@ -498,7 +510,7 @@ impl Engine {
                     });
                 }
                 Command::WriteInviteAnswer { account, invite, answer, draft } => {
-                    self.queue_invite_answer(account, invite, answer, *draft, &mut busy).await;
+                    self.queue_invite_answer(account, invite, answer, *draft).await;
                 }
                 Command::SubscribeCalendar { account, url, request } => {
                     _ = busy.spawn(self.clone().subscribe_web_calendar(account, url, request))

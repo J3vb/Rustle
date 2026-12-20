@@ -877,4 +877,13 @@ pub const MIGRATIONS: &[&str] = &[
         WHERE NOT EXISTS (SELECT 1 FROM pending_invite_answers AS p
                           WHERE p.account_id = a.account_id AND p.uid = a.uid);
     "#,
+    // 57: Persist calendar work for delivered invitation answers.
+    r#"
+    ALTER TABLE pending_invite_answers ADD COLUMN calendar_request TEXT;
+    ALTER TABLE pending_invite_answers ADD COLUMN calendar_sender TEXT;
+    ALTER TABLE invite_answers ADD COLUMN calendar_request TEXT;
+    ALTER TABLE invite_answers ADD COLUMN calendar_sender TEXT;
+    ALTER TABLE invite_answers ADD COLUMN calendar_started INTEGER NOT NULL DEFAULT 0;
+    CREATE INDEX invite_calendar_work ON invite_answers(reply_id) WHERE calendar_request IS NOT NULL;
+    "#,
 ];

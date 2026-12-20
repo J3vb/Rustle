@@ -6,7 +6,8 @@ use std::path::PathBuf;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use rustle_domain::{
-    AccountId, DraftAttachment, DraftContent, DraftId, MessageId, OutgoingAttachment, OutgoingDraft, SavedDraft,
+    AccountId, DraftAttachment, DraftContent, DraftId, FilePlacement, MessageId, OutgoingAttachment, OutgoingDraft,
+    SavedDraft,
 };
 use serde::{Deserialize, Serialize};
 use tracing::debug;
@@ -54,7 +55,61 @@ pub(super) fn keep_cross_account_copies(conn: &Connection, account: AccountId) -
     Ok(())
 }
 
+struct Recovery {
+    disk: Vec<(usize, usize)>,
+    choices: Vec<(usize, usize)>,
+}
+
 impl Layout {
+    /// Each legacy add, removal or replacement incremented the same counter.
+    /// The growth in file count must account for *every* edit before upgrade.
+    fn appended_selection(&self, content: &DraftContent) -> Option<u64> {
+        if self.saved != content.saved_attachments {
+            return None;
+        }
+        let mut legacy = content.file_tokens.iter().filter_map(|token| token.split_once(':'));
+        let (version, _) = legacy.next()?;
+        let selection = version.parse::<u64>().ok()?;
+        let edits = content.file_selection.checked_sub(selection)?;
+        let mut retained = 1;
+        for (other, _) in legacy {
+            if other != version {
+                return None;
+            }
+            retained += 1;
+        }
+        let new_picks = content.files.len().checked_sub(retained)?;
+        if edits < new_picks as u64 {
+            return None;
+        }
+        // Every pick since the upgrade gets a fresh token. With exactly one
+        // edit and only legacy tokens left, that edit could only remove a file.
+        let removed = usize::from(edits == 1 && new_picks == 0);
+        let added = (retained + removed).checked_sub(self.files.len())?;
+        (selection.checked_sub(self.selection) == Some(added as u64)).then_some(selection)
+    }
+
+    /// Keep a legacy part accessible for review even if the counter history
+    /// cannot rule out a replacement. A modern pick never inherits a choice.
+    fn older_copies(&self, content: &DraftContent, first: usize) -> Vec<(usize, usize)> {
+        if !self.file_tokens.is_empty() {
+            return Vec::new();
+        }
+        content
+            .files
+            .iter()
+            .enumerate()
+            .filter_map(|(i, path)| {
+                let old = if content.file_tokens.is_empty() {
+                    i
+                } else {
+                    content.file_tokens.get(i)?.split_once(':')?.1.parse().ok()?
+                };
+                (self.files.get(old) == Some(path)).then_some((i, first + old))
+            })
+            .collect()
+    }
+
     /// Pairs of current editor index and original MIME index, in editor order.
     /// Neither an equal basename nor an equal path proves a file wasn't replaced.
     fn matching_files(mut self, content: &DraftContent, first: usize) -> Vec<(usize, usize)> {
@@ -62,21 +117,18 @@ impl Layout {
             return Vec::new();
         }
         if self.file_tokens.is_empty() {
-            // Old editors incremented the counter once for every add, remove
-            // and same-path pick. Only pure appends can grow by that many files.
-            let added = content.files.len().saturating_sub(self.files.len());
-            if self.saved == content.saved_attachments
-                && content.files.starts_with(&self.files)
-                && content.file_selection.checked_sub(self.selection) == Some(added as u64)
-            {
-                if content.file_tokens.is_empty() {
+            if content.file_tokens.is_empty() {
+                let added = content.files.len().saturating_sub(self.files.len());
+                if self.saved == content.saved_attachments
+                    && content.files.starts_with(&self.files)
+                    && content.file_selection.checked_sub(self.selection) == Some(added as u64)
+                {
                     return (0..self.files.len()).map(|i| (i, first + i)).collect();
                 }
-                // Files added before upgrading share the first edit's legacy
-                // prefix. New picks have alphanumeric tokens. Advance only
-                // for the proven appends made before the first per-file edit.
-                let legacy = content.file_tokens.iter().take_while(|t| t.contains(':')).count();
-                self.selection += legacy.saturating_sub(self.files.len()) as u64;
+                return Vec::new();
+            }
+            if let Some(selection) = self.appended_selection(content) {
+                self.selection = selection;
             }
             self.file_tokens = rustle_domain::legacy_file_tokens(self.selection, self.files.len());
         }
@@ -102,11 +154,7 @@ impl Layout {
 
 /// Validate the full MIME layout before using offsets, even for files the
 /// user removed. The MIME order is original, saved copies, then disk files.
-fn recoverable(
-    content: &DraftContent,
-    parts: &[OutgoingAttachment],
-    encoded: Option<&str>,
-) -> Option<Vec<(usize, usize)>> {
+fn recoverable(content: &DraftContent, parts: &[OutgoingAttachment], encoded: Option<&str>) -> Option<Recovery> {
     let count = content.attachment_names.len();
     let (original, tail) = parts.split_at_checked(count)?;
     if count == 0 || !original.iter().map(|a| &a.filename).eq(&content.attachment_names) {
@@ -128,14 +176,22 @@ fn recoverable(
         return None;
     }
     let first = count + saved.len();
-    Some(layout.map(|l| l.matching_files(content, first)).unwrap_or_default())
+    let Some(layout) = layout else {
+        let choices = (0..content.files.len())
+            .filter(|&i| content.file_tokens.get(i).is_none_or(|token| token.contains(':')))
+            .map(|i| (i, first + i))
+            .collect();
+        return Some(Recovery { disk: Vec::new(), choices });
+    };
+    let choices = layout.older_copies(content, first);
+    Some(Recovery { disk: layout.matching_files(content, first), choices })
 }
 
 fn restore_parts(
     conn: &Connection,
     draft: &mut SavedDraft,
     parts: &[OutgoingAttachment],
-    disk: &[(usize, usize)],
+    recovery: &Recovery,
 ) -> Result<()> {
     let id = draft.id;
     let content = &mut draft.content;
@@ -146,15 +202,32 @@ fn restore_parts(
         |r| r.get(0),
     )?;
     let originals = content.attachment_names.len();
+    let disk = &recovery.disk;
     let mut restored = Vec::with_capacity(originals + content.saved_attachments.len() + disk.len());
     let mut insert = conn.prepare(
         "INSERT INTO draft_attachments (draft_id, position, filename, mime, data) VALUES (?1, ?2, ?3, ?4, ?5)",
     )?;
-    let selected = parts[..originals].iter().chain(disk.iter().map(|&(_, i)| &parts[i]));
-    for (offset, part) in selected.enumerate() {
-        let position = first + offset as i64;
+    let mut position = first;
+    let mut keep = |part: &OutgoingAttachment| -> Result<DraftAttachment> {
         insert.execute(params![id.0, position, part.filename, part.mime, part.data])?;
-        restored.push(DraftAttachment { draft: id, position, filename: part.filename.clone() });
+        let copy = DraftAttachment { draft: id, position, filename: part.filename.clone() };
+        position += 1;
+        Ok(copy)
+    };
+    for part in &parts[..originals] {
+        restored.push(keep(part)?);
+    }
+    restored.append(&mut content.saved_attachments);
+    let mut matches = disk.iter().copied().peekable();
+    let choices: HashMap<_, _> = recovery.choices.iter().copied().collect();
+    content.file_placements.clear();
+    for i in 0..content.files.len() {
+        if let Some((_, index)) = matches.next_if(|&(file, _)| file == i) {
+            restored.push(keep(&parts[index])?);
+        } else {
+            let older_copy = choices.get(&i).map(|&index| keep(&parts[index])).transpose()?;
+            content.file_placements.push(FilePlacement { saved_before: restored.len(), older_copy });
+        }
     }
     for &(i, _) in disk.iter().rev() {
         content.files.remove(i);
@@ -162,7 +235,6 @@ fn restore_parts(
             content.file_tokens.remove(i);
         }
     }
-    restored.splice(originals..originals, content.saved_attachments.drain(..));
     content.saved_attachments = restored;
     content.attachment_names.clear();
     content.attachments_from = None;
@@ -180,6 +252,35 @@ fn restore_parts(
 }
 
 impl Store {
+    /// A failed replacement can leave the original message available but
+    /// lose access to a disk file. Check paths outside the writer transaction
+    /// and only for drafts with a retained backup, never for a live upload.
+    fn unavailable_files(&self, id: DraftId) -> Result<Option<(DraftContent, HashSet<usize>)>> {
+        let row = self
+            .conn()
+            .query_row(
+                "SELECT id, account_id, updated_at, data FROM drafts
+                 WHERE id = ?1 AND local_only = 1 AND EXISTS (
+                    SELECT 1 FROM draft_forward_copies WHERE draft_id = ?1
+                 )",
+                [id.0],
+                super::read_row,
+            )
+            .optional()?;
+        let Some(row) = row else { return Ok(None) };
+        let content = super::to_draft(row)?.content;
+        if content.attachments_from.is_none() {
+            return Ok(None);
+        }
+        let mut missing = HashSet::new();
+        for (i, path) in content.files.iter().enumerate() {
+            if !path.is_file() {
+                missing.insert(i);
+            }
+        }
+        Ok((!missing.is_empty()).then_some((content, missing)))
+    }
+
     /// Opening a detached forward never schedules an upload. Resolve its parts while
     /// the editor, snapshot and source still belong to the same database transaction.
     pub fn resume_draft(
@@ -187,6 +288,7 @@ impl Store {
         id: DraftId,
         decode: impl FnOnce(&[u8]) -> Vec<OutgoingAttachment>,
     ) -> Result<Option<SavedDraft>> {
+        let unavailable = self.unavailable_files(id)?;
         self.durable(|conn| {
             // An upload can finish on a different connection during MIME decoding.
             let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
@@ -197,7 +299,8 @@ impl Store {
             let Some(src) = draft.content.attachments_from else { return Ok(Some(draft)) };
             let present: bool =
                 tx.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE id = ?1)", [src.0], |r| r.get(0))?;
-            if present {
+            let missing = unavailable.as_ref().filter(|(before, _)| before == &draft.content).map(|(_, files)| files);
+            if present && missing.is_none() {
                 return Ok(Some(draft));
             }
             let owner = draft.content.server_account.unwrap_or(draft.account);
@@ -217,12 +320,23 @@ impl Store {
                 .optional()?;
             if let Some((raw, layout)) = copy {
                 let parts = decode(&raw);
-                if let Some(disk) = recoverable(&draft.content, &parts, layout.as_deref()) {
-                    restore_parts(&tx, &mut draft, &parts, &disk)?;
+                if let Some(mut recovery) = recoverable(&draft.content, &parts, layout.as_deref()) {
+                    if present {
+                        // Leave accessible disk files editable while the source is available.
+                        recovery.disk.retain(|(i, _)| missing.is_some_and(|files| files.contains(i)));
+                        if recovery.disk.is_empty() {
+                            return Ok(Some(draft));
+                        }
+                    }
+                    let disk_count = recovery.disk.len();
+                    restore_parts(&tx, &mut draft, &parts, &recovery)?;
                     tx.commit()?;
-                    debug!(draft = id.0, disk_count = disk.len(), "restored forwarded attachments from local draft");
+                    debug!(draft = id.0, disk_count, "restored forwarded attachments from local draft");
                     return Ok(Some(draft));
                 }
+            }
+            if present {
+                return Ok(Some(draft));
             }
             // Keep the snapshot. The user must remove unavailable entries
             // explicitly before sending or replacing the server copy.
@@ -261,7 +375,7 @@ mod tests {
         let parts: Vec<_> = (0..4)
             .map(|n| OutgoingAttachment { filename: "x.pdf".into(), mime: "application/pdf".into(), data: vec![n] })
             .collect();
-        let matched = |c: &DraftContent| recoverable(c, &parts, encoded.as_deref()).unwrap();
+        let matched = |c: &DraftContent| recoverable(c, &parts, encoded.as_deref()).unwrap().disk;
         assert_eq!(matched(&content), [(1, 3)]);
         content.file_tokens[0] = "kept".into();
         assert!(matched(&content).is_empty(), "ambiguous token");
@@ -269,7 +383,7 @@ mod tests {
         assert_eq!(matched(&content), [(1, 3)], "a different path cannot reuse an old pick");
         content.file_tokens.pop();
         assert!(matched(&content).is_empty(), "incomplete token list");
-        assert!(recoverable(&content, &parts, None).unwrap().is_empty(), "no layout");
+        assert!(recoverable(&content, &parts, None).unwrap().disk.is_empty(), "no layout");
     }
 
     #[test]
@@ -290,7 +404,7 @@ mod tests {
         };
         let part = OutgoingAttachment { filename: "note.pdf".into(), mime: "application/pdf".into(), data: vec![1] };
         let parts = [part.clone(), part];
-        let matched = |c: &DraftContent| recoverable(c, &parts, encoded.as_deref()).unwrap();
+        let matched = |c: &DraftContent| recoverable(c, &parts, encoded.as_deref()).unwrap().disk;
         assert_eq!(matched(&content), [(0, 1)], "append in an old editor");
         content.file_selection += 1;
         assert!(matched(&content).is_empty(), "also reselected a file");

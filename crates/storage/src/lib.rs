@@ -46,7 +46,7 @@ pub use listing::{ListOrder, QuickFilter, SortBy};
 pub use calendars::DavEndpoint;
 pub use contacts::{ContactLists, Person};
 pub use flags::LOCAL_FLAGS_WIN;
-pub use invites::InviteAnswer;
+pub use invites::{CalendarReply, InviteAnswer};
 pub use migrations::MIGRATIONS;
 pub use outbox::INTERRUPTED as OUTBOX_INTERRUPTED;
 pub use own_contacts::{Group, clean_email, clean_name};
@@ -186,7 +186,9 @@ impl Store {
 
     #[instrument(skip_all, fields(email = %cfg.email))]
     pub fn insert_account(&self, cfg: &AccountConfig) -> Result<AccountId> {
-        Self::insert_account_on(&self.conn(), cfg)
+        let conn = self.conn();
+        let _guard = account_edits::lock_account_edits(&conn)?;
+        Self::insert_account_on(&conn, cfg)
     }
 
     /// The CLI and UI may finish signing in at the same time. Recheck under SQLite's
@@ -265,7 +267,9 @@ impl Store {
 
     #[instrument(skip(self))]
     pub fn delete_account(&self, id: AccountId) -> Result<()> {
-        let n = self.conn().execute("DELETE FROM accounts WHERE id = ?1", [id.0])?;
+        let conn = self.conn();
+        let _guard = account_edits::lock_account_edits(&conn)?;
+        let n = conn.execute("DELETE FROM accounts WHERE id = ?1", [id.0])?;
         if n == 0 {
             return Err(StoreError::NotFound(id.to_string()));
         }
@@ -409,50 +413,6 @@ impl Store {
         Ok(FolderSyncState { uid_validity: uid_validity.map(|v| v as u32), highest_uid: highest.map(|v| v as u32) })
     }
 
-    /// Record the server's UIDVALIDITY. If it changed, every cached UID is
-    /// meaningless, so the folder's messages are dropped. Returns true if they were.
-    #[instrument(skip(self))]
-    pub fn set_uid_validity(&self, folder: FolderId, uid_validity: u32) -> Result<bool> {
-        let mut conn = self.conn();
-        let tx = write_tx(&mut conn)?;
-        // A targeted refresh can bypass LIST. A reused name must not reset
-        // the cached mailbox before its temporary name has been checked.
-        let (old, pending): (Option<i64>, bool) = tx.query_row(
-            "SELECT uid_validity, EXISTS(SELECT 1 FROM pending_folder_renames WHERE folder_id = ?1)
-             FROM folders WHERE id = ?1",
-            [folder.0],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        if pending {
-            return Err(StoreError::InvalidInput("Folder recovery pending. Sync and try again."));
-        }
-        let reset = matches!(old, Some(v) if v as u32 != uid_validity);
-        if reset {
-            // Only renumbering needs restoration. An ordinary removal (including a
-            // server-side move) ends the snooze no matter which folder syncs first.
-            tx.execute(
-                "INSERT INTO snoozed_kept (folder_id, message_id_header, until)
-                 SELECT m.folder_id, m.message_id_header, max(s.until)
-                 FROM snoozed s JOIN messages m ON m.id = s.message_id
-                 WHERE m.folder_id = ?1 AND m.message_id_header IS NOT NULL
-                 GROUP BY m.folder_id, m.message_id_header
-                 ON CONFLICT (folder_id, message_id_header) DO UPDATE SET until = excluded.until",
-                [folder.0],
-            )?;
-            let n = tx.execute("DELETE FROM messages WHERE folder_id = ?1", [folder.0])?;
-            tx.execute(
-                "UPDATE folders SET uid_validity = ?2, highest_seen_uid = NULL, last_synced = NULL,
-                    sync_mark = NULL, older_on_server = 0 WHERE id = ?1",
-                params![folder.0, uid_validity as i64],
-            )?;
-            info!(old = ?old, new = uid_validity, dropped = n, "UIDVALIDITY changed, folder cache reset");
-        } else {
-            tx.execute("UPDATE folders SET uid_validity = ?2 WHERE id = ?1", params![folder.0, uid_validity as i64])?;
-        }
-        tx.commit()?;
-        Ok(reset)
-    }
-
     /// Remember how many messages on the server are older than the oldest one stored here.
     pub fn set_older_on_server(&self, folder: FolderId, count: u32) -> Result<()> {
         self.conn().execute("UPDATE folders SET older_on_server = ?2 WHERE id = ?1", params![folder.0, count])?;
@@ -498,20 +458,6 @@ impl Store {
     }
 
     // ---- messages ----
-
-    pub fn delete_uids(&self, folder: FolderId, uids: &[u32]) -> Result<usize> {
-        let mut conn = self.conn();
-        let tx = write_tx(&mut conn)?;
-        let mut n = 0;
-        {
-            let mut stmt = tx.prepare("DELETE FROM messages WHERE folder_id = ?1 AND uid = ?2")?;
-            for uid in uids {
-                n += stmt.execute(params![folder.0, *uid as i64])?;
-            }
-        }
-        tx.commit()?;
-        Ok(n)
-    }
 
     /// UIDs of the folder's mail that has a colour tag here.
     pub fn tagged_uids(&self, folder: FolderId) -> Result<Vec<u32>> {
@@ -698,7 +644,9 @@ impl Store {
         for address in q.correspondents {
             conds.push(
                 "(rustle_lower(m.from_email) = ? OR EXISTS (
-                    SELECT 1 FROM json_each(m.to_json) j WHERE rustle_lower(j.value ->> 'email') = ?
+                    SELECT 1 FROM json_each(CASE WHEN json_valid(m.to_json) THEN
+                        CASE WHEN json_type(m.to_json) = 'array' THEN m.to_json END END) j
+                    WHERE CASE WHEN j.type = 'object' THEN rustle_lower(j.value ->> 'email') END = ?
                 ))",
             );
             args.extend([address.clone().into(), address.into()]);
@@ -895,6 +843,7 @@ const FOLDER_SQL: &str = "SELECT f.id, f.account_id, f.path, f.delimiter, f.role
 pub(crate) const COPY_FLAGS_SQL: &str = "UPDATE messages SET flags = (SELECT flags FROM messages WHERE id = ?1),
          flags_changed_at = unixepoch()
      WHERE id != ?1
+       AND folder_id != (SELECT folder_id FROM messages WHERE id = ?1)
        AND message_id_header IS NOT NULL
        AND message_id_header = (SELECT message_id_header FROM messages WHERE id = ?1)
        AND flags != (SELECT flags FROM messages WHERE id = ?1)

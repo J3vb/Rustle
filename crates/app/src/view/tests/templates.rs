@@ -51,6 +51,31 @@ fn save_a_template_and_put_it_in_the_next_mail(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn saved_reply_template_keeps_postscript_and_leaves_the_message_intact(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let account = store.list_accounts().unwrap()[0].id;
+    store.set_signature(account, "Jan").unwrap();
+    let (view, _rec, cx) = open_with(cx, store.clone());
+    open_first_with_body(&view, cx, b"From: Anna <anna@example.be>\r\n\r\nPrivate text");
+    cx.simulate_keystrokes("ctrl-r");
+    let compose = compose_of(&view, cx).unwrap();
+    let start = compose.read_with(cx, |c, cx| c.fields(cx).3);
+    let quote = start.strip_prefix("\n\n-- \nJan").unwrap();
+    assert!(quote.contains("> Private text"));
+    let body = format!("Bedankt\n\n-- \nJan\nPS: Tot morgen!{quote}");
+    compose.update(cx, |c, cx| c.set_body_for_test(&body, cx));
+    cx.run_until_parked();
+
+    click(cx, "compose-templates");
+    click(cx, "template-name");
+    cx.simulate_input("Bedankt");
+    click(cx, "template-save");
+    let saved = store.list_templates().unwrap();
+    assert_eq!(saved[0].body, "Bedankt\nPS: Tot morgen!");
+    assert_eq!(compose.read_with(cx, |c, cx| c.fields(cx).3), body);
+}
+
+#[gpui::test]
 fn deleting_a_template_asks_once(cx: &mut TestAppContext) {
     let store = store_with_mail();
     store.save_template("Address", "Kerkstraat 1, Gent").unwrap();

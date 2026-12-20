@@ -7,8 +7,7 @@ use super::{MailState, Status};
 fn scheduled(item: &OutboxItem) -> bool {
     item.state == OutboxState::Waiting
         && item.attempts == 0
-        && item.send_at > chrono::Utc::now().timestamp_millis()
-        && item.source.as_ref().is_none_or(|source| source.send_at.is_some())
+        && item.scheduled_at().is_some_and(|at| at > chrono::Utc::now().timestamp_millis())
 }
 
 impl MailState {

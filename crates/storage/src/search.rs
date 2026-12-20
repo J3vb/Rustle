@@ -330,6 +330,41 @@ mod tests {
     }
 
     #[test]
+    fn show_mail_survives_corrupt_recipients_in_another_account() {
+        use rustle_domain::{Address, FolderRole, MessageHeaders};
+
+        let store = crate::Store::open_in_memory().unwrap();
+        let mut folders = Vec::new();
+        for email in ["one@example.org", "two@example.org"] {
+            let acc = store.insert_account(&crate::tests::sample_config(email)).unwrap();
+            let inbox = store.upsert_folder(acc, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+            let mail = MessageHeaders {
+                uid: 1,
+                subject: email.into(),
+                from: None,
+                to: vec![Address { name: None, email: "work@example.org".into() }],
+                date: 1,
+                flags: Default::default(),
+                size: 10,
+                message_id_header: None,
+                has_attachments: false,
+                references: Vec::new(),
+            };
+            store.upsert_messages(inbox, &[mail]).unwrap();
+            folders.push(inbox);
+        }
+        for broken in ["{", r#"["not an object"]"#, r#"{"a":{"email":"work@example.org"}}"#] {
+            store
+                .conn()
+                .execute("UPDATE messages SET to_json = ?1 WHERE folder_id = ?2", rusqlite::params![broken, folders[1].0])
+                .unwrap();
+            let hits = store.search("with:work@example.org", 10).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].subject, "one@example.org");
+        }
+    }
+
+    #[test]
     fn filters_are_taken_out_of_the_words() {
         let q = SearchQuery::parse("factuur has:attachment IS:Unread is:starred").unwrap();
         assert_eq!(q.words.as_deref(), Some(r#""factuur"*"#));

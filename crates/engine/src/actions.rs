@@ -657,15 +657,16 @@ impl SessionPool {
             }
             None => Vec::new(),
         };
-        attachments.extend(self.store.draft_attachments(&draft.saved_attachments)?);
-        let existing: usize = attachments.iter().map(|a| a.data.len()).sum();
+        let saved = self.store.draft_attachments(&draft.saved_attachments)?;
+        let existing: usize = attachments.iter().chain(&saved).map(|a| a.data.len()).sum();
         if existing > MAX_ATTACHMENTS {
             return Err(EngineError::Invalid(format!(
                 "The attachments are {} MB together. Most mail servers take at most 25 MB.",
                 existing.div_ceil(1_048_576)
             )));
         }
-        attachments.extend(read_files(&draft.files, MAX_ATTACHMENTS - existing).await?);
+        let files = read_files(&draft.files, MAX_ATTACHMENTS - existing).await?;
+        attachments.extend(rustle_domain::merge_attachments(saved, files, &draft.file_placements));
         Ok(attachments)
     }
 

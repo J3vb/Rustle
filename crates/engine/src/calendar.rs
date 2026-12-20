@@ -777,9 +777,10 @@ pub(crate) async fn write_invite_answer_as(
     // Two copies can list both addresses. Only the sender chosen for this copy
     // may change its guest line. Recheck ownership after waiting for a sync.
     let sender = reply.map(|r| r.sender.as_str());
-    // Calendar login can await a token refresh. Recheck just before either PUT.
-    let current = || match reply {
-        Some(r) => store.invite_reply_current(account, &r.key, r.id),
+    // Login may await a token refresh. Claim only the latest confirmed answer
+    // just before either PUT, even if a replacement is still in the Outbox.
+    let claim = || match reply {
+        Some(r) => store.start_calendar_reply(account, &r.key, r.id),
         None => Ok(true),
     };
     let selected = me.into_iter().find(|email| {
@@ -792,11 +793,14 @@ pub(crate) async fn write_invite_answer_as(
     if let Some((calendar, url, etag, ics)) = store.event_by_uid(account, &uid)? {
         // Another mail could reuse the id of a real meeting: only the same organizer's
         // invitation for the same start, not older than what is stored, may change it.
-        let stored = rustle_calendar::parse(&ics).into_iter().find(|e| e.recurrence_id.is_none());
+        let events = rustle_calendar::parse(&ics);
+        let stored = events.iter().find(|e| e.recurrence_id.is_none());
         let same = stored.is_some_and(|e| {
             e.organizer.as_ref().map(|o| o.email.trim().to_lowercase()).as_deref() == Some(organizer.as_str())
                 && e.start == inv.event.start
                 && inv.event.sequence >= e.sequence
+                // A PUT must never change scheduling for another meeting in a bundled file.
+                && events.iter().all(|other| other.uid == uid)
         });
         if !same {
             info!("the stored meeting with this id does not fit the invitation; calendar left alone");
@@ -807,7 +811,7 @@ pub(crate) async fn write_invite_answer_as(
             return Ok(AnswerWritten::Skipped);
         };
         let (cal, dav) = open_calendar(store, backend, credentials, calendar).await?;
-        if !current()? {
+        if !claim()? {
             return Ok(AnswerWritten::Skipped);
         }
         let saved = match dav.put_ics(&url, &changed, Some(&etag)).await {
@@ -837,7 +841,7 @@ pub(crate) async fn write_invite_answer_as(
         return Ok(AnswerWritten::Skipped);
     };
     let (cal, dav) = open_calendar(store, backend, credentials, first.id).await?;
-    if !current()? {
+    if !claim()? {
         return Ok(AnswerWritten::Skipped);
     }
     let saved = match dav.put_ics(&event_url(&cal.url, &uid), &ics, None).await {

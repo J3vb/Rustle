@@ -1,0 +1,215 @@
+//! Offline forwards from the first local upload through recovery and SMTP.
+
+use std::path::PathBuf;
+
+use rustle_accounts::{MemorySecrets, OAuthClients, SecretKind, SecretStore, StoredCredentials, preset};
+use rustle_domain::{DraftContent, DraftId, Provider};
+use rustle_protocol::{mime::all_attachments, smtp::compose_draft};
+
+use super::*;
+use crate::fake::FakeBackend;
+
+const TOKEN: &str = "offline1";
+
+struct Forward {
+    pool: SessionPool,
+    server: FakeBackend,
+    owner: AccountId,
+    other: AccountId,
+    id: DraftId,
+    content: DraftContent,
+}
+
+impl Forward {
+    async fn queued(files: Vec<PathBuf>, tokens: Vec<String>) -> Self {
+        let store = rustle_storage::Store::open_in_memory().unwrap();
+        let owner = store.insert_account(&preset(Provider::Telenet, "one@example.org", "One")).unwrap();
+        let other = store.insert_account(&preset(Provider::Telenet, "two@example.org", "Two")).unwrap();
+        let secrets = Arc::new(MemorySecrets::default());
+        secrets.set(owner, SecretKind::Password, "pw").unwrap();
+        secrets.set(other, SecretKind::Password, "pw").unwrap();
+        let creds = Arc::new(StoredCredentials::new(secrets, OAuthClients::default()));
+        let server = FakeBackend::new();
+        server.add_folder("INBOX", Some(FolderRole::Inbox));
+        server.add_folder("Drafts", Some(FolderRole::Drafts));
+        let part = OutgoingAttachment { filename: "note.pdf".into(), mime: "application/pdf".into(), data: vec![1] };
+        let raw = compose_draft("A", "a@example.org", &OutgoingDraft::default(), &[part], "original1").unwrap();
+        server.deliver_with_raw("INBOX", "Invoice", "a@example.org", 100, raw.clone());
+        let account = store.get_account(owner).unwrap();
+        crate::sync_account(&store, &server, creds.as_ref(), &account, &crate::SyncOptions::default()).await.unwrap();
+        let inbox = store.list_folders(owner).unwrap().into_iter().find(|f| f.path == "INBOX").unwrap();
+        let src = store.list_messages(inbox.id, 1, 0).unwrap()[0].id;
+        store.save_body(src, &raw).unwrap();
+        let pool = SessionPool::new(store.clone(), Arc::new(server.clone()), creds);
+        let content = DraftContent {
+            kind: "forward".into(),
+            server_account: Some(owner),
+            server_token: Some(TOKEN.into()),
+            attachments_from: Some(src),
+            attachment_names: vec!["note.pdf".into()],
+            file_selection: files.len() as u64,
+            file_tokens: tokens,
+            files,
+            ..Default::default()
+        };
+        let id = store.save_draft(None, owner, &content).unwrap();
+        let original = outgoing(&content);
+        let job = pool.queue_draft_change(owner, TOKEN, Some(original)).await.unwrap().unwrap();
+        assert!(store.server_draft_job(owner, job).unwrap().unwrap().1.is_some());
+        Self { pool, server, owner, other, id, content }
+    }
+
+    fn change_imap(&self) {
+        let mut cfg = self.pool.store.get_account(self.owner).unwrap().config;
+        cfg.imap.port += 1;
+        self.pool.store.set_servers(self.owner, &cfg.imap, &cfg.smtp).unwrap();
+    }
+
+    fn reopen(&self) -> DraftContent {
+        self.pool.store.resume_draft(self.id, all_attachments).unwrap().unwrap().content
+    }
+
+    async fn check_delivery(&self, account: AccountId, expected: &[u8]) {
+        let mut opened = self.reopen();
+        assert!(opened.attachments_from.is_none() && opened.attachment_names.is_empty());
+        assert_eq!(self.reopen(), opened);
+        let draft = outgoing(&opened);
+        let store = &self.pool.store;
+        store.upsert_folder(account, "Drafts", None, Some(FolderRole::Drafts)).unwrap();
+        let token = opened.server_token.get_or_insert_with(|| "reviewed1".into()).clone();
+        opened.server_account = Some(account);
+        store.save_draft_with_revision(Some(self.id), account, &opened, Some("reviewed")).unwrap();
+        let mut upload = draft.clone();
+        upload.upload_revision = Some("reviewed".into());
+        let job = self.pool.queue_draft_change(account, &token, Some(upload)).await.unwrap().unwrap();
+        let raw = store.server_draft_job(account, job).unwrap().unwrap().1.unwrap();
+        let check = |raw: &[u8]| {
+            let parts = all_attachments(raw);
+            assert_eq!(parts.len(), expected.len());
+            for (part, byte) in parts.iter().zip(expected) {
+                assert_eq!(part.filename, "note.pdf");
+                assert_eq!(part.data, [*byte]);
+            }
+        };
+        check(&raw);
+        self.pool.send(account, draft).await.unwrap();
+        check(&self.server.sent()[0]);
+    }
+}
+
+fn outgoing(content: &DraftContent) -> OutgoingDraft {
+    OutgoingDraft {
+        to: vec!["reader@example.org".into()],
+        attachments_from: content.attachments_from,
+        saved_attachments: content.saved_attachments.clone(),
+        files: content.files.clone(),
+        file_selection: content.file_selection,
+        file_tokens: content.file_tokens.clone(),
+        file_placements: content.file_placements.clone(),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn failed_first_copy_on_another_sender_preserves_the_original_upload() {
+    change_sender(true).await;
+    change_sender(false).await;
+}
+
+async fn change_sender(reopen_before_switch: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("note.pdf");
+    std::fs::write(&path, [2]).unwrap();
+    let f = Forward::queued(vec![path.clone()], vec!["first".into()]).await;
+    let store = &f.pool.store;
+    let mut editor = f.reopen();
+    assert_eq!(editor, f.content);
+    std::fs::rename(&path, dir.path().join("moved.pdf")).unwrap();
+    editor.server_account = Some(f.other);
+    store.save_draft_with_revision(Some(f.id), f.other, &editor, Some("changed")).unwrap();
+    assert!(store.queued_server_delete(f.owner, TOKEN).unwrap().is_some());
+    let mut upload = outgoing(&editor);
+    upload.upload_revision = Some("changed".into());
+    let error = f.pool.queue_draft_change(f.other, TOKEN, Some(upload)).await.unwrap_err();
+    assert!(error.to_string().contains("note.pdf"));
+    assert!(store.server_draft_jobs(f.other).unwrap().is_empty());
+    assert!(store.local_only_drafts().unwrap().contains(&f.id));
+    if reopen_before_switch {
+        let opened = f.reopen();
+        assert!(opened.files.is_empty());
+        assert_eq!(store.draft_attachments(&opened.saved_attachments).unwrap()[1].data, [2]);
+    }
+    f.change_imap();
+    f.check_delivery(f.other, &[1, 2]).await;
+}
+
+#[tokio::test]
+async fn a_new_first_file_precedes_a_recovered_second_file_with_the_same_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("note.pdf");
+    let other = dir.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    let second = other.join("note.pdf");
+    std::fs::write(&first, [2]).unwrap();
+    std::fs::write(&second, [3]).unwrap();
+    let paths = vec![first.clone(), second.clone()];
+    let f = Forward::queued(paths, vec!["first".into(), "second".into()]).await;
+    let mut editor = f.reopen();
+    std::fs::write(&first, [4]).unwrap();
+    std::fs::remove_file(second).unwrap();
+    editor.file_selection += 1;
+    editor.file_tokens[0] = "replacement".into();
+    f.pool.store.save_draft(Some(f.id), f.owner, &editor).unwrap();
+    f.change_imap();
+    let opened = f.reopen();
+    assert_eq!(opened.files, [first]);
+    assert_eq!(opened.saved_attachments.len(), 2);
+    f.check_delivery(f.owner, &[1, 4, 3]).await;
+}
+
+#[tokio::test]
+async fn removing_a_legacy_append_after_upgrade_keeps_the_first_file_on_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("note.pdf");
+    std::fs::write(&first, [2]).unwrap();
+    let f = Forward::queued(vec![first.clone()], Vec::new()).await;
+    std::fs::remove_file(first).unwrap();
+    let mut editor = f.reopen();
+    editor.files.push(dir.path().join("extra.pdf"));
+    editor.file_selection += 1;
+    let store = &f.pool.store;
+    store.save_draft(Some(f.id), f.owner, &editor).unwrap();
+
+    let mut upgraded = f.reopen();
+    upgraded.file_tokens = rustle_domain::legacy_file_tokens(upgraded.file_selection, upgraded.files.len());
+    upgraded.file_selection += 1;
+    upgraded.file_tokens.remove(1);
+    upgraded.files.remove(1);
+    store.save_draft(Some(f.id), f.owner, &upgraded).unwrap();
+    f.change_imap();
+    assert!(f.reopen().files.is_empty());
+    f.check_delivery(f.owner, &[1, 2]).await;
+}
+
+#[tokio::test]
+async fn an_ambiguous_legacy_pick_never_sends_the_old_bytes_automatically() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("note.pdf");
+    std::fs::write(&path, [2]).unwrap();
+    let f = Forward::queued(vec![path.clone()], Vec::new()).await;
+    let mut editor = f.reopen();
+    // A replacement and an append both happened before the upgrade.
+    editor.file_selection = 4;
+    editor.file_tokens = vec!["3:0".into()];
+    f.pool.store.save_draft(Some(f.id), f.owner, &editor).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    f.change_imap();
+    let opened = f.reopen();
+    assert_eq!(opened.saved_attachments.len(), 1);
+    let alternative = opened.file_placements[0].older_copy.as_ref().unwrap();
+    assert_eq!(f.pool.store.draft_attachments(std::slice::from_ref(alternative)).unwrap()[0].data, [2]);
+    assert!(f.pool.send(f.owner, outgoing(&opened)).await.is_err());
+    assert!(f.server.sent().is_empty());
+    std::fs::write(&path, [3]).unwrap();
+    f.check_delivery(f.owner, &[1, 3]).await;
+}

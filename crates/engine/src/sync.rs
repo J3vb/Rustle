@@ -344,7 +344,7 @@ async fn older_batch(
 ) -> Result<OlderReport, EngineError> {
     let _folder_guard = opts.folder_locks.lock(folder.id).await;
     let status = session.examine(&folder.path).await?;
-    if store.set_uid_validity(folder.id, status.uid_validity)? {
+    if store.set_sync_validity(folder, status.uid_validity)? {
         // Keep `_folder_guard` held while rebuilding the folder so no concurrent sync can race in.
         info!("UIDVALIDITY changed; syncing the folder instead");
         let r = sync_folder_locked(store, session, folder.id, &folder.path, opts).await?;
@@ -514,11 +514,11 @@ async fn sync_folder_locked(
         return Err(EngineError::Invalid("Folder changed. Sync again first.".into()));
     }
     let status = session.examine(path).await?;
-    let renumbered = store.set_uid_validity(folder, status.uid_validity)?;
+    let renumbered = store.set_sync_validity(&expected, status.uid_validity)?;
     if renumbered {
         info!("UIDVALIDITY changed; refetching folder");
     }
-    // Read after `set_uid_validity`: a UIDVALIDITY reset clears `last_synced` so a retried
+    // Read after `set_sync_validity`: a UIDVALIDITY reset clears `last_synced` so a retried
     // rebuild never mistakes up to 2,000 old unread messages for brand-new mail.
     let synced_before = store.folder_was_synced(folder)?;
 
@@ -636,7 +636,7 @@ async fn sync_folder_locked(
 
     let removed: Vec<u32> = local_uids.iter().copied().filter(|u| !server_set.contains(u)).collect();
     if !removed.is_empty() {
-        report.removed_messages = store.delete_uids(folder, &removed)?;
+        report.removed_messages = store.delete_sync_uids(&expected, status.uid_validity, &removed)?;
     }
 
     // Mail a move or delete took out here is still on the server until that step is done.

@@ -102,6 +102,7 @@ fn transfer_parts(
     content.saved_attachments.clear();
     content.files.clear();
     content.file_tokens.clear();
+    content.file_placements.clear();
     if count.is_none() {
         for path in &item.draft.files {
             if let Some(name) = path.file_name() {
@@ -259,12 +260,15 @@ impl Store {
         self.durable(|conn| {
             let tx = conn.unchecked_transaction()?;
             tx.execute(
-                "INSERT INTO invite_answers (account_id, uid, sequence, answer, answered_at, reply_id)
-                 SELECT account_id, uid, sequence, answer, answered_at, reply_id
+                "INSERT INTO invite_answers
+                    (account_id, uid, sequence, answer, answered_at, reply_id, calendar_request, calendar_sender)
+                 SELECT account_id, uid, sequence, answer, answered_at, reply_id, calendar_request, calendar_sender
                  FROM pending_invite_answers WHERE reply_id = ?1
                  ON CONFLICT (account_id, uid) DO UPDATE SET
                     sequence = excluded.sequence, answer = excluded.answer,
-                    answered_at = excluded.answered_at, reply_id = excluded.reply_id
+                    answered_at = excluded.answered_at, reply_id = excluded.reply_id,
+                    calendar_request = excluded.calendar_request, calendar_sender = excluded.calendar_sender,
+                    calendar_started = 0
                  WHERE invite_answers.sequence <= excluded.sequence",
                 [id.0],
             )?;

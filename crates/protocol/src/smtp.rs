@@ -46,7 +46,19 @@ pub fn parse_recipient(entry: &str) -> Result<Mailbox, ProtocolError> {
         Some((n, a)) => (n, a),
         None => ("", e),
     };
-    let name = headers::one_line(name.trim_matches('"').replace("\\\"", "\"").trim());
+    // A phrase can contain both atoms and quoted words. Strip paired
+    // delimiters while keeping escaped punctuation in the displayed name.
+    let mut display = String::with_capacity(name.len());
+    let mut quoted = false;
+    let mut chars = name.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => quoted = !quoted,
+            '\\' if quoted => display.push(chars.next().unwrap_or(c)),
+            _ => display.push(c),
+        }
+    }
+    let name = headers::one_line(display.trim());
     let address = addr.parse().map_err(|err| bad(&err))?;
     let name = (!name.is_empty() && !name.eq_ignore_ascii_case(addr)).then_some(name);
     Ok(Mailbox::new(name, address))
@@ -706,6 +718,16 @@ ATTENDEE;PARTSTAT=ACCEPTED:mailto:me@example.com\r\nEND:VEVENT\r\nEND:VCALENDAR\
         let quoted = parse_recipient("\"Foo <Bar>\" <foo@example.com>").unwrap();
         assert_eq!(quoted.name.as_deref(), Some("Foo <Bar>"));
         assert_eq!(quoted.email.to_string(), "foo@example.com");
+    }
+
+    #[test]
+    fn partially_quoted_display_names_survive_smtp_formatting() {
+        let entry = r#"Team "Support @ HQ" <help@example.org>"#;
+        let recipient = parse_recipient(entry).unwrap();
+        assert_eq!(recipient.name.as_deref(), Some("Team Support @ HQ"));
+        assert_eq!(recipient.email.to_string(), "help@example.org");
+        let escaped = parse_recipient(r#""Shop \"West, HQ\" @ Work" <shop@example.org>"#).unwrap();
+        assert_eq!(escaped.name.as_deref(), Some(r#"Shop "West, HQ" @ Work"#));
     }
 
     /// Test report: Message-IDs ended in @localhost.

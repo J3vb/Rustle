@@ -2,7 +2,7 @@
 //! meeting is already in one of the account's calendars.
 
 use rusqlite::{OptionalExtension, params};
-use rustle_domain::{AccountId, CalendarId};
+use rustle_domain::{AccountId, CalendarId, OutboxId};
 
 use crate::{Result, Store};
 
@@ -15,6 +15,17 @@ pub struct InviteAnswer {
     pub sequence: u32,
     /// Unix seconds.
     pub answered_at: i64,
+}
+
+/// The original request and validated sender, retained until the calendar write
+/// following SMTP acceptance. An old Outbox entry has no such data.
+pub struct CalendarReply {
+    pub account: AccountId,
+    pub key: String,
+    pub sender: String,
+    pub invite: String,
+    pub answer: String,
+    pub started: bool,
 }
 
 impl InviteAnswer {
@@ -45,7 +56,9 @@ impl Store {
              SELECT ?1, ?2, ?3, ?4, ?5 WHERE NOT EXISTS (
                  SELECT 1 FROM current_invite_answers WHERE account_id = ?1 AND uid = ?2 AND sequence > ?3
              )
-             ON CONFLICT (account_id, uid) DO UPDATE SET sequence = ?3, answer = ?4, answered_at = ?5, reply_id = NULL",
+             ON CONFLICT (account_id, uid) DO UPDATE SET
+                 sequence = ?3, answer = ?4, answered_at = ?5, reply_id = NULL,
+                 calendar_request = NULL, calendar_sender = NULL, calendar_started = 0",
             params![account.0, uid, sequence, answer, now],
         )?;
         tx.execute(
@@ -57,14 +70,91 @@ impl Store {
     }
 
     pub fn invite_answer(&self, account: AccountId, uid: &str) -> Result<Option<InviteAnswer>> {
+        Ok(self.invite_answer_status(account, uid)?.map(|(choice, _)| choice))
+    }
+
+    /// The choice to show on the card and whether it is still in the Outbox.
+    pub fn invite_answer_status(&self, account: AccountId, uid: &str) -> Result<Option<(InviteAnswer, bool)>> {
         Ok(self
             .conn()
             .query_row(
-                "SELECT answer, sequence, answered_at FROM current_invite_answers WHERE account_id = ?1 AND uid = ?2",
+                "SELECT answer, sequence, answered_at,
+                        EXISTS(SELECT 1 FROM pending_invite_answers p WHERE p.reply_id = a.reply_id)
+                 FROM current_invite_answers a WHERE account_id = ?1 AND uid = ?2",
                 params![account.0, uid],
-                |r| Ok(InviteAnswer { answer: r.get(0)?, sequence: r.get(1)?, answered_at: r.get(2)? }),
+                |r| {
+                    let choice = InviteAnswer { answer: r.get(0)?, sequence: r.get(1)?, answered_at: r.get(2)? };
+                    Ok((choice, r.get(3)?))
+                },
             )
             .optional()?)
+    }
+
+    /// Only confirmed replies can cause a calendar write. An unsent replacement
+    /// can still be cancelled, so it must not discard this work.
+    pub fn delivered_calendar_replies(&self) -> Result<Vec<OutboxId>> {
+        let conn = self.conn();
+        let sql = "SELECT reply_id FROM invite_answers WHERE calendar_request IS NOT NULL ORDER BY reply_id";
+        let mut query = conn.prepare(sql)?;
+        let ids = query.query_map([], |r| Ok(OutboxId(r.get(0)?)))?;
+        Ok(ids.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn calendar_reply(&self, id: OutboxId) -> Result<Option<CalendarReply>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT account_id, uid, calendar_sender, calendar_request, answer, calendar_started
+                 FROM invite_answers WHERE reply_id = ?1 AND calendar_request IS NOT NULL",
+                [id.0],
+                |r| {
+                    Ok(CalendarReply {
+                        account: AccountId(r.get(0)?),
+                        key: r.get(1)?,
+                        sender: r.get(2)?,
+                        invite: r.get(3)?,
+                        answer: r.get(4)?,
+                        started: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Claim immediately before PUT. If the process dies afterwards, the server
+    /// may have accepted the write. Never replay that PUT blindly on restart.
+    pub fn start_calendar_reply(&self, account: AccountId, uid: &str, id: OutboxId) -> Result<bool> {
+        self.durable(|conn| {
+            let changed = conn.execute(
+                "UPDATE invite_answers SET calendar_started = 1
+                 WHERE account_id = ?1 AND uid = ?2 AND reply_id = ?3
+                   AND calendar_request IS NOT NULL AND calendar_started = 0",
+                params![account.0, uid, id.0],
+            )?;
+            Ok(changed == 1)
+        })
+    }
+
+    /// A newer delivered reply might have replaced this one during the PUT.
+    pub fn finish_calendar_reply(&self, id: OutboxId) -> Result<bool> {
+        self.durable(|conn| {
+            let changed = conn.execute(
+                "UPDATE invite_answers SET calendar_request = NULL, calendar_sender = NULL, calendar_started = 0
+                 WHERE reply_id = ?1 AND calendar_request IS NOT NULL",
+                [id.0],
+            )?;
+            Ok(changed == 1)
+        })
+    }
+
+    /// Was calendar work deferred until delivery? Older versions may have
+    /// already written to the calendar before this Outbox entry is deleted.
+    pub fn calendar_reply_deferred(&self, id: OutboxId) -> Result<bool> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM pending_invite_answers WHERE reply_id = ?1 AND calendar_request IS NOT NULL)",
+            [id.0],
+            |r| r.get(0),
+        )?)
     }
 
     /// True when one of the account's calendars holds an event with this UID.

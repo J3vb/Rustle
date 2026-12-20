@@ -105,7 +105,7 @@ pub(crate) fn migrate_queued_replies(tx: &Transaction<'_>) -> Result<()> {
 }
 
 impl Store {
-    /// A delayed calendar write belongs to a particular queued or delivered reply.
+    /// Whether this reply is the choice currently shown on the card.
     pub fn invite_reply_current(&self, account: AccountId, uid: &str, id: OutboxId) -> Result<bool> {
         Ok(self.conn().query_row(
             "SELECT EXISTS(SELECT 1 FROM current_invite_answers
@@ -125,6 +125,20 @@ impl Store {
         uid: &str,
         choice: &InviteAnswer,
     ) -> Result<Option<OutboxId>> {
+        self.queue_invite_reply(account, draft, uid, choice, None)
+    }
+
+    /// Keep the original REQUEST and sender with the reply. Deleting the
+    /// Outbox row cancels both the pending choice and the future calendar PUT.
+    pub fn queue_invite_reply(
+        &self,
+        account: AccountId,
+        draft: &OutgoingDraft,
+        uid: &str,
+        choice: &InviteAnswer,
+        calendar: Option<(&str, &str)>,
+    ) -> Result<Option<OutboxId>> {
+        let (request, sender) = calendar.unzip();
         let key = reply_key(draft).ok_or_else(|| StoreError::Io("invalid meeting reply".into()))?;
         let uid = InviteAnswer::key_for(uid, draft.from.as_ref());
         self.durable(|conn| {
@@ -148,11 +162,13 @@ impl Store {
             let id = crate::outbox::insert_outbox(&tx, account, draft, None, &[])?;
             tx.execute("UPDATE outbox SET invite_key = ?2 WHERE id = ?1", params![id.0, key])?;
             tx.execute(
-                "INSERT INTO pending_invite_answers (account_id, uid, sequence, answer, answered_at, reply_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                "INSERT INTO pending_invite_answers
+                    (account_id, uid, sequence, answer, answered_at, reply_id, calendar_request, calendar_sender)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT (account_id, uid) DO UPDATE SET
-                    sequence = ?3, answer = ?4, answered_at = ?5, reply_id = ?6",
-                params![account.0, uid, choice.sequence, choice.answer, choice.answered_at, id.0],
+                    sequence = ?3, answer = ?4, answered_at = ?5, reply_id = ?6,
+                    calendar_request = ?7, calendar_sender = ?8",
+                params![account.0, uid, choice.sequence, choice.answer, choice.answered_at, id.0, request, sender],
             )?;
             tx.commit()?;
             Ok(Some(id))
@@ -175,6 +191,53 @@ mod tests {
             ..Default::default()
         };
         (draft, InviteAnswer { answer: answer.into(), sequence: 1, answered_at: 20 })
+    }
+
+    #[test]
+    fn only_a_delivered_reply_survives_as_calendar_work_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mail.db");
+        let key = crate::DbKey::from_bytes([7; crate::vault::KEY_LEN]);
+        let store = Store::open(&path, &key).unwrap();
+        let account = store.insert_account(&sample_config("me@x.org")).unwrap();
+        let (yes, accepted) = reply("accepted");
+        let calendar = Some(("original invitation", "me@x.org"));
+        let id = store.queue_invite_reply(account, &yes, "u", &accepted, calendar).unwrap().unwrap();
+        drop(store);
+
+        let store = Store::open(&path, &key).unwrap();
+        assert!(store.calendar_reply_deferred(id).unwrap());
+        assert!(store.calendar_reply(id).unwrap().is_none());
+        assert!(!store.start_calendar_reply(account, "u", id).unwrap());
+        assert!(store.outbox_claim(id).unwrap());
+        store.outbox_sent(id).unwrap();
+        let (no, declined) = reply("declined");
+        let other = store.queue_invite_reply(account, &no, "u", &declined, calendar).unwrap().unwrap();
+        drop(store);
+
+        let store = Store::open(&path, &key).unwrap();
+        assert_eq!(store.delivered_calendar_replies().unwrap(), [id]);
+        assert!(store.outbox_take(other).unwrap().is_some());
+        assert!(store.calendar_reply(other).unwrap().is_none());
+        let job = store.calendar_reply(id).unwrap().unwrap();
+        assert_eq!(job.invite, "original invitation");
+        assert_eq!(job.sender, "me@x.org");
+        assert_eq!(job.answer, "accepted");
+        assert!(!job.started);
+        assert!(store.start_calendar_reply(account, "u", id).unwrap());
+        drop(store);
+
+        let store = Store::open(&path, &key).unwrap();
+        assert!(store.calendar_reply(id).unwrap().unwrap().started);
+        assert!(!store.start_calendar_reply(account, "u", id).unwrap());
+        let replacement = store.queue_invite_reply(account, &no, "u", &declined, calendar).unwrap().unwrap();
+        assert!(store.outbox_claim(replacement).unwrap());
+        store.outbox_sent(replacement).unwrap();
+        assert!(!store.finish_calendar_reply(id).unwrap());
+        assert!(store.start_calendar_reply(account, "u", replacement).unwrap());
+        assert!(store.finish_calendar_reply(replacement).unwrap());
+        assert!(store.delivered_calendar_replies().unwrap().is_empty());
+        assert_eq!(store.invite_answer_status(account, "u").unwrap(), Some((declined, false)));
     }
 
     #[test]
@@ -267,6 +330,7 @@ mod tests {
         .unwrap();
         let store = Store::init(conn).unwrap();
         assert_eq!(store.invite_reply_current(account, "u", id).unwrap(), linked);
+        assert!(!store.calendar_reply_deferred(id).unwrap(), "the old version may already have written it");
         assert!(store.outbox_take(id).unwrap().is_some());
         assert_eq!(store.invite_answer(account, "u").unwrap().is_none(), linked);
         assert_eq!(store.invite_answer(account, "sent").unwrap().unwrap().answer, "accepted");

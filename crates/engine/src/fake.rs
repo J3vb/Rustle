@@ -63,6 +63,7 @@ struct State {
     held_moves: Option<Arc<tokio::sync::Semaphore>>,
     /// Runs once, right after the next list of a folder's mail is made.
     after_uid_list: Option<Later>,
+    before_examine: Option<Later>,
     /// A closed connection answers with a plain error, as a broken line can.
     quiet_death: bool,
     half_alive: bool,
@@ -156,6 +157,7 @@ struct FakeDav {
     home: Option<String>,
     reject: bool,
     fail_writes: bool,
+    held_put: Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>,
     writes: u32,
     calendars: BTreeMap<String, FakeCalendar>,
     next_etag: u32,
@@ -252,6 +254,14 @@ impl FakeBackend {
     /// Run `f` once, the next time the calendar list is asked for.
     pub fn during_calendar_list(&self, f: impl FnOnce() + Send + 'static) {
         *self.during_calendar_list.lock().unwrap() = Some(Box::new(f));
+    }
+
+    /// Pause a calendar PUT after the server changes the file, before it replies.
+    pub fn hold_next_calendar_put(&self) -> (tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>) {
+        let (wrote, started) = tokio::sync::oneshot::channel();
+        let (release, resume) = tokio::sync::oneshot::channel();
+        self.state.lock().unwrap().dav.held_put = Some((wrote, resume));
+        (started, release)
     }
 
     /// No calendar server any more: discovery finds nothing.
@@ -513,6 +523,11 @@ impl FakeBackend {
     /// Make sending take a while, like a big attachment on a slow line.
     pub fn slow_send(&self, takes: Option<std::time::Duration>) {
         self.state.lock().unwrap().slow_send = takes;
+    }
+
+    /// Run once between choosing a folder and receiving its UIDVALIDITY.
+    pub fn before_next_examine(&self, f: impl FnOnce() + Send + 'static) {
+        self.state.lock().unwrap().before_examine = Some(Later(Box::new(f)));
     }
 
     /// Raw source of a message on the server.

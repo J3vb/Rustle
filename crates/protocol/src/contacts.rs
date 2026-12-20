@@ -1,5 +1,7 @@
 //! Contacts as Rustle keeps them, and reading vCards (CardDAV).
 
+use std::borrow::Cow;
+
 /// One contact from an address book.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RemoteContact {
@@ -12,16 +14,37 @@ pub struct RemoteContact {
 }
 
 /// Lines joined back together (a line starting with a space continues the one before).
-fn unfold(text: &str) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::new();
-    for raw in text.split('\n') {
-        let line = raw.strip_suffix('\r').unwrap_or(raw);
-        match (line.strip_prefix([' ', '\t']), lines.last_mut()) {
-            (Some(rest), Some(last)) => last.push_str(rest),
-            _ => lines.push(line.to_string()),
+fn unfold(text: &str) -> impl Iterator<Item = Cow<'_, str>> {
+    let mut lines = text.lines().peekable();
+    std::iter::from_fn(move || {
+        let mut line = Cow::Borrowed(lines.next()?);
+        while let Some(next) = lines.next_if(|next| next.starts_with([' ', '\t'])) {
+            line.to_mut().push_str(&next[1..]);
         }
+        Some(line)
+    })
+}
+
+/// A CardDAV resource has one ETag, so it must contain exactly one complete
+/// card. Check logical lines so a folded note cannot introduce a boundary.
+pub(crate) fn single_vcard(text: &str) -> bool {
+    let boundary = |line: &str, marker: &str| {
+        line.split_once(':').is_some_and(|(key, value)| {
+            key.eq_ignore_ascii_case(marker) && value.trim().eq_ignore_ascii_case("VCARD")
+        })
+    };
+    let mut lines = unfold(text.trim());
+    if !lines.next().is_some_and(|line| boundary(&line, "BEGIN")) {
+        return false;
     }
-    lines
+    let mut ended = false;
+    for line in lines {
+        if ended || boundary(&line, "BEGIN") {
+            return false;
+        }
+        ended = boundary(&line, "END");
+    }
+    ended
 }
 
 fn unescape(v: &str) -> String {
@@ -83,22 +106,17 @@ fn valid_vcard_email(s: &str) -> bool {
     !local.is_empty() && !domain.is_empty() && !domain.contains('@') && domain.contains('.')
 }
 
-/// Name and email addresses from vCard text (version 3 or 4). The first card counts.
+/// Name and email addresses from one vCard (version 3 or 4).
 pub fn parse_vcard(text: &str) -> Option<(String, Vec<String>)> {
-    let mut in_card = false;
-    let mut complete = false;
+    if !single_vcard(text) {
+        return None;
+    }
     let (mut full, mut structured, mut org) = (None, None, None);
     let mut emails = Vec::new();
-    for line in unfold(text) {
+    for line in unfold(text.trim()) {
         let Some((key, value)) = split_vcard_line(&line) else { continue };
         let name = key.split(';').next().unwrap_or("").rsplit('.').next().unwrap_or("").to_ascii_uppercase();
         match name.as_str() {
-            "BEGIN" if value.trim().eq_ignore_ascii_case("VCARD") => in_card = true,
-            "END" if value.trim().eq_ignore_ascii_case("VCARD") => {
-                complete = in_card;
-                break;
-            }
-            _ if !in_card => {}
             "FN" => full = Some(crate::headers::one_line(&unescape(value))),
             "N" => {
                 let parts: Vec<String> = split_unescaped_semicolons(value)
@@ -128,9 +146,6 @@ pub fn parse_vcard(text: &str) -> Option<(String, Vec<String>)> {
             _ => {}
         }
     }
-    if !complete {
-        return None;
-    }
     let name = [full, structured, org].into_iter().flatten().find(|n| !n.is_empty()).unwrap_or_default();
     Some((name, emails))
 }
@@ -138,6 +153,15 @@ pub fn parse_vcard(text: &str) -> Option<(String, Vec<String>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_card_can_have_folded_values_but_not_another_card() {
+        let card = "begin:vcard\r\nFN:Test\r\nNOTE:Text\r\n BEGIN:VCARD\r\nEND:VCARD\r\n";
+        assert_eq!(parse_vcard(card).unwrap().0, "Test");
+        assert!(parse_vcard(&format!("{card}{card}")).is_none());
+        assert!(parse_vcard(&format!("BEGIN:VCARD\n{card}END:VCARD")).is_none());
+        assert!(parse_vcard(&format!("{card}BEGIN:VCARD")).is_none());
+    }
 
     #[test]
     fn reads_names_and_addresses() {

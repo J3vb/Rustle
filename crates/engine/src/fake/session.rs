@@ -103,6 +103,10 @@ impl MailSession for FakeSession {
     }
 
     async fn examine(&mut self, path: &str) -> Result<RemoteFolderStatus, EngineError> {
+        let later = self.state.lock().unwrap().before_examine.take();
+        if let Some(Later(f)) = later {
+            f();
+        }
         let slow = self.state.lock().unwrap().slow_open;
         if let Some(takes) = slow {
             tokio::time::sleep(takes).await;

@@ -121,7 +121,7 @@ impl DavSession for FakeBackend {
     }
 
     async fn put_ics(&self, url: &str, ics: &str, etag: Option<&str>) -> Result<DavObject, EngineError> {
-        self.dav_state(|d| {
+        let saved = self.dav_state(|d| {
             if d.fail_writes {
                 return Err(EngineError::Server("fake calendar server said 500".into()));
             }
@@ -144,7 +144,13 @@ impl DavSession for FakeBackend {
             cal.ctag += 1;
             cal.events.insert(url.into(), (etag.clone(), ics.into()));
             Ok(DavObject { url: url.into(), etag, ics: Some(ics.into()) })
-        })
+        })?;
+        let held = self.state.lock().unwrap().dav.held_put.take();
+        if let Some((wrote, resume)) = held {
+            let _ = wrote.send(());
+            let _ = resume.await;
+        }
+        Ok(saved)
     }
 
     async fn remove_event(&self, url: &str, etag: &str) -> Result<(), EngineError> {

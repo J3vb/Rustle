@@ -85,6 +85,7 @@ impl MailState {
                 }
             }
             Event::CalendarSynced { .. }
+            | Event::DraftCopyChanged
             | Event::ContactsSynced { .. }
             | Event::WebCalendarAdded { .. }
             | Event::WebCalendarsChanged { .. }
@@ -223,20 +224,17 @@ impl MailState {
                     AnswerWritten::Updated => self.status = Status::Ok("Your answer is in your calendar too".into()),
                     AnswerWritten::Added => self.status = Status::Ok("The meeting is in your calendar now".into()),
                     AnswerWritten::NotMatching => {
-                        self.status = Status::Ok(
-                            "Your answer is in the Outbox. Your calendar has another version of this meeting, so it was not changed."
-                                .into(),
-                        )
+                        let note = "Your answer was sent. The calendar version differs and was left unchanged.";
+                        self.status = Status::Ok(note.into());
                     }
                     AnswerWritten::Skipped => {}
                 }
             }
             Event::InviteAnswerNotWritten { error, needs_sign_in } => {
                 self.status = Status::Error(if *needs_sign_in {
-                    "Your answer is in the Outbox, but the calendar server refused the login. Sign in to this account again."
-                        .into()
+                    "Your answer was sent. Sign in again to check your calendar.".into()
                 } else {
-                    format!("Your answer is in the Outbox, but your calendar was not changed: {error}")
+                    format!("Your answer was sent. Check your calendar ({error}).")
                 });
             }
             Event::EventFailed { error, .. } => {

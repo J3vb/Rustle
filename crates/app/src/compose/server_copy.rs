@@ -28,6 +28,7 @@ impl ComposeView {
         draft.saved_attachments = self.saved_attachments.clone();
         draft.file_selection = self.file_selection;
         draft.file_tokens = self.file_tokens.clone();
+        draft.file_placements = self.file_placements.clone();
         draft.upload_revision = revision;
         draft.from = sender.alias_address();
         debug!(account = %sender.account, "draft goes to the server's Drafts folder");

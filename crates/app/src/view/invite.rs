@@ -23,6 +23,7 @@ pub(super) struct InviteShown {
     pub(super) card: InviteCard,
     /// The answer given before, with the version of the meeting it was for.
     pub(super) answered: Option<(Answer, u32)>,
+    pub(super) pending: bool,
     pub(super) in_calendar: bool,
     /// The mail came from this address, not from the organizer the answer goes to.
     pub(super) other_sender: Option<String>,
@@ -128,15 +129,18 @@ impl MailView {
         let me = account.map(|a| a.config.email.clone()).unwrap_or_default();
         let card = card(ics, &self.calendar.read(cx).state.zone(), &me)?;
         let store = self.state.store();
-        let answered = account.and_then(|a| {
-            let alias = self.invited_alias(id, a, &card).ok()?;
-            let key = rustle_storage::InviteAnswer::key_for(&rustle_calendar::answer_key(&card.event), alias.as_ref());
-            let saved = store.invite_answer(a.id, &key).ok()??;
-            Some((Answer::from_name(&saved.answer)?, saved.sequence))
-        });
+        let (answered, pending) = account
+            .and_then(|a| {
+                let alias = self.invited_alias(id, a, &card).ok()?;
+                let uid = rustle_calendar::answer_key(&card.event);
+                let key = rustle_storage::InviteAnswer::key_for(&uid, alias.as_ref());
+                let (saved, pending) = store.invite_answer_status(a.id, &key).ok()??;
+                Some((Some((Answer::from_name(&saved.answer)?, saved.sequence)), pending))
+            })
+            .unwrap_or_default();
         let in_calendar = account.is_some_and(|a| store.calendar_has_uid(a.id, &card.event.uid).unwrap_or(false));
         let other_sender = if card.can_answer { self.other_sender(id, &card) } else { None };
-        Some(InviteShown { card, answered, in_calendar, other_sender })
+        Some(InviteShown { card, answered, pending, in_calendar, other_sender })
     }
 
     fn invite_shown(&self, id: MessageId, body: &MessageBody, cx: &gpui::App) -> Option<InviteShown> {
@@ -175,6 +179,7 @@ impl MailView {
                 | Event::CalendarFailed { .. }
                 | Event::EventSaved { .. }
                 | Event::SendQueued { .. }
+                | Event::MessageSent { .. }
                 | Event::InviteAnswerWritten { .. }
                 | Event::AccountRemoved { .. }
         ) {
@@ -254,7 +259,8 @@ impl MailView {
     /// The card above the mail text. `None` for a mail without an invitation.
     pub(super) fn render_invite(&self, id: MessageId, body: &MessageBody, cx: &mut Context<Self>) -> Option<gpui::Div> {
         let confirm = self.invite_confirm.for_mail(id);
-        let InviteShown { card: invite, answered, in_calendar, other_sender } = self.invite_shown(id, body, cx)?;
+        let InviteShown { card: invite, answered, pending, in_calendar, other_sender } =
+            self.invite_shown(id, body, cx)?;
 
         let line = |label: &'static str, text: String| {
             div()
@@ -357,6 +363,7 @@ impl MailView {
                 );
             }
             let note = match current {
+                Some(_) if pending => "Your answer is in the Outbox.".into(),
                 Some(answer) => format!("You {}. Press another button to change your answer.", answer_word(answer)),
                 None if changed_since => {
                     "The organizer changed this meeting after your answer. Please answer again.".into()
