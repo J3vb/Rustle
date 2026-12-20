@@ -156,12 +156,15 @@ impl MailState {
     /// past the page. Keep it as the last row while it still matches this view.
     pub(super) fn keep_open_mail(&self, found: &mut Vec<MessageSummary>) {
         let page = self.limit as usize;
-        // A smaller page limit deliberately drops rows outside the new page.
-        // On refresh, only preserve a selection that was on the retained page.
-        if page == 0 || self.selected_message.is_none_or(|index| index >= page) {
+        // Sent replies in expanded conversations add screen rows, but do
+        // not count against this folder's page when its limit shrinks.
+        let Some(open) = self.selected() else { return };
+        let index = self.selected_message.unwrap_or_default();
+        if page == 0
+            || (index >= page && self.messages[..index].iter().filter(|m| !self.lives_elsewhere(m)).count() >= page)
+        {
             return;
         }
-        let Some(open) = self.selected() else { return };
         if let Some(index) = found.iter().position(|m| m.id == open.id) {
             if index >= page {
                 found.swap(page - 1, index);

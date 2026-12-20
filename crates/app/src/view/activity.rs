@@ -78,8 +78,14 @@ impl MailView {
         }
         self.notice_mail.remove(tag);
         let Some(mail) = self.noticed.remove(tag) else { return };
-        // Do not change the underlying screen or steal focus from an open form.
-        if self.has_blocking_dialog() {
+        // Leave dialogs and overlays intact, including their keyboard focus.
+        // Otherwise the newly selected mail would be hidden behind the overlay.
+        if self.has_blocking_dialog()
+            || self.keys_open
+            || self.unsubscribe_ask.is_some()
+            || self.link_warning.is_some()
+            || self.state.delete_question().is_some()
+        {
             self.open_reader(mail.message, true, cx);
             return;
         }
