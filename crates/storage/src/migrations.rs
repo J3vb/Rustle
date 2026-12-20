@@ -985,4 +985,6 @@ pub const MIGRATIONS: &[&str] = &[
     ) WITHOUT ROWID;
     CREATE INDEX snooze_replacements_message ON snooze_replacements(message_id);
     "#,
+    // 64: Preserve a recoverable event file while another calendar could still hold a moved copy.
+    include_str!("migrations/calendar_pending_removals.sql"),
 ];

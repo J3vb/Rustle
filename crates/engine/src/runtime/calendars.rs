@@ -10,7 +10,7 @@ use tracing::{info, warn};
 
 use super::{Engine, Event};
 use crate::EngineError;
-use crate::calendar::{AnswerWritten, CALDAV, QueuedReply};
+use crate::calendar::{AnswerWritten, CALDAV, CalendarSnapshot, QueuedReply};
 
 impl Engine {
     /// Per-account lock serializing calendar sync against SaveEvent/DeleteEvent/WriteInviteAnswer.
@@ -78,7 +78,7 @@ impl Engine {
 
     async fn sync_calendars_locked(&self, account: AccountId) -> Option<Event> {
         let acc = self.cfg.store.get_account(account).ok()?;
-        match crate::calendar::sync_calendars(
+        match crate::calendar::sync_calendar_snapshot(
             &self.cfg.store,
             self.cfg.backend.as_ref(),
             self.cfg.credentials.as_ref(),
@@ -86,15 +86,17 @@ impl Engine {
         )
         .await
         {
-            Ok(Some(report)) if report.failed > 0 => {
-                self.refresh_web_calendars(account).await;
-                let error = format!("Could not sync {} of {} calendars. Will retry.", report.failed, report.calendars);
-                Some(Event::CalendarFailed { account, error, needs_sign_in: false })
-            }
-            Ok(Some(report)) => {
-                let declines = self.retry_calendar_declines(account).await;
+            Ok(Some(snapshot)) => {
+                let declines = self.retry_calendar_declines(account, &snapshot).await;
                 let web = self.refresh_web_calendars(account).await;
-                Some(Event::CalendarSynced { account, changed: report.changed() || declines || web })
+                let report = snapshot.report;
+                if report.failed > 0 {
+                    let error =
+                        format!("Could not sync {} of {} calendars. Will retry.", report.failed, report.calendars);
+                    Some(Event::CalendarFailed { account, error, needs_sign_in: false })
+                } else {
+                    Some(Event::CalendarSynced { account, changed: report.changed() || declines || web })
+                }
             }
             Ok(None) => self.refresh_web_calendars(account).await.then_some(Event::WebCalendarsChanged { account }),
             Err(e) => {
@@ -214,7 +216,7 @@ impl Engine {
         let lock = self.calendar_lock(account);
         let guard = lock.lock().await;
         if Answer::from_name(&job.answer) == Some(Answer::Decline) {
-            if let Some(written) = self.settle_decline(id, job, false).await {
+            if let Some(written) = self.settle_decline(id, job, None).await {
                 drop(guard);
                 let _ = self.events.send(Event::InviteAnswerWritten { account, written }).await;
                 if written == AnswerWritten::Updated
@@ -293,44 +295,63 @@ impl Engine {
         let _ = self.events.send(Event::InviteAnswerNotWritten { error: error.to_string(), needs_sign_in }).await;
     }
 
-    /// The account lock is held. A previous write may be on the server even
-    /// if the cache missed it. Confirm the snapshot before treating absence as final.
-    async fn settle_decline(&self, id: OutboxId, job: CalendarReply, fresh: bool) -> Option<AnswerWritten> {
+    /// The account lock is held. A fresh read of the target calendar is enough
+    /// for a conditional write. Absence can only be confirmed account-wide.
+    async fn settle_decline(
+        &self,
+        id: OutboxId,
+        job: CalendarReply,
+        fresh: Option<&CalendarSnapshot>,
+    ) -> Option<AnswerWritten> {
         let cfg = &self.cfg;
+        let retry = || EngineError::Server("Could not check the calendar. Will retry the decline.".into());
         let result = async {
-            if !fresh {
-                let acc = cfg.store.get_account(job.account)?;
-                if matches!(acc.config.provider, Provider::Microsoft | Provider::Gmail) {
-                    return Ok(AnswerWritten::Skipped);
+            let checked;
+            let snapshot = match fresh {
+                Some(snapshot) => snapshot,
+                None => {
+                    let acc = cfg.store.get_account(job.account)?;
+                    if matches!(acc.config.provider, Provider::Microsoft | Provider::Gmail) {
+                        return Ok(Some(AnswerWritten::Skipped));
+                    }
+                    checked = crate::calendar::sync_calendar_snapshot(
+                        &cfg.store,
+                        cfg.backend.as_ref(),
+                        cfg.credentials.as_ref(),
+                        &acc,
+                    )
+                    .await?;
+                    match &checked {
+                        Some(snapshot) => snapshot,
+                        None if cfg.store.dav_endpoint(job.account, CALDAV)?.and_then(|e| e.url).is_none()
+                            && cfg.store.list_calendars(job.account)?.iter().all(|c| c.web) =>
+                        {
+                            return Ok(Some(AnswerWritten::Skipped));
+                        }
+                        None => return Err(retry()),
+                    }
                 }
-                let report =
-                    crate::calendar::sync_calendars(&cfg.store, cfg.backend.as_ref(), cfg.credentials.as_ref(), &acc)
-                        .await?;
-                match report {
-                    Some(report) if report.failed == 0 => {}
-                    None if cfg.store.dav_endpoint(job.account, CALDAV)?.and_then(|e| e.url).is_none()
-                        && cfg.store.list_calendars(job.account)?.iter().all(|c| c.web) =>
-                    {
-                        return Ok(AnswerWritten::Skipped);
-                    }
-                    _ => {
-                        return Err(EngineError::Server(
-                            "Could not check the calendar. Will retry the decline.".into(),
-                        ));
-                    }
+            };
+            if snapshot.report.failed > 0 {
+                let invitation = rustle_calendar::read_invite(&job.invite).ok_or_else(retry)?;
+                let target = cfg.store.event_by_uid(job.account, &invitation.event.uid)?;
+                if !target.is_some_and(|(cal, url, _, _)| snapshot.confirms_event(cal, &url)) {
+                    // A previous write might only be visible once the remaining calendars recover.
+                    return if fresh.is_some() { Ok(None) } else { Err(retry()) };
                 }
             }
             if job.started && !cfg.store.resume_calendar_decline(id)? {
-                return Ok(AnswerWritten::Skipped);
+                return Ok(Some(AnswerWritten::Skipped));
             }
-            self.apply_calendar_reply(id, &job, Answer::Decline).await
+            self.apply_calendar_reply(id, &job, Answer::Decline).await.map(Some)
         }
         .await;
         match result {
-            Ok(written) => self.finish_calendar_reply(id).then_some(written),
+            Ok(Some(written)) => self.finish_calendar_reply(id).then_some(written),
+            Ok(None) => None,
             Err(error) => {
-                // Keep this confirmed choice through outages and restarts. Mark
-                // the job so the next successful calendar sync can retry it.
+                // Keep this confirmed choice through outages and restarts so
+                // a later calendar sync can retry it.
                 if let Err(e) = cfg.store.start_calendar_reply(job.account, &job.key, id) {
                     warn!(error = %e, "could not mark the calendar decline for retry");
                 }
@@ -340,7 +361,7 @@ impl Engine {
         }
     }
 
-    async fn retry_calendar_declines(&self, account: AccountId) -> bool {
+    async fn retry_calendar_declines(&self, account: AccountId, snapshot: &CalendarSnapshot) -> bool {
         let store = &self.cfg.store;
         let ids = match store.pending_calendar_declines(account) {
             Ok(ids) => ids,
@@ -352,7 +373,7 @@ impl Engine {
         let mut changed = false;
         for id in ids {
             if let Ok(Some(job)) = store.calendar_reply(id)
-                && let Some(written) = self.settle_decline(id, job, true).await
+                && let Some(written) = self.settle_decline(id, job, Some(snapshot)).await
             {
                 changed |= written == AnswerWritten::Updated;
                 let _ = self.events.send(Event::InviteAnswerWritten { account, written }).await;

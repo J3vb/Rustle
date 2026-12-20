@@ -18,6 +18,8 @@ use crate::backend::MailBackend;
 
 mod download;
 
+pub(crate) use download::CalendarSnapshot;
+
 /// Key for the calendar server in the store's endpoint table.
 pub const CALDAV: &str = "caldav";
 /// Key for a calendar address the user typed (iCloud and other servers on
@@ -377,6 +379,25 @@ pub async fn sync_calendars_at(
     account: &Account,
     now: i64,
 ) -> Result<Option<CalendarReport>, EngineError> {
+    Ok(sync_calendar_snapshot_at(store, backend, credentials, account, now).await?.map(|snapshot| snapshot.report))
+}
+
+pub(crate) async fn sync_calendar_snapshot(
+    store: &Store,
+    backend: &dyn MailBackend,
+    credentials: &dyn CredentialSource,
+    account: &Account,
+) -> Result<Option<CalendarSnapshot>, EngineError> {
+    sync_calendar_snapshot_at(store, backend, credentials, account, now_secs()).await
+}
+
+async fn sync_calendar_snapshot_at(
+    store: &Store,
+    backend: &dyn MailBackend,
+    credentials: &dyn CredentialSource,
+    account: &Account,
+    now: i64,
+) -> Result<Option<CalendarSnapshot>, EngineError> {
     // The user saved another calendar address while this round ran: start
     // over from the new one (a few times at most).
     for _ in 0..3 {
@@ -389,7 +410,7 @@ pub async fn sync_calendars_at(
 }
 
 enum Round {
-    Done(Option<CalendarReport>),
+    Done(Option<CalendarSnapshot>),
     AddressChanged,
 }
 
@@ -492,15 +513,22 @@ async fn sync_calendars_round(
         }
     }
     let before = store.list_calendars(account.id)?;
-    let mut pending = Vec::new();
+    let mut read = Vec::new();
+    // Discovery must account for the original calendars before a partial round
+    // can publish per-calendar removals. Across multiple homes, preserve visible
+    // copies until each unreadable calendar has supplied an initial snapshot.
+    let mut may_hide = complete && before.iter().filter(|cal| !cal.web).all(|cal| seen.contains_key(&cal.url));
     let mut report = CalendarReport { calendars: remote.len(), failed: usize::from(!complete), ..Default::default() };
     for cal in &remote {
         if address_changed()? {
             return Ok(Round::AddressChanged);
         }
-        match download::sync_one(store, dav.as_ref(), account.id, cal, &mut pending, &address_changed).await {
+        match download::sync_one(store, dav.as_ref(), account.id, cal, &address_changed).await {
             Ok(None) => return Ok(Round::AddressChanged),
-            Ok(Some(fetched)) => report.fetched += fetched,
+            Ok(Some(snapshot)) => {
+                report.fetched += snapshot.fetched;
+                read.push(snapshot);
+            }
             // The login is the same for every calendar: stop and ask to sign in again.
             Err(e) if e.is_auth() => {
                 credentials.invalidate(account.id);
@@ -509,21 +537,29 @@ async fn sync_calendars_round(
             // One broken calendar must not stop the others; it is tried again next round.
             Err(e) => {
                 report.failed += 1;
+                if may_hide && homes.len() > 1 {
+                    may_hide = match before.iter().find(|old| !old.web && old.url == cal.url) {
+                        Some(old) => store.calendar_has_snapshot(old.id)?,
+                        None => false,
+                    };
+                }
                 warn!(calendar = %folder_label(&cal.name), error = %e, "calendar skipped");
             }
         }
     }
-    // An event may move between two calendars even when both URLs still exist.
-    // Keep both the old data and its last good ctag until the destination is readable.
     if address_changed()? {
         return Ok(Round::AddressChanged);
     }
-    if report.failed == 0 {
-        for change in pending {
-            report.removed += change.apply(store)?;
-        }
+    // A readable source confirms that its file is gone. An unreadable destination
+    // can still hold a moved event, so retain recoverable copies through partial rounds.
+    let all_read = report.failed == 0;
+    for snapshot in &read {
+        report.removed += snapshot.apply(store, !all_read, all_read || may_hide)?;
+    }
+    if all_read {
         let keep: Vec<&str> = remote.iter().map(|c| c.url.as_str()).collect();
         store.remove_calendars_except(account.id, &keep)?;
+        store.clear_calendar_pending_removals(account.id)?;
     }
     report.calendars_changed = before != store.list_calendars(account.id)?;
     info!(
@@ -533,7 +569,7 @@ async fn sync_calendars_round(
         failed = report.failed,
         "calendars synced"
     );
-    Ok(Round::Done(Some(report)))
+    Ok(Round::Done(Some(CalendarSnapshot { report, read })))
 }
 
 /// True when an OAuth credential error means the user must sign in again (not a temporary network error).

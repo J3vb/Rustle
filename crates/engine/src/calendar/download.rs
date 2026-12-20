@@ -1,4 +1,4 @@
-//! Stage removals until every calendar in the account has been read.
+//! Download event files and collect confirmed absences for reconciliation.
 
 use rustle_calendar::complete_calendar_file;
 use rustle_domain::{AccountId, CalendarId, folder_label};
@@ -6,39 +6,52 @@ use rustle_protocol::caldav::RemoteCalendar;
 use rustle_storage::Store;
 use tracing::{debug, instrument};
 
-use super::DavSession;
+use super::{CalendarReport, DavSession};
 use crate::EngineError;
 
-pub(super) struct PendingRemoval {
-    id: CalendarId,
-    gone: Vec<String>,
-    ctag: Option<String>,
+pub(crate) struct CalendarSnapshot {
+    pub(crate) report: CalendarReport,
+    pub(super) read: Vec<CalendarRead>,
 }
 
-impl PendingRemoval {
-    pub(super) fn apply(self, store: &Store) -> Result<usize, EngineError> {
-        let removed = store.delete_calendar_objects(self.id, &self.gone)?;
-        store.set_calendar_ctag(self.id, self.ctag.as_deref())?;
-        Ok(removed)
+impl CalendarSnapshot {
+    pub(crate) fn confirms_event(&self, calendar: CalendarId, url: &str) -> bool {
+        self.read.iter().any(|read| read.id == calendar && read.gone.iter().all(|gone| gone != url))
     }
 }
 
-/// Return the number of downloads or None when the address changed mid-sync.
+pub(super) struct CalendarRead {
+    id: CalendarId,
+    pub(super) fetched: usize,
+    gone: Vec<String>,
+    updated: bool,
+    ctag: Option<String>,
+}
+
+impl CalendarRead {
+    pub(super) fn apply(&self, store: &Store, retain: bool, may_remove: bool) -> Result<usize, EngineError> {
+        if !self.updated || (!may_remove && !self.gone.is_empty()) {
+            return Ok(0);
+        }
+        Ok(store.finish_calendar_snapshot(self.id, self.ctag.as_deref(), &self.gone, retain)?)
+    }
+}
+
+/// Return the read snapshot or None when the address changed mid-sync.
 #[instrument(skip_all, fields(calendar = %folder_label(&cal.name)))]
 pub(super) async fn sync_one(
     store: &Store,
     dav: &dyn DavSession,
     account: AccountId,
     cal: &RemoteCalendar,
-    pending: &mut Vec<PendingRemoval>,
     address_changed: &(dyn Fn() -> Result<bool, EngineError> + Sync),
-) -> Result<Option<usize>, EngineError> {
+) -> Result<Option<CalendarRead>, EngineError> {
     if address_changed()? {
         return Ok(None);
     }
     let id = store.upsert_calendar(account, &cal.url, &cal.name, cal.color.as_deref())?;
     if cal.ctag.is_some() && store.calendar_ctag(id)? == cal.ctag {
-        return Ok(Some(0));
+        return Ok(Some(CalendarRead { id, fetched: 0, gone: Vec::new(), updated: false, ctag: None }));
     }
     let local = store.calendar_etags(id)?;
     let listed = dav.list_events(&cal.url).await?;
@@ -80,6 +93,5 @@ pub(super) async fn sync_one(
         return Ok(None);
     }
     debug!(fetched, wanted = changed.len(), pending_removals = gone.len(), "calendar downloaded");
-    pending.push(PendingRemoval { id, gone, ctag: cal.ctag.clone() });
-    Ok(Some(fetched))
+    Ok(Some(CalendarRead { id, fetched, gone, updated: true, ctag: cal.ctag.clone() }))
 }

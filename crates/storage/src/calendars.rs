@@ -117,6 +117,52 @@ impl Store {
         Ok(())
     }
 
+    /// Whether this calendar has supplied a complete snapshot before.
+    pub fn calendar_has_snapshot(&self, id: CalendarId) -> Result<bool> {
+        Ok(self.conn().query_row("SELECT has_snapshot FROM calendars WHERE id = ?1", [id.0], |r| r.get(0))?)
+    }
+
+    /// Reconcile confirmed absences in one calendar and record the tag atomically.
+    /// Keep a copy of the removed files until an unreadable calendar can be checked for moves.
+    pub fn finish_calendar_snapshot(
+        &self,
+        id: CalendarId,
+        ctag: Option<&str>,
+        gone: &[String],
+        retain: bool,
+    ) -> Result<usize> {
+        let mut conn = self.conn();
+        let tx = crate::write_tx(&mut conn)?;
+        let mut removed = 0;
+        {
+            let mut retain_object = tx.prepare(
+                "INSERT INTO calendar_pending_removals (calendar_id, url, etag, ics)
+                 SELECT calendar_id, url, etag, ics FROM calendar_objects WHERE calendar_id = ?1 AND url = ?2
+                 ON CONFLICT DO NOTHING",
+            )?;
+            let mut delete_object = tx.prepare("DELETE FROM calendar_objects WHERE calendar_id = ?1 AND url = ?2")?;
+            for url in gone {
+                if retain {
+                    retain_object.execute(params![id.0, url])?;
+                }
+                removed += delete_object.execute(params![id.0, url])?;
+            }
+        }
+        tx.execute("UPDATE calendars SET ctag = ?2, has_snapshot = 1 WHERE id = ?1", params![id.0, ctag])?;
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    /// Every calendar was readable, so any moved events are present at their current location.
+    pub fn clear_calendar_pending_removals(&self, account: AccountId) -> Result<()> {
+        self.conn().execute(
+            "DELETE FROM calendar_pending_removals
+             WHERE calendar_id IN (SELECT id FROM calendars WHERE account_id = ?1)",
+            [account.0],
+        )?;
+        Ok(())
+    }
+
     /// Event file URL → version tag, for what is stored locally.
     pub fn calendar_etags(&self, id: CalendarId) -> Result<HashMap<String, String>> {
         let conn = self.conn();
@@ -330,6 +376,44 @@ mod tests {
         assert!(s.calendar_objects(work).unwrap().is_empty(), "events go with their calendar");
         assert_eq!(s.all_calendars().unwrap().len(), 1);
         let _ = home;
+    }
+
+    #[test]
+    fn a_partial_snapshot_keeps_a_recoverable_copy_across_url_reuse() {
+        let (s, account) = store_with_account();
+        let id = s.upsert_calendar(account, "https://x/work/", "Work", None).unwrap();
+        let url = "https://x/work/meeting.ics";
+        let gone = [url.to_owned()];
+        assert!(!s.calendar_has_snapshot(id).unwrap());
+        s.upsert_calendar_object(id, url, "e1", "original").unwrap();
+        assert_eq!(s.finish_calendar_snapshot(id, Some("c2"), &gone, true).unwrap(), 1);
+        assert!(s.calendar_has_snapshot(id).unwrap());
+        assert_eq!(s.calendar_ctag(id).unwrap().as_deref(), Some("c2"));
+        assert!(s.calendar_objects(id).unwrap().is_empty());
+
+        let retained = || {
+            s.conn()
+                .query_row(
+                    "SELECT ics FROM calendar_pending_removals WHERE calendar_id = ?1 AND url = ?2 AND etag = 'e1'",
+                    params![id.0, url],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .unwrap()
+        };
+        s.upsert_calendar_object(id, url, "e2", "replacement").unwrap();
+        assert_eq!(retained().as_deref(), Some("original"));
+        assert_eq!(s.calendar_objects(id).unwrap(), ["replacement"]);
+
+        let mut other_config = s.get_account(account).unwrap().config;
+        other_config.email = "other@example.org".into();
+        let other = s.insert_account(&other_config).unwrap();
+        s.clear_calendar_pending_removals(other).unwrap();
+        assert_eq!(retained().as_deref(), Some("original"));
+
+        s.clear_calendar_pending_removals(account).unwrap();
+        assert_eq!(retained(), None);
+        assert_eq!(s.calendar_objects(id).unwrap(), ["replacement"]);
     }
 
     #[test]
