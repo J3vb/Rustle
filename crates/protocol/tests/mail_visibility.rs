@@ -176,6 +176,19 @@ fn print_omits_a_shifted_line_when_only_its_bottom_padding_intersects_the_clip()
     assert!(print.contains("€42") && !print.contains("€90"), "{print}");
 }
 
+#[test]
+fn print_keeps_a_second_line_that_paints_in_bottom_padding() {
+    for (css, text) in [("white-space:pre-line", "Old line\n€42"), ("width:7ch;font-family:monospace", "OldLine €42")]
+    {
+        let print = printed(&format!(
+            r#"<div style="height:0;overflow:hidden;padding-bottom:20px">
+                <div style="height:16px;line-height:16px;padding-bottom:24px;position:relative;top:-16px;{css}">{text}</div>
+                </div>"#,
+        ));
+        assert!(print.contains("€42"), "{css}: {print}");
+    }
+}
+
 fn grayscale_png(width: u32, height: u32) -> Vec<u8> {
     let mut bytes = Vec::new();
     let mut encoder = png::Encoder::new(&mut bytes, width, height);
@@ -189,6 +202,20 @@ fn grayscale_png(width: u32, height: u32) -> Vec<u8> {
 
 #[test]
 fn cid_pngs_survive_the_shared_verification_limit_on_screen_and_paper() {
+    let mut broken = grayscale_png(4, 4);
+    broken.truncate(broken.len() - 12);
+    check_inline_tickets(broken);
+}
+
+#[test]
+fn a_broken_large_png_still_shows_its_code_after_the_verification_limit() {
+    // The header can still report dimensions, but there are no image pixels to draw.
+    let mut broken = grayscale_png(3500, 3500);
+    broken.truncate(33);
+    check_inline_tickets(broken);
+}
+
+fn check_inline_tickets(broken: Vec<u8>) {
     let mut raw = String::from(
         "Content-Type: multipart/related; boundary=R\r\n\r\n\
          --R\r\nContent-Type: text/html\r\n\r\n\
@@ -196,8 +223,6 @@ fn cid_pngs_survive_the_shared_verification_limit_on_screen_and_paper() {
          <p><img src='cid:second' alt='Second ticket'></p>\
          <p><img src='cid:broken' alt='Code 4832'></p>\r\n",
     );
-    let mut broken = grayscale_png(4, 4);
-    broken.truncate(broken.len() - 12);
     let images = [("first", grayscale_png(4000, 4000)), ("second", grayscale_png(3500, 3500)), ("broken", broken)];
     for (cid, png) in images {
         raw.push_str(&format!(

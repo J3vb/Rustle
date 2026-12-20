@@ -379,6 +379,42 @@ mod tests {
     }
 
     #[test]
+    fn upgrading_preserves_snapshot_evidence_for_a_populated_tagless_calendar() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        let tx = conn.transaction().unwrap();
+        for migration in &crate::MIGRATIONS[..63] {
+            tx.execute_batch(migration).unwrap();
+        }
+        tx.pragma_update(None, "user_version", 63).unwrap();
+        tx.execute_batch(
+            "INSERT INTO accounts (id, display_name, email, provider, username, auth, imap_host, imap_port,
+                imap_security, smtp_host, smtp_port, smtp_security)
+             VALUES (1, 'Me', 'me@example.org', 'other', 'me', 'password', 'h', 993, 'tls', 'h', 587, 'starttls');
+             INSERT INTO calendars (id, account_id, url, name, ctag) VALUES
+                (1, 1, 'https://x/other/work/', 'Work', NULL),
+                (2, 1, 'https://x/home/new/', 'Newly discovered', NULL),
+                (3, 1, 'https://x/home/empty/', 'Empty but read', 'c1');",
+        )
+        .unwrap();
+        let ics = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:meeting\r\n\
+                   DTSTART:20261214T090000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        tx.execute(
+            "INSERT INTO calendar_objects (calendar_id, url, etag, ics, uid)
+             VALUES (1, 'https://x/other/work/meeting.ics', 'e1', ?1, 'meeting')",
+            [ics],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+
+        let s = Store::init(conn).unwrap();
+        assert_eq!(s.calendar_ctag(CalendarId(1)).unwrap(), None);
+        assert_eq!(s.calendar_objects(CalendarId(1)).unwrap(), [ics]);
+        assert!(!s.calendar_has_snapshot(CalendarId(2)).unwrap(), "an unseen calendar has no proof");
+        assert!(s.calendar_has_snapshot(CalendarId(3)).unwrap(), "a ctag proves even an empty snapshot");
+        assert!(s.calendar_has_snapshot(CalendarId(1)).unwrap(), "cached DAV files prove the calendar was read");
+    }
+
+    #[test]
     fn a_partial_snapshot_keeps_a_recoverable_copy_across_url_reuse() {
         let (s, account) = store_with_account();
         let id = s.upsert_calendar(account, "https://x/work/", "Work", None).unwrap();
