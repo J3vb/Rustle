@@ -157,6 +157,13 @@ fn sent_mail_waits_in_the_outbox_and_the_window_shows_it(cx: &mut TestAppContext
     view.read_with(cx, |v, _| assert_eq!(v.state.status, Status::Ok("Sending…".into())));
     assert!(cx.debug_bounds("outbox-button").is_some());
 
+    // Follow the worker's admission step before advancing to the send attempt.
+    let due = store.outbox_next_due().unwrap().unwrap();
+    assert!(store.outbox_due(due - 1).unwrap().is_empty());
+    assert!(!store.outbox_claim(id).unwrap());
+    store.outbox_persist_undo_delays().unwrap();
+    assert_eq!(store.outbox_due(due).unwrap()[0].id, id);
+
     // The server cannot be reached: it stays, and the window says so.
     assert!(store.outbox_claim(id).unwrap());
     store.outbox_failed(id, OutboxState::Waiting, "server: no connection", i64::MAX / 2).unwrap();
