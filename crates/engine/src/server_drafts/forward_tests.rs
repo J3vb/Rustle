@@ -422,6 +422,15 @@ async fn a_completed_upload_preserves_the_latest_bytes_for_explicit_recovery() {
 
 #[tokio::test]
 async fn an_uploaded_forward_requires_review_of_a_missing_disk_selection() {
+    review_missing_disk_selection(false).await;
+}
+
+#[tokio::test]
+async fn an_uploaded_forward_requires_review_when_the_source_disappears() {
+    review_missing_disk_selection(true).await;
+}
+
+async fn review_missing_disk_selection(remove_source: bool) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("note.pdf");
     std::fs::write(&path, [2]).unwrap();
@@ -437,7 +446,15 @@ async fn an_uploaded_forward_requires_review_of_a_missing_disk_selection() {
     };
     let uploaded = uploaded_parts();
     assert_eq!(uploaded.iter().map(|p| p.data.as_slice()).collect::<Vec<_>>(), [&[1][..], &[2][..]]);
-    assert_eq!(f.reopen(), f.content);
+    if remove_source {
+        let source = f.content.attachments_from.unwrap();
+        let loc = store.message_location(source).unwrap();
+        f.server.expunge(&loc.folder_path, loc.uid);
+        store.remove_moved_uids(loc.folder, loc.uid_validity, &[loc.uid]).unwrap();
+        assert!(store.message_location(source).is_err());
+    } else {
+        assert_eq!(f.reopen(), f.content);
+    }
 
     std::fs::write(&path, [3]).unwrap();
     let moved = dir.path().join("moved.pdf");
@@ -463,4 +480,50 @@ async fn an_uploaded_forward_requires_review_of_a_missing_disk_selection() {
     assert!(reopened.files.is_empty() && reopened.file_placements.is_empty());
     assert_eq!(f.reopen(), reopened);
     assert_eq!(f.pool.prepare_outgoing(f.owner, &outgoing(&reopened)).await.unwrap(), uploaded);
+}
+
+#[tokio::test]
+async fn an_uploaded_forward_still_requires_review_after_offline_recloses() {
+    review_after_offline_recloses(false).await;
+}
+
+#[tokio::test]
+async fn an_uploaded_forward_still_requires_review_after_offline_recloses_and_source_removal() {
+    review_after_offline_recloses(true).await;
+}
+
+async fn review_after_offline_recloses(remove_source: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("note.pdf");
+    std::fs::write(&path, [2]).unwrap();
+    let f = Forward::queued(vec![path.clone()], vec!["first".into()]).await;
+    let store = &f.pool.store;
+    let [uploaded] = store.server_draft_jobs(f.owner).unwrap().try_into().unwrap();
+    assert!(f.pool.apply_draft_job(f.owner, uploaded).await.unwrap());
+
+    std::fs::write(&path, [3]).unwrap();
+    let first_offline = f.close(f.owner, f.reopen(), "first-offline").await.unwrap().unwrap();
+    let opened = f.reopen();
+    assert_eq!(opened.attachments_from, f.content.attachments_from);
+    assert_eq!(opened.files, [path.clone()]);
+    assert!(opened.file_placements.is_empty());
+    let latest = f.close(f.owner, opened, "second-offline").await.unwrap().unwrap();
+    assert!(store.server_draft_job(f.owner, first_offline).unwrap().is_none());
+    assert!(store.server_draft_job(f.owner, latest).unwrap().is_some());
+
+    if remove_source {
+        let source = f.content.attachments_from.unwrap();
+        let loc = store.message_location(source).unwrap();
+        f.server.expunge(&loc.folder_path, loc.uid);
+        store.remove_moved_uids(loc.folder, loc.uid_validity, &[loc.uid]).unwrap();
+    }
+    std::fs::write(&path, [4]).unwrap();
+    std::fs::rename(&path, dir.path().join("moved.pdf")).unwrap();
+    let opened = f.reopen();
+    assert_eq!(opened.files, [path], "an older disk snapshot must still require review");
+    let choice = opened.file_placements[0].older_copy.as_ref().expect("offer the retained copy for review");
+    let parts = store.draft_attachments(std::slice::from_ref(choice)).unwrap();
+    assert_eq!(parts[0].data, [3]);
+    assert!(f.pool.send(f.owner, outgoing(&opened)).await.is_err());
+    assert!(f.server.sent().is_empty());
 }

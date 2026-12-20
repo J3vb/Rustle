@@ -23,6 +23,8 @@ struct Layout {
     file_tokens: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     placements: Vec<FilePlacement>,
+    #[serde(default, skip_serializing)]
+    uploaded: u8,
 }
 
 pub(super) fn layout(draft: &OutgoingDraft) -> Result<Option<String>> {
@@ -37,6 +39,7 @@ pub(super) fn layout(draft: &OutgoingDraft) -> Result<Option<String>> {
         selection: draft.file_selection,
         file_tokens: draft.file_tokens.clone(),
         placements: draft.file_placements.clone(),
+        uploaded: 0,
     };
     serde_json::to_string(&layout).map(Some).map_err(|_| StoreError::InvalidInput("Invalid draft attachments."))
 }
@@ -292,8 +295,14 @@ fn recoverable(content: &DraftContent, parts: &[OutgoingAttachment], encoded: Op
             .collect();
         return Some(Recovery { disk: Vec::new(), choices });
     };
-    let choices = layout.older_copies(content, first);
-    Some(Recovery { disk: layout.matching_files(content, first), choices })
+    let uploaded = layout.uploaded == 1;
+    let mut choices = layout.older_copies(content, first);
+    let mut disk = layout.matching_files(content, first);
+    if uploaded {
+        // A path may have changed on disk since this copy reached the server.
+        choices.append(&mut disk);
+    }
+    Some(Recovery { disk, choices })
 }
 
 /// After partial recovery a disk file can sit *between* saved attachments.
@@ -510,8 +519,7 @@ impl Store {
                         recovery.choices.extend_from_slice(&recovery.disk);
                         let unavailable = |(i, _): &(usize, usize)| missing.is_some_and(|files| files.contains(i));
                         recovery.disk.retain(unavailable);
-                        // Schema 52 has no selection history. A matching missing
-                        // file can be offered for review but never restored silently.
+                        // Only detach the source when a missing path has a fallback.
                         if !recovery.choices.iter().any(unavailable) {
                             return Ok(Some(draft));
                         }

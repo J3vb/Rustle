@@ -796,7 +796,6 @@ fn expand_selected(
     Expansion { occurrences: out, truncated }
 }
 
-const MAX_INTERVAL: u32 = 10_000;
 /// Hard cap on total recurrence steps evaluated (including pre-window occurrences), so an
 /// ancient DTSTART or sub-daily rule can never freeze the UI thread.
 const MAX_STEPS: usize = 100_000;
@@ -818,18 +817,16 @@ fn repeat(
             Some((k, v)) if k.eq_ignore_ascii_case("UNTIL") => {
                 until = Some(parse_until(v, frame).ok_or_else(|| "invalid UNTIL".to_string())?);
             }
-            Some((k, v)) if k.eq_ignore_ascii_case("INTERVAL") => {
-                if !valid_interval(v) {
-                    return Err("INTERVAL out of range".to_string());
-                }
-                kept.push(part);
-            }
             _ => kept.push(part),
         }
     }
     let parsed: RRule<Unvalidated> = kept.join(";").parse().map_err(|e: rrule::RRuleError| e.to_string())?;
+    if parsed.get_interval() == 0 {
+        return Err("INTERVAL out of range".to_string());
+    }
     let exdates: HashSet<DateTime<RTz>> = ev.exdates.iter().map(|d| in_frame(d, frame)).collect();
-    let mut set = parsed.build(start).map_err(|e| e.to_string())?;
+    // This also bounds the search for the next match before the caller can count it.
+    let mut set = parsed.build(start).map_err(|e| e.to_string())?.limit();
     for d in &exdates {
         set = set.exdate(*d);
     }
@@ -927,10 +924,6 @@ fn reserve(
         }
     }
     admitted
-}
-
-fn valid_interval(value: &str) -> bool {
-    matches!(value.trim().parse::<u32>(), Ok(1..=MAX_INTERVAL))
 }
 
 /// Validate recurrence input independently of the local expansion budget.
