@@ -62,7 +62,9 @@ pub(crate) fn write_draft(
         // A close can change sender before the first autosave. Read the owner
         // from the stored draft before drafts_move_copy turns its upload into
         // a delete. The new sender may never manage to read the files.
-        if content.attachments_from.is_some() {
+        // A partially recovered forward no longer has a source. Its next
+        // complete upload can still be the only copy of a reselected file.
+        if content.attachments_from.is_some() || (content.kind == "forward" && !content.files.is_empty()) {
             conn.execute(
                 "INSERT OR REPLACE INTO draft_forward_copies (draft_id, raw, forward_layout)
                  SELECT d.id, j.raw, j.forward_layout FROM drafts d

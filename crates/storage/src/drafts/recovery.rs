@@ -16,22 +16,29 @@ use crate::{Result, Store, StoreError};
 
 #[derive(Serialize, Deserialize)]
 struct Layout {
-    source: MessageId,
+    source: Option<MessageId>,
     saved: Vec<DraftAttachment>,
     files: Vec<PathBuf>,
     selection: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     file_tokens: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    placements: Vec<FilePlacement>,
 }
 
 pub(super) fn layout(draft: &OutgoingDraft) -> Result<Option<String>> {
-    let Some(source) = draft.attachments_from else { return Ok(None) };
+    let source = draft.attachments_from;
+    let detached = !draft.saved_attachments.is_empty() || !draft.file_placements.is_empty();
+    if source.is_none() && (!detached || draft.files.is_empty()) {
+        return Ok(None);
+    }
     let layout = Layout {
         source,
         saved: draft.saved_attachments.clone(),
         files: draft.files.clone(),
         selection: draft.file_selection,
         file_tokens: draft.file_tokens.clone(),
+        placements: draft.file_placements.clone(),
     };
     serde_json::to_string(&layout).map(Some).map_err(|_| StoreError::InvalidInput("Invalid forward attachments."))
 }
@@ -162,7 +169,7 @@ fn recoverable(content: &DraftContent, parts: &[OutgoingAttachment], encoded: Op
     }
     let layout = encoded.map(serde_json::from_str::<Layout>).transpose().ok()?;
     let (saved, files) = match &layout {
-        Some(layout) if Some(layout.source) == content.attachments_from => (&layout.saved, &layout.files),
+        Some(layout) if layout.source == content.attachments_from => (&layout.saved, &layout.files),
         Some(_) => return None,
         // A pre-upgrade job can validate the original prefix, but cannot
         // prove a disk file is still the one the user selected.
@@ -185,6 +192,24 @@ fn recoverable(content: &DraftContent, parts: &[OutgoingAttachment], encoded: Op
     };
     let choices = layout.older_copies(content, first);
     Some(Recovery { disk: layout.matching_files(content, first), choices })
+}
+
+/// After partial recovery a disk file can sit *between* saved attachments.
+/// Use the same ordering as the uploader and bind each part to its original
+/// selection. A draft might have added, removed or replaced paths since then.
+fn recovered_picks(layout: Layout, content: &DraftContent, parts: &[OutgoingAttachment]) -> Vec<(usize, usize)> {
+    let saved = layout.saved.iter().map(|a| (a.filename.as_str(), false)).collect();
+    let files = layout
+        .files
+        .iter()
+        .map(|p| (p.file_name().and_then(|n| n.to_str()).unwrap_or_default(), true))
+        .collect();
+    let ordered = rustle_domain::merge_attachments(saved, files, &layout.placements);
+    if !ordered.iter().map(|(name, _)| *name).eq(parts.iter().map(|a| a.filename.as_str())) {
+        return Vec::new();
+    }
+    let positions: Vec<_> = ordered.iter().enumerate().filter(|(_, (_, file))| *file).map(|(i, _)| i).collect();
+    layout.matching_files(content, 0).into_iter().map(|(i, old)| (i, positions[old])).collect()
 }
 
 fn restore_parts(
@@ -220,13 +245,31 @@ fn restore_parts(
     restored.append(&mut content.saved_attachments);
     let mut matches = disk.iter().copied().peekable();
     let choices: HashMap<_, _> = recovery.choices.iter().copied().collect();
-    content.file_placements.clear();
+    let mut previous = std::mem::take(&mut content.file_placements).into_iter();
     for i in 0..content.files.len() {
         if let Some((_, index)) = matches.next_if(|&(file, _)| file == i) {
             restored.push(keep(&parts[index])?);
         } else {
-            let older_copy = choices.get(&i).map(|&index| keep(&parts[index])).transpose()?;
-            content.file_placements.push(FilePlacement { saved_before: restored.len(), older_copy });
+            let mut slot = FilePlacement { saved_before: restored.len(), older_copy: None };
+            if originals == 0 {
+                slot = previous.next().unwrap_or(slot);
+            }
+            if let Some(&index) = choices.get(&i) {
+                let part = &parts[index];
+                // Opening the same retained copy repeatedly must be idempotent.
+                let current = slot.older_copy.as_ref().map(|a| a.position);
+                let same = current.is_some()
+                    && conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM draft_attachments WHERE draft_id = ?1 AND position = ?2
+                                      AND filename = ?3 AND mime = ?4 AND data = ?5)",
+                        params![id.0, current, part.filename, part.mime, part.data],
+                        |r| r.get(0),
+                    )?;
+                if !same {
+                    slot.older_copy = Some(keep(part)?);
+                }
+            }
+            content.file_placements.push(slot);
         }
     }
     for &(i, _) in disk.iter().rev() {
@@ -260,8 +303,9 @@ impl Store {
             .conn()
             .query_row(
                 "SELECT id, account_id, updated_at, data FROM drafts
-                 WHERE id = ?1 AND local_only = 1 AND EXISTS (
-                    SELECT 1 FROM draft_forward_copies WHERE draft_id = ?1
+                 WHERE id = ?1 AND local_only = 1 AND (
+                    EXISTS (SELECT 1 FROM draft_forward_copies WHERE draft_id = ?1) OR
+                    EXISTS (SELECT 1 FROM server_draft_jobs WHERE retired_for = ?1 AND raw IS NOT NULL)
                  )",
                 [id.0],
                 super::read_row,
@@ -269,7 +313,7 @@ impl Store {
             .optional()?;
         let Some(row) = row else { return Ok(None) };
         let content = super::to_draft(row)?.content;
-        if content.attachments_from.is_none() {
+        if content.attachments_from.is_none() && content.kind != "forward" {
             return Ok(None);
         }
         let mut missing = HashSet::new();
@@ -296,11 +340,15 @@ impl Store {
                 .query_row("SELECT id, account_id, updated_at, data FROM drafts WHERE id = ?1", [id.0], super::read_row)
                 .optional()?;
             let Some(mut draft) = row.map(super::to_draft).transpose()? else { return Ok(None) };
-            let Some(src) = draft.content.attachments_from else { return Ok(Some(draft)) };
-            let present: bool =
-                tx.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE id = ?1)", [src.0], |r| r.get(0))?;
+            let source = draft.content.attachments_from;
+            let present = match source {
+                Some(src) => {
+                    tx.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE id = ?1)", [src.0], |r| r.get(0))?
+                }
+                None => false,
+            };
             let missing = unavailable.as_ref().filter(|(before, _)| before == &draft.content).map(|(_, files)| files);
-            if present && missing.is_none() {
+            if (present || source.is_none()) && missing.is_none() {
                 return Ok(Some(draft));
             }
             let owner = draft.content.server_account.unwrap_or(draft.account);
@@ -318,6 +366,23 @@ impl Store {
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
+            if source.is_none() {
+                // A failed replacement of a detached forward must refresh the
+                // explicit choices, not append a second copy of the original.
+                if let Some((raw, Some(json))) = copy
+                    && let Ok(layout) = serde_json::from_str::<Layout>(&json)
+                    && layout.source.is_none()
+                    && draft.content.attachment_names.is_empty()
+                {
+                    let parts = decode(&raw);
+                    let choices = recovered_picks(layout, &draft.content, &parts);
+                    if !choices.is_empty() {
+                        restore_parts(&tx, &mut draft, &parts, &Recovery { disk: Vec::new(), choices })?;
+                        tx.commit()?;
+                    }
+                }
+                return Ok(Some(draft));
+            }
             if let Some((raw, layout)) = copy {
                 let parts = decode(&raw);
                 if let Some(mut recovery) = recoverable(&draft.content, &parts, layout.as_deref()) {

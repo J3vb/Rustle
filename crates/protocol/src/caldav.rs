@@ -617,7 +617,6 @@ fn parse_rows(
                 .map_or(!strict, |s| s.split_whitespace().nth(1) == Some("200"));
             let Some(prop) = dav_child(propstat, "prop", required)? else { continue };
             for p in prop.children().filter(|c| c.is_element()) {
-                let text = || p.text().map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
                 let property = (p.tag_name().namespace(), p.tag_name().name());
                 // A failed property can contradict a successful one in either order.
                 // Count both before discarding unavailable values.
@@ -625,7 +624,7 @@ fn parse_rows(
                     && matches!(
                         property,
                         (Some(DAV), "resourcetype" | "getetag")
-                            | (Some(CALDAV), "calendar-data")
+                            | (Some(CALDAV), "calendar-data" | "supported-calendar-component-set")
                             | (Some(CARDDAV), "address-data")
                     )
                     && !seen_properties.insert(property)
@@ -634,6 +633,20 @@ fn parse_rows(
                 }
                 if !ok {
                     continue;
+                }
+                // An XML comment can split a single value, including the version suffix.
+                // Join direct text nodes before trimming the outside of a scalar property.
+                let fragments = || p.children().filter(|n| n.is_text()).filter_map(|n| n.text()).collect::<String>();
+                let text = || {
+                    let value = fragments();
+                    let trimmed = value.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                };
+                if strict
+                    && matches!(property, (Some(DAV), "getetag") | (Some(CARDDAV), "address-data"))
+                    && p.children().any(|n| n.is_element())
+                {
+                    return Err(incomplete());
                 }
                 match property {
                     (Some(DAV), "displayname") => r.display_name = text(),
@@ -649,14 +662,7 @@ fn parse_rows(
                         r.is_addressbook = p.children().any(|c| is(&c, CARDDAV, "addressbook"));
                     }
                     (Some(CARDDAV), "addressbook-home-set") => r.addressbook_home = child_href(p),
-                    (Some(CARDDAV), "address-data") => {
-                        // Comments can split a single property into several text nodes.
-                        if strict && p.children().any(|n| n.is_element()) {
-                            return Err(incomplete());
-                        }
-                        let fragments = p.children().filter(|n| n.is_text()).filter_map(|n| n.text());
-                        r.address_data = Some(fragments.collect());
-                    }
+                    (Some(CARDDAV), "address-data") => r.address_data = Some(fragments()),
                     (Some(DAV), "current-user-principal") => r.principal = child_href(p),
                     (Some(DAV), "getetag") => r.etag = text(),
                     (Some(CALDAV), "calendar-home-set") => r.calendar_home = child_href(p),
@@ -828,6 +834,10 @@ mod tests {
     #[test]
     fn only_a_complete_non_event_set_excludes_the_calendar() {
         assert_eq!(calendar_with("").unwrap().len(), 1);
+        let unavailable = "</prop><status>HTTP/1.1 200 OK</status></propstat>
+            <propstat><prop><c:supported-calendar-component-set/></prop><status>HTTP/1.1 404 Missing</status>
+            </propstat><propstat><prop><displayname>Work</displayname>";
+        assert_eq!(calendar_with(unavailable).unwrap().len(), 1);
         let tasks = component_set(r#"<c:comp name="VTODO"/><c:comp name="VJOURNAL"/>"#);
         assert!(calendar_with(&tasks).unwrap().is_empty());
         let body = r#"<c:comp name="VTODO"/> <!-- optional extension -->
@@ -857,6 +867,8 @@ mod tests {
         for props in [data, version, &format!("{version}<c:address-data> </c:address-data>")] {
             assert!(batch(&response("b", props)).is_err());
         }
+        let nested = format!("<getetag>v<part/>2</getetag>{data}");
+        assert!(batch(&response("b", &nested)).is_err());
         let stale = data.replace("Ann", "Stale");
         for ambiguous in [format!("{full}{stale}"), format!("{full}<getetag>v1</getetag>")] {
             assert!(batch(&response("b", &ambiguous)).is_err());
