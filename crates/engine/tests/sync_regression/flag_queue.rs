@@ -648,3 +648,46 @@ async fn a_different_recipient_in_another_folder_cannot_confirm_a_wake() {
         assert!(!s.server.flags("INBOX", first.uid).unwrap().seen);
     }
 }
+
+#[tokio::test]
+async fn a_refused_flag_click_keeps_the_flag_set_by_an_earlier_rule() {
+    let s = setup();
+    let uid = s.server.deliver("INBOX", "Invoice", "a@example.org", 1);
+    s.sync().await;
+    s.store
+        .save_rule(&rustle_domain::Rule {
+            id: None,
+            account: s.account.id,
+            field: rustle_domain::RuleField::Subject,
+            contains: "Invoice".into(),
+            action: rustle_domain::RuleAction::Flag,
+            enabled: true,
+        })
+        .unwrap();
+    let mail = s.first_inbox_message().id;
+    let inbox = s.inbox().id;
+    let pool = s.pool();
+    s.server.slow_open(Some(Duration::from_millis(20)));
+    s.server.fail_stores_after(1);
+    let rule = rustle_engine::rules::on_folder(&s.store, &pool, inbox);
+    tokio::pin!(rule);
+    assert!(futures::poll!(&mut rule).is_pending());
+    assert_eq!(pool.flag_changes_on_their_way(mail), 1);
+    assert!(!s.store.message_flags(mail).unwrap().flagged);
+    assert!(!s.server.flags("INBOX", uid).unwrap().flagged);
+
+    let click = pool.set_flags(mail, rustle_engine::FlagChange { flagged: Some(true), ..Default::default() });
+    tokio::pin!(click);
+    assert!(futures::poll!(&mut click).is_pending());
+    assert_eq!(pool.flag_changes_on_their_way(mail), 2);
+    assert!(s.store.message_flags(mail).unwrap().flagged);
+
+    let (report, click) = tokio::join!(rule, click);
+    let report = report.unwrap();
+    assert_eq!(report.error, None);
+    assert_eq!(report.acted, 1);
+    assert!(click.is_err());
+    assert!(s.server.flags("INBOX", uid).unwrap().flagged);
+    assert!(s.store.message_flags(mail).unwrap().flagged);
+    assert_eq!(pool.flag_changes_on_their_way(mail), 0);
+}

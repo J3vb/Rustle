@@ -409,6 +409,29 @@ mod tests {
     }
 
     #[test]
+    fn only_a_reviewed_trash_rule_can_be_reenabled_after_renumbering() {
+        let store = Store::open_in_memory().unwrap();
+        let account = store.insert_account(&sample_config("me@example.com")).unwrap();
+        let trash = store.upsert_folder(account, "Trash", Some("/"), Some(rustle_domain::FolderRole::Trash)).unwrap();
+        store.set_uid_validity(trash, 7).unwrap();
+        let mut rule = Rule {
+            id: None,
+            account,
+            field: RuleField::Subject,
+            contains: "offer".into(),
+            action: RuleAction::Trash,
+            enabled: true,
+        };
+        let id = store.save_rule_as_shown(&rule, Some(7), false).unwrap();
+        rule.id = Some(id);
+        store.set_uid_validity(trash, 8).unwrap();
+        assert!(store.save_rule_as_shown(&rule, Some(7), false).is_err());
+        assert!(!store.rules(account).unwrap()[0].enabled);
+        assert_eq!(store.save_rule_as_shown(&rule, Some(8), false).unwrap(), id);
+        assert_eq!(store.rules(account).unwrap(), [rule]);
+    }
+
+    #[test]
     fn a_rule_cannot_move_mail_to_another_accounts_folder() {
         let store = Store::open_in_memory().unwrap();
         let mine = store.insert_account(&sample_config("me@example.com")).unwrap();
