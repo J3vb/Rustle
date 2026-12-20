@@ -9,7 +9,7 @@ pub(super) fn read(msg: &Message<'_>) -> (MessageBody, Option<Vec<String>>) {
     let mut page = Vec::new();
     let mut has_html = false;
     let mut embedded = false;
-    let mut cids = std::collections::HashSet::new();
+    let mut cids = Vec::new();
     if msg.html_body().any(|p| matches!(p.kind(), PartKind::Html)) {
         for part in msg.html_body() {
             match part.kind() {
@@ -51,11 +51,15 @@ pub(super) fn read(msg: &Message<'_>) -> (MessageBody, Option<Vec<String>>) {
         for part in msg.text_body().filter(|p| matches!(p.kind(), PartKind::Text)) {
             plain.extend(plain_lines(&part.text().unwrap_or_default()));
         }
-        if !plain.is_empty() {
-            has_html = cids.iter().any(|cid| {
-                super::inline_image_in_capped(msg, cid, super::MAX_INLINE_IMAGE_BYTES)
-                    .is_some_and(|(_, bytes)| !bytes.is_empty())
+        // A line of dashes will disappear in tidy(). Keep the HTML's alt text
+        // unless some actual text survives that cleanup.
+        if plain.iter().any(|line| !line.is_blank() && !super::text::is_decoration(&line.text())) {
+            // Check each CID once in document order, just as the reader loads it.
+            let mut seen = std::collections::HashSet::new();
+            let images = cids.iter().filter(|cid| seen.insert(*cid)).filter_map(|cid| {
+                super::inline_image_in_capped(msg, cid, super::MAX_INLINE_IMAGE_BYTES).map(|(_, bytes)| bytes)
             });
+            has_html = crate::original::readable_cid(images);
             if !has_html {
                 lines = plain;
             }

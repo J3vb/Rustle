@@ -10,6 +10,7 @@ const LAST_CHILD: &str = ":last-child";
 const ONLY_CHILD: &str = ":only-child";
 const FIRST_OF_TYPE: &str = ":first-of-type";
 const LAST_OF_TYPE: &str = ":last-of-type";
+const ONLY_OF_TYPE: &str = ":only-of-type";
 
 // Multiple tests on one property (e.g. zero length vs. zero percent) share its cascade.
 #[derive(Clone, Copy)]
@@ -26,7 +27,12 @@ enum Flag {
     ZeroHeightPercent,
     FixedHeight,
     RelativeHeight,
-    FlexOrGrid,
+    Flex,
+    Grid,
+    Column,
+    WrapReverse,
+    AlignStart,
+    AlignSelfElsewhere,
     Contents,
     BottomPadding,
     TopMargin,
@@ -34,6 +40,8 @@ enum Flag {
     Height,
     HeightLimit,
     Positioned,
+    Relative,
+    Top,
     Floated,
     Strike,
     AtomicInline,
@@ -97,14 +105,17 @@ struct Visibility {
 struct Clip {
     remaining: f64,
     margin: f64,
+    top_aligned_items: bool,
 }
 
 impl Clip {
-    fn past(&mut self, top: f64, height: f64, bottom: f64) -> bool {
+    fn past(&mut self, top: f64, height: f64, bottom: f64, offset: Option<f64>) -> bool {
         // Adjacent positive margins collapse. Unknown heights contribute no
         // advance, so a partially visible line never disappears on a guess.
         let gap = self.margin.max(top);
-        let past = gap >= self.remaining;
+        // Relative positioning moves the painted box, leaving the space
+        // occupied by the block in normal flow unchanged for its siblings.
+        let past = offset.is_some_and(|dy| gap + dy >= self.remaining);
         if height > 0.0 {
             self.remaining -= gap + height;
             self.margin = bottom;
@@ -218,6 +229,9 @@ fn prune_for(dom: &RcDom, medium: &str) -> Resolved {
             if position == last {
                 keys.insert(LAST_OF_TYPE.to_string());
             }
+            if first == last {
+                keys.insert(ONLY_OF_TYPE.to_string());
+            }
             if let Some(id) = attr(&attrs, "id") {
                 keys.insert(format!("#{id}"));
             }
@@ -249,6 +263,9 @@ fn attr<'a>(attrs: &'a [Attribute], name: &str) -> Option<&'a str> {
 impl PrintRules {
     fn read(dom: &RcDom, medium: &str) -> Self {
         let mut rules = Self::default();
+        // Raw MIME parts do not yet include the base sheet added by safe_page.
+        // Apply it first so em lengths agree with the eventual screen and print pages.
+        rules.add_sheet(super::BASE_CSS, medium);
         let mut todo = vec![dom.document.clone()];
         while let Some(node) = todo.pop() {
             if let NodeData::Element { name, attrs, .. } = &node.data {
@@ -342,7 +359,7 @@ impl PrintRules {
                     names.push(token.to_string());
                 } else if token.starts_with(':') {
                     let pseudo = token.to_ascii_lowercase();
-                    let structural = [FIRST_CHILD, LAST_CHILD, ONLY_CHILD, FIRST_OF_TYPE, LAST_OF_TYPE];
+                    let structural = [FIRST_CHILD, LAST_CHILD, ONLY_CHILD, FIRST_OF_TYPE, LAST_OF_TYPE, ONLY_OF_TYPE];
                     if !structural.contains(&pseudo.as_str()) {
                         return;
                     }
@@ -434,12 +451,24 @@ impl PrintRules {
         // positioned elements and flex/grid items do not stack this way.
         let block = sized && !item && !yes(AtomicInline) && !yes(Positioned) && !yes(Floated);
         let replaced = matches!(tag, "img" | "input" | "button" | "canvas" | "svg" | "video" | "select" | "textarea");
+        let offset = if yes(Relative) { pixels(Top) } else { Some(0.0) };
+        // Top-aligned items in a flex row share an origin. Only this item's
+        // margin counts, never the height or margin of the previous item.
+        if item
+            && !yes(Positioned)
+            && !yes(AlignSelfElsewhere)
+            && let Some(clip) = parent.clip
+            && clip.top_aligned_items
+            && pixels(TopMargin).zip(offset).is_some_and(|(top, dy)| top + dy >= clip.remaining)
+        {
+            return None;
+        }
         if let Some(clip) = parent.clip.as_mut().filter(|_| block && !replaced) {
             let height = pixels(Height).unwrap_or_default();
             let limit = value(HeightLimit).map_or(height, |v| v.resolve(font).unwrap_or_default());
             let used = height.min(limit).max(pixels(MinHeight).unwrap_or_default());
             if let Some((top, bottom)) = pixels(TopMargin).zip(pixels(BottomMargin)) {
-                if clip.past(top, used, bottom) {
+                if clip.past(top, used, bottom, offset) {
                     return None;
                 }
             } else {
@@ -450,10 +479,11 @@ impl PrintRules {
         if yes(Transparent) || clip_height == Some(0.0) {
             return None;
         }
-        let clip = clip_height.map(|remaining| Clip { remaining, margin: 0.0 });
+        let top_aligned_items = yes(Flex) && yes(AlignStart) && !yes(Column) && !yes(WrapReverse);
+        let clip = clip_height.map(|remaining| Clip { remaining, margin: 0.0, top_aligned_items });
         let definite = yes(FixedHeight) || parent.definite_height && yes(RelativeHeight);
         let visible = chosen(Hidden).map_or(parent.visible, |hide| !hide);
-        let blockify_children = yes(FlexOrGrid) || yes(Contents) && parent.blockify_children;
+        let blockify_children = yes(Flex) || yes(Grid) || yes(Contents) && parent.blockify_children;
         // Only embedded pictures use these dimensions. Remote tracking pixels
         // still go through the more conservative filter in the page builder.
         let tiny = if tag == "img" {
@@ -466,8 +496,8 @@ impl PrintRules {
             false
         };
         // Decorations propagate through ordinary inline descendants but stop
-        // at atomic inline boxes. Restore just that boundary around a new price.
-        let boundary = parent.strike_active && yes(AtomicInline) && !item;
+        // at atomic inline boxes and floats. Flex/grid items ignore float.
+        let boundary = parent.strike_active && !item && (yes(AtomicInline) || yes(Floated) && !yes(Contents));
         let strike_active = yes(Strike) || matches!(tag, "s" | "del" | "strike") || parent.strike_active && !boundary;
         let formatting = if yes(Strike) {
             Some("text-decoration:line-through")
@@ -616,6 +646,20 @@ fn dimension(value: &str) -> Value {
     Value::Pixels(pixels(value))
 }
 
+/// Relative offsets may be negative even though box sizes cannot.
+fn relative_top(value: &str) -> Value {
+    if value == "auto" {
+        return Value::Pixels(Some(0.0));
+    }
+    let Some(amount) = value.strip_prefix('-') else { return dimension(value) };
+    match dimension(amount) {
+        Value::Em(n) => Value::Em(-n),
+        Value::Rem(n) => Value::Rem(-n),
+        Value::Pixels(n) => Value::Pixels(n.map(|px| -px)),
+        Value::Test(_) => Value::Pixels(None),
+    }
+}
+
 /// Inline flow-root is the two-keyword spelling of inline-block.
 fn atomic_inline(value: &str) -> bool {
     let mut words = value.split_ascii_whitespace();
@@ -646,16 +690,30 @@ fn declarations(css: &str) -> Declarations {
         match name.trim_ascii().to_ascii_lowercase().as_str() {
             "display" => {
                 let mut words = value.split_ascii_whitespace();
-                let container = words.clone().any(|w| matches!(w, "flex" | "inline-flex" | "grid" | "inline-grid"));
+                let flex = words.clone().any(|w| matches!(w, "flex" | "inline-flex"));
+                let grid = words.clone().any(|w| matches!(w, "grid" | "inline-grid"));
                 let sized = words.any(|w| matches!(w, "block" | "inline-block" | "flow-root" | "list-item"));
                 set(NoBox, value == "none");
-                set(Sized, sized || container);
-                set(FlexOrGrid, container);
+                set(Sized, sized || flex || grid);
+                set(Flex, flex);
+                set(Grid, grid);
                 set(Contents, value == "contents");
                 set(AtomicInline, atomic_inline(value));
             }
             "visibility" => set(Hidden, matches!(value, "hidden" | "collapse")),
-            "position" => set(Positioned, matches!(value, "absolute" | "fixed")),
+            "position" => {
+                set(Positioned, matches!(value, "absolute" | "fixed"));
+                set(Relative, value == "relative");
+            }
+            "top" | "inset-block-start" => assign(&mut values[Top as usize], relative_top(value)),
+            "flex-direction" => set(Column, value.starts_with("column")),
+            "flex-wrap" => set(WrapReverse, value == "wrap-reverse"),
+            "flex-flow" => {
+                set(Column, value.split_ascii_whitespace().any(|w| w.starts_with("column")));
+                set(WrapReverse, value.split_ascii_whitespace().any(|w| w == "wrap-reverse"));
+            }
+            "align-items" => set(AlignStart, matches!(value, "flex-start" | "start" | "self-start")),
+            "align-self" => set(AlignSelfElsewhere, !matches!(value, "auto" | "flex-start" | "start" | "self-start")),
             "float" => set(Floated, matches!(value, "left" | "right" | "inline-start" | "inline-end")),
             "font-size" => {
                 let size = match value {

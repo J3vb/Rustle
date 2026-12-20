@@ -8,6 +8,26 @@ struct Budget {
     pixels: usize,
 }
 
+impl Budget {
+    fn new() -> Self {
+        Self { encoded: 32 * 1024 * 1024, pixels: 25_000_000 }
+    }
+}
+
+/// A broken CID will be replaced by a transparent pixel in the web view.
+/// Check the actual bytes before letting it displace readable text.
+pub(crate) fn readable_cid(images: impl Iterator<Item = Vec<u8>>) -> bool {
+    let mut budget = Budget::new();
+    for bytes in images.take(64) {
+        let Some(left) = budget.encoded.checked_sub(bytes.len()) else { break };
+        budget.encoded = left;
+        if raster(&bytes, &mut budget).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
 pub(super) enum Picture {
     Verified,
     ScreenOnly,
@@ -16,7 +36,7 @@ pub(super) enum Picture {
 
 pub(super) fn picture(parts: &[String]) -> Option<Picture> {
     // All parts share a budget, even if the same data URL occurs repeatedly.
-    let mut budget = Budget { encoded: 32 * 1024 * 1024, pixels: 25_000_000 };
+    let mut budget = Budget::new();
     let mut candidate = None;
     for img in parts
         .iter()
@@ -82,16 +102,35 @@ fn embedded_raster(src: &str, budget: &mut Budget) -> Option<ImageType> {
         return None;
     }
     let mime = header.split(';').next().unwrap_or_default();
-    let kind = imagesize::image_type(&bytes).ok()?;
-    let usable = match kind {
-        ImageType::Png => mime == "data:image/png" && readable_png(&bytes, budget),
+    let kind = raster(&bytes, budget)?;
+    let matches_type = match kind {
+        ImageType::Png => mime == "data:image/png",
         ImageType::Jpeg => matches!(mime, "data:image/jpeg" | "data:image/jpg"),
-        ImageType::Gif => mime == "data:image/gif" && first_gif_frame(&bytes).is_some(),
+        ImageType::Gif => mime == "data:image/gif",
         ImageType::Webp => mime == "data:image/webp",
         ImageType::Bmp => mime == "data:image/bmp",
         _ => false,
     };
-    (usable && imagesize::blob_size(&bytes).is_ok_and(|s| s.width > 0 && s.height > 0)).then_some(kind)
+    matches_type.then_some(kind)
+}
+
+fn raster(bytes: &[u8], budget: &mut Budget) -> Option<ImageType> {
+    let kind = imagesize::image_type(bytes).ok()?;
+    let size = imagesize::blob_size(bytes).ok()?;
+    let area = size.width.saturating_mul(size.height);
+    if area == 0 || area > budget.pixels {
+        return None;
+    }
+    let usable = match kind {
+        ImageType::Png if size.width.max(size.height) <= 32768 => {
+            budget.pixels -= area;
+            readable_png(bytes)
+        }
+        ImageType::Gif => first_gif_frame(bytes).is_some(),
+        ImageType::Jpeg | ImageType::Webp | ImageType::Bmp | ImageType::Tiff => true,
+        _ => false,
+    };
+    usable.then_some(kind)
 }
 
 /// The logical screen size exists even in a GIF with no image. Skip palettes
@@ -123,13 +162,7 @@ fn first_gif_frame(data: &[u8]) -> Option<&[u8]> {
 
 /// A complete header and trailer can still surround unusable IDAT bytes.
 /// Read the first frame one row at a time without allocating an output bitmap.
-fn readable_png(bytes: &[u8], budget: &mut Budget) -> bool {
-    let Ok(size) = imagesize::blob_size(bytes) else { return false };
-    let area = size.width.saturating_mul(size.height);
-    if area == 0 || area > budget.pixels || size.width.max(size.height) > 32768 {
-        return false;
-    }
-    budget.pixels -= area;
+fn readable_png(bytes: &[u8]) -> bool {
     let limits = png::Limits { bytes: crate::mime::MAX_INLINE_IMAGE_BYTES };
     let mut decoder = png::Decoder::new_with_limits(std::io::Cursor::new(bytes), limits);
     decoder.set_ignore_text_chunk(true);

@@ -17,6 +17,8 @@ use crate::mime::OriginalPage;
 mod embedded;
 mod print_rules;
 
+pub(crate) use embedded::readable_cid;
+
 /// Keep an image-only ticket. If it cannot be verified on paper, isolate the
 /// escaped alternative in its own part so sender styles cannot hide it.
 pub(crate) fn keep_embedded_picture(parts: &mut Vec<String>, text: &str) -> bool {
@@ -40,9 +42,9 @@ pub const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; img-src 'self' da
 pub const PICTURE_PATH: &str = "/pic";
 
 /// Comes first in the page, so the mail's own styles win over it.
-const STYLE: &str = "<style>html{background:#fff;color:#1b1d22}\
+const BASE_CSS: &str = "html{background:#fff;color:#1b1d22}\
 body{margin:14px;font-family:\"Segoe UI\",Arial,Helvetica,sans-serif;font-size:14px;line-height:1.45;\
-overflow-wrap:anywhere}</style>";
+overflow-wrap:anywhere}";
 
 /// The first lines of every page: the charset, the policy once more inside the page
 /// itself (in case a web view does not read it from the answer), no looking up of the
@@ -50,7 +52,7 @@ overflow-wrap:anywhere}</style>";
 fn base() -> String {
     format!(
         "<meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"{CONTENT_SECURITY_POLICY}\">\
-         <meta http-equiv=\"x-dns-prefetch-control\" content=\"off\">{STYLE}"
+         <meta http-equiv=\"x-dns-prefetch-control\" content=\"off\"><style>{BASE_CSS}</style>"
     )
 }
 
@@ -217,7 +219,8 @@ const DARK_STYLE: &str = concat!(
 /// It goes right after our base style, the first thing in the page, so no text of the
 /// mail can stand before it; `!important` makes it win over the mail's own styles.
 pub fn darkened(page: &str) -> String {
-    page.replacen(STYLE, &format!("{STYLE}{DARK_STYLE}"), 1)
+    let style = format!("<style>{BASE_CSS}</style>");
+    page.replacen(&style, &format!("{style}{DARK_STYLE}"), 1)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
