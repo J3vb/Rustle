@@ -7,21 +7,23 @@ use gpui::{
 
 use super::*;
 
+const SEND_REFUSED: &str = "The mail engine did not accept the message. Please try again.";
+
 /// When a message was handed to the engine and its answer has not come yet, in any window.
 /// The answer does not say which message it is about, so one goes at a time.
-struct SendingNow(Option<std::time::Instant>);
+struct SendingNow {
+    pending: bool,
+    editor: Option<gpui::WeakEntity<ComposeView>>,
+}
 
 impl gpui::Global for SendingNow {}
 
-/// No answer within this time: do not block sending any longer.
-const SEND_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
-
 pub(super) fn sending_now(cx: &App) -> bool {
-    cx.try_global::<SendingNow>().and_then(|s| s.0).is_some_and(|at| at.elapsed() < SEND_ANSWER_WAIT)
+    cx.try_global::<SendingNow>().is_some_and(|s| s.pending)
 }
 
 pub(super) fn set_sending(on: bool, cx: &mut App) {
-    cx.set_global(SendingNow(on.then(std::time::Instant::now)));
+    cx.set_global(SendingNow { pending: on, editor: None });
 }
 
 /// The window around a message that is written on its own.
@@ -60,6 +62,8 @@ impl Render for ComposeWindow {
 pub(super) struct Popped {
     pub(super) compose: Entity<ComposeView>,
     window: Option<WindowHandle<ComposeWindow>>,
+    /// No new window and no successful save. Stay in the lock and quit checks until shown again.
+    waiting: bool,
     _sub: Subscription,
 }
 
@@ -76,16 +80,43 @@ impl MailView {
                 .any(|c| Some(c) != except && c.read(cx).busy)
     }
 
-    /// For a Send that does not come from a compose screen (an invitation answer, an
-    /// unsubscribe mail): false, with a word to the user, while another one waits.
-    pub(super) fn may_send_now(&mut self, cx: &mut Context<Self>) -> bool {
+    /// Send an invitation answer or unsubscribe mail. Only an accepted command will get a reply.
+    pub(super) fn offer_direct_send(&mut self, cmd: Command, cx: &mut Context<Self>) -> bool {
         if self.a_send_is_waiting(None, cx) {
             self.state.status = Status::Error("Another message is being sent. Try again in a moment.".into());
             cx.notify();
             return false;
         }
+        let sender = match &cmd {
+            Command::Send { account, .. } | Command::WriteInviteAnswer { account, .. } => Some(*account),
+            _ => None,
+        };
+        if !self.engine.offer(cmd) {
+            self.state.status = Status::Error(SEND_REFUSED.into());
+            cx.notify();
+            return false;
+        }
+        if self.reader {
+            self.reader_send = sender.map(|account| (account, reader::Submission::Direct));
+        }
         set_sending(true, cx);
         true
+    }
+
+    /// A slow attachment check still owns its answer. Only its host window can consume it.
+    pub(super) fn finish_send(&self, cx: &mut App) -> Option<Entity<ComposeView>> {
+        let sending = cx.try_global::<SendingNow>()?;
+        let editor = sending.editor.as_ref().and_then(|owner| owner.upgrade());
+        if let Some(view) = &editor
+            && self.compose.as_deref() != Some(view)
+            && !self.popped.iter().any(|p| &p.compose == view)
+        {
+            return None;
+        }
+        if sending.pending {
+            set_sending(false, cx);
+        }
+        editor
     }
 
     /// What a message being written asks for, in the main window or in its own.
@@ -107,9 +138,16 @@ impl MailView {
                     from.update(cx, |c, cx| c.set_error(why, cx));
                     return;
                 }
-                set_sending(true, cx);
-                let cmd = self.with_undo_delay((**cmd).clone());
-                self.engine.send(cmd)
+                if self.offer_with_undo_delay((**cmd).clone()) {
+                    if self.reader
+                        && let Command::Send { account, draft, .. } = &**cmd
+                    {
+                        self.reader_send = Some((*account, reader::Submission::Reply(draft.send_at)));
+                    }
+                    cx.set_global(SendingNow { pending: true, editor: Some(from.downgrade()) });
+                } else {
+                    from.update(cx, |c, cx| c.set_error(SEND_REFUSED.into(), cx));
+                }
             }
             ComposeEvent::Close { kept } => {
                 if *kept {
@@ -133,14 +171,22 @@ impl MailView {
         }
     }
 
-    /// Move the message being written to a window of its own.
-    pub(super) fn pop_out_compose(&mut self, cx: &mut Context<Self>) {
-        let Some(compose) = self.compose.take().map(Open::into_view) else { return };
+    pub(super) fn detach_compose(&mut self, cx: &mut Context<Self>) -> Option<Entity<ComposeView>> {
+        let compose = self.compose.take()?.into_view();
+        self.contacts.update(cx, |c, cx| c.set_write_blocked_by_draft(false, cx));
         self.pending_focus = Some(self.focus.clone());
-        compose.update(cx, |c, cx| c.set_popped(cx));
+        compose.update(cx, |c, cx| c.set_popped(true, cx));
         let sub =
             cx.subscribe(&compose, |this: &mut Self, from, ev: &ComposeEvent, cx| this.compose_event(&from, ev, cx));
-        self.popped.push(Popped { compose: compose.clone(), window: None, _sub: sub });
+        self.popped.push(Popped { compose: compose.clone(), window: None, waiting: false, _sub: sub });
+        self.show_waiting_compose(cx);
+        cx.notify();
+        Some(compose)
+    }
+
+    /// Move the message being written to a window of its own.
+    pub(super) fn pop_out_compose(&mut self, cx: &mut Context<Self>) {
+        let Some(compose) = self.detach_compose(cx) else { return };
         tracing::info!("message moved to its own window");
 
         let base_px = self.settings.text_size.base_px();
@@ -165,7 +211,9 @@ impl MailView {
                         if closing.read(cx).busy {
                             return false;
                         }
-                        let (kept, cmds) = closing.update(cx, |c, cx| c.save_draft_for_close(cx));
+                        let Some((kept, cmds)) = closing.update(cx, |c, cx| c.save_draft_for_close(cx)) else {
+                            return false;
+                        };
                         let _ = main.update(cx, |view, cx| {
                             view.send_all(cmds);
                             view.forget_popped(&closing, cx);
@@ -196,33 +244,42 @@ impl MailView {
                     }
                 }
                 Err(e) => {
-                    let _ = this.update(cx, |view, cx| {
-                        view.popped.retain(|p| p.compose != compose);
-                        if view.away.away.locking {
-                            let _ = compose.update(cx, |c, cx| c.save_draft(cx));
-                            return;
-                        }
-                        // No window: it goes back into the main window, nothing is lost.
-                        tracing::error!(error = %e, "could not open a window for the message");
-                        view.state.status = Status::Error(format!("Could not open the window: {e}"));
-                        if view.compose.is_some() {
-                            // Another message is open there now: this one is kept as a draft.
-                            if compose.update(cx, |c, cx| c.save_draft(cx)) {
-                                view.state.status = Status::Error(format!(
-                                    "Could not open the window: {e}. The message is kept as a draft."
-                                ));
-                            }
-                            view.refresh_drafts(cx);
-                        } else {
-                            view.show_compose(compose, cx);
-                        }
-                        cx.notify();
-                    });
+                    let _ = this.update(cx, |view, cx| view.pop_out_failed(&compose, e.to_string(), cx));
                 }
             }
         })
         .detach();
+    }
+
+    pub(super) fn pop_out_failed(&mut self, compose: &Entity<ComposeView>, error: String, cx: &mut Context<Self>) {
+        // A lock or a completed send may already have taken care of this editor.
+        let Some(at) = self.popped.iter().position(|p| &p.compose == compose) else { return };
+        tracing::error!(%error, "could not open a window for the message");
+        if self.compose.is_some() && compose.update(cx, |c, cx| !c.busy && c.save_draft(cx)) {
+            self.popped.remove(at);
+            self.state.status = Status::Error(format!("Could not open the window: {error}. Saved in Drafts."));
+            self.refresh_drafts(cx);
+            return;
+        }
+        self.popped[at].waiting = true;
+        self.state.status = Status::Error(if self.compose.is_some() {
+            "Another unsaved message will open when you close this one.".into()
+        } else {
+            format!("Could not open the window: {error}")
+        });
+        self.show_waiting_compose(cx);
         cx.notify();
+    }
+
+    /// Several recovered editors may need the same space when a full disk prevents both saves and new windows.
+    pub(super) fn show_waiting_compose(&mut self, cx: &mut Context<Self>) {
+        if self.compose.is_none()
+            && !self.away.away.locking
+            && let Some(at) = self.popped.iter().position(|p| p.waiting)
+        {
+            let editor = self.popped.remove(at).compose;
+            self.show_compose(editor, cx);
+        }
     }
 
     /// The message in its own window is done: let go of it and close its window.
@@ -237,6 +294,17 @@ impl MailView {
 
     /// A draft that is open in its own window comes to the front instead of opening twice.
     pub(super) fn raise_popped(&mut self, draft: DraftId, cx: &mut Context<Self>) -> bool {
+        for (_, reader) in &self.readers {
+            let open = reader
+                .read(cx)
+                .is_ok_and(|r| r.compose.as_deref().is_some_and(|compose| compose.read(cx).draft_id() == Some(draft)));
+            if open {
+                let _ = reader.update(cx, |_, window, _| window.activate_window());
+                self.show_drafts = false;
+                cx.notify();
+                return true;
+            }
+        }
         let Some(p) = self.popped.iter().find(|p| p.compose.read(cx).draft_id() == Some(draft)) else { return false };
         if let Some(window) = p.window {
             let _ = window.update(cx, |_, window, _| window.activate_window());
@@ -270,9 +338,7 @@ impl MailView {
     pub fn close_popped_all(&mut self, cx: &mut Context<Self>) {
         for p in std::mem::take(&mut self.popped) {
             p.compose.update(cx, |c, cx| {
-                if !c.busy {
-                    c.save_draft(cx);
-                }
+                c.save_draft(cx);
             });
             if let Some(window) = p.window {
                 let _ = window.update(cx, |_, window, _| window.remove_window());

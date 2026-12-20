@@ -6,7 +6,7 @@
 
 use gpui::prelude::*;
 use gpui::{Context, FontWeight, div, px};
-use rustle_domain::{FolderRole, MessageBody, MessageId, OutgoingDraft};
+use rustle_domain::{Address, FolderRole, MessageBody, MessageId, OutgoingDraft};
 use rustle_engine::Command;
 use rustle_protocol::unsubscribe::{MailtoParts, mailto, one_click_target};
 
@@ -73,9 +73,33 @@ impl Way {
     }
 }
 
+// Match a DNS name in its Unicode or ASCII form without changing the address
+// configured for sending. Keep the existing case-insensitive local-part rule.
+fn same_delivery_address(alias: &str, recipient: &str) -> bool {
+    let alias = alias.trim().to_lowercase();
+    let recipient = recipient.trim().to_lowercase();
+    if alias == recipient {
+        return true;
+    }
+    let (Some((a, first)), Some((b, second))) = (alias.rsplit_once('@'), recipient.rsplit_once('@')) else {
+        return false;
+    };
+    if a != b || first.contains('%') || second.contains('%') {
+        return false;
+    }
+    matches!(
+        (url::Host::parse(first), url::Host::parse(second)),
+        (Ok(url::Host::Domain(x)), Ok(url::Host::Domain(y))) if x == y
+    )
+}
+
+fn delivery_alias(aliases: &[Address], to: &[Address], cc: &[Address]) -> Option<Address> {
+    to.iter().chain(cc).find_map(|r| aliases.iter().find(|a| same_delivery_address(&a.email, &r.email))).cloned()
+}
+
 impl MailView {
     fn in_junk(&self, id: MessageId) -> bool {
-        let folder = self.state.messages.iter().find(|m| m.id == id).map(|m| m.folder_id);
+        let folder = self.message_summary(id).map(|m| m.folder_id);
         folder.and_then(|f| self.state.folder(f)).is_some_and(|f| f.role == Some(FolderRole::Junk))
     }
 
@@ -89,6 +113,18 @@ impl MailView {
         let way = way_of(body)?;
         if self.in_junk(id) {
             return None;
+        }
+        if let Way::OneClick { site, .. } = &way
+            && self.state.pending_unsubscribe.contains(&id)
+        {
+            return Some(
+                div()
+                    .debug_selector(|| "unsubscribe-wait".into())
+                    .mb_3()
+                    .text_xs()
+                    .text_color(Theme::muted())
+                    .child(format!("Asking {site} to unsubscribe you…")),
+            );
         }
         Some(
             div()
@@ -119,9 +155,16 @@ impl MailView {
         }
         tracing::info!(mail = id.0, way = way.kind(), "unsubscribe asked");
         match way {
-            Way::OneClick { url, site } => {
-                self.state.status = Status::Ok(format!("Asking {site} to unsubscribe you…"));
-                self.send_all(vec![Command::Unsubscribe { message: id, url }]);
+            Way::OneClick { url, .. } => {
+                if !self.state.begin_unsubscribe(id) {
+                    return;
+                }
+                if !self.engine.unsubscribe(id, url) {
+                    self.state.apply_event(&rustle_engine::Event::Unsubscribed {
+                        message: id,
+                        error: Some("could not start the request".into()),
+                    });
+                }
             }
             Way::Mail(parts) => {
                 let Some(account) = self.account_of_message(id).map(|a| a.id) else {
@@ -129,17 +172,31 @@ impl MailView {
                         Status::Error("Could not unsubscribe: the account of this mail is gone.".into());
                     return;
                 };
+                let Some(message) = self.message_summary(id) else { return };
+                let aliases = match self.state.store().aliases(account) {
+                    Ok(aliases) => aliases,
+                    Err(e) => {
+                        self.state.status = Status::Error(format!("Could not read send-as addresses: {e}"));
+                        return;
+                    }
+                };
+                let cc = match &self.state.body {
+                    crate::state::BodyView::Ready(open, body) if *open == id => body.cc.as_slice(),
+                    _ => {
+                        self.state.status = Status::Error("Reopen the original mail to unsubscribe.".into());
+                        return;
+                    }
+                };
                 let draft = OutgoingDraft {
+                    from: delivery_alias(&aliases, &message.to, cc),
                     to: vec![parts.to],
                     subject: parts.subject,
                     body: parts.body,
                     ..Default::default()
                 };
-                if !self.may_send_now(cx) {
-                    return;
+                if self.offer_direct_send(Command::Send { account, draft, source: None }, cx) {
+                    self.state.status = Status::Ok("Unsubscribe mail is in the outbox.".into());
                 }
-                self.send_all(vec![Command::Send { account, draft, source: None }]);
-                self.state.status = Status::Ok("Unsubscribe mail is in the outbox.".into());
             }
             Way::Web { url, .. } => self.open_link(&url, cx),
         }
@@ -197,5 +254,36 @@ impl MailView {
                 .child(card)
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unsubscribe_matches_the_ascii_and_unicode_forms_of_a_domain() {
+        let aliases = crate::compose_logic::parse_aliases("Info <info@müller.de>", "me@example.org").unwrap();
+        let delivered = [Address { name: None, email: "info@xn--mller-kva.de".into() }];
+        assert_eq!(delivery_alias(&aliases, &delivered, &[]), Some(aliases[0].clone()));
+        assert_eq!(delivery_alias(&delivered, &[], &aliases), Some(delivered[0].clone()));
+    }
+
+    #[test]
+    fn unsubscribe_matches_unicode_case_in_delivery_aliases() {
+        let aliases = crate::compose_logic::parse_aliases("Info <info@müller.de>", "me@example.org").unwrap();
+        let delivered = [Address { name: None, email: "info@MÜLLER.de".into() }];
+        assert_eq!(delivery_alias(&aliases, &delivered, &[]), Some(aliases[0].clone()));
+        assert_eq!(delivery_alias(&aliases, &[], &delivered), Some(aliases[0].clone()));
+    }
+
+    #[test]
+    fn unsubscribe_uses_only_configured_aliases_and_prefers_to_over_cc() {
+        let addr = |email: &str| Address { name: None, email: email.to_string() };
+        let aliases = [addr("shop@example.org"), addr("info@example.org")];
+        let cc = [addr("SHOP@example.org")];
+        assert_eq!(delivery_alias(&aliases, &[], &cc), Some(aliases[0].clone()));
+        assert_eq!(delivery_alias(&aliases, &aliases[1..], &cc), Some(aliases[1].clone()));
+        assert_eq!(delivery_alias(&aliases, &[addr("other@example.org")], &[]), None);
     }
 }

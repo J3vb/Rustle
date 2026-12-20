@@ -77,6 +77,8 @@ fn legacy_services() -> Vec<String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SecretKind {
     Password,
+    /// A password and its verified endpoints, in one atomic keyring record.
+    ServerPassword,
     RefreshToken,
 }
 
@@ -84,6 +86,7 @@ impl SecretKind {
     fn as_str(self) -> &'static str {
         match self {
             SecretKind::Password => "password",
+            SecretKind::ServerPassword => "server_password",
             SecretKind::RefreshToken => "refresh_token",
         }
     }
@@ -99,7 +102,8 @@ pub trait SecretStore: Send + Sync {
     fn delete(&self, account: AccountId, kind: SecretKind) -> Result<(), AccountsError>;
 
     fn delete_all(&self, account: AccountId) -> Result<(), AccountsError> {
-        let pw = self.delete(account, SecretKind::Password);
+        let pw =
+            self.delete(account, SecretKind::Password).and_then(|()| self.delete(account, SecretKind::ServerPassword));
         let rt = self.delete(account, SecretKind::RefreshToken);
         pw.and(rt)
     }
@@ -322,7 +326,7 @@ fn migrate_legacy_profile_with(
             let candidate = &candidates[idx];
             let mut found_in_candidate = false;
             for &account in accounts {
-                for kind in [SecretKind::Password, SecretKind::RefreshToken] {
+                for kind in [SecretKind::ServerPassword, SecretKind::Password, SecretKind::RefreshToken] {
                     if scoped_secrets.get(account, kind).map_err(|e| e.to_string())?.is_none()
                         && let Some(secret) = candidate
                             .secrets

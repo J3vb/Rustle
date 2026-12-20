@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use rustle_accounts::Credentials;
 use rustle_domain::{Account, Flags, MessageHeaders};
 use rustle_protocol::smtp::OutgoingMessage;
-use rustle_protocol::{ImapConnection, RemoteFolder, RemoteFolderStatus};
+use rustle_protocol::{IdleEnd, ImapConnection, RemoteFolder, RemoteFolderStatus};
 
 use crate::EngineError;
 use crate::calendar::DavSession;
@@ -70,13 +70,40 @@ pub trait MailSession: Send {
     /// Flag names are IMAP system flags like `\Seen`.
     async fn store_flags(&mut self, uids: &[u32], add: &[&str], remove: &[&str]) -> Result<(), EngineError>;
     async fn append(&mut self, path: &str, raw: &[u8], flags: &[&str]) -> Result<(), EngineError>;
+    /// Can the server move mail without expunging unrelated messages?
+    async fn can_move_messages(&mut self) -> Result<bool, EngineError>;
     /// Move messages from the selected folder to `dest`.
     async fn move_messages(&mut self, uids: &[u32], dest: &str) -> Result<(), EngineError>;
+    /// Also report destination (UIDVALIDITY, UID) pairs when the server supports COPYUID.
+    async fn move_with_uids(
+        &mut self,
+        uids: &[u32],
+        dest: &str,
+        _copied: &mut Vec<(u32, u32)>,
+    ) -> Result<(), EngineError> {
+        self.move_messages(uids, dest).await
+    }
+    /// (source UID, destination UIDVALIDITY, destination UID) from successful COPYUID responses.
+    async fn move_mapped(&mut self, uids: &[u32], dest: &str) -> Result<Vec<(u32, u32, u32)>, EngineError> {
+        self.move_messages(uids, dest).await?;
+        Ok(Vec::new())
+    }
     /// Delete messages in the selected folder for good.
     async fn expunge_messages(&mut self, uids: &[u32]) -> Result<(), EngineError>;
     /// Can the server tell us about changes by itself (IMAP IDLE)?
     async fn create_folder(&mut self, path: &str) -> Result<(), EngineError>;
     async fn rename_folder(&mut self, from: &str, to: &str) -> Result<(), EngineError>;
+    /// Rename without changing subscriptions while deletion can still be rolled back.
+    async fn rename_only(&mut self, from: &str, to: &str) -> Result<(), EngineError> {
+        self.rename_folder(from, to).await
+    }
+    async fn is_subscribed(&mut self, _path: &str) -> Result<bool, EngineError> {
+        Ok(false)
+    }
+    async fn subscribe_folder(&mut self, _path: &str) -> Result<(), EngineError> {
+        Ok(())
+    }
+    async fn unsubscribe_folder(&mut self, _path: &str) {}
     /// Delete a folder for good, with the mail still in it. It must not be the selected one.
     async fn delete_folder(&mut self, path: &str) -> Result<(), EngineError>;
     /// Is the connection still there? A failed folder on a live connection needs no new login.
@@ -89,9 +116,9 @@ pub trait MailSession: Send {
     /// Is the connection still there? (IMAP NOOP.) Used before reusing a kept connection.
     async fn noop(&mut self) -> Result<(), EngineError>;
     /// Wait until something changes in the open folder, for at most `max`.
-    /// Gives the session back with `true` when the server reported a change.
+    /// Gives the session back with the reason the wait ended or was skipped.
     /// An error means the connection is gone.
-    async fn idle(self: Box<Self>, max: Duration) -> Result<(Box<dyn MailSession>, bool), EngineError>;
+    async fn idle(self: Box<Self>, max: Duration) -> Result<(Box<dyn MailSession>, IdleEnd), EngineError>;
     async fn logout(self: Box<Self>);
 }
 
@@ -216,8 +243,22 @@ impl MailSession for ImapConnection {
     async fn append(&mut self, path: &str, raw: &[u8], flags: &[&str]) -> Result<(), EngineError> {
         Ok(ImapConnection::append(self, path, raw, flags).await?)
     }
+    async fn can_move_messages(&mut self) -> Result<bool, EngineError> {
+        Ok(ImapConnection::can_move_messages(self).await?)
+    }
     async fn move_messages(&mut self, uids: &[u32], dest: &str) -> Result<(), EngineError> {
         Ok(ImapConnection::move_messages(self, uids, dest).await?)
+    }
+    async fn move_with_uids(
+        &mut self,
+        uids: &[u32],
+        dest: &str,
+        copied: &mut Vec<(u32, u32)>,
+    ) -> Result<(), EngineError> {
+        Ok(ImapConnection::move_with_uids(self, uids, dest, copied).await?)
+    }
+    async fn move_mapped(&mut self, uids: &[u32], dest: &str) -> Result<Vec<(u32, u32, u32)>, EngineError> {
+        Ok(ImapConnection::move_mapped(self, uids, dest).await?)
     }
     async fn expunge_messages(&mut self, uids: &[u32]) -> Result<(), EngineError> {
         Ok(ImapConnection::expunge_messages(self, uids).await?)
@@ -227,6 +268,18 @@ impl MailSession for ImapConnection {
     }
     async fn rename_folder(&mut self, from: &str, to: &str) -> Result<(), EngineError> {
         Ok(ImapConnection::rename_folder(self, from, to).await?)
+    }
+    async fn rename_only(&mut self, from: &str, to: &str) -> Result<(), EngineError> {
+        Ok(ImapConnection::rename_only(self, from, to).await?)
+    }
+    async fn is_subscribed(&mut self, path: &str) -> Result<bool, EngineError> {
+        Ok(ImapConnection::is_subscribed(self, path).await?)
+    }
+    async fn subscribe_folder(&mut self, path: &str) -> Result<(), EngineError> {
+        Ok(ImapConnection::subscribe_folder(self, path).await?)
+    }
+    async fn unsubscribe_folder(&mut self, path: &str) {
+        ImapConnection::unsubscribe_folder(self, path).await;
     }
     async fn delete_folder(&mut self, path: &str) -> Result<(), EngineError> {
         Ok(ImapConnection::delete_folder(self, path).await?)
@@ -240,9 +293,9 @@ impl MailSession for ImapConnection {
     async fn can_expunge_some(&mut self) -> Result<bool, EngineError> {
         Ok(ImapConnection::can_expunge_some(self).await?)
     }
-    async fn idle(self: Box<Self>, max: Duration) -> Result<(Box<dyn MailSession>, bool), EngineError> {
+    async fn idle(self: Box<Self>, max: Duration) -> Result<(Box<dyn MailSession>, IdleEnd), EngineError> {
         let (conn, end) = ImapConnection::idle(*self, max).await?;
-        Ok((Box::new(conn), end == rustle_protocol::IdleEnd::Changed))
+        Ok((Box::new(conn), end))
     }
     async fn logout(self: Box<Self>) {
         ImapConnection::logout(*self).await

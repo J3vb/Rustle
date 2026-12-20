@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_channel::{Receiver, Sender};
 use futures::FutureExt;
@@ -13,11 +13,12 @@ use rustle_domain::{AccountId, FolderId, FolderRole};
 use rustle_storage::Store;
 use tracing::{debug, error, info, warn};
 
+mod account_setup;
 mod after;
 
 use crate::actions::SessionPool;
 use crate::backend::MailBackend;
-use crate::setup::AccountSetup;
+use crate::setup::{AccountSetup, SetupAttempt};
 use crate::sync::{SyncOptions, sync_account_kept};
 
 mod calendars;
@@ -46,8 +47,11 @@ pub struct EngineConfig {
     pub outbox: crate::outbox::OutboxOptions,
 }
 
+/// Count time in the command queue as well as time spent checking attachments.
+type Submitted = (Command, Option<SetupAttempt>, Instant);
+
 pub struct EngineHandle {
-    commands: Sender<Command>,
+    commands: Sender<Submitted>,
     pub events: Receiver<Event>,
     thread: Option<JoinHandle<()>>,
 }
@@ -60,7 +64,12 @@ impl EngineHandle {
     /// Like [`Self::send`], and says if the engine took the command. `false`: it was
     /// dropped (the engine stopped or is swamped).
     pub fn offer(&self, cmd: Command) -> bool {
-        let taken = self.commands.try_send(cmd).is_ok();
+        self.offer_with_attempt(cmd, None)
+    }
+
+    /// The account form keeps its copy of the attempt to cancel and identify the response.
+    pub fn offer_with_attempt(&self, cmd: Command, attempt: Option<SetupAttempt>) -> bool {
+        let taken = self.commands.try_send((cmd, attempt, Instant::now())).is_ok();
         if !taken {
             warn!("engine is not running; command dropped");
         }
@@ -73,7 +82,7 @@ impl EngineHandle {
     }
 
     fn stop(&mut self) {
-        let _ = self.commands.try_send(Command::Shutdown);
+        let _ = self.commands.try_send((Command::Shutdown, None, Instant::now()));
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -122,8 +131,6 @@ pub struct Engine {
     pub(super) reading: Mutex<tokio::task::JoinSet<()>>,
     /// Look for a newer Rustle by itself every day (Settings › About).
     update_check_on: Arc<std::sync::atomic::AtomicBool>,
-    /// True while an update download is in progress so duplicate clicks coalesce.
-    downloading_update: Arc<std::sync::atomic::AtomicBool>,
     /// Per-account mutex serializing calendar sync and calendar writes (Save/Delete/InviteAnswer).
     pub(super) calendar_locks: Mutex<HashMap<AccountId, Arc<tokio::sync::Mutex<()>>>>,
     /// Serializes `AccountSetup::sign_in` commit against `RemoveAccount` so secrets never orphan.
@@ -174,7 +181,6 @@ impl Engine {
                     setup_attempt: std::sync::atomic::AtomicU64::new(0),
                     update_check_on: Arc::new(std::sync::atomic::AtomicBool::new(cfg_check_by_itself)),
                     reading: Mutex::new(tokio::task::JoinSet::new()),
-                    downloading_update: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                     calendar_locks: Mutex::new(HashMap::new()),
                     setup_lock: Arc::new(tokio::sync::Mutex::new(())),
                 });
@@ -202,22 +208,42 @@ impl Engine {
     }
 
     #[expect(clippy::too_many_lines, reason = "one match over every command; each arm is short")]
-    async fn run(self: Arc<Self>, commands: Receiver<Command>) {
+    async fn run(self: Arc<Self>, commands: Receiver<Submitted>) {
         info!(interval = ?self.cfg.sync_interval, "engine started");
+        if let Err(e) = self.cfg.store.clear_pending_moves() {
+            warn!(error = %e, "could not recover moves interrupted by shutdown");
+        }
         let indexing = self.start_indexing();
+        // Keep release answers in order. A slow daily check must not reinstate
+        // an offer that a later check or download found had been withdrawn.
+        let update_work = Arc::new(tokio::sync::Mutex::new(()));
+        let downloads = Arc::new(Mutex::new(HashSet::new()));
         if let Some(updates) = self.cfg.updates.clone() {
             let events = self.events.clone();
             let on = self.update_check_on.clone();
+            let work = update_work.clone();
             self.spawn_reading(async move {
                 loop {
                     if on.load(std::sync::atomic::Ordering::SeqCst) {
+                        let _work = work.lock().await;
                         let _ = events.send(crate::update::check(&crate::update::WebGet, &updates).await).await;
                     }
                     tokio::time::sleep(updates.interval).await;
                 }
             });
         }
-        let outbox = tokio::spawn(self.clone().run_outbox());
+        // Recover accepted replies before starting SMTP. A shutdown between the
+        // Outbox transaction and the notification below cannot lose the write.
+        let (delivered, replies) = async_channel::unbounded();
+        match self.cfg.store.delivered_calendar_replies() {
+            Ok(ids) => {
+                for id in ids {
+                    let _ = delivered.try_send(id);
+                }
+            }
+            Err(e) => warn!(error = %e, "could not recover delivered calendar replies"),
+        }
+        let outbox = tokio::spawn(self.clone().run_outbox(delivered));
         // The app asks for a sync at startup itself, so the first tick waits a full period.
         let timer = |every: Duration| {
             let mut t = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
@@ -229,14 +255,20 @@ impl Engine {
         let mut busy = tokio::task::JoinSet::new();
         loop {
             while busy.try_join_next().is_some() {}
-            let cmd = match &mut ticker {
-                Some(t) => tokio::select! {
-                    _ = t.tick() => Command::SyncAll,
-                    c = commands.recv() => c.unwrap_or(Command::Shutdown),
+            let mut scheduled = false;
+            let (cmd, form, submitted) = tokio::select! {
+                Ok(id) = replies.recv() => {
+                    busy.spawn(self.clone().write_invite_answer(id));
+                    continue;
+                }
+                _ = async { if let Some(t) = &mut ticker { t.tick().await; } }, if ticker.is_some() => {
+                    scheduled = true;
+                    (Command::SyncAll, None, Instant::now())
                 },
-                None => commands.recv().await.unwrap_or(Command::Shutdown),
+                c = commands.recv() => c.unwrap_or_else(|_| (Command::Shutdown, None, Instant::now())),
             };
             debug!(cmd = %cmd.summary(), "engine command");
+            let permanent = matches!(cmd, Command::Expunge(_) | Command::ExpungeFolder(_));
             match cmd {
                 Command::Shutdown => {
                     self.close(busy, outbox, indexing).await;
@@ -245,7 +277,11 @@ impl Engine {
                 Command::SyncAll => match self.cfg.store.list_accounts() {
                     Ok(accounts) => {
                         for a in accounts {
-                            self.clone().spawn_sync(a.id);
+                            if scheduled {
+                                self.clone().spawn_sync(a.id);
+                            } else {
+                                self.clone().sync_after_now(a.id);
+                            }
                         }
                     }
                     Err(e) => error!(error = %e, "could not list accounts"),
@@ -253,7 +289,7 @@ impl Engine {
                 Command::SyncAccount(id) => {
                     // Asked for by the user: Outlook calendars are read too, however recent.
                     self.outlook_calendar_at.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
-                    self.clone().spawn_sync(id)
+                    self.clone().sync_after_now(id)
                 }
                 Command::SetSyncInterval(every) => {
                     info!(interval = ?every, "sync interval changed");
@@ -261,7 +297,9 @@ impl Engine {
                 }
                 Command::CheckUpdate => {
                     let me = self.clone();
+                    let work = update_work.clone();
                     self.spawn_reading(async move {
+                        let _work = work.lock().await;
                         let ev = match &me.cfg.updates {
                             None => Event::UpdateCheckFailed { error: UPDATES_OFF.into() },
                             Some(cfg) => crate::update::check(&crate::update::WebGet, cfg).await,
@@ -273,87 +311,27 @@ impl Engine {
                     info!(on, "daily update check switched");
                     self.update_check_on.store(on, std::sync::atomic::Ordering::SeqCst);
                 }
-                Command::DownloadUpdate => {
-                    if self
-                        .downloading_update
-                        .compare_exchange(
-                            false,
-                            true,
-                            std::sync::atomic::Ordering::SeqCst,
-                            std::sync::atomic::Ordering::SeqCst,
-                        )
-                        .is_err()
-                    {
+                Command::DownloadUpdate(version) => {
+                    // Duplicate clicks coalesce, but a newly offered version gets its own request.
+                    if !downloads.lock().unwrap_or_else(PoisonError::into_inner).insert(version.clone()) {
                         debug!("update download already in progress; skipped duplicate request");
                         continue;
                     }
                     let me = self.clone();
+                    let work = update_work.clone();
+                    let slot = DownloadSlot { downloads: downloads.clone(), version };
                     self.spawn_reading(async move {
-                        let _slot = DownloadSlot { flag: me.downloading_update.clone() };
+                        let _work = work.lock().await;
                         let ev = match &me.cfg.updates {
-                            None => Event::UpdateFailed { error: UPDATES_OFF.into() },
-                            Some(cfg) => match crate::update::download(&crate::update::WebGet, cfg).await {
-                                Ok(r) => Event::UpdateReady { version: r.version, path: r.path },
-                                Err(e) => {
-                                    warn!(error = %e, "update download failed");
-                                    Event::UpdateFailed { error: e.to_string() }
-                                }
-                            },
+                            None => Event::UpdateFailed { version: slot.version.clone(), error: UPDATES_OFF.into() },
+                            Some(cfg) => crate::update::download(&crate::update::WebGet, cfg, &slot.version).await,
                         };
+                        drop(slot);
                         let _ = me.events.send(ev).await;
                     });
                 }
-                Command::AddAccount { config, password } => {
-                    let me = self.clone();
-                    let attempt = self.next_setup_attempt();
-                    self.spawn_reading(async move {
-                        let result = me.setup().add(config, password).await;
-                        match result {
-                            Ok(account) => {
-                                let _ = me.events.send(Event::AccountAdded { account }).await;
-                                me.clone().spawn_sync(account);
-                            }
-                            Err(e) if !me.is_newest_setup_attempt(attempt) => {
-                                info!(error = %e, "an older sign-in attempt ended; a newer one is running");
-                            }
-                            Err(e) => {
-                                warn!(error = %e, "adding account failed");
-                                let _ = me
-                                    .events
-                                    .send(Event::AccountSetupFailed { account: None, error: e.to_string() })
-                                    .await;
-                            }
-                        }
-                    });
-                }
-                Command::SignIn { account, password, servers } => {
-                    let me = self.clone();
-                    let attempt = self.next_setup_attempt();
-                    self.spawn_reading(async move {
-                        let result = me.setup().sign_in_serialized(account, password, servers, &me.setup_lock).await;
-                        match result {
-                            Ok(()) => {
-                                me.forget_connections(account).await;
-                                // The watch may have given up on the old sign-in; the sync below starts a new one.
-                                me.stop_watching(account);
-                                let _ = me.events.send(Event::SignedIn { account }).await;
-                                me.hurry_outbox(account, true);
-                                // Ensure a fresh sync runs AFTER the new credentials are saved even if an
-                                // earlier sync with stale credentials is currently finishing.
-                                me.clone().sync_after_now(account);
-                            }
-                            Err(e) if !me.is_newest_setup_attempt(attempt) => {
-                                info!(%account, error = %e, "an older sign-in attempt ended; a newer one is running");
-                            }
-                            Err(e) => {
-                                warn!(%account, error = %e, "sign-in failed");
-                                let _ = me
-                                    .events
-                                    .send(Event::AccountSetupFailed { account: Some(account), error: e.to_string() })
-                                    .await;
-                            }
-                        }
-                    });
+                Command::AddAccount { .. } | Command::SignIn { .. } | Command::UseGoogle(_) => {
+                    self.spawn_setup(cmd, form);
                 }
                 Command::RemoveAccount(account) => {
                     self.stop_watching(account);
@@ -376,17 +354,17 @@ impl Engine {
                             }
                         });
                     }
-                    let _ = self.events.send(ev).await;
+                    self.setup_result(form, ev).await;
                 }
                 Command::Send { account, mut draft, source } => {
                     let me = self.clone();
                     busy.spawn(async move {
                         let queued = match me.check_sender(account, &draft) {
                             Err(e) => Err(e),
-                            Ok(()) => me.pool.check_outgoing(account, &draft).await,
+                            Ok(()) => me.pool.prepare_outgoing(account, &draft).await,
                         };
                         let queued = match queued {
-                            Ok(()) => {
+                            Ok(attachments) => {
                                 if draft.message_id.is_none() {
                                     let sender_email = draft
                                         .from
@@ -398,7 +376,17 @@ impl Engine {
                                         .unwrap_or_else(|| "x@rustle.invalid".into());
                                     draft.message_id = Some(rustle_protocol::smtp::message_id_for(&sender_email));
                                 }
-                                me.cfg.store.outbox_add(account, &draft, source.as_deref()).map_err(Into::into)
+                                // Only an immediate send gets this time back. An explicit schedule stays fixed.
+                                if draft.undo_delay
+                                    && let Some(until) = &mut draft.send_at
+                                {
+                                    let ms = i64::try_from(submitted.elapsed().as_millis()).unwrap_or(i64::MAX);
+                                    *until = until.saturating_add(ms);
+                                }
+                                me.cfg
+                                    .store
+                                    .outbox_add_with_attachments(account, &draft, source.as_deref(), &attachments)
+                                    .map_err(Into::into)
                             }
                             Err(e) => Err(e),
                         };
@@ -418,10 +406,10 @@ impl Engine {
                 }
                 Command::SendOutbox => self.outbox_wake.notify_one(),
                 Command::SaveDraftOnServer { account, draft, token } => {
-                    _ = busy.spawn(self.clone().keep_draft(account, *draft, token))
+                    self.clone().change_server_draft(account, token, Some(*draft), &mut busy).await
                 }
                 Command::DeleteDraftOnServer { account, token } => {
-                    _ = busy.spawn(self.clone().drop_draft(account, token))
+                    self.clone().change_server_draft(account, token, None, &mut busy).await
                 }
                 Command::Move { messages, to } => {
                     let account = self.cfg.store.folder(to).map(|f| f.account_id).ok();
@@ -433,7 +421,7 @@ impl Engine {
                         me.after_relocate(account, messages, vec![to], result).await;
                     });
                 }
-                Command::Delete(messages) => {
+                Command::Delete(messages) | Command::Expunge(messages) => {
                     let mut by_account: Vec<(Option<AccountId>, Vec<rustle_domain::MessageId>, Vec<FolderId>)> =
                         Vec::new();
                     for id in &messages {
@@ -462,21 +450,21 @@ impl Engine {
                     let moving = self.relocating.clone().read_owned().await;
                     busy.spawn(async move {
                         if by_account.is_empty() {
-                            let result = me.pool.delete_messages(&messages).await;
+                            let result = me.pool.delete_confirmed(&messages, permanent).await;
                             drop(moving);
                             me.after_relocate(None, messages, Vec::new(), result).await;
                             return;
                         }
                         if by_account.len() == 1 {
                             let (account, group, landed) = by_account.remove(0);
-                            let result = me.pool.delete_messages(&group).await;
+                            let result = me.pool.delete_confirmed(&group, permanent).await;
                             drop(moving);
                             me.after_relocate(account, group, landed, result).await;
                             return;
                         }
                         let mut outcomes = Vec::with_capacity(by_account.len());
                         for (account, group, landed) in by_account {
-                            let result = me.pool.delete_messages(&group).await;
+                            let result = me.pool.delete_confirmed(&group, permanent).await;
                             outcomes.push((account, group, landed, result));
                         }
                         drop(moving);
@@ -504,10 +492,10 @@ impl Engine {
                             )
                             .await
                         };
-                        me.after_event_write(result, false).await;
+                        me.after_event_write(result, false, draft.request).await;
                     });
                 }
-                Command::DeleteEvent { calendar, url } => {
+                Command::DeleteEvent { calendar, target, series, request } => {
                     let me = self.clone();
                     busy.spawn(async move {
                         let cfg = &me.cfg;
@@ -523,18 +511,19 @@ impl Engine {
                                 cfg.backend.as_ref(),
                                 cfg.credentials.as_ref(),
                                 calendar,
-                                &url,
+                                &target,
+                                series,
                             )
                             .await
                         };
-                        me.after_event_write(result, true).await;
+                        me.after_event_write(result, true, request).await;
                     });
                 }
-                Command::WriteInviteAnswer { account, invite, answer } => {
-                    _ = busy.spawn(self.clone().write_invite_answer(account, invite, answer))
+                Command::WriteInviteAnswer { account, invite, answer, draft } => {
+                    self.queue_invite_answer(account, invite, answer, *draft).await;
                 }
-                Command::SubscribeCalendar { account, url } => {
-                    _ = busy.spawn(self.clone().subscribe_web_calendar(account, url))
+                Command::SubscribeCalendar { account, url, request } => {
+                    _ = busy.spawn(self.clone().subscribe_web_calendar(account, url, request))
                 }
                 Command::RemoveWebCalendar(calendar) => self.remove_web_calendar(calendar).await,
                 Command::RunRules(folder) => _ = busy.spawn(self.clone().run_rules(folder)),
@@ -603,11 +592,12 @@ impl Engine {
                         let _ = me.events.send(Event::FlagsChanged { changed: report.changed, error }).await;
                     });
                 }
-                Command::EmptyFolder(folder) => {
+                Command::EmptyFolder(shown) => {
+                    let folder = shown.id;
                     let account = self.cfg.store.folder(folder).map(|f| f.account_id).ok();
                     let me = self.clone();
                     busy.spawn(async move {
-                        match me.pool.empty_folder(folder).await {
+                        match me.pool.empty_folder_as_shown(shown).await {
                             Ok((account, count)) => {
                                 let _ = me.events.send(Event::FolderEmptied { account, count }).await;
                             }
@@ -617,7 +607,7 @@ impl Engine {
                                     .events
                                     .send(Event::RelocateFailed { error: e.to_string(), messages: Vec::new() })
                                     .await;
-                                // The list was cleared before the server said no: a sync brings the mail back.
+                                // Some batches may have been accepted before the failure.
                                 if let Some(account) = account {
                                     me.sync_after_now(account);
                                 }
@@ -632,17 +622,25 @@ impl Engine {
                         me.after_folder_edit(None, result.map(|edit| (account, edit, None))).await;
                     });
                 }
-                Command::RenameFolder { folder, name } => {
+                Command::RenameFolder { folder: shown, name } => {
+                    let folder = shown.id;
                     let me = self.clone();
                     busy.spawn(async move {
-                        let result = me.pool.rename_folder(folder, &name).await;
+                        let result = me.pool.rename_folder_as_shown(shown, &name).await;
                         me.after_folder_edit(Some(folder), result.map(|(account, edit)| (account, edit, None))).await;
                     });
                 }
-                Command::DeleteFolder(folder) => {
+                Command::DeleteFolder(shown) | Command::ExpungeFolder(shown) => {
+                    let folder = shown.id;
                     let me = self.clone();
                     busy.spawn(async move {
-                        let result = me.pool.delete_folder(folder).await;
+                        let account = me.cfg.store.folder(folder).ok().map(|f| f.account_id);
+                        let result = me.pool.delete_folder_as_shown(shown, permanent).await;
+                        if result.is_err()
+                            && let Some(account) = account
+                        {
+                            me.clone().sync_after_now(account);
+                        }
                         me.after_folder_edit(Some(folder), result).await;
                     });
                 }
@@ -718,10 +716,15 @@ impl Engine {
             // connection are tried once more a little later. Quietly; the next sync shows
             // them anyway.
             let again = match looked {
-                // `report.new_mail` is left alone on purpose: what is new in the folder is
-                // mostly the mail the user just moved there, and that is no news. A mail
-                // that arrived in the same moment is in the list, only without a notice.
-                Ok(report) => report.lost_folders,
+                // Sync already matched moves back to the Inbox. The remaining arrivals
+                // deserve the same rules and notifications as a full sync or IDLE.
+                Ok(mut report) => {
+                    let mail = me.rules_on_new_mail(account, report.take_arrivals()).await;
+                    if !mail.is_empty() {
+                        let _ = me.events.send(Event::NewMail { account, mail }).await;
+                    }
+                    report.lost_folders
+                }
                 Err(e) if e.connection_lost() => {
                     warn!(%account, error = %e, "folder refresh failed");
                     folders
@@ -847,7 +850,7 @@ impl Engine {
                 }
                 match result {
                     Ok(mut report) => {
-                        new_mail = std::mem::take(&mut report.new_mail);
+                        new_mail = report.take_arrivals();
                         Event::SyncFinished { account, report }
                     }
                     Err(e) => {
@@ -868,29 +871,31 @@ impl Engine {
         if mail_ok {
             // The server can be reached: mail that waited for a connection goes out now.
             self.hurry_outbox(account, false);
+            self.retry_server_drafts(account);
             self.ensure_watching(account);
-            let outlook = self
-                .cfg
-                .store
-                .get_account(account)
-                .is_ok_and(|a| a.config.provider == rustle_domain::Provider::Microsoft);
-            let last = self.outlook_calendar_at.lock().unwrap_or_else(PoisonError::into_inner).get(&account).copied();
-            if calendars::outlook_calendar_due(outlook, last, std::time::Instant::now()) {
-                if let Some(ev) = self.sync_calendars(account).await {
-                    if outlook && matches!(ev, Event::CalendarSynced { .. }) {
-                        self.outlook_calendar_at
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .insert(account, std::time::Instant::now());
-                    }
-                    let _ = self.events.send(ev).await;
-                }
-            } else {
-                debug!(%account, "outlook calendars read recently, skipped");
+            if let Err(e) = self.pool.retry_wakes(account).await {
+                warn!(%account, error = %e, "snoozed mail still waits to be marked unread");
             }
-            if let Some(ev) = self.sync_contacts(account).await {
+        }
+        // IMAP, CalDAV, web feeds and contacts can fail independently.
+        let outlook =
+            self.cfg.store.get_account(account).is_ok_and(|a| a.config.provider == rustle_domain::Provider::Microsoft);
+        let last = self.outlook_calendar_at.lock().unwrap_or_else(PoisonError::into_inner).get(&account).copied();
+        if calendars::outlook_calendar_due(outlook, last, std::time::Instant::now()) {
+            if let Some(ev) = self.sync_calendars(account).await {
+                if outlook && matches!(ev, Event::CalendarSynced { .. }) {
+                    self.outlook_calendar_at
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(account, std::time::Instant::now());
+                }
                 let _ = self.events.send(ev).await;
             }
+        } else {
+            debug!(%account, "outlook calendars read recently, skipped");
+        }
+        if let Some(ev) = self.sync_contacts(account).await {
+            let _ = self.events.send(ev).await;
         }
     }
 }
@@ -907,13 +912,14 @@ impl Drop for SyncSlot<'_> {
     }
 }
 
-/// Clears `downloading_update` whenever the download task completes, fails, or is aborted.
+/// Release this version whenever its download completes, fails, or is aborted.
 struct DownloadSlot {
-    flag: Arc<std::sync::atomic::AtomicBool>,
+    downloads: Arc<Mutex<HashSet<String>>>,
+    version: String,
 }
 
 impl Drop for DownloadSlot {
     fn drop(&mut self) {
-        self.flag.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.downloads.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.version);
     }
 }

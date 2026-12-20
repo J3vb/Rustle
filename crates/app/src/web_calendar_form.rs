@@ -24,6 +24,7 @@ pub struct WebCalendarForm {
     pub account: Option<AccountId>,
     link: Entity<TextInput>,
     pub busy: bool,
+    pub request: Option<u64>,
     pub error: Option<String>,
     focus: FocusHandle,
     _sub: gpui::Subscription,
@@ -43,6 +44,7 @@ impl WebCalendarForm {
             accounts,
             link,
             busy: false,
+            request: None,
             error: None,
             focus: cx.focus_handle(),
             _sub: sub,
@@ -72,7 +74,9 @@ impl WebCalendarForm {
             Ok(url) => {
                 self.busy = true;
                 self.error = None;
-                cx.emit(WebCalendarFormEvent::Send(Box::new(Command::SubscribeCalendar { account, url })));
+                let request = crate::event_form::next_request();
+                self.request = Some(request);
+                cx.emit(WebCalendarFormEvent::Send(Box::new(Command::SubscribeCalendar { account, url, request })));
             }
             Err(e) => self.error = Some(e),
         }
@@ -82,6 +86,7 @@ impl WebCalendarForm {
     /// The engine could not add it.
     pub fn set_error(&mut self, error: String, cx: &mut Context<Self>) {
         self.busy = false;
+        self.request = None;
         self.error = Some(error);
         cx.notify();
     }
@@ -102,15 +107,18 @@ impl Focusable for WebCalendarForm {
     }
 }
 
-impl Render for WebCalendarForm {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .px(px(20.))
-            .py(px(18.))
-            .text_sm()
+impl WebCalendarForm {
+    fn render_body(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let mut body = div().flex().flex_col().gap_3().px(px(20.)).py(px(18.)).text_sm();
+        if self.busy {
+            if let Some(account) = self.accounts.iter().find(|a| Some(a.id) == self.account) {
+                body = body.child(div().truncate().child(account.config.email.clone()));
+            }
+            return body
+                .child(div().truncate().child(self.link.read(cx).text().to_string()))
+                .child(div().debug_selector(|| "webcal-busy".into()).text_xs().child("Downloading the calendar…"));
+        }
+        body = body
             .child(div().text_xs().text_color(Theme::muted()).child(
                 "Paste the link of a calendar you want to see, like public holidays or a club's matches. \
                  It is read-only and is looked at again every few hours.",
@@ -147,21 +155,25 @@ impl Render for WebCalendarForm {
                 div().flex().flex_col().gap_1().text_xs().text_color(Theme::muted()).child("Keep it with").child(chips),
             );
         }
-        if self.busy {
-            body = body.child(
-                div()
-                    .debug_selector(|| "webcal-busy".into())
-                    .text_xs()
-                    .text_color(Theme::muted())
-                    .child("Downloading the calendar…"),
-            );
-        }
         if let Some(err) = &self.error {
             body = body.child(
                 div().debug_selector(|| "webcal-error".into()).text_xs().text_color(Theme::error()).child(err.clone()),
             );
         }
-        let buttons = div()
+        body
+    }
+}
+
+impl Render for WebCalendarForm {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.busy && !self.focus.is_focused(window) {
+            window.focus(&self.focus, cx);
+        } else if !self.busy && self.focus.is_focused(window) {
+            window.focus(&self.first_field(cx), cx);
+        }
+        let body = self.render_body(cx);
+        let close = if self.busy { "Close" } else { "Cancel" };
+        let mut buttons = div()
             .flex()
             .items_center()
             .gap_2()
@@ -171,15 +183,17 @@ impl Render for WebCalendarForm {
             .border_color(Theme::border())
             .child(div().flex_1())
             .child(
-                button("webcal-cancel", "Cancel", false)
+                button("webcal-cancel", close, false)
                     .debug_selector(|| "webcal-cancel".into())
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(WebCalendarFormEvent::Close))),
-            )
-            .child(
+            );
+        if !self.busy {
+            buttons = buttons.child(
                 button("webcal-subscribe", "Subscribe", true)
                     .debug_selector(|| "webcal-subscribe".into())
                     .on_click(cx.listener(|t, _, _, cx| t.subscribe(cx))),
             );
+        }
         div()
             .id("webcal-form")
             .debug_selector(|| "webcal-form".into())

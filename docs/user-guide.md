@@ -68,6 +68,10 @@ Tags are kept on the mail server, so they are the same on every PC. On Gmail a t
 
 The bar above the mail list narrows the open folder, or **All inboxes**. **Unread**, **Flagged**, **Attachment** and **Contacts** (mail from people in your address book) can be combined. Type words in the box (Ctrl+Shift+K jumps there) to keep mail whose subject or sender has all of them. The filter stays when you open another folder; **Clear** takes it away. **Sort** puts the list in order of Date, From, Subject or Size; click the same one again to turn the order around. Rustle remembers the order. Conversations are grouped only in the normal view (newest first, no filter).
 
+As soon as you type in the quick filter, actions such as **Delete** and **Move** apply only to the selected rows you can see. Messages hidden inside a conversation stay in place, even while the list is refreshing.
+
+If a message disappears from **Unread** while you're reading it, its text stays open. You can still listen to it and follow its links. Open it in its own window to archive or delete it. With no row selected, the list shortcuts leave your mail alone.
+
 ## The search panel
 
 Click in the search box (or press Ctrl+E) and a panel opens under it while the box is empty. **Look in** picks where to search: **All accounts**, **This account** (the account of the open folder) or **This folder** (over All inboxes: every Inbox). The choice stays until you change it. **Add a filter** puts filter words in the box for you: **From…**, **To…** and **Subject…** wait for you to type the name or word, **Has file**, **Unread** and **Flagged** search right away, **Date** and **Tag** open a row to pick from. **Recent** lists the last 8 searches you used (by Enter, ↓, or opening a result): click one to run it again, × forgets it, **Clear** forgets all. Recent searches are kept in the encrypted store on this PC. Esc or a click elsewhere closes the panel; once you type, the results show instead.
@@ -87,6 +91,8 @@ Above an open mail sits one row of buttons, each with an icon, in three groups: 
 ## Mail rules
 
 Rules sort new mail in the Inbox by themselves. Right-click a mail and pick **Make a rule…** (the sender is filled in), or right-click an account and pick **Mail rules…**. A rule says: if the sender, the receiver or the subject has some text, then mark it read, flag it, move it to Trash or move it to a folder. Upper and lower case do not matter. Rules run top to bottom after each sync; a rule that moves a mail is the last one for that mail. Mail a rule moves away or marks read gives no new-mail notice. **Run on Inbox now** runs the rules on what is already in the Inbox. **Turn off** keeps a rule without using it. A rule that moves to a folder goes away when that folder is deleted.
+
+If Rustle is recovering a folder after an interrupted deletion, rules targeting that folder wait until the destination is known again. When a server cannot tell a message moved back to the Inbox apart from a new delivery, Rustle skips automatic rules for both copies. You may see a notification for each. You can still run the rules manually.
 
 ## Empty Trash and Junk
 
@@ -114,6 +120,8 @@ The **B**, **I**, **U** and **• List** buttons sit above the text you write. M
 
 When you press Send the message goes into the Outbox and the screen is free again at once. Rustle sends it in the background. If the mail server cannot be reached (no internet, server down) the message stays in the Outbox and Rustle tries again by itself: after 30 seconds, then 1, 2 and 5 minutes, then every 15 minutes, and right away when a sync works again. This also goes on after you close and open Rustle. The **Outbox** button at the top only shows when something waits; it lists each message with the reason, and **Send now**, **Change** (opens it as a draft again) and **Delete**. A message the server refuses for good (for example an address that does not exist) is not tried again: change or delete it. A message that waits for a new sign-in is sent as soon as you have signed in. If you close Rustle while a message is going out, it gets up to 10 seconds to finish.
 
+Rustle retries a timeout during sign-in. If the connection breaks during delivery, the server may already have the message. Check **Sent** before using **Send now** to avoid a duplicate.
+
 **Undo send**: after **Send** a bar at the bottom says *Sending in a moment…* with an **Undo** button. For 10 seconds you can take the message back; it opens again in the compose screen. Settings, **Undo send**, sets the time (5 to 30 seconds) or turns it off.
 
 **Send later**: next to **Send**, pick *In 1 hour*, *Tomorrow 08:00* or *Monday 08:00*, or type a time (`2026-12-24 08:30`, `24/12 8:30`, or just `14:00`) and press Enter. The message waits in the Outbox, which says when it goes ("Sends Mon 21 Dec 08:00"). **Send now** sends it at once, **Change** takes it back as a draft. Rustle has to be running at that time; if it isn't, the message goes out the next time you start it.
@@ -125,6 +133,8 @@ When you press Send the message goes into the Outbox and the screen is free agai
 **Today's agenda**: under the folder list on the mail screen, **TODAY** lists today's events from the calendars you show (all-day ones first, finished ones dimmed, six at most and then "+N more"). A click opens that day in the calendar. Settings → Calendar → **Today's agenda** hides it.
 
 **Web calendars** (public holidays, a club's matches): click **+ Subscribe to a web calendar…** under the calendar list and paste the link (`https://…` or `webcal://…`, usually ending in `.ics`). Rustle downloads it once to check it is a calendar, then again every six hours. It is read-only: its events can be looked at but not changed, and new events never go there. Plain `http://` links are refused, because anyone on the way could change them. The **✕** next to a web calendar removes it. A web calendar is kept with a mail account; with more than one account the dialog asks which. No password is ever sent to a web calendar link.
+
+If a CalDAV server sends an appointment with a missing or unreadable start time, Rustle keeps the last good local copy of that calendar and tries again on the next sync. Other calendars can still update.
 
 **Calendars on another server than your mail** (for example iCloud): open the account (the gear next to its name), type the address in **Calendar address** and press **Save calendar address**. For iCloud that is `caldav.icloud.com`, with an app-specific password from appleid.apple.com as the account password. The address must use https, because your password goes there. Rustle looks for your calendars there at once. Empty the field and save to let Rustle find the server itself again. Gmail and Outlook calendars always come from Google and Microsoft, so those accounts have no such field.
 
@@ -148,6 +158,12 @@ The **Contacts** tab at the top (Ctrl+3) lists the people in your Gmail, Outlook
 
 **Groups** lists your groups. Type a name in the top box and press Enter to make one; then type addresses (`Name <address>` or only the address) and press Enter after each. **Write mail to the group** starts a mail to everybody in it (Enter does the same). On a person, the group buttons put them in a group or take them out again. ✕ takes one address out of a group; **Delete group** (click twice) removes the group, not the people. Groups stay on this PC too.
 
+After an upgrade, Rustle may ask you to check addresses saved by an older version before you can write to the group. Choose **Keep fixed address** to keep using that address, or **Follow** beside a matching local contact to use future changes to their address. Remove any outdated address with ✕. Check every member so nobody is silently left out.
+
+To enter a name containing `@` or a semicolon, put it in quotes, as in `"Shop @ Work" <shop@example.org>`. If an address already follows a contact, typing it again keeps the link. To enter it separately, remove the group member first and add the address again.
+
+If a contact changes to an address you typed separately in the same group, the group keeps one entry that follows the contact. Rustle asks you to check the group first if the address follows another person, still needs review or was marked **Keep fixed address**. Older versions saved some typed addresses in the same way as fixed addresses, so Rustle protects those too. To keep the address fixed, remove the contact's old entry from the group before changing the contact. To follow the contact instead, remove the fixed entry first.
+
 Right-click: a message (or a selection of several) gives a menu with reply, forward, mark read, flag, archive, spam, move and delete. A folder gives **Mark all read**, **New folder inside…**, **Rename…** and **Delete…**. An account name gives **New folder…** and **Sync now**. Esc or a click next to the menu closes it.
 ## Folders
 
@@ -165,6 +181,8 @@ Accounts work the same way: drag an account's name onto another account, or righ
 
 New folders are made on the mail server, so your other mail programs and your phone see them too. Renaming keeps the mail and the folders inside it. Deleting a folder asks first; the mail in it goes to Trash (or is deleted for good when the account has no Trash). Inbox, Sent, Drafts, Trash, Junk and Archive belong to the mail account and cannot be renamed or deleted here. A folder that still has folders inside it cannot be deleted.
 
+Rustle checks that the server lets it rename a folder before moving the contents to Trash. If the connection breaks during deletion, sync the account to recover the folder. If the server refuses access to the temporary folder, Rustle keeps its local copy, continues syncing the other folders and tries again on the next sync.
+
 ## Spam
 
 The **Spam** button moves the selected messages to the Junk folder. Inside Junk the button reads **Not spam** and moves them back to the Inbox. The Archive and Spam buttons only show when the account has such a folder.
@@ -177,13 +195,15 @@ For your safety a click only opens PDFs, pictures, text, calendar and contact fi
 
 A PDF shows its first pages as small pictures under the file names. Click a page to see it big over the window; **Previous** and **Next** (or ← and →) go through the pages, and Esc, **Close** or a click beside the page closes it. While a page is big, the other keys do nothing, so you cannot delete the mail under it by accident. **Open in PDF app** opens the file in your own PDF program.
 
-Virus check: before Rustle shows a PDF or a picture, saves or opens an attachment, saves a mail as .eml or forwards a mail with its attachments, it asks Windows Security (or the virus scanner you use instead) to check the file. A flagged file gets a red border and a warning, and Rustle will not show, save, open or forward it. When no virus scanner is there to answer, the file is allowed, as in other mail programs; saving or opening it then says in the status line that it was not checked. A check that takes too long counts as a refusal. PDF pages are drawn by a separate, locked-down Rustle helper that cannot read your files, use the network or change anything, so a bad PDF cannot harm your PC through the preview.
+Virus check: before Rustle shows a PDF or a picture, saves or opens an attachment, saves a mail as .eml or forwards a mail with its attachments, it asks Windows Security (or the virus scanner you use instead) to check the file. A flagged file gets a red border and a warning, and Rustle will not show, save, open or forward it. When no virus scanner is there to answer, the file is allowed, as in other mail programs; saving or opening it then says in the status line that it was not checked. A check that takes too long counts as a refusal. When you print, Rustle waits up to 20 seconds for pictures. It leaves out any pictures still waiting for a download or a check. PDF pages are drawn by a separate, locked-down Rustle helper that cannot read your files, use the network or change anything, so a bad PDF cannot harm your PC through the preview.
 
 Forgot to attach? When your text says "attached", "bijlage", "pièce jointe" or similar and nothing is attached, the first **Send** stops and says so. Press **Send** again to send it anyway. Words in the quoted mail and in your signature don't count.
 
 ## Mail as a file
 
-Right-click a mail and pick **Save as .eml…** to keep it as one file that other mail programs open too. **View source** (or Ctrl+U) shows the mail exactly as it came from the server, in a window you can copy from. To read an `.eml` file, press Ctrl+O or drop the file on Rustle's window: it opens as plain text in its own window, with who sent it, when, its attachments and its text. Nothing in the file is run or loaded from the web, and it is not added to a folder. Esc closes these windows. The mail must have been opened once so Rustle has downloaded it.
+Right-click a mail and pick **Save as .eml…** to keep it as one file that other mail programs open too. **View source** (Ctrl+U) preserves the downloaded text and its line endings. Large messages open in pages of up to 2 MiB. Use Previous or Next, or Ctrl+Page Up and Ctrl+Page Down. On pages marked as using byte escapes, invalid UTF-8 bytes and zero bytes appear as `\xNN` and literal backslashes are doubled. For the complete original bytes, use **Save as .eml…**.
+
+To read an `.eml` file, press Ctrl+O or drop the file on Rustle's window: it opens as plain text in its own window, with who sent it, when, its attachments and its text. Nothing in the file is run or loaded from the web, and it is not added to a folder. Esc closes these windows. The mail must have been opened once so Rustle has downloaded it.
 
 ## Original look and clean view
 
@@ -232,11 +252,17 @@ Click **Bcc** next to the Cc line to add people the other recipients do not see.
 
 A message you are writing is saved by itself a moment after you stop typing, and when you close it with Esc or **Close**. The **Drafts** button at the top (it shows only when there are drafts) lists them; click one to go on writing. Sending removes the draft, **Discard** throws it away (it asks first).
 
-When you close a message with Esc or **Close**, a copy also goes to the **Drafts** folder on your mail server, so you can finish it in webmail or on your phone. Each time you close it again, the copy there is replaced by the newer version. Sending, **Discard** or deleting the draft here removes that copy too. A message still being written while Rustle is closed stays on this computer until you close it. Addresses that are not finished yet are left out of the copy on the server; your draft here keeps everything. A draft you start in webmail or on your phone shows in the Drafts folder here, but opens to read, not to go on writing.
+When you close a message with Esc or **Close**, Rustle queues a copy for the **Drafts** folder on your mail server. If you are offline, it retries when the account reconnects. A forward may need to wait for the original attachments to download. If Rustle cannot read a local file in time, the draft is marked **Local only** on this computer. Check the attachment and close the draft again to retry. Once the upload succeeds, the new copy replaces the previous one in webmail and on your phone. Sending, **Discard** or deleting the draft here removes that copy too. A message still being written while Rustle is closed stays on this computer until you close it. Addresses that are not finished yet are left out of the copy on the server; your draft here keeps everything. A draft you start in webmail or on your phone shows in the Drafts folder here, but opens to read, not to go on writing.
+
+If you change the incoming mail server while a forward is waiting to upload, reopen the draft and check its attachments. **Saved copy** means Rustle recovered the file from the copy on this computer. If you replaced a file in the editor, Rustle keeps your new selection even when the name is the same. If a file is marked **Unavailable**, remove it and attach the intended file before sending.
 
 ## Account settings
 
 Click the small wheel behind an account's name. There you can change **Your name** (press **Save name**; it is shown in front of your address in mail you send), the signature and the send-as addresses. For an account with its own servers (not Gmail, Outlook or a known provider) the incoming and outgoing server and port are there too: change them, type your password and press **Sign in again**. Rustle only keeps the new servers when signing in there works.
+
+If you change the incoming IMAP server or port, Rustle asks you to confirm first. The change clears cached mail and permanently removes local snoozes. Rustle downloads the mail again. Move rules remain paused until you choose their destination folders on the new server. If a folder deletion was interrupted, sync the account first so Rustle can try to recover the folder.
+
+Pending drafts stay on this PC when you switch servers. A copy may remain on your previous server. When you reopen a forwarded draft, Rustle can recover its attachments from a complete local copy if the file names and order match. Wait for the attachment check to finish. If a file is unavailable, check the original message or the old server for a copy before removing the unavailable entry. Close the reviewed draft to queue a copy for the new server.
 
 ## Signature
 
@@ -274,7 +300,7 @@ A closed conversation shows the size of all its mails together.
 
 ## Templates
 
-Text you write often, ready with one click. While writing, press **Templates** at the bottom. Click a template to put its text where the cursor is. To make one: write the text in the mail, type a name next to **Save my text as template** and press it. Only what you typed is saved, not the signature or the quoted mail. The same name saves over the old template. **×** deletes a template (click twice). Templates are kept in the encrypted file on this PC.
+Text you write often, ready with one click. While writing, press **Templates** at the bottom. Click a template to put its text where the cursor is. To make one: write the text in the mail, type a name next to **Save my text as template** and press it. Only what you typed is saved, not the signature or the quoted mail. The same name saves over the old template. **×** deletes a template (click twice). Templates are kept in the encrypted file on this PC. If Rustle cannot tell where an edited quote begins, copy your own text to a new message and save the template there.
 
 ## Snooze
 

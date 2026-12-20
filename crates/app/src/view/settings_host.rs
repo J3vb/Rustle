@@ -43,7 +43,7 @@ impl MailView {
         let own_folder_order = !self.state.order.folders.is_empty();
         let own_account_order = !self.state.order.accounts.is_empty();
         let log_dir = self.log_dir.clone();
-        let about = self.about_update();
+        let about = self.about_update(cx);
         let oauth_file = self.oauth_file.clone();
         let view = cx.new(|cx| {
             let mut view = SettingsView::new(settings, fonts, trusted, cx).with_lock(lock);
@@ -68,8 +68,8 @@ impl MailView {
                 this.send_all(cmds);
                 this.settings_see_update(cx);
             }
-            SettingsEvent::UpdateButton => {
-                this.update_clicked(cx);
+            SettingsEvent::UpdateButton(shown) => {
+                this.update_clicked(shown, cx);
                 this.settings_see_update(cx);
             }
             SettingsEvent::OpenLink(url) => this.open_web_link(url, cx),
@@ -95,14 +95,19 @@ impl MailView {
         cx.notify();
     }
 
-    fn about_update(&self) -> crate::settings_view::AboutUpdate {
-        crate::settings_view::AboutUpdate { update: self.state.update.clone(), check: self.state.update_check.clone() }
+    fn about_update(&self, cx: &App) -> crate::settings_view::AboutUpdate {
+        crate::settings_view::AboutUpdate {
+            update: self.state.update.clone(),
+            check: self.state.update_check.clone(),
+            unsaved_contact: !self.reader && self.contacts.read(cx).has_unsaved_contact(cx),
+            unsaved_group_input: !self.reader && self.contacts.read(cx).has_unsaved_group_input(cx),
+        }
     }
 
     /// Keep the About tab in step with the updates: after an engine event or a click.
     pub(super) fn settings_see_update(&mut self, cx: &mut Context<Self>) {
         let Some(view) = self.settings_view.as_deref().cloned() else { return };
-        let about = self.about_update();
+        let about = self.about_update(cx);
         view.update(cx, |v, cx| {
             if v.about != about {
                 v.about = about;
@@ -117,6 +122,24 @@ impl MailView {
             Some(compose) => compose.read(cx).first_field(cx),
             None => self.screen_focus(cx),
         });
+        cx.notify();
+    }
+
+    pub(super) fn save_settings(&mut self, cx: &mut Context<Self>) {
+        let failed = match self.settings_file.save(&self.settings) {
+            Ok(()) => false,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not save settings");
+                self.state.status = Status::Error("Save failed. Settings apply only until you quit.".into());
+                true
+            }
+        };
+        if let Some(view) = &self.settings_view {
+            view.update(cx, |v, cx| {
+                v.save_failed = failed;
+                cx.notify();
+            });
+        }
         cx.notify();
     }
 
@@ -141,7 +164,6 @@ impl MailView {
         self.send_all(cmds);
         self.state.set_conversations(new.conversations);
         self.state.set_list_order(new.list_order);
-        self.settings_file.save(&new);
         crate::spellcheck::use_language(&new.spell_language);
         let reminders_on = new.calendar_reminders && !self.settings.calendar_reminders;
         let week_numbers = new.calendar_week_numbers;
@@ -151,6 +173,7 @@ impl MailView {
             self.look_choice = None;
         }
         self.settings = new;
+        self.save_settings(cx);
         if reminders_on {
             self.plan_reminders(cx);
             self.check_reminders(cx);

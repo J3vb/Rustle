@@ -20,6 +20,13 @@ pub struct QuickFilter {
 }
 
 impl QuickFilter {
+    fn validate(&self) -> Result<()> {
+        if self.text.split_whitespace().nth(64).is_some() {
+            return Err(crate::StoreError::InvalidInput("Use at most 64 words in the quick filter."));
+        }
+        Ok(())
+    }
+
     pub fn is_empty(&self) -> bool {
         !self.unread && !self.flagged && !self.attachments && !self.contacts && self.text.trim().is_empty()
     }
@@ -65,7 +72,15 @@ const TO_NAME: &str = "CASE WHEN json_valid(to_json) THEN \
 /// never mail of the Inbox or Junk, and elsewhere mail the account itself sent.
 const WHO_IS_OUTGOING: &str = "(SELECT CASE WHEN f.role IN ('sent', 'drafts') THEN 1
                                             WHEN f.role IN ('inbox', 'junk') THEN 0
-                                            ELSE lower(coalesce(messages.from_email, '')) = lower(a.email) END
+                                            ELSE lower(messages.from_email) = lower(a.email)
+                                              OR EXISTS (
+                                                SELECT 1
+                                                FROM json_each(CASE WHEN json_valid(a.aliases) THEN a.aliases
+                                                               ELSE '[]' END) AS alias
+                                                WHERE CASE WHEN alias.type = 'object'
+                                                      THEN lower(json_extract(alias.value, '$.email'))
+                                                           = lower(messages.from_email) ELSE 0 END
+                                              ) END
                                 FROM folders f JOIN accounts a ON a.id = f.account_id
                                 WHERE f.id = messages.folder_id)";
 
@@ -122,6 +137,7 @@ fn like_pattern(word: &str) -> String {
 /// and every part of `filter`. Its values are added to `args`.
 fn folder_where(folder: FolderId, filter: &QuickFilter, args: &mut Vec<Value>) -> String {
     let mut sql = String::from(" WHERE folder_id = ? AND id NOT IN (SELECT message_id FROM snoozed)");
+    sql.push_str(" AND id NOT IN (SELECT message_id FROM hidden_messages)");
     args.push(Value::Integer(folder.0));
     if filter.unread {
         sql.push_str(" AND (flags & 1) = 0");
@@ -134,11 +150,11 @@ fn folder_where(folder: FolderId, filter: &QuickFilter, args: &mut Vec<Value>) -
     }
     if filter.contacts {
         sql.push_str(
-            " AND (lower(from_email) IN (SELECT lower(email) FROM contact_emails) \
-              OR lower(from_email) IN (SELECT lower(email) FROM own_contact_emails))",
+            " AND (rustle_lower(from_email) IN (SELECT rustle_lower(email) FROM contact_emails) \
+              OR rustle_lower(from_email) IN (SELECT rustle_lower(email) FROM own_contact_emails))",
         );
     }
-    for word in filter.text.split_whitespace().take(8) {
+    for word in filter.text.split_whitespace() {
         sql.push_str(
             " AND (subject LIKE ? ESCAPE '\\' OR from_name LIKE ? ESCAPE '\\' OR from_email LIKE ? ESCAPE '\\')",
         );
@@ -165,6 +181,21 @@ impl Store {
         )?)
     }
 
+    /// Recheck the open message after sorting moves it beyond the loaded page.
+    pub fn filtered_message(
+        &self,
+        folder: FolderId,
+        id: rustle_domain::MessageId,
+        filter: &QuickFilter,
+    ) -> Result<Option<MessageSummary>> {
+        filter.validate()?;
+        let mut args = Vec::new();
+        let conditions = folder_where(folder, filter, &mut args);
+        args.push(Value::Integer(id.0));
+        let sql = format!("SELECT {SUMMARY_COLUMNS} FROM messages{conditions} AND id = ?");
+        Ok(self.list_rows(&sql, args)?.pop())
+    }
+
     /// The messages of a folder that pass `filter`, in `order`.
     pub fn list_messages_filtered(
         &self,
@@ -174,6 +205,7 @@ impl Store {
         limit: u32,
         offset: u32,
     ) -> Result<Vec<MessageSummary>> {
+        filter.validate()?;
         let mut args = Vec::new();
         let mut sql = format!("SELECT {SUMMARY_COLUMNS} FROM messages");
         sql.push_str(&folder_where(folder, filter, &mut args));
@@ -196,6 +228,7 @@ impl Store {
         if folders.is_empty() {
             return Ok(Vec::new());
         }
+        filter.validate()?;
         let mut args = Vec::new();
         let arms: Vec<String> = folders
             .iter()
@@ -244,6 +277,7 @@ mod tests {
                     subject: subject.into(),
                     from: Some(rustle_domain::Address { name: Some(name.into()), email: email.into() }),
                     to: vec![],
+                    cc: Vec::new(),
                     date: 1_000 + uid as i64,
                     flags: rustle_domain::Flags { seen, flagged, ..Default::default() },
                     size,
@@ -269,6 +303,15 @@ mod tests {
         store.list_messages_filtered(folder, f, order, 50, 0).unwrap().into_iter().map(|m| m.subject).collect()
     }
 
+    #[test]
+    fn the_ninth_quick_filter_word_still_matters() {
+        let (store, folder) = folder_with_mail();
+        let f = QuickFilter { text: "anna ".repeat(8) + "nope", ..Default::default() };
+        assert!(subjects(&store, folder, &f, ListOrder::default()).is_empty());
+        let f = QuickFilter { text: "anna ".repeat(65), ..Default::default() };
+        assert!(store.list_messages_filtered(folder, &f, ListOrder::default(), 10, 0).is_err());
+    }
+
     /// "All inboxes" gets the quick filter and the order of a folder: rows of both
     /// folders together, filtered, sorted, and no more than asked.
     #[test]
@@ -282,6 +325,7 @@ mod tests {
             subject: subject.into(),
             from: Some(rustle_domain::Address { name: Some("Carl".into()), email: "carl@example.be".into() }),
             to: vec![],
+            cc: Vec::new(),
             date: 2_000 + uid as i64,
             flags: rustle_domain::Flags { seen, ..Default::default() },
             size,
@@ -370,6 +414,24 @@ mod tests {
     }
 
     #[test]
+    fn contacts_filter_matches_unicode_senders_in_both_address_books() {
+        let (store, folder) = folder_with_mail();
+        let account = store.folder(folder).unwrap().account_id;
+        store.upsert_contact(account, "c1", "e", "Anna", &["info@MÜLLER.de".into()]).unwrap();
+        store.save_own_contact(None, "Bert", &["bert@müller.de".into()], 100).unwrap();
+        store
+            .conn()
+            .execute_batch(
+                "UPDATE messages SET from_email = 'info@MÜLLER.de' WHERE uid = 2;
+                 UPDATE messages SET from_email = 'bert@müller.de' WHERE uid = 3;
+                 UPDATE own_contact_emails SET email = 'BERT@MÜLLER.DE';",
+            )
+            .unwrap();
+        let only = QuickFilter { contacts: true, ..Default::default() };
+        assert_eq!(subjects(&store, folder, &only, ListOrder::default()), ["beta_test results", "Lunch?"]);
+    }
+
+    #[test]
     fn sorted_by_each_column_both_ways() {
         let (s, f) = folder_with_mail();
         let none = QuickFilter::default();
@@ -396,6 +458,7 @@ mod tests {
                 subject: subject.into(),
                 from: Some(from),
                 to,
+                cc: Vec::new(),
                 date: 1_000 + uid as i64,
                 flags: Flags::default(),
                 size: 10,
@@ -479,6 +542,25 @@ mod tests {
             let (store, folder) = store_with_mail(None);
             assert_eq!(subjects(&store, folder, SortBy::Who, true), ["four", "two", "three", "one"]);
             assert_eq!(subjects(&store, folder, SortBy::Who, false), ["one", "three", "two", "four"]);
+        }
+
+        #[test]
+        fn correspondents_sort_alias_mail_by_recipient_except_in_incoming_folders() {
+            for role in [None, Some(FolderRole::Archive), Some(FolderRole::Inbox), Some(FolderRole::Junk)] {
+                let (store, folder) = store_with_mail(role);
+                let account = store.folder(folder).unwrap().account_id;
+                let aliases = [person("Other", "CARL@example.be"), person("Work", "DIRK@example.be")];
+                store.set_aliases(account, &aliases).unwrap();
+                let sorted = subjects(&store, folder, SortBy::Who, true);
+                if matches!(role, Some(FolderRole::Inbox | FolderRole::Junk)) {
+                    assert_eq!(sorted, ["three", "one", "four", "two"]);
+                } else {
+                    // Carl has no recipient and Dirk wrote to Zoe. They sort first and last.
+                    assert_eq!(sorted, ["three", "four", "two", "one"]);
+                    store.conn().execute("UPDATE accounts SET aliases = 'broken'", []).unwrap();
+                    assert_eq!(subjects(&store, folder, SortBy::Who, true), ["four", "two", "three", "one"]);
+                }
+            }
         }
 
         /// Review: one row with an unreadable list of people made the whole folder look

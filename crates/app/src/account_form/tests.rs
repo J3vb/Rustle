@@ -85,3 +85,40 @@ fn tab_follows_the_address() {
     assert_eq!(kind_for("a@telenet.be"), Kind::Imap);
     assert_eq!(suggested_servers("nope"), (String::new(), String::new()));
 }
+
+#[test]
+fn password_edits_preserve_explicit_modes_including_a_local_imap_143() {
+    let mut cfg = preset(Provider::Custom, "me@example.org", "Me");
+    cfg.imap.host = "127.0.0.1".into();
+    cfg.imap.port = 143;
+    cfg.imap.security = Security::Plain;
+    cfg.smtp.host = "mail.example.org".into();
+    cfg.smtp.security = Security::Tls;
+    let mut v = Values {
+        imap_host: cfg.imap.host.clone(),
+        imap_port: cfg.imap.port.to_string(),
+        smtp_host: cfg.smtp.host.clone(),
+        smtp_port: cfg.smtp.port.to_string(),
+        ..Default::default()
+    };
+    let (imap, smtp) = servers::edited_servers(&v, Some(&cfg)).unwrap();
+    assert_eq!(imap, cfg.imap);
+    assert_eq!(smtp, cfg.smtp);
+    v.smtp_port = "2525".into();
+    let (imap, smtp) = servers::edited_servers(&v, Some(&cfg)).unwrap();
+    assert_eq!(imap, cfg.imap);
+    assert_eq!(smtp.security, Security::StartTls);
+}
+
+#[test]
+fn the_reset_warning_ignores_host_case_but_not_port_or_security() {
+    let mut old = preset(Provider::Telenet, "me@telenet.be", "Me").imap;
+    let mut new = old.clone();
+    new.host.make_ascii_uppercase();
+    assert!(!servers::resets_mail(&old, &new));
+    new.port += 1;
+    assert!(servers::resets_mail(&old, &new));
+    old.port = new.port;
+    new.security = Security::Plain;
+    assert!(servers::resets_mail(&old, &new));
+}

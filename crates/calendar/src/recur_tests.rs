@@ -158,9 +158,49 @@ RRULE:FREQ=DAILY;INTERVAL=999999999\nEND:VEVENT\n\
 BEGIN:VEVENT\nUID:y9999\nSUMMARY:LastDay\nDTSTART;VALUE=DATE:99991231\nEND:VEVENT");
     let (from, to) = month(2026, 12);
     let got = expand(&evs, from, to, &BRUSSELS);
-    assert_eq!(got.len(), 1, "huge INTERVAL falls back safely to the first instance");
+    assert_eq!(got.len(), 1, "only the first occurrence of this long interval falls inside the month");
     let far = expand(&evs, at(9999, 12, 1, 0, 0), at(9999, 12, 31, 23, 59), &BRUSSELS);
     assert_eq!(far.len(), 1);
+}
+
+#[test]
+fn simple_intervals_beyond_the_rrule_range_keep_count_and_exclusions() {
+    let events = cal("BEGIN:VEVENT\nUID:long-seconds\nDTSTART:20261205T100000Z\n\
+         RRULE:FREQ=SECONDLY;INTERVAL=604801;COUNT=3\n\
+         EXDATE:20261212T100001Z\nEND:VEVENT");
+    let (from, to) = month(2026, 12);
+    let zone = DisplayZone::Zone(chrono_tz::UTC);
+    let full = expand_with_status(&events, from, to, &zone);
+    let starts: Vec<_> = full.occurrences.iter().map(|event| event.start).collect();
+    let last = at(2026, 12, 19, 10, 0) + Duration::seconds(2);
+    assert_eq!(starts, [at(2026, 12, 5, 10, 0), last]);
+    assert!(!full.truncated);
+
+    let later = expand_with_status(&events, at(2026, 12, 19, 9, 0), at(2026, 12, 19, 11, 0), &zone);
+    assert_eq!(later.occurrences, full.occurrences[1..]);
+    assert!(!later.truncated);
+}
+
+#[test]
+fn large_monthly_intervals_keep_the_second_occurrence() {
+    let events = cal("BEGIN:VEVENT\nUID:long-months\nDTSTART:20260115T100000Z\n\
+         RRULE:FREQ=MONTHLY;INTERVAL=65535;COUNT=2\nEND:VEVENT");
+    let (from, to) = month(7487, 4);
+    let found = expand_with_status(&events, from, to, &DisplayZone::Zone(chrono_tz::UTC));
+    assert_eq!(found.occurrences.len(), 1);
+    assert_eq!(found.occurrences[0].start, at(7487, 4, 15, 10, 0));
+    assert!(!found.truncated);
+}
+
+#[test]
+fn unsupported_large_intervals_report_incomplete_expansion() {
+    let events = cal("BEGIN:VEVENT\nUID:filtered-long-seconds\nDTSTART:20261205T100000Z\n\
+         RRULE:FREQ=SECONDLY;INTERVAL=65537;BYSECOND=0;COUNT=2\nEND:VEVENT");
+    let (from, to) = month(2026, 12);
+    let found = expand_with_status(&events, from, to, &DisplayZone::Zone(chrono_tz::UTC));
+    assert!(found.truncated);
+    assert_eq!(found.occurrences.len(), 1);
+    assert_eq!(found.occurrences[0].start, at(2026, 12, 5, 10, 0));
 }
 
 #[test]
@@ -356,8 +396,10 @@ RRULE:FREQ=MINUTELY\nRDATE:20261203T003030Z\nEND:VEVENT");
     let start_f = in_frame(&start, frame);
     let day = |d: u32, h: u32, m: u32| start_f + (at(2026, 12, d, h, m) - at(2026, 12, 1, 0, 0));
     let windows = [(day(1, 0, 0), day(1, 23, 59)), (day(3, 0, 0), day(3, 1, 0))];
-    let found = repeat(ev, ev.rrule.as_deref().unwrap(), start_f, frame, &windows).unwrap();
-    assert_eq!(found.iter().filter(|t| **t <= windows[0].1).count(), usize::from(MAX_PER_EVENT));
+    let rule = ev.rrule.as_deref().unwrap();
+    let (found, limited) = repeat(ev, rule, start_f, frame, &windows, &HashMap::new(), Selection::Grid).unwrap();
+    assert!(limited);
+    assert_eq!(found.iter().filter(|t| **t <= windows[0].1).count(), BASE_WINDOW_LIMIT);
     assert_eq!(found.iter().filter(|t| **t >= windows[1].0).count(), 62, "the later window still gets its times");
 }
 
@@ -416,4 +458,159 @@ DTSTART;VALUE=DATE:20261203\nEND:VEVENT");
             ("Day".into(), at(2026, 12, 4, 0, 0), at(2026, 12, 5, 0, 0), true),
         ]
     );
+}
+
+#[test]
+fn an_alarm_one_day_before_uses_the_same_clock_time_across_spring_forward() {
+    let events = cal("BEGIN:VEVENT\nUID:a\nDTSTART;TZID=Europe/Brussels:20260329T100000\n\
+BEGIN:VALARM\nACTION:DISPLAY\nTRIGGER:-P1D\nEND:VALARM\nEND:VEVENT");
+    let (from, to) = month(2026, 3);
+    let found = expand(&events, from, to, &BRUSSELS);
+    assert_eq!(found[0].reminders, vec![at(2026, 3, 28, 10, 0)]);
+}
+
+#[test]
+fn extra_periods_supply_their_own_end_times() {
+    let events = cal("BEGIN:VEVENT\nUID:p\nDTSTART:20261201T090000\nDURATION:PT30M\n\
+RDATE;VALUE=PERIOD:20261202T090000/20261202T110000,20261203T090000/PT45M\nEND:VEVENT");
+    let (from, to) = month(2026, 12);
+    let found = expand(&events, from, to, &BRUSSELS);
+    assert_eq!(found.len(), 3);
+    assert_eq!(found[1].end, at(2026, 12, 2, 11, 0));
+    assert_eq!(found[2].end, at(2026, 12, 3, 9, 45));
+}
+
+#[test]
+fn an_hourly_series_fills_the_last_day_of_a_six_week_grid() {
+    let events = cal("BEGIN:VEVENT\nUID:h\nDTSTART:20261101T000000\nRRULE:FREQ=HOURLY\nEND:VEVENT");
+    let from = at(2026, 12, 1, 0, 0);
+    let to = from + Duration::days(42);
+    let grid = expand(&events, from, to, &BRUSSELS);
+    let last = expand(&events, to - Duration::days(1), to, &BRUSSELS);
+    assert_eq!(grid.len(), 42 * 24);
+    assert_eq!(&grid[41 * 24..], last);
+}
+
+#[test]
+fn one_long_period_cannot_hide_a_later_day_of_hourly_events_or_alarms() {
+    let events = cal("BEGIN:VEVENT\nUID:long\nDTSTART:20260101T000000\nDURATION:PT30M\nRRULE:FREQ=HOURLY\n\
+RDATE;VALUE=PERIOD:20260101T001500/P60D\n\
+BEGIN:VALARM\nACTION:DISPLAY\nTRIGGER;RELATED=END:-PT5M\nEND:VALARM\nEND:VEVENT");
+    let june = at(2026, 6, 15, 0, 0);
+    let day = expand(&events, june, june + Duration::days(1), &BRUSSELS);
+    assert_eq!(day.len(), 24);
+    for (hour, event) in day.iter().enumerate() {
+        let start = june + Duration::hours(hour as i64);
+        assert_eq!(event.start, start);
+        assert_eq!(event.end, start + Duration::minutes(30));
+        assert_eq!(event.reminders, [start + Duration::minutes(25)]);
+    }
+
+    // The extra period must still be found when it starts well before the normal search window.
+    let february = at(2026, 2, 15, 0, 0);
+    let day = expand(&events, february, february + Duration::days(1), &BRUSSELS);
+    assert_eq!(day.len(), 25);
+    assert_eq!(day[0].start, at(2026, 1, 1, 0, 15));
+    assert_eq!(day[0].end, at(2026, 3, 2, 0, 15));
+    assert_eq!(day[0].reminders, [at(2026, 3, 2, 0, 10)]);
+}
+
+#[test]
+fn explicit_periods_after_until_respect_exclusions_overrides_duplicates_and_end_bounds() {
+    let events = cal("BEGIN:VEVENT\nUID:p\nDTSTART:20260101T080000\nDURATION:PT30M\n\
+RRULE:FREQ=DAILY;UNTIL=20260102T080000\nRDATE:20260103T080000\n\
+RDATE;VALUE=PERIOD:20260103T080000/20260203T100000,20260104T080000/P60D,20260105T080000/P60D\n\
+EXDATE:20260104T080000\nEND:VEVENT\n\
+BEGIN:VEVENT\nUID:p\nRECURRENCE-ID:20260105T080000\nSTATUS:CANCELLED\nEND:VEVENT");
+    let end = at(2026, 2, 3, 10, 0);
+    let found = expand(&events, end - Duration::minutes(1), end, &BRUSSELS);
+    assert_eq!(found.len(), 1);
+    assert_eq!((found[0].start, found[0].end), (at(2026, 1, 3, 8, 0), end));
+    assert!(expand(&events, end, end + Duration::hours(1), &BRUSSELS).is_empty());
+}
+
+#[test]
+fn half_hourly_occurrences_match_the_day_view_through_the_last_day_of_the_grid() {
+    let from = at(2026, 12, 1, 0, 0);
+    let to = from + Duration::days(42);
+    for rule in ["FREQ=MINUTELY;INTERVAL=30", "FREQ=HOURLY;BYMINUTE=0,30"] {
+        let events =
+            cal(&format!("BEGIN:VEVENT\nUID:h\nDTSTART:20261101T000000\nDURATION:PT15M\nRRULE:{rule}\nEND:VEVENT"));
+        let grid = expand(&events, from, to, &BRUSSELS);
+        assert_eq!(grid.len(), 42 * 48, "{rule}");
+        for (slot, event) in grid.iter().enumerate() {
+            assert_eq!(event.start, from + Duration::minutes(30 * slot as i64));
+        }
+        let last = expand(&events, to - Duration::days(1), to, &BRUSSELS);
+        assert_eq!(&grid[41 * 48..], last);
+    }
+}
+
+#[test]
+fn a_full_rule_window_keeps_an_independent_bounded_allowance_for_explicit_dates() {
+    let events = cal("BEGIN:VEVENT\nUID:m\nDTSTART:20261201T000000\nRRULE:FREQ=MINUTELY\n\
+RDATE:20261201T235930\nEND:VEVENT");
+    let from = at(2026, 12, 1, 0, 0);
+    let day = expand(&events, from, from + Duration::days(1), &BRUSSELS);
+    assert_eq!(day.len(), BASE_WINDOW_LIMIT + 1);
+    assert_eq!(day.last().unwrap().start, from + Duration::days(1) - Duration::seconds(30));
+    assert_eq!(window_limit(Duration::days(1_000_000)), MAX_WINDOW_LIMIT);
+}
+
+#[test]
+fn ten_minute_repeats_fill_the_december_grid_and_match_january_tenth() {
+    let from = at(2026, 11, 30, 0, 0);
+    let to = at(2027, 1, 11, 0, 0);
+    for rule in ["FREQ=MINUTELY;INTERVAL=10", "FREQ=HOURLY;BYMINUTE=0,10,20,30,40,50"] {
+        let events = cal(&format!("BEGIN:VEVENT\nUID:m\nDTSTART:20261130T000000\nRRULE:{rule}\nEND:VEVENT"));
+        let grid = expand_with_status(&events, from, to, &BRUSSELS);
+        let last = expand_with_status(&events, to - Duration::days(1), to, &BRUSSELS);
+        assert!(!grid.truncated && !last.truncated, "{rule}");
+        assert_eq!(grid.occurrences.len(), 6048, "{rule}");
+        assert_eq!(last.occurrences.len(), 144, "{rule}");
+        assert_eq!(&grid.occurrences[41 * 144..], last.occurrences);
+    }
+}
+
+#[test]
+fn the_agenda_counts_both_passes_of_the_autumn_hour() {
+    let events = cal("BEGIN:VEVENT\nUID:m\nDTSTART:20261024T000000Z\nRRULE:FREQ=MINUTELY;COUNT=2880\nEND:VEVENT");
+    let midnight = at(2026, 10, 25, 0, 0);
+    let day = expand_day(&events, midnight.date(), &BRUSSELS);
+    assert!(!day.truncated);
+    assert_eq!(day.occurrences.len(), 25 * 60);
+    assert_eq!(day.occurrences.last().unwrap().start, at(2026, 10, 25, 23, 59));
+    let repeated = at(2026, 10, 25, 2, 30);
+    let mut starts = day.occurrences.iter().filter(|o| o.start == repeated).map(|o| o.utc_bounds.unwrap().0);
+    assert_eq!(starts.next(), BRUSSELS.to_utc(repeated));
+    assert_eq!(starts.next(), BRUSSELS.to_utc_latest(repeated));
+}
+
+#[test]
+fn dense_months_keep_both_ends_and_report_the_limit() {
+    let from = at(2026, 11, 30, 0, 0);
+    let to = at(2027, 1, 11, 0, 0);
+    let events = cal("BEGIN:VEVENT\nUID:m\nDTSTART:20261130T000000\nRRULE:FREQ=MINUTELY\nEND:VEVENT");
+    let grid = expand_with_status(&events, from, to, &BRUSSELS);
+    assert!(grid.truncated);
+    assert!(grid.occurrences.len() <= MAX_WINDOW_LIMIT);
+    assert_eq!(grid.occurrences[0].start, from);
+    assert_eq!(grid.occurrences.last().unwrap().start.date(), at(2027, 1, 10, 0, 0).date());
+    let last = expand_with_status(&events, to - Duration::days(1), to, &BRUSSELS);
+    assert!(last.truncated);
+    assert_eq!(last.occurrences.len(), BASE_WINDOW_LIMIT);
+}
+
+#[test]
+fn the_agenda_keeps_the_tail_of_a_range_override_after_fall_back() {
+    let events = cal("BEGIN:VEVENT\nUID:night\nDTSTART;TZID=Europe/Brussels:20261021T003000\n\
+         DURATION:PT1H\nRRULE:FREQ=DAILY;COUNT=5\nEND:VEVENT\n\
+         BEGIN:VEVENT\nUID:night\nRECURRENCE-ID;RANGE=THISANDFUTURE;TZID=Europe/Brussels:20261022T003000\n\
+         DTSTART;TZID=Europe/Brussels:20261022T003000\nDURATION:P1D\nEND:VEVENT");
+    let (from, to) = month(2026, 10);
+    let grid = expand(&events, from, to, &BRUSSELS);
+    let last = grid.last().unwrap();
+    assert_eq!(last.end, at(2026, 10, 26, 0, 30));
+    let agenda = expand_day(&events, last.end.date(), &BRUSSELS);
+    assert_eq!(agenda.occurrences.as_slice(), std::slice::from_ref(last));
 }

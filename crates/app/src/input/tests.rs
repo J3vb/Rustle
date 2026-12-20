@@ -138,3 +138,18 @@ fn a_double_click_selects_the_word(cx: &mut TestAppContext) {
     }
     input.read_with(cx, |i, _| assert_eq!(&i.text()[i.selected_range.clone()], "Dag"));
 }
+
+#[gpui::test]
+fn long_fields_scroll_to_the_caret_and_clicks_follow_the_text(cx: &mut TestAppContext) {
+    let (input, cx) = open(cx, false);
+    cx.simulate_input(&"someone@example.org, ".repeat(10));
+    input.read_with(cx, |i, _| {
+        assert!(i.scroll_x > px(0.));
+        let bounds = i.last_bounds.unwrap();
+        assert!(i.index_for_mouse_position(bounds.center()) > 0);
+    });
+    cx.simulate_keystrokes("home");
+    input.read_with(cx, |i, _| assert_eq!(i.scroll_x, px(0.)));
+    cx.simulate_keystrokes("end");
+    input.read_with(cx, |i, _| assert!(i.scroll_x > px(0.)));
+}

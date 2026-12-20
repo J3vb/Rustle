@@ -105,7 +105,10 @@ DTSTART:20261215T100000Z\r\nDTEND:20261215T110000Z\r\nSUMMARY:{summary}\r\nEND:V
 
     let got = dav.fetch_events(&cal, std::slice::from_ref(&url)).await.unwrap();
     assert!(got[0].ics.as_deref().unwrap().contains("SUMMARY:Lunch with Anna"));
-    dav.put_event(&url, &ics("No etag known"), Some("")).await.unwrap();
+    assert!(dav.put_event(&url, &ics("No etag known"), Some("")).await.is_err());
+    assert!(dav.put_event(&url, &ics("Wildcard"), Some("*")).await.is_err());
+    let latest = dav.fetch_events(&cal, std::slice::from_ref(&url)).await.unwrap();
+    assert_eq!(latest, got, "a missing or wildcard etag must never overwrite the event");
 
     dav.delete_event(&url, None).await.unwrap();
     dav.delete_event(&url, None).await.unwrap();

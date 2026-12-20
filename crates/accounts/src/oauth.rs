@@ -516,7 +516,7 @@ async fn handle_redirect_stream(
         other => other,
     };
     let body = match &result {
-        Ok(_) => "Signed in. You can close this tab and go back to Rustle.",
+        Ok(_) => "Sign-in response received. Return to Rustle to see whether sign-in succeeds.",
         Err(OAuthError::BadRedirect(_)) => "Waiting for sign-in...",
         Err(_) => "Sign-in did not work. Go back to Rustle: it says what went wrong and what to change.",
     };
@@ -656,6 +656,10 @@ mod tests {
         .expect("the idle connection blocked the listener")
         .unwrap();
         assert_eq!(got, ("abc".to_string(), "xyz".to_string()));
+        let mut reply = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut real, &mut reply).await.unwrap();
+        assert!(reply.contains("Return to Rustle"));
+        assert!(!reply.contains("Signed in."));
     }
 
     /// Security review finding 10: any web page or program on this computer could

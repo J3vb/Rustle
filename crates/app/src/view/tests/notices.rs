@@ -97,4 +97,240 @@ fn a_notice_for_mail_that_is_gone_again_still_brings_the_inbox(cx: &mut TestAppC
     });
 }
 
-// ---- Settings ----
+#[gpui::test]
+fn notice_click_reveals_the_message_and_replacing_its_pane_stops_speech(cx: &mut TestAppContext) {
+    use rustle_domain::{DraftContent, OutgoingDraft};
+
+    let store = store_with_mail();
+    let account = store.list_accounts().unwrap()[0].id;
+    store.save_draft(None, account, &DraftContent { subject: "Draft".into(), ..Default::default() }).unwrap();
+    let queued = OutgoingDraft { to: vec!["test@example.org".into()], subject: "Queued".into(), ..Default::default() };
+    store.outbox_add(account, &queued, None).unwrap();
+    let later = deliver_new(&store, 31, "Test", "Later");
+    store.snooze(&[later.message], 4_102_444_800).unwrap();
+    cx.update(crate::notify::identify);
+    let (view, rec, cx) = open_with(cx, store.clone());
+    cx.update(|window, cx| crate::notify::open_on_click(window, &view, cx));
+    let panes = [(32, "drafts-button", "drafts"), (33, "outbox-button", "outbox"), (34, "snoozed-button", "snoozed")];
+    for (uid, button, pane) in panes {
+        let mail = deliver_new(&store, uid, "Bart", "Quote");
+        let id = mail.message;
+        store.save_body(id, b"Subject: Quote\r\n\r\nHello").unwrap();
+        rec.events.try_send(Event::NewMail { account, mail: vec![mail] }).unwrap();
+        cx.run_until_parked();
+        let tag = cx.shown_system_notifications().last().unwrap().tag.clone();
+        click(cx, button);
+        assert!(cx.debug_bounds(pane).is_some());
+        cx.simulate_system_notification_response(gpui::SystemNotificationResponse { tag, action_id: None });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("body").is_some());
+        let text = view.read_with(cx, |v, _| {
+            assert_eq!(v.state.selected().map(|m| m.id), Some(id));
+            v.voice_text().unwrap()
+        });
+        assert!(text.contains("Hello"));
+        view.update(cx, MailView::toggle_read_aloud);
+        cx.run_until_parked();
+        read_aloud::assert_reading(id, &text);
+
+        click(cx, button);
+        assert!(cx.debug_bounds(pane).is_some());
+        assert!(cx.debug_bounds("body").is_none());
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.state.reading().unwrap().id, id);
+            assert!(!v.voice_can_read(id));
+        });
+        read_aloud::assert_stopped(&text);
+    }
+}
+
+#[gpui::test]
+fn a_notice_opens_a_reader_without_replacing_the_unfinished_message(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let account = store.list_accounts().unwrap()[0].id;
+    cx.update(crate::notify::identify);
+    let (view, rec, cx) = open_with(cx, store.clone());
+    cx.update(|window, cx| crate::notify::open_on_click(window, &view, cx));
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("draft@example.org");
+    let compose = compose_of(&view, cx).unwrap();
+    compose.update(cx, |c, cx| c.set_body_for_test("Still editing", cx));
+
+    let mail = deliver_new(&store, 31, "Test", "Incoming message");
+    let id = mail.message;
+    store.save_body(id, b"Subject: Incoming message\r\n\r\nNew body").unwrap();
+    rec.events.try_send(Event::NewMail { account, mail: vec![mail] }).unwrap();
+    cx.run_until_parked();
+    let tag = cx.shown_system_notifications()[0].tag.clone();
+    cx.simulate_system_notification_response(gpui::SystemNotificationResponse { tag, action_id: None });
+    cx.run_until_parked();
+
+    let mut windows = own_windows(&view, cx);
+    assert_eq!(windows.len(), 1);
+    let (opened, reader, own) = &mut windows[0];
+    assert_eq!(*opened, id);
+    assert!(own.debug_bounds("body").is_some());
+    reader.read_with(own, |r, _| assert_eq!(r.state.reading().unwrap().id, id));
+    assert_eq!(compose_of(&view, cx).as_ref(), Some(&compose));
+    compose.read_with(cx, |c, cx| {
+        assert_eq!(c.to_text(cx), "draft@example.org");
+        assert_eq!(c.fields(cx).3, "Still editing");
+    });
+}
+
+fn incoming_notice(store: &Store, rec: &crate::link::Recorder, cx: &mut VisualTestContext) -> MessageId {
+    let account = store.list_accounts().unwrap()[0].id;
+    let mail = deliver_new(store, 31, "Bart", "Incoming message");
+    let id = mail.message;
+    rec.events.try_send(Event::NewMail { account, mail: vec![mail] }).unwrap();
+    cx.run_until_parked();
+    id
+}
+
+fn click_notice(cx: &mut VisualTestContext) {
+    let tag = cx.shown_system_notifications().last().unwrap().tag.clone();
+    cx.simulate_system_notification_response(gpui::SystemNotificationResponse { tag, action_id: None });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn a_notice_reader_shows_a_late_download_after_an_earlier_failure(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    cx.update(crate::notify::identify);
+    let (view, rec, cx) = open_with(cx, store.clone());
+    cx.update(|window, cx| crate::notify::open_on_click(window, &view, cx));
+    cx.simulate_keystrokes("ctrl-n");
+    let message = incoming_notice(&store, &rec, cx);
+    click_notice(cx);
+    let mut windows = own_windows(&view, cx);
+    let (opened, reader, own) = &mut windows[0];
+    assert_eq!(*opened, message);
+    let downloads = rec.take().into_iter().filter(|cmd| *cmd == Command::FetchBody(message)).count();
+    assert_eq!(downloads, 1, "the reader joins the main window's download");
+
+    rec.events.try_send(Event::BodyFailed { message, error: "timeout".into() }).unwrap();
+    cx.run_until_parked();
+    reader.read_with(own, |r, _| assert_eq!(r.state.body, BodyView::Failed(message, "timeout".into())));
+
+    // Another request already in flight can still finish after this one timed out.
+    store.save_body(message, b"Subject: Incoming message\r\n\r\nArrived").unwrap();
+    rec.events.try_send(Event::BodyReady { message }).unwrap();
+    cx.run_until_parked();
+    assert!(own.debug_bounds("body").is_some());
+    reader.read_with(own, |r, _| {
+        assert!(matches!(&r.state.body, BodyView::Ready(id, b) if *id == message && b.text.contains("Arrived")));
+    });
+    view.read_with(cx, |v, _| assert!(matches!(&v.state.body, BodyView::Ready(id, _) if *id == message)));
+}
+
+#[gpui::test]
+fn typing_after_closing_a_notice_reader_keeps_editing_instead_of_archiving(cx: &mut TestAppContext) {
+    let (store, ..) = store_with_archive_and_junk();
+    cx.update(crate::notify::identify);
+    let (view, rec, cx) = open_with(cx, store.clone());
+    cx.update(|window, cx| crate::notify::open_on_click(window, &view, cx));
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("ann");
+    let draft = compose_of(&view, cx).unwrap();
+    let message = incoming_notice(&store, &rec, cx);
+    click_notice(cx);
+    let mut windows = own_windows(&view, cx);
+    let (opened, _, own) = &mut windows[0];
+    assert_eq!(*opened, message);
+    own.simulate_keystrokes("escape");
+    own.run_until_parked();
+    assert_eq!(cx.windows().len(), 1);
+
+    rec.take();
+    cx.simulate_keystrokes("a e");
+    assert!(moves_and_deletes(&rec).is_empty(), "typing in the recipient field must not archive mail");
+    cx.simulate_input("@example.org");
+    draft.read_with(cx, |d, cx| assert!(d.to_text(cx).ends_with("@example.org")));
+}
+
+#[gpui::test]
+fn a_notice_reveals_mail_even_when_both_windows_have_an_editor(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    cx.update(crate::notify::identify);
+    let (view, rec, cx) = open_with(cx, store.clone());
+    cx.update(|window, cx| crate::notify::open_on_click(window, &view, cx));
+    let message = incoming_notice(&store, &rec, cx);
+    store.save_body(message, b"From: Bart <sender@example.org>\r\nSubject: Incoming message\r\n\r\nHello").unwrap();
+    double_click(cx, "message-0");
+    let mut windows = own_windows(&view, cx);
+    let (opened, reader, own) = &mut windows[0];
+    assert_eq!(*opened, message);
+    own.simulate_keystrokes("ctrl-r");
+    own.simulate_input("Thanks!");
+    let reply = compose_of(reader, own).unwrap();
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("other@example.org");
+    let draft = compose_of(&view, cx).unwrap();
+
+    click_notice(cx);
+    assert_eq!(compose_of(&view, cx).as_ref(), Some(&draft));
+    assert_eq!(compose_of(reader, own).as_ref(), Some(&reply));
+    draft.read_with(cx, |d, cx| assert_eq!(d.to_text(cx), "other@example.org"));
+    reply.read_with(own, |r, cx| assert!(r.fields(cx).3.starts_with("Thanks!")));
+    let visible = own_windows(&view, cx)
+        .iter_mut()
+        .any(|(id, _, window)| *id == message && window.debug_bounds("body").is_some());
+    assert!(visible, "the notice must show the mail outside both editors");
+}
+
+#[gpui::test]
+fn a_notice_reveals_the_message_without_dismissing_settings(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    cx.update(crate::notify::identify);
+    let (view, rec, cx) = open_with(cx, store.clone());
+    cx.update(|window, cx| crate::notify::open_on_click(window, &view, cx));
+    let message = incoming_notice(&store, &rec, cx);
+    store.save_body(message, b"From: Bart <sender@example.org>\r\nSubject: Incoming message\r\n\r\nHello").unwrap();
+    open_settings_dialog(&view, cx);
+    click_notice(cx);
+    assert!(view.read_with(cx, |v, _| v.settings_view.is_some()));
+    let visible = own_windows(&view, cx)
+        .iter_mut()
+        .any(|(id, _, window)| *id == message && window.debug_bounds("body").is_some());
+    assert!(visible);
+}
+
+#[gpui::test]
+fn a_notice_reveals_the_message_above_the_key_list(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    cx.update(crate::notify::identify);
+    let (view, rec, cx) = open_with(cx, store.clone());
+    cx.update(|window, cx| crate::notify::open_on_click(window, &view, cx));
+    let message = incoming_notice(&store, &rec, cx);
+    store.save_body(message, b"From: Bart <sender@example.org>\r\nSubject: Incoming message\r\n\r\nHello").unwrap();
+    cx.simulate_keystrokes("f1");
+    assert!(cx.debug_bounds("key-list").is_some());
+    click_notice(cx);
+    assert!(cx.debug_bounds("key-list").is_some());
+    let visible = own_windows(&view, cx)
+        .iter_mut()
+        .any(|(id, _, window)| *id == message && window.debug_bounds("body").is_some());
+    assert!(visible);
+}
+
+#[gpui::test]
+fn a_notice_reveals_the_message_without_confirming_unsubscribe(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    cx.update(crate::notify::identify);
+    let (view, rec, cx) = open_with(cx, store.clone());
+    cx.update(|window, cx| crate::notify::open_on_click(window, &view, cx));
+    let body = b"From: News <news@example.org>\r\nList-Unsubscribe: <mailto:leave@example.org>\r\n\r\nNews";
+    open_first_with_body(&view, cx, body);
+    let at = center(cx, "unsubscribe");
+    cx.simulate_click(at, Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("unsubscribe-card").is_some());
+    let message = incoming_notice(&store, &rec, cx);
+    store.save_body(message, b"From: Bart <sender@example.org>\r\nSubject: Incoming message\r\n\r\nHello").unwrap();
+    click_notice(cx);
+    assert!(cx.debug_bounds("unsubscribe-card").is_some());
+    let visible = own_windows(&view, cx)
+        .iter_mut()
+        .any(|(id, _, window)| *id == message && window.debug_bounds("body").is_some());
+    assert!(visible);
+}

@@ -9,13 +9,7 @@ use crate::window_place::WindowPlace;
 impl MailView {
     /// Keep the window's place in the layout whenever it moves or changes size.
     pub fn remember_window_place(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        cx.observe_window_bounds(window, |view, window, _| {
-            // Minimizing moves the window out of sight and reads as "not maximized": keep what was there.
-            if !WindowPlace::is_minimized_spot(window.bounds()) {
-                view.window_moved(WindowPlace::from_bounds(window.window_bounds()));
-            }
-        })
-        .detach();
+        self.observe_mail_window(window, cx);
         // A move or a folder change just before quitting is not lost to the save timer.
         cx.on_app_quit(|view, _| {
             view.save_before_closing();
@@ -24,24 +18,105 @@ impl MailView {
         .detach();
     }
 
+    /// A minimized window may not render another frame. Cancel its timer on the move
+    /// itself. Activation also covers a restore without a change in client size.
+    pub(super) fn observe_mail_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.minimized = Self::is_minimized(window);
+        cx.observe_window_bounds(window, |view, window, cx| {
+            view.set_minimized(Self::is_minimized(window), cx);
+            if !view.reader && !view.minimized {
+                view.window_moved(WindowPlace::from_bounds(window.window_bounds()));
+            }
+        })
+        .detach();
+        cx.observe_window_activation(window, |view, window, cx| {
+            view.set_minimized(Self::is_minimized(window), cx);
+        })
+        .detach();
+    }
+
+    pub(super) fn is_minimized(window: &Window) -> bool {
+        #[cfg(windows)]
+        if let Ok(handle) = rustle_webpane::HasWindowHandle::window_handle(window)
+            && rustle_winshell::tray::is_minimized(handle.as_raw())
+        {
+            return true;
+        }
+        WindowPlace::is_minimized_spot(window.bounds())
+    }
+
+    pub(super) fn set_minimized(&mut self, minimized: bool, cx: &mut Context<Self>) {
+        if self.minimized != minimized {
+            self.minimized = minimized;
+            self.read_timer = None;
+            cx.notify();
+        }
+    }
+
     /// Save everything, and try once more a folder list save that failed.
     pub fn save_before_closing(&mut self) {
         self.save_layout_now();
         self.save_folder_list();
     }
 
+    /// A failed save vetoes the close before the engine or any other window goes away.
+    pub fn prepare_main_close(&mut self, cx: &mut Context<Self>) -> bool {
+        self.save_before_closing();
+        if !self.keep_drafts_before_closing(cx) {
+            return false;
+        }
+        self.send_held_delete();
+        self.close_readers(cx);
+        let ready = self.ready_to_close(cx);
+        if ready {
+            super::remove_taskbar_badge();
+            self.stop_engine_in_background();
+        }
+        ready
+    }
+
+    /// Give pending contact and group edits a chance to be saved before an exit or update.
+    pub(super) fn contact_blocks_exit(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.reader {
+            return false;
+        }
+        let Some(focus) = self.contacts.update(cx, |c, cx| c.finish_edits_before_exit(cx)) else { return false };
+        self.show_screen(super::Screen::Contacts, cx);
+        self.pending_focus = Some(focus);
+        true
+    }
+
     /// The main window closes for good: what is being written in it (or in a window of its
     /// own) is kept as a draft now, not after the next pause in typing that never comes.
-    pub fn keep_drafts_before_closing(&mut self, cx: &mut Context<Self>) {
-        let mut composes: Vec<_> = self.compose.as_deref().cloned().into_iter().collect();
-        composes.extend(self.popped.iter().map(|p| p.compose.clone()));
-        for compose in composes {
-            compose.update(cx, |c, cx| {
-                if !c.busy {
-                    c.save_draft(cx);
-                }
-            });
+    pub fn keep_drafts_before_closing(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.contact_blocks_exit(cx) {
+            return false;
         }
+        for compose in self.draft_editors(cx) {
+            if !compose.update(cx, |c, cx| c.can_close(cx)) {
+                self.state.status = crate::state::Status::Error("A draft could not be saved. Check its window.".into());
+                cx.notify();
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(super) fn draft_editors(&self, cx: &mut Context<Self>) -> Vec<gpui::Entity<crate::compose::ComposeView>> {
+        let mut editors: Vec<_> = self.compose.as_deref().cloned().into_iter().collect();
+        editors.extend(self.popped.iter().map(|p| p.compose.clone()));
+        if !self.reader {
+            // The main window is on GPUI's stack while deciding whether to close.
+            // Query only its registered readers, never re-enter the closing window.
+            for (_, reader) in &self.readers {
+                if let Ok(view) = reader.read(cx)
+                    && let Some(compose) = view.compose.as_deref()
+                {
+                    editors.push(compose.clone());
+                }
+            }
+        }
+        editors
     }
 
     pub(super) fn window_moved(&mut self, place: Option<WindowPlace>) {

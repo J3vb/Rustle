@@ -11,7 +11,11 @@ use crate::compose_logic::to_server_draft;
 impl ComposeView {
     /// Engine work that puts this version in the server's Drafts folder. A copy kept
     /// for another account before (the sender was changed) is removed there.
-    pub(super) fn server_copy(&mut self, cx: &App) -> Vec<Command> {
+    pub(super) fn server_copy(&mut self, cx: &App, revision: Option<String>) -> Vec<Command> {
+        // Never replace a complete server copy with one missing a temporarily unavailable file.
+        if self.missing_copies() || !self.saved_forward_ready() || self.files.iter().any(|(_, size)| size.is_none()) {
+            return Vec::new();
+        }
         let (Some(sender), Some(token)) = (self.sender().cloned(), self.server_token.clone()) else {
             return Vec::new();
         };
@@ -21,6 +25,11 @@ impl ComposeView {
         }
         let mut draft = to_server_draft(&self.seed, &self.typed(cx));
         draft.files = self.files.iter().map(|(p, _)| p.clone()).collect();
+        draft.saved_attachments = self.saved_attachments.clone();
+        draft.file_selection = self.file_selection;
+        draft.file_tokens = self.file_tokens.clone();
+        draft.file_placements = self.file_placements.clone();
+        draft.upload_revision = revision;
         draft.from = sender.alias_address();
         debug!(account = %sender.account, "draft goes to the server's Drafts folder");
         out.push(Command::SaveDraftOnServer { account: sender.account, draft: Box::new(draft), token });

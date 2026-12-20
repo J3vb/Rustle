@@ -33,6 +33,8 @@ pub(super) enum MenuItem {
     Delete,
     OpenWindow,
     CopyText,
+    Print,
+    ReadAloud,
     SaveEml,
     ViewSource,
     ToggleColumn(Column),
@@ -56,6 +58,7 @@ pub(super) enum MenuItem {
 impl MailView {
     pub(super) fn open_move_menu(&mut self, _: &OpenMoveMenu, _: &mut Window, cx: &mut Context<Self>) {
         if self.state.selection_len() > 0 {
+            self.menu_targets = self.state.selection();
             self.move_menu = !self.move_menu;
             self.snooze_menu = false;
             cx.notify();
@@ -65,6 +68,8 @@ impl MailView {
     /// Esc: close the move list; if none is open, go back from several selected rows to one.
     pub(super) fn open_menu(&mut self, at: gpui::Point<gpui::Pixels>, about: MenuAbout, cx: &mut Context<Self>) {
         self.move_menu = false;
+        self.snooze_menu = false;
+        self.menu_targets = if about == MenuAbout::Messages { self.state.selection() } else { Vec::new() };
         self.menu = Some(ContextMenu { at, about });
         cx.notify();
     }
@@ -100,6 +105,12 @@ impl MailView {
                     }
                     items.push((MenuItem::SaveEml, "menu-save-eml", "Save as .eml…"));
                     items.push((MenuItem::ViewSource, "menu-view-source", "View source"));
+                    if let Some(b) = self.print_button() {
+                        items.push((MenuItem::Print, "menu-print", b.label));
+                    }
+                    if let Some(b) = self.read_aloud_button() {
+                        items.push((MenuItem::ReadAloud, "menu-read-aloud", b.label));
+                    }
                 }
                 let all_read = self.state.selection_all(|m| m.flags.seen);
                 let all_flagged = self.state.selection_all(|m| m.flags.flagged);
@@ -123,12 +134,13 @@ impl MailView {
             }
             MenuAbout::Folder(id) => {
                 let Some(f) = self.state.folder(id) else { return items };
-                if f.selectable && f.unread > 0 {
+                let older = self.state.store().older_on_server(id).unwrap_or_default();
+                if f.selectable && (f.unread > 0 || older > 0) {
                     items.push((MenuItem::MarkFolderRead(id), "menu-mark-all-read", "Mark all read"));
                 }
                 items.push((MenuItem::NewFolder(f.account_id, Some(id)), "menu-new-folder", "New folder inside…"));
                 // Inbox, Sent, Trash and the like belong to the mail account.
-                if f.role.is_none() {
+                if f.selectable && f.role.is_none() {
                     items.push((MenuItem::RenameFolder(id), "menu-rename-folder", "Rename…"));
                     items.push((MenuItem::DeleteFolder(id), "menu-delete-folder", "Delete…"));
                 }
@@ -173,7 +185,11 @@ impl MailView {
     }
 
     pub(super) fn run_menu_item(&mut self, item: MenuItem, window: &mut Window, cx: &mut Context<Self>) {
-        self.menu = None;
+        let targets = std::mem::take(&mut self.menu_targets);
+        if self.menu.take().is_some_and(|menu| menu.about == MenuAbout::Messages) && targets != self.state.selection() {
+            self.state.status = Status::Error("The selection changed. Open the menu again.".into());
+            return cx.notify();
+        }
         match item {
             MenuItem::Reply => self.start_compose(ComposeKind::Reply, cx),
             MenuItem::ReplyAll => self.start_compose(ComposeKind::ReplyAll, cx),
@@ -182,10 +198,15 @@ impl MailView {
             MenuItem::ToggleFlag => self.toggle_flag(&ToggleFlag, window, cx),
             MenuItem::Archive => self.archive_message(&ArchiveMessage, window, cx),
             MenuItem::Spam => self.toggle_spam(cx),
-            MenuItem::Snooze => self.snooze_menu = true,
-            MenuItem::Move => self.move_menu = true,
+            MenuItem::Snooze | MenuItem::Move => {
+                self.menu_targets = targets;
+                self.snooze_menu = item == MenuItem::Snooze;
+                self.move_menu = item == MenuItem::Move;
+            }
             MenuItem::Delete => self.delete_message(&DeleteMessage, window, cx),
             MenuItem::OpenWindow => self.pop_out_selected(cx),
+            MenuItem::Print => self.print_open_mail(cx),
+            MenuItem::ReadAloud => self.toggle_read_aloud(cx),
             MenuItem::CopyText => self.copy_text(&CopyText, window, cx),
             MenuItem::SaveEml | MenuItem::ViewSource => {
                 if let Some(id) = self.state.selected().map(|m| m.id).filter(|_| self.state.selection_len() == 1) {
@@ -205,13 +226,13 @@ impl MailView {
                 self.ask_folder(FolderAsk::New { account, parent }, cx);
             }
             MenuItem::RenameFolder(folder) => {
-                if let Some(f) = self.state.folder(folder) {
-                    self.ask_folder(FolderAsk::Rename { folder, name: f.display_name() }, cx);
+                if let Some(f) = self.state.folder(folder).filter(|f| f.selectable && f.role.is_none()) {
+                    self.ask_folder(FolderAsk::Rename { folder: f.clone() }, cx);
                 }
             }
             MenuItem::DeleteFolder(folder) => {
-                if let Some(f) = self.state.folder(folder) {
-                    let ask = FolderAsk::Delete { folder, name: f.display_name(), to_trash: self.goes_to_trash(f) };
+                if let Some(f) = self.state.folder(folder).filter(|f| f.selectable && f.role.is_none()) {
+                    let ask = FolderAsk::Delete { folder: f.clone(), to_trash: self.goes_to_trash(f) };
                     self.ask_folder(ask, cx);
                 }
             }
@@ -225,7 +246,7 @@ impl MailView {
     /// account has no Trash, or the folder already sits inside it.
     pub(super) fn goes_to_trash(&self, folder: &rustle_domain::Folder) -> bool {
         let Some(tree) = self.state.accounts.iter().find(|t| t.account.id == folder.account_id) else { return false };
-        tree.folders.iter().find(|f| f.role == Some(FolderRole::Trash)).is_some_and(|trash| {
+        tree.folders.iter().find(|f| f.role == Some(FolderRole::Trash) && f.selectable).is_some_and(|trash| {
             let delimiter = trash.delimiter.clone().unwrap_or_default();
             delimiter.is_empty() || !folder.path.starts_with(&format!("{}{delimiter}", trash.path))
         })
@@ -276,7 +297,11 @@ impl MailView {
                         )
                     })
                     .child(text)
-                    .on_click(cx.listener(move |this, _, window, cx| this.run_menu_item(item, window, cx))),
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.menu == Some(menu) {
+                            this.run_menu_item(item, window, cx);
+                        }
+                    })),
             );
         }
         let close = cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
@@ -322,6 +347,16 @@ impl MailView {
     }
 
     /// The folder list under "Move to…".
+    /// The folder or time picker can outlive a row removed in another window.
+    pub(super) fn picker_still_applies(&mut self, cx: &mut Context<Self>) -> bool {
+        if std::mem::take(&mut self.menu_targets) == self.state.selection() {
+            return true;
+        }
+        self.state.status = Status::Error("The selection changed. Open the menu again.".into());
+        cx.notify();
+        false
+    }
+
     pub(super) fn render_move_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let targets = self.state.move_targets();
         let mut menu = div()

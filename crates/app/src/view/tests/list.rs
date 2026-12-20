@@ -80,6 +80,7 @@ fn the_end_of_the_list_shows_more_and_offers_older_mail(cx: &mut TestAppContext)
             subject: format!("Old {uid}"),
             from: None,
             to: vec![],
+            cc: Vec::new(),
             date: uid as i64,
             flags: Flags::default(),
             size: 1,
@@ -235,4 +236,26 @@ fn activity_panel_toggles(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("ctrl-`");
     view.read_with(cx, |v, _| assert!(v.layout.show_activity));
     assert!(cx.debug_bounds("activity-handle").is_some());
+}
+
+#[gpui::test]
+fn a_list_error_takes_precedence_over_the_older_mail_footer(cx: &mut TestAppContext) {
+    let (store, inbox, ..) = store_with_archive_and_junk();
+    store.set_older_on_server(inbox, 7).unwrap();
+    let (view, _rec, cx) = open_with(cx, store);
+    view.update(cx, |v, cx| {
+        assert_eq!(v.state.footer(), ListFooter::OlderOnServer(7));
+        v.state.list_failed(rustle_storage::StoreError::Io("offline".into()));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("list-load-error").is_some());
+    view.update(cx, |v, cx| {
+        assert!(v.state.load_older().is_empty());
+        v.state.reload();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("list-load-error").is_none());
+    view.read_with(cx, |v, _| assert_eq!(v.state.footer(), ListFooter::OlderOnServer(7)));
 }

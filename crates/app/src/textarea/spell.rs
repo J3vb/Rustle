@@ -2,7 +2,7 @@
 //! on one offers what may have been meant.
 
 use std::ops::Range;
-use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::prelude::*;
@@ -16,10 +16,10 @@ use crate::theme::Theme;
 const PAUSE: Duration = Duration::from_millis(300);
 
 pub(super) struct Spell {
-    checker: Rc<dyn SpellCheck>,
-    /// A check is planned for after a short pause, and whether that pause is over.
-    planned: bool,
-    due: bool,
+    checker: Arc<dyn SpellCheck>,
+    /// At most one timer or check per editor. Replacing the checker cancels its task.
+    pending: Option<gpui::Task<()>>,
+    failures: u32,
     /// The text the marks are for.
     checked: Option<SharedString>,
     wrong: Vec<Range<usize>>,
@@ -28,7 +28,9 @@ pub(super) struct Spell {
 
 pub(super) struct Menu {
     word: Range<usize>,
-    suggestions: Vec<String>,
+    suggestions: Option<Vec<String>>,
+    /// Closing or replacing the menu cancels the delivery of late suggestions.
+    _loading: gpui::Task<()>,
 }
 
 /// Split `pieces` (length, marks) where misspelled ranges start and end, and say for
@@ -74,8 +76,26 @@ pub(super) fn split<M: Copy>(pieces: &[(usize, M)], wrong: &[Range<usize>]) -> V
     out
 }
 
+/// Blank quoted lines with the same number of bytes, preserving UTF-8 offsets.
+fn check_text(checker: &dyn SpellCheck, text: &str) -> Option<Vec<Range<usize>>> {
+    if !text.lines().any(|line| line.trim_start().starts_with('>')) {
+        return checker.check(text);
+    }
+    let mut masked = String::with_capacity(text.len());
+    for (i, line) in text.split('\n').enumerate() {
+        if i > 0 {
+            masked.push('\n');
+        }
+        if line.trim_start().starts_with('>') {
+            masked.extend(std::iter::repeat_n(' ', line.len()));
+        } else {
+            masked.push_str(line);
+        }
+    }
+    checker.check(&masked)
+}
+
 impl TextArea {
-    /// Underline misspelled words with this checker; `None` turns it off.
     /// The text of a new mail: checked for spelling when that is on.
     pub fn message(cx: &mut Context<Self>) -> Self {
         let mut area = TextArea::new("Write your message", 5, cx).named("Message");
@@ -83,11 +103,11 @@ impl TextArea {
         area
     }
 
-    pub fn use_spell_checker(&mut self, checker: Option<Rc<dyn SpellCheck>>, cx: &mut Context<Self>) {
+    pub fn use_spell_checker(&mut self, checker: Option<Arc<dyn SpellCheck>>, cx: &mut Context<Self>) {
         self.spell = checker.map(|checker| Spell {
             checker,
-            due: false,
-            planned: false,
+            pending: None,
+            failures: 0,
             checked: None,
             wrong: Vec::new(),
             menu: None,
@@ -95,68 +115,49 @@ impl TextArea {
         cx.notify();
     }
 
-    /// Check again a short moment after the text changed, so typing never waits for it.
-    /// The first check (an opened draft or reply) happens at once. Called before drawing.
+    /// Drawing can schedule work but never waits for Windows. Sample the latest text after
+    /// the typing pause, and check it on the background executor.
     pub(super) fn refresh_spelling(&mut self, cx: &mut Context<Self>) {
         let Some(spell) = &mut self.spell else { return };
         if spell.checked.as_ref() == Some(&self.content) {
             return;
         }
         spell.menu = None;
-        // A first check that got no answer waits for its pause too (`planned`).
-        if (spell.checked.is_some() || spell.planned) && !spell.due {
-            Self::plan_spell_check(spell, cx);
+        if spell.pending.is_some() {
             return;
         }
-        spell.due = false;
-        let text = &self.content;
-        // Quoted lines (the mail being answered) are blanked with spaces of identical byte
-        // length so the checker skips them while keeping later UTF-8 byte offsets exact.
-        let lines = crate::textarea::line_ranges(text);
-        let has_quotes = lines.iter().any(|r| text[r.clone()].trim_start().starts_with('>'));
-        let checked = if has_quotes {
-            let mut masked = String::with_capacity(text.len());
-            for (i, r) in lines.into_iter().enumerate() {
-                if i > 0 {
-                    masked.push('\n');
-                }
-                if text[r.clone()].trim_start().starts_with('>') {
-                    masked.extend(std::iter::repeat_n(' ', r.len()));
-                } else {
-                    masked.push_str(&text[r]);
-                }
+        let delay = match spell.failures {
+            0 if spell.checked.is_none() => Duration::ZERO,
+            0 => PAUSE,
+            // A missing Windows language must not keep starting a worker several times a second.
+            n => PAUSE * 2u32.pow((n - 1).min(7)),
+        };
+        let checker = spell.checker.clone();
+        spell.pending = Some(cx.spawn(async move |this, cx| {
+            if !delay.is_zero() {
+                cx.background_executor().timer(delay).await;
             }
-            spell.checker.check(&masked)
-        } else {
-            spell.checker.check(text)
-        };
-        let Some(wrong) = checked else {
-            // Not checked this time (Windows' checker is busy): try again after a pause.
-            // The old marks stay until then.
-            Self::plan_spell_check(spell, cx);
-            return;
-        };
-        spell.wrong = wrong;
-        spell.checked = Some(self.content.clone());
+            let Ok(text) = this.update(cx, |area, _| area.content.clone()) else { return };
+            let input = text.clone();
+            let wrong = cx.background_spawn(async move { check_text(checker.as_ref(), &input) }).await;
+            let _ = this.update(cx, |area, cx| area.finish_check(text, wrong, cx));
+        }));
     }
 
-    /// A check after a short pause, unless one is planned already.
-    fn plan_spell_check(spell: &mut Spell, cx: &mut Context<Self>) {
-        if spell.planned {
-            return;
+    fn finish_check(&mut self, text: SharedString, wrong: Option<Vec<Range<usize>>>, cx: &mut Context<Self>) {
+        let Some(spell) = &mut self.spell else { return };
+        spell.pending = None;
+        if self.content == text {
+            if let Some(wrong) = wrong {
+                spell.wrong = wrong;
+                spell.checked = Some(text);
+                spell.failures = 0;
+            } else {
+                spell.failures = spell.failures.saturating_add(1);
+            }
         }
-        spell.planned = true;
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(PAUSE).await;
-            let _ = this.update(cx, |t, cx| {
-                if let Some(spell) = &mut t.spell {
-                    spell.planned = false;
-                    spell.due = true;
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        // A stale or failed check leaves the current text unchecked. The next frame retries it.
+        cx.notify();
     }
 
     /// The misspelled words to draw. The word being typed right now is left alone.
@@ -186,8 +187,18 @@ impl TextArea {
         let found = self.misspelled().into_iter().find(|r| r.start <= ix && ix <= r.end);
         let Some(spell) = &mut self.spell else { return };
         spell.menu = found.map(|word| {
-            let suggestions = spell.checker.suggest(&self.content[word.clone()]);
-            Menu { word, suggestions }
+            let text = self.content[word.clone()].to_string();
+            let checker = spell.checker.clone();
+            let loading = cx.spawn(async move |this, cx| {
+                let suggestions = cx.background_spawn(async move { checker.suggest(&text) }).await;
+                let _ = this.update(cx, |area, cx| {
+                    if let Some(menu) = area.spell.as_mut().and_then(|spell| spell.menu.as_mut()) {
+                        menu.suggestions = Some(suggestions);
+                        cx.notify();
+                    }
+                });
+            });
+            Menu { word, suggestions: None, _loading: loading }
         });
         if spell.menu.is_some() {
             window.focus(&self.focus_handle, cx);
@@ -212,20 +223,29 @@ impl TextArea {
             // Drop pre-edit byte offsets immediately and check again on the next frame, even if a timer is planned.
             spell.wrong.clear();
             spell.checked = None;
-            spell.due = true;
+            spell.pending = None;
+            spell.failures = 0;
         }
     }
 
     fn add_to_dictionary(&mut self, word: Range<usize>, cx: &mut Context<Self>) {
         let Some(spell) = &mut self.spell else { return };
-        if let Some(text) = self.content.get(word) {
-            spell.checker.add(text);
-            tracing::info!("word added to the dictionary");
-        }
+        let Some(text) = self.content.get(word).map(str::to_string) else { return };
+        let checker = spell.checker.clone();
         spell.menu = None;
         spell.wrong.clear();
         spell.checked = None;
-        spell.due = true;
+        spell.failures = 0;
+        spell.pending = Some(cx.spawn(async move |this, cx| {
+            cx.background_spawn(async move { checker.add(&text) }).await;
+            tracing::info!("word submitted to the dictionary");
+            let _ = this.update(cx, |area, cx| {
+                if let Some(spell) = &mut area.spell {
+                    spell.pending = None;
+                    cx.notify();
+                }
+            });
+        }));
         cx.notify();
     }
 
@@ -248,10 +268,12 @@ impl TextArea {
             .rounded(px(4.))
             .shadow_md()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-        if menu.suggestions.is_empty() {
-            list = list.child(div().px_3().py_1().text_color(Theme::muted()).child("No suggestions"));
+        let suggestions = menu.suggestions.as_deref().unwrap_or_default();
+        if suggestions.is_empty() {
+            let label = if menu.suggestions.is_none() { "Checking…" } else { "No suggestions" };
+            list = list.child(div().px_3().py_1().text_color(Theme::muted()).child(label));
         }
-        for (i, s) in menu.suggestions.iter().enumerate() {
+        for (i, s) in suggestions.iter().enumerate() {
             let (w, s) = (word.clone(), s.clone());
             list = list.child(
                 div()
@@ -286,7 +308,8 @@ impl TextArea {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
 
@@ -295,18 +318,17 @@ mod tests {
     /// Knows one wrong word, "helo", and remembers what was added.
     #[derive(Default)]
     struct Fake {
-        added: RefCell<Vec<String>>,
+        added: Mutex<Vec<String>>,
         /// This many checks get no answer first (the checker is busy).
-        busy: std::cell::Cell<usize>,
+        busy: AtomicUsize,
     }
 
     impl SpellCheck for Fake {
         fn check(&self, text: &str) -> Option<Vec<Range<usize>>> {
-            if self.busy.get() > 0 {
-                self.busy.set(self.busy.get() - 1);
+            if self.busy.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() {
                 return None;
             }
-            if self.added.borrow().iter().any(|w| w == "helo") {
+            if self.added.lock().unwrap().iter().any(|w| w == "helo") {
                 return Some(Vec::new());
             }
             Some(text.match_indices("helo").map(|(i, w)| i..i + w.len()).collect())
@@ -315,7 +337,7 @@ mod tests {
             vec!["hello".into(), "help".into()]
         }
         fn add(&self, word: &str) {
-            self.added.borrow_mut().push(word.into());
+            self.added.lock().unwrap().push(word.into());
         }
     }
 
@@ -329,12 +351,12 @@ mod tests {
         }
     }
 
-    fn open(cx: &mut TestAppContext, fake: Rc<Fake>) -> (Entity<TextArea>, &mut VisualTestContext) {
+    fn open(cx: &mut TestAppContext, fake: Arc<Fake>) -> (Entity<TextArea>, &mut VisualTestContext) {
         cx.update(|cx| cx.bind_keys(crate::textarea::key_bindings()));
         let (host, cx) = cx.add_window_view(|_, cx| Host {
             area: cx.new(|cx| {
                 let mut area = TextArea::new("Write here", 0, cx);
-                area.use_spell_checker(Some(fake as Rc<dyn SpellCheck>), cx);
+                area.use_spell_checker(Some(fake as Arc<dyn SpellCheck>), cx);
                 area
             }),
         });
@@ -352,8 +374,29 @@ mod tests {
     }
 
     #[gpui::test]
+    fn drawing_only_schedules_a_check_and_late_results_do_not_overwrite_edits(cx: &mut TestAppContext) {
+        let (area, cx) = open(cx, Arc::new(Fake::default()));
+        area.update(cx, |area, cx| {
+            area.set_text("helo world", 10, cx);
+            area.use_spell_checker(Some(Arc::new(Fake::default())), cx);
+            area.refresh_spelling(cx);
+            let spell = area.spell.as_ref().unwrap();
+            assert!(spell.pending.is_some());
+            assert!(spell.checked.is_none(), "no answer needed to draw the frame");
+            area.set_text("hello there", 11, cx);
+            area.finish_check("helo world".into(), Some(vec![0..4, 5..10]), cx);
+            assert!(area.spell.as_ref().unwrap().checked.is_none());
+        });
+        pause(cx);
+        area.read_with(cx, |area, _| {
+            assert_eq!(area.spell.as_ref().unwrap().checked.as_deref(), Some("hello there"));
+            assert!(area.misspelled().is_empty());
+        });
+    }
+
+    #[gpui::test]
     fn quoted_lines_are_not_checked(cx: &mut TestAppContext) {
-        let (area, cx) = open(cx, Rc::new(Fake::default()));
+        let (area, cx) = open(cx, Arc::new(Fake::default()));
         cx.simulate_input("ok");
         cx.simulate_keystrokes("enter");
         cx.simulate_input("> helo from you");
@@ -363,7 +406,7 @@ mod tests {
 
     #[gpui::test]
     fn quoted_utf8_lines_preserve_later_misspelled_offsets(cx: &mut TestAppContext) {
-        let (area, cx) = open(cx, Rc::new(Fake::default()));
+        let (area, cx) = open(cx, Arc::new(Fake::default()));
         cx.simulate_input("> Café helo résumé");
         cx.simulate_keystrokes("enter");
         cx.simulate_input("helo ok");
@@ -379,7 +422,7 @@ mod tests {
     /// in the middle of a letter until the next check.
     #[gpui::test]
     fn marks_after_an_edit_wait_for_the_next_check(cx: &mut TestAppContext) {
-        let (area, cx) = open(cx, Rc::new(Fake::default()));
+        let (area, cx) = open(cx, Arc::new(Fake::default()));
         cx.simulate_input("a éé helo x");
         pause(cx);
         assert_eq!(area.read_with(cx, |a, _| a.misspelled()), vec![7..11]);
@@ -395,7 +438,7 @@ mod tests {
     /// Thunderbird comparison, Dec 2026: no spell check while writing.
     #[gpui::test]
     fn a_wrong_word_is_marked_once_typed_and_a_suggestion_replaces_it(cx: &mut TestAppContext) {
-        let (area, cx) = open(cx, Rc::new(Fake::default()));
+        let (area, cx) = open(cx, Arc::new(Fake::default()));
         cx.simulate_input("helo");
         pause(cx);
         assert!(area.read_with(cx, |a, _| a.misspelled().is_empty()), "the word being typed is left alone");
@@ -429,20 +472,20 @@ mod tests {
     /// and the text was not checked again until the user typed.
     #[gpui::test]
     fn a_check_without_an_answer_is_tried_again(cx: &mut TestAppContext) {
-        let fake = Rc::new(Fake::default());
-        fake.busy.set(2);
+        let fake = Arc::new(Fake::default());
+        fake.busy.store(2, Ordering::Relaxed);
         let (area, cx) = open(cx, fake.clone());
         cx.simulate_input("helo there");
         pause(cx);
         pause(cx);
         pause(cx);
-        assert_eq!(fake.busy.get(), 0, "both unanswered checks were asked");
+        assert_eq!(fake.busy.load(Ordering::Relaxed), 0, "both unanswered checks were asked");
         assert_eq!(area.read_with(cx, |a, _| a.misspelled()), vec![0..4], "then checked without typing");
     }
 
     #[gpui::test]
     fn add_to_dictionary_stops_the_marks(cx: &mut TestAppContext) {
-        let fake = Rc::new(Fake::default());
+        let fake = Arc::new(Fake::default());
         let (area, cx) = open(cx, fake.clone());
         cx.simulate_input("helo you");
         pause(cx);
@@ -456,7 +499,7 @@ mod tests {
         let add = cx.debug_bounds("spell-add").unwrap().center();
         cx.simulate_click(add, Modifiers::none());
         cx.run_until_parked();
-        assert_eq!(*fake.added.borrow(), vec!["helo".to_string()]);
+        assert_eq!(*fake.added.lock().unwrap(), vec!["helo".to_string()]);
         assert!(area.read_with(cx, |a, _| a.misspelled().is_empty()));
     }
 
@@ -473,7 +516,7 @@ mod tests {
 
     #[gpui::test]
     fn picking_suggestion_while_checker_is_busy_never_panics_on_utf8(cx: &mut TestAppContext) {
-        let fake = Rc::new(Fake::default());
+        let fake = Arc::new(Fake::default());
         let (area, cx) = open(cx, fake.clone());
         cx.simulate_input("helo café helo ");
         pause(cx);
@@ -487,7 +530,7 @@ mod tests {
         });
         cx.simulate_mouse_down(word, MouseButton::Right, Modifiers::none());
         cx.run_until_parked();
-        fake.busy.set(1);
+        fake.busy.store(1, Ordering::Relaxed);
         let pick = cx.debug_bounds("spell-suggestion-0").unwrap().center();
         cx.simulate_click(pick, Modifiers::none());
         cx.run_until_parked();

@@ -34,7 +34,7 @@ fn an_invitation_from_someone_else_than_the_organizer_asks_before_answering(cx: 
     let confirm = center(cx, "invite-confirm");
     cx.simulate_click(confirm, Modifiers::none());
     match &rec.take()[..] {
-        [Command::Send { draft, .. }, Command::WriteInviteAnswer { .. }] => {
+        [Command::WriteInviteAnswer { draft, .. }] => {
             assert_eq!(draft.to, vec!["ann@example.org".to_string()])
         }
         other => panic!("expected the answer mail and the calendar change, got {other:?}"),
@@ -50,7 +50,7 @@ fn an_invitation_from_the_organizer_answers_at_once_and_shows_no_warning(cx: &mu
     rec.take();
     let accept = center(cx, "invite-accept");
     cx.simulate_click(accept, Modifiers::none());
-    assert!(matches!(&rec.take()[..], [Command::Send { .. }, Command::WriteInviteAnswer { .. }]));
+    assert!(matches!(&rec.take()[..], [Command::WriteInviteAnswer { .. }]));
     assert!(cx.debug_bounds("invite-confirm").is_none());
 }
 

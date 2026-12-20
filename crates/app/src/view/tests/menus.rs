@@ -101,6 +101,8 @@ fn right_click_on_a_folder_makes_renames_and_deletes_folders(cx: &mut TestAppCon
     let folders = store.list_folders(acc).unwrap();
     let id = |path: &str| folders.iter().find(|f| f.path == path).unwrap().id;
     let (inbox, old) = (id("INBOX"), id("Archive/2026"));
+    store.set_uid_validity(old, 23).unwrap();
+    let shown = store.folder(old).unwrap();
     let (view, rec, cx) = open_with(cx, store);
     rec.take();
     let folder_items = ["menu-mark-all-read", "menu-new-folder", "menu-rename-folder", "menu-delete-folder"];
@@ -131,12 +133,12 @@ fn right_click_on_a_folder_makes_renames_and_deletes_folders(cx: &mut TestAppCon
     assert_eq!(typed, "2026");
     cx.simulate_input("Last year");
     pick(cx, "folder-dialog-ok");
-    assert_eq!(rec.take(), vec![Command::RenameFolder { folder: old, name: "Last year".into() }]);
+    assert_eq!(rec.take(), vec![Command::RenameFolder { folder: shown.clone(), name: "Last year".into() }]);
 
     // Delete asks first and says where the mail goes.
     right_click(cx, "folder-Archive/2026");
     pick(cx, "menu-delete-folder");
-    assert_eq!(asked(&view, cx), Some(FolderAsk::Delete { folder: old, name: "2026".into(), to_trash: true }));
+    assert_eq!(asked(&view, cx), Some(FolderAsk::Delete { folder: shown.clone(), to_trash: true }));
     pick(cx, "folder-dialog-cancel");
     assert!(rec.take().is_empty() && cx.debug_bounds("folder-dialog").is_none());
     right_click(cx, "folder-Archive/2026");
@@ -145,8 +147,13 @@ fn right_click_on_a_folder_makes_renames_and_deletes_folders(cx: &mut TestAppCon
     assert!(rec.take().is_empty() && cx.debug_bounds("folder-dialog").is_none(), "Esc cancels too");
     right_click(cx, "folder-Archive/2026");
     pick(cx, "menu-delete-folder");
+    // A sync replaced the mailbox while the question was on screen.
+    view.update(cx, |v, _| {
+        v.state.store().set_uid_validity(old, 24).unwrap();
+        v.state.reload();
+    });
     pick(cx, "folder-dialog-ok");
-    assert_eq!(rec.take(), vec![Command::DeleteFolder(old)]);
+    assert_eq!(rec.take(), vec![Command::DeleteFolder(shown)]);
 
     // What the engine answers shows in the sidebar and the status line.
     view.read_with(cx, |v, _| v.state.store().remove_folder(old).unwrap());
@@ -187,4 +194,55 @@ fn right_click_on_an_account_offers_a_new_folder_and_a_sync(cx: &mut TestAppCont
     // After the dialog the keyboard works in the list again.
     cx.simulate_keystrokes("down");
     view.read_with(cx, |v, _| assert_eq!(v.state.selected_message, Some(0)));
+}
+
+#[gpui::test]
+fn a_message_menu_cannot_delete_a_different_selection(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail_and_trash());
+    right_click(cx, "message-0");
+    rec.take();
+    view.update(cx, |v, cx| {
+        v.state.select_all();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| assert!(v.state.selection_len() > 1));
+    pick(cx, "menu-delete");
+    assert!(moves_and_deletes(&rec).is_empty());
+    view.read_with(cx, |v, _| assert!(v.menu.is_none() && v.state.selection_len() > 1));
+}
+
+#[gpui::test]
+fn a_nonselectable_parent_offers_creation_but_no_rename_or_delete(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let account = store.list_accounts().unwrap()[0].id;
+    let parent = store.upsert_folder(account, "Archive", Some("/"), None).unwrap();
+    store.set_folder_selectable(account, "Archive", false).unwrap();
+    let (view, _rec, cx) = open_with(cx, store);
+    view.read_with(cx, |v, _| {
+        let items: Vec<_> = v.menu_items(MenuAbout::Folder(parent)).into_iter().map(|(_, key, _)| key).collect();
+        assert!(items.contains(&"menu-new-folder"));
+        assert!(!items.contains(&"menu-rename-folder"));
+        assert!(!items.contains(&"menu-delete-folder"));
+        assert!(!items.contains(&"menu-mark-all-read"));
+    });
+}
+
+#[gpui::test]
+fn a_folder_picker_cannot_move_a_new_selection(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail_and_trash());
+    double_click(cx, "message-0");
+    let mut windows = own_windows(&view, cx);
+    let (id, _, own) = &mut windows[0];
+    right_click(cx, "message-0");
+    pick(cx, "menu-move");
+    assert!(cx.debug_bounds("move-to-Archive/2026").is_some());
+    own.simulate_keystrokes("delete");
+    cx.run_until_parked();
+    assert_eq!(moves_and_deletes(&rec), vec![Command::Delete(vec![*id])]);
+    view.read_with(cx, |v, _| assert_ne!(v.state.selected().unwrap().id, *id));
+    if cx.debug_bounds("move-to-Archive/2026").is_some() {
+        click(cx, "move-to-Archive/2026");
+    }
+    assert!(moves_and_deletes(&rec).is_empty());
 }

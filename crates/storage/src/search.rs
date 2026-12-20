@@ -43,6 +43,9 @@ pub struct SearchQuery {
     pub tags: u16,
     /// `in:name`: folder names (lower case; `_` stands for a space); the mail must be in one of them.
     pub folders: Vec<String>,
+    /// Exact sender or recipient addresses from a contact's Show mail action.
+    pub correspondents: Vec<String>,
+    pub too_long: bool,
 }
 
 impl SearchQuery {
@@ -74,6 +77,7 @@ impl SearchQuery {
                 term.chars().map(|c| if c.is_alphanumeric() || is_combining_mark(c) { c } else { ' ' }).collect();
             for token in cleaned.split_whitespace() {
                 if parts.len() >= MAX_SEARCH_TOKENS {
+                    q.too_long = true;
                     break;
                 }
                 let phrase = format!("\"{token}\"*");
@@ -95,6 +99,7 @@ impl SearchQuery {
             ("is", "unread") => self.unread = Some(true),
             ("is", "read") => self.unread = Some(false),
             ("is", "flagged" | "starred") => self.flagged = true,
+            ("with", v) if v.contains('@') => self.correspondents.push(v.to_string()),
             ("in", v) if !v.is_empty() => self.folders.push(v.to_string()),
             ("tag", v) => match TAGS.iter().position(|t| t.name.eq_ignore_ascii_case(v)) {
                 Some(i) => self.tags |= 1 << i,
@@ -115,7 +120,7 @@ impl SearchQuery {
 }
 
 /// Cap FTS5 query clauses so pasting a huge text block cannot stall SQLite.
-const MAX_SEARCH_TOKENS: usize = 32;
+const MAX_SEARCH_TOKENS: usize = 128;
 
 /// True for Unicode combining diacritical marks (used in NFD text such as `e\u{0301}`).
 fn is_combining_mark(c: char) -> bool {
@@ -224,14 +229,157 @@ pub(crate) fn scope_condition(scope: &SearchScope, args: &mut Vec<rusqlite::type
     }
 }
 
+type SearchRow = ((i64, Option<String>), u8, rustle_domain::MessageSummary);
+
+/// Keep scanning until a full page of distinct messages is available. Preserve the existing
+/// preference for a normal folder over All Mail or Trash when copies appear together.
+pub(super) fn unique_results(
+    rows: impl Iterator<Item = rusqlite::Result<SearchRow>>,
+    limit: usize,
+) -> crate::Result<Vec<rustle_domain::MessageSummary>> {
+    let mut best = std::collections::HashMap::<(i64, String), (usize, u8)>::new();
+    let mut kept = Vec::new();
+    for (ix, row) in rows.enumerate() {
+        if ix >= limit.saturating_mul(4) && kept.len() >= limit {
+            break;
+        }
+        let ((account, mid), rank, mail) = row?;
+        if let Some(mid) = mid.filter(|m| !m.trim().is_empty()) {
+            match best.entry((account, mid)) {
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    let (at, previous) = entry.get_mut();
+                    if rank < *previous {
+                        kept[*at] = (ix, mail);
+                        *previous = rank;
+                    }
+                    continue;
+                }
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert((kept.len(), rank));
+                }
+            }
+        }
+        kept.push((ix, mail));
+    }
+    kept.sort_unstable_by_key(|(ix, _)| *ix);
+    Ok(kept.into_iter().take(limit).map(|(_, mail)| mail).collect())
+}
+
 /// The FTS5 query for the words of `input` (filters left out).
 pub fn search_query(input: &str) -> Option<String> {
-    SearchQuery::parse(input).and_then(|q| q.words)
+    SearchQuery::parse(input).filter(|q| !q.too_long).and_then(|q| q.words)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_pages_count_unique_messages_and_match_addresses_only_in_headers() {
+        use crate::Store;
+        use crate::tests::sample_config;
+        use rustle_domain::{Address, Flags, FolderRole, MessageHeaders};
+
+        let store = Store::open_in_memory().unwrap();
+        let acc = store.insert_account(&sample_config("me@example.org")).unwrap();
+        let inbox = store.upsert_folder(acc, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+        let mail = |uid: u32, mid: u32| MessageHeaders {
+            uid,
+            subject: "Quoted anna@example.org".into(),
+            from: Some(Address { name: None, email: "joanna@example.org".into() }),
+            to: vec![Address { name: None, email: "work@example.org".into() }],
+            cc: Vec::new(),
+            date: i64::from(uid),
+            flags: Flags::default(),
+            size: 10,
+            message_id_header: Some(format!("<m{mid}@x>")),
+            has_attachments: false,
+            references: Vec::new(),
+        };
+        let mut rows: Vec<_> = (2..=13).map(|uid| mail(uid, 1)).collect();
+        rows.push(mail(1, 2));
+        store.upsert_messages(inbox, &rows).unwrap();
+        assert_eq!(store.search("quoted", 2).unwrap().len(), 2);
+        assert!(store.search("with:anna@example.org", 2).unwrap().is_empty());
+        assert_eq!(store.search("with:WORK@example.org", 2).unwrap().len(), 2);
+        assert_eq!(store.search("with:joanna@example.org", 2).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn show_mail_compares_unicode_addresses_in_both_headers() {
+        use rustle_domain::{Address, FolderRole, MessageHeaders};
+
+        let store = crate::Store::open_in_memory().unwrap();
+        let acc = store.insert_account(&crate::tests::sample_config("me@example.org")).unwrap();
+        let inbox = store.upsert_folder(acc, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+        let mail = MessageHeaders {
+            uid: 1,
+            subject: "From info@example.org".into(),
+            from: Some(Address { name: None, email: "info@MÜLLER.de".into() }),
+            to: vec![Address { name: None, email: "info@ÉCOLE.fr".into() }],
+            cc: Vec::new(),
+            date: 1,
+            flags: Default::default(),
+            size: 10,
+            message_id_header: None,
+            has_attachments: false,
+            references: Vec::new(),
+        };
+        store.upsert_messages(inbox, &[mail]).unwrap();
+        assert_eq!(store.search("with:info@müller.de", 2).unwrap().len(), 1);
+        assert_eq!(store.search("with:info@École.fr", 2).unwrap().len(), 1);
+        assert!(store.search("with:info@example.org", 2).unwrap().is_empty());
+    }
+
+    #[test]
+    fn show_mail_survives_corrupt_recipients_in_another_account() {
+        // A string that itself looks like JSON must never count as an address.
+        let quoted = r#"["{\"email\":\"work@example.org\"}"]"#;
+        check_other_recipients(&["{", quoted, r#"{"a":{"email":"work@example.org"}}"#]);
+    }
+
+    #[test]
+    fn show_mail_ignores_non_text_email_fields_in_another_account() {
+        check_other_recipients(&[r#"[{"email":42}]"#, r#"[{"email":true}]"#, r#"[{"email":1.5}]"#]);
+    }
+
+    fn check_other_recipients(samples: &[&str]) {
+        use rustle_domain::{Address, FolderRole, MessageHeaders};
+
+        let store = crate::Store::open_in_memory().unwrap();
+        let mut folders = Vec::new();
+        for email in ["one@example.org", "two@example.org"] {
+            let acc = store.insert_account(&crate::tests::sample_config(email)).unwrap();
+            let inbox = store.upsert_folder(acc, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+            let mail = MessageHeaders {
+                uid: 1,
+                subject: email.into(),
+                from: None,
+                to: vec![Address { name: None, email: "work@example.org".into() }],
+                cc: Vec::new(),
+                date: 1,
+                flags: Default::default(),
+                size: 10,
+                message_id_header: None,
+                has_attachments: false,
+                references: Vec::new(),
+            };
+            store.upsert_messages(inbox, &[mail]).unwrap();
+            folders.push(inbox);
+        }
+        for &broken in samples {
+            store
+                .conn()
+                .execute(
+                    "UPDATE messages SET to_json = ?1 WHERE folder_id = ?2",
+                    rusqlite::params![broken, folders[1].0],
+                )
+                .unwrap();
+            let hits = store.search("with:work@example.org", 10).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].subject, "one@example.org");
+        }
+    }
 
     #[test]
     fn filters_are_taken_out_of_the_words() {
@@ -320,6 +468,7 @@ mod tests {
             subject: format!("Offerte {uid}"),
             from: Some(Address { name: Some("Anna".into()), email: "anna@example.be".into() }),
             to: vec![],
+            cc: Vec::new(),
             date: 1_000 + uid as i64,
             flags: Flags { tags, ..Default::default() },
             size: 10,
@@ -376,6 +525,7 @@ mod tests {
             subject: subject.into(),
             from: Some(Address { name: Some("Bert".into()), email: "bert@example.be".into() }),
             to: vec![],
+            cc: Vec::new(),
             date: 1_000 + uid as i64,
             flags: Flags::default(),
             size: 10,
@@ -414,6 +564,7 @@ mod tests {
                     subject: "Hello".into(),
                     from: Some(Address { name: Some("Bert".into()), email: "bert@example.be".into() }),
                     to: vec![Address { name: None, email: "anna@example.be".into() }],
+                    cc: Vec::new(),
                     date: 1_000,
                     flags: Flags::default(),
                     size: 10,
@@ -438,9 +589,12 @@ mod tests {
         let nfd = "cafe\u{0301}";
         assert_eq!(search_query(nfd), Some(format!(r#""{nfd}"*"#)));
 
-        // Over 32 words should be capped cleanly so FTS5 never hits expression-depth limits.
+        // The entire query is used, or a very large paste is rejected explicitly.
         let many: String = (0..60).map(|i| format!("w{i}")).collect::<Vec<_>>().join(" ");
         let parsed = search_query(&many).unwrap();
-        assert_eq!(parsed.split(" AND ").count(), 32);
+        assert_eq!(parsed.split(" AND ").count(), 60);
+        let too_long = "x ".repeat(MAX_SEARCH_TOKENS + 1);
+        assert!(search_query(&too_long).is_none());
+        assert!(crate::Store::open_in_memory().unwrap().search(&too_long, 10).is_err());
     }
 }

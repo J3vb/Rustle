@@ -9,6 +9,16 @@ pub const RELEASES_URL: &str = "https://github.com/J3vb/Rustle/releases";
 /// A new bug report.
 pub const NEW_ISSUE_URL: &str = "https://github.com/J3vb/Rustle/issues/new";
 
+/// Shipped inside the standalone executable, also available while offline.
+pub const LICENSES: &str = concat!(
+    "Rustle\n\n",
+    include_str!("../../../LICENSE"),
+    "\n\nAtkinson Hyperlegible\n\n",
+    include_str!("../../../assets/fonts/AtkinsonHyperlegible-LICENSE.txt"),
+    "\n\nOpenDyslexic\n\n",
+    include_str!("../../../assets/fonts/OpenDyslexic-LICENSE.txt"),
+);
+
 /// The notes of one release.
 pub fn release_url(version: &str) -> String {
     format!("{RELEASES_URL}/tag/v{version}")
@@ -34,6 +44,14 @@ pub fn platform() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn about_includes_the_app_and_both_font_notices() {
+        assert!(LICENSES.contains("Permission is hereby granted"));
+        assert!(LICENSES.contains("Braille Institute of America"));
+        assert!(LICENSES.contains("Abbie Gonzalez"));
+        assert_eq!(LICENSES.matches("SIL OPEN FONT LICENSE Version 1.1").count(), 2);
+    }
 
     #[test]
     fn links_point_at_the_repo_the_updater_reads() {

@@ -195,6 +195,40 @@ fn the_dialog_lists_browser_errors_and_the_browser_can_be_opened_again(cx: &mut 
 }
 
 #[gpui::test]
+fn an_invalid_browser_retry_still_allows_switching_to_an_app_password(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    view.update(cx, |v, cx| v.open_form(Mode::Add, cx));
+    cx.run_until_parked();
+    cx.simulate_input("me@gmail.com");
+    cx.simulate_keystrokes("enter");
+    assert!(matches!(&rec.take()[..], [Command::AddAccount { password: None, .. }]));
+    let attempt = view.read_with(cx, |v, _| v.form_attempt.clone().unwrap());
+
+    // A local validation error on retry cannot finish the browser request already in flight.
+    cx.simulate_keystrokes("ctrl-a backspace");
+    let retry = center(cx, "form-submit");
+    cx.simulate_click(retry, Modifiers::none());
+    assert!(rec.take().is_empty());
+    assert!(cx.debug_bounds("form-error").is_some());
+    assert!(cx.debug_bounds("form-busy").is_some());
+    assert_eq!(view.read_with(cx, |v, _| v.form_attempt.clone()), Some(attempt.clone()));
+
+    let choice = center(cx, "gmail-app-password");
+    cx.simulate_click(choice, Modifiers::none());
+    assert!(view.read_with(cx, |v, _| v.form_attempt.is_none()));
+    assert!(cx.debug_bounds("form-busy").is_none());
+    assert!(cx.debug_bounds("form-error").is_none());
+    cx.simulate_input("new app password");
+    let result = Box::new(Event::AccountAdded { account: rustle_domain::AccountId(9) });
+    rec.events.try_send(Event::SetupFinished { attempt, result }).unwrap();
+    cx.run_until_parked();
+    let form = form_of(&view, cx).expect("a late browser response must not close the dialog");
+    let values = form.read_with(cx, |f, cx| f.values(cx));
+    assert!(values.app_password && values.email.is_empty());
+    assert_eq!(values.password, "new app password");
+}
+
+#[gpui::test]
 fn account_dialog_signs_in_again_or_removes(cx: &mut TestAppContext) {
     let (view, rec, cx) = open_with(cx, store_with_mail());
     let id = view.read_with(cx, |v, _| v.state.accounts[0].account.id);
@@ -214,6 +248,7 @@ fn account_dialog_signs_in_again_or_removes(cx: &mut TestAppContext) {
     let remove = center(cx, "form-remove");
     cx.simulate_click(remove, Modifiers::none());
     assert!(rec.take().is_empty(), "first click only asks to confirm");
+    let remove = center(cx, "form-remove");
     cx.simulate_click(remove, Modifiers::none());
     assert_eq!(rec.take(), vec![Command::RemoveAccount(id)]);
 }
@@ -239,4 +274,95 @@ fn switching_from_gmail_app_password_to_imap_keeps_spaces(cx: &mut TestAppContex
         [Command::AddAccount { password: Some(p), .. }] => assert_eq!(p.expose(), "my pass word"),
         other => panic!("expected AddAccount with unstripped IMAP password, got {other:?}"),
     }
+}
+
+#[gpui::test]
+fn cancelling_rejects_late_results_even_for_a_second_add_dialog(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    view.update(cx, |v, cx| v.open_form(Mode::Add, cx));
+    cx.run_until_parked();
+    cx.simulate_input("one@outlook.com");
+    cx.simulate_keystrokes("enter");
+    let old = view.read_with(cx, |v, _| v.form_attempt.clone().unwrap());
+    cx.simulate_keystrokes("escape");
+    assert!(form_of(&view, cx).is_none());
+    view.update(cx, |v, cx| v.open_form(Mode::Add, cx));
+    cx.run_until_parked();
+    cx.simulate_input("two@outlook.com");
+    cx.simulate_keystrokes("enter");
+    for event in [
+        Event::AccountSetupFailed { account: None, error: "old error".into() },
+        Event::AccountAdded { account: rustle_domain::AccountId(9) },
+    ] {
+        rec.events.try_send(Event::SetupFinished { attempt: old.clone(), result: Box::new(event) }).unwrap();
+    }
+    cx.run_until_parked();
+    let form = form_of(&view, cx).expect("the second dialog stays open");
+    form.read_with(cx, |f, _| assert!(f.error.is_none() && f.busy));
+}
+
+fn confirm_removal_and_close(
+    view: &Entity<MailView>,
+    cx: &mut VisualTestContext,
+) -> rustle_engine::setup::SetupAttempt {
+    let gear = center(cx, "account-settings-1");
+    cx.simulate_click(gear, Modifiers::none());
+    for _ in 0..2 {
+        let remove = center(cx, "form-remove");
+        cx.simulate_click(remove, Modifiers::none());
+    }
+    let attempt = view.read_with(cx, |v, _| v.form_attempt.clone().unwrap());
+    cx.simulate_keystrokes("escape");
+    assert!(form_of(view, cx).is_none());
+    attempt
+}
+
+#[gpui::test]
+fn closing_after_confirmed_removal_still_refreshes_local_lists_and_readers(cx: &mut TestAppContext) {
+    use rustle_domain::{DraftContent, OutgoingDraft};
+
+    let store = store_with_mail();
+    let account = store.list_accounts().unwrap()[0].id;
+    let draft = DraftContent { subject: "Unfinished".into(), ..Default::default() };
+    store.save_draft(None, account, &draft).unwrap();
+    let queued = OutgoingDraft { to: vec!["a@example.org".into()], subject: "Later".into(), ..Default::default() };
+    store.outbox_add(account, &queued, None).unwrap();
+    let (view, rec, cx) = open_with(cx, store.clone());
+    double_click(cx, "message-0");
+    assert_eq!(cx.windows().len(), 2);
+    view.read_with(cx, |v, _| assert_eq!((v.drafts.len(), v.outbox.len()), (1, 1)));
+    rec.take();
+    let attempt = confirm_removal_and_close(&view, cx);
+    assert_eq!(rec.take(), vec![Command::RemoveAccount(account)]);
+    store.delete_account(account).unwrap();
+    let result = Box::new(Event::AccountRemoved { account });
+    rec.events.try_send(Event::SetupFinished { attempt, result }).unwrap();
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert!(v.state.accounts.is_empty());
+        assert!(v.drafts.is_empty() && v.outbox.is_empty());
+    });
+    assert_eq!(cx.windows().len(), 1, "the reader no longer shows deleted mail");
+}
+
+#[gpui::test]
+fn a_removal_error_after_escape_is_visible_without_replacing_a_new_sign_in(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    let account = view.read_with(cx, |v, _| v.state.accounts[0].account.id);
+    let attempt = confirm_removal_and_close(&view, cx);
+    assert_eq!(rec.take(), vec![Command::RemoveAccount(account)]);
+    view.update(cx, |v, cx| v.open_account(account, cx));
+    cx.run_until_parked();
+    cx.simulate_input("updated");
+    cx.simulate_keystrokes("enter");
+    let current = view.read_with(cx, |v, _| v.form_attempt.clone());
+    assert!(current.is_some());
+    let result = Box::new(Event::AccountSetupFailed { account: Some(account), error: "keyring locked".into() });
+    rec.events.try_send(Event::SetupFinished { attempt, result }).unwrap();
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert!(matches!(&v.state.status, Status::Error(s) if s.contains("keyring locked")));
+        assert_eq!(v.form_attempt, current);
+    });
+    form_of(&view, cx).unwrap().read_with(cx, |f, _| assert!(f.busy && f.error.is_none()));
 }

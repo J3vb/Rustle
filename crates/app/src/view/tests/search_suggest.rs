@@ -116,3 +116,15 @@ fn only_folders_where_the_search_looks_are_offered(cx: &mut TestAppContext) {
     search_settles(cx);
     assert!(cx.debug_bounds("search-suggestions").is_none(), "Jobs is not in the open INBOX");
 }
+
+#[gpui::test]
+fn old_suggestions_are_not_available_while_a_new_search_is_pending(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_keystrokes("ctrl-e");
+    cx.simulate_input("an");
+    search_settles(cx);
+    assert!(cx.debug_bounds("search-suggestions").is_some());
+    cx.simulate_input("other");
+    cx.simulate_keystrokes("down enter");
+    assert_eq!(box_text(&view, cx), "another");
+}

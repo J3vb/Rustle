@@ -76,6 +76,7 @@ use rustle_engine::{Command, Engine, EngineConfig, ImapBackend, SyncOptions};
 use rustle_storage::paths::AppPaths;
 use rustle_storage::{DbKey, KeySlot, Store, StoreError, Vault};
 use rustle_telemetry::{LogBuffer, TelemetryOptions};
+use rustle_winshell::single::{self, Claim};
 
 use crate::layout::{Layout, LayoutFile};
 use crate::lock::{Security, UnlockEvent, UnlockMode, UnlockView};
@@ -121,19 +122,18 @@ fn main() -> Result<()> {
     tracing::info!(demo, db = %paths.db_path().display(), "starting Rustle");
 
     let slot: Arc<dyn KeySlot> = Arc::new(KeyringKeySlot::for_db(paths.db_path()));
-    // Two copies would fight over the database: a second start shows the first copy and stops.
-    let second_starts = if demo {
-        None
+    let (start, second_starts) = if demo {
+        (Start::Ready(Box::new(demo_setup()?), None), None)
     } else {
-        match rustle_winshell::single::claim(!autostart::started_in_background()) {
-            rustle_winshell::single::Claim::Second => {
-                tracing::info!("Rustle already runs: asked it to show itself");
-                return Ok(());
-            }
-            rustle_winshell::single::Claim::First { asks } => Some(asks),
-        }
+        let instance = start_instance(
+            single::NAME,
+            std::env::args_os().len(),
+            || single::claim(!autostart::started_in_background()),
+            || first_start(&paths, &slot),
+        )?;
+        let Some((start, asks)) = instance else { return Ok(()) };
+        (start, Some(asks))
     };
-    let start = if demo { Start::Ready(Box::new(demo_setup()?), None) } else { first_start(&paths, &slot)? };
     let logs = telemetry.buffer.clone();
 
     gpui_platform::application().run(move |cx: &mut App| {
@@ -201,6 +201,37 @@ enum Start {
     Locked(UnlockMode),
 }
 
+/// Legacy updaters start their replacement without arguments, before shutdown.
+/// Wait before taking the mutex or opening the outbox, even if the mutex is free.
+fn start_instance(
+    _name: &str,
+    _argc: usize,
+    claim: impl FnOnce() -> Claim,
+    open: impl FnOnce() -> Result<Start>,
+) -> Result<Option<(Start, async_channel::Receiver<()>)>> {
+    // The old instance can still hold the regular mutex (0.1) or have
+    // released it before finishing a send (0.2). Serialize new launches
+    // across the entire check, including retries, until the mutex is held.
+    #[cfg(windows)]
+    let Some(starting) = single::reserve_start(_name)? else { return Ok(None) };
+    #[cfg(windows)]
+    if _argc == 1 && !installer::previous::wait_for_previous() {
+        return Ok(None);
+    }
+    let instance = claim();
+    // A second launch can now ask the first to show itself, including
+    // while a slow background start is still opening its database.
+    #[cfg(windows)]
+    drop(starting);
+    match instance {
+        Claim::Second => {
+            tracing::info!("Rustle already runs: asked it to show itself");
+            Ok(None)
+        }
+        Claim::First { asks } => Ok(Some((open()?, asks))),
+    }
+}
+
 /// Open the encrypted database straight away when no password is set.
 fn first_start(paths: &AppPaths, slot: &Arc<dyn KeySlot>) -> Result<Start> {
     let key = match Vault::new(&**slot).open_without_password_for(&paths.db_path()) {
@@ -261,11 +292,12 @@ struct AfterLock {
     back: Option<Back>,
 }
 
-/// What a locked mail window passes on to the next one: the reminders that were snoozed or on
-/// screen (event ids and times only). Its place is in the layout file, saved at the lock.
+/// The lock passes on reminder ids and times, and encrypted unsaved edits.
 #[derive(Clone)]
 struct Back {
     reminders: crate::reminders::KeptReminders,
+    drafts: Vec<rustle_storage::vault::LockedDraft>,
+    contact: Option<rustle_storage::vault::LockedContact>,
 }
 
 /// The small window that asks for the unlock password; opens the mail window once it is right.
@@ -280,6 +312,10 @@ fn open_unlock(
 ) -> gpui::Task<anyhow::Result<gpui::WindowHandle<UnlockView>>> {
     let appearance = SettingsFile(Some(paths.config_dir.join("settings.json"))).load().appearance;
     theme::use_appearance(appearance, cx.window_appearance());
+    let recovering = after.back.as_ref().is_some_and(|back| !back.drafts.is_empty() || back.contact.is_some());
+    if recovering {
+        lock::begin_recovery(cx);
+    }
     cx.open_window(window_options("Rustle", 560., 420., cx), move |window, cx| {
         let db = paths.db_path();
         let view = cx
@@ -288,6 +324,9 @@ fn open_unlock(
         FRONT.set(Some(handle));
         let stopping = Rc::new(RefCell::new(after.stopping));
         let back = after.back;
+        if recovering {
+            lock::guard_recovery(&view, window, cx);
+        }
         cx.subscribe(&view, move |view, ev: &UnlockEvent, cx| {
             let UnlockEvent::Unlocked(key) = ev;
             let (key, slot, paths, logs, back) = (key.clone(), slot.clone(), paths.clone(), logs.clone(), back.clone());
@@ -302,6 +341,9 @@ fn open_unlock(
                         let opened = opening.await;
                         cx.update(|cx| match opened {
                             Ok(_) => {
+                                if recovering {
+                                    lock::finish_recovery(cx);
+                                }
                                 let _ = handle.update(cx, |_, window, _| window.remove_window());
                             }
                             Err(e) => {
@@ -362,9 +404,9 @@ fn open_main(
     back: Option<Back>,
     cx: &mut App,
 ) -> gpui::Task<anyhow::Result<gpui::WindowHandle<MailView>>> {
-    let settings_file = SettingsFile(Some(paths.config_dir.join("settings.json")));
     // Only the demo has no key (its store is in memory); it keeps its own quick sync time.
     let demo = security.is_none();
+    let settings_file = SettingsFile::for_profile(&paths.config_dir, demo);
     if !demo {
         engine_cfg.sync_interval = settings_file.load().sync_interval();
     }
@@ -379,13 +421,14 @@ fn open_main(
     let log_dir = paths.log_dir();
     // The demo must not change the real sign-in ids.
     let oauth_file = (!demo).then(|| paths.oauth_clients());
-    let reminders = back.map(|b| b.reminders);
     let place = layout_file.0.as_deref().map(Layout::load).and_then(|l| l.window);
     let mut options = placed_window_options("Rustle", 1280., 800., place, cx);
     if let Some(bar) = options.titlebar.as_mut() {
         bar.appears_transparent = view::OWN_TITLE_BAR;
     }
     cx.open_window(options, move |window, cx| {
+        let mut back = back;
+        let contact = back.as_mut().and_then(|kept| kept.contact.take());
         let view = cx.new(|cx| {
             let mut view = MailView::new(store, link::EngineLink::new(engine), logs.clone(), layout_file, cx);
             view.use_settings(settings_file, cx);
@@ -394,8 +437,11 @@ fn open_main(
                 view.use_oauth_file(file);
             }
             view.use_security(security, cx);
-            if let Some(kept) = reminders {
-                view.restore_reminders(kept);
+            if let Some(kept) = back {
+                view.restore_reminders(kept.reminders);
+                if !kept.drafts.is_empty() {
+                    view.recover_drafts(kept.drafts, cx);
+                }
             }
             if let Some(maker) = web_maker {
                 view.use_web(maker, cx);
@@ -409,6 +455,9 @@ fn open_main(
             window.minimize_window();
         }
         window.focus(&view.read(cx).focus_handle_clone(), cx);
+        if let Some(contact) = contact {
+            view.update(cx, |v, cx| v.recover_contact(&contact, window, cx));
+        }
         FRONT.set(Some(window.window_handle()));
         notify::open_on_click(window, &view, cx);
         view::set_main_window(&view, cx);
@@ -422,21 +471,7 @@ fn open_main(
                 return false;
             }
             // Not while a web view is being made: then the window closes right after.
-            main.update(cx, |view, cx| {
-                view.save_before_closing();
-                view.keep_drafts_before_closing(cx);
-                // A delete that still waits for an undo goes to the server before the window is gone.
-                view.send_held_delete();
-                view.close_readers(cx);
-                let ready = view.ready_to_close(cx);
-                if ready {
-                    view::remove_taskbar_badge();
-                    // Closing may wait for a running send or move; the window must not freeze for it.
-                    view.stop_engine_in_background();
-                }
-                ready
-            })
-            .unwrap_or(true)
+            main.update(cx, |view, cx| view.prepare_main_close(cx)).unwrap_or(true)
         });
         if let Some(slot) = slot {
             let handle = window.window_handle();
@@ -446,7 +481,11 @@ fn open_main(
                 view::remove_taskbar_badge();
                 let stopping = view.update(cx, |v, _| v.take_engine_stopper());
                 view.update(cx, |v, _| v.save_layout_now());
-                let back = Some(Back { reminders: locked.reminders.clone() });
+                let back = Some(Back {
+                    reminders: locked.reminders.clone(),
+                    drafts: locked.drafts.clone(),
+                    contact: locked.contact.clone(),
+                });
                 let after = AfterLock { not_kept: locked.not_kept.clone(), stopping, back };
                 // The unlock window opens first, so the app is never without a window. Without
                 // it the mail must not stay on screen: close Rustle instead.

@@ -6,6 +6,8 @@ use rustle_webpane::{FromPage, Page, RawWindowHandle, Tip, WebPane};
 use super::*;
 use crate::settings::MailLook;
 
+mod printing;
+
 /// What the web views of a test were asked to do.
 #[derive(Default)]
 struct Seen {
@@ -22,6 +24,9 @@ struct Seen {
     placed: Option<(f32, f32, f32, f32)>,
     zoom: f64,
     prints: usize,
+    decoding: bool,
+    drop_first_probe: bool,
+    clears: usize,
     /// A click on a link in the page, or the link the mouse rests on, arrives here.
     links: Option<async_channel::Sender<FromPage>>,
     /// Every box under the mouse that was shown (`None`: taken away).
@@ -67,8 +72,20 @@ impl WebPane for FakePane {
         self.seen.borrow_mut().visible = false;
     }
 
+    fn clear(&mut self) {
+        self.hide();
+        self.seen.borrow_mut().clears += 1;
+    }
+
     fn set_zoom(&mut self, factor: f64) {
         self.seen.borrow_mut().zoom = factor;
+    }
+
+    fn check_print_ready(&self, ready: async_channel::Sender<bool>) -> Result<(), String> {
+        if std::mem::take(&mut self.seen.borrow_mut().drop_first_probe) {
+            return Ok(());
+        }
+        ready.try_send(!self.seen.borrow().decoding).map_err(|e| e.to_string())
     }
 
     fn print(&mut self) -> Result<(), String> {
@@ -112,6 +129,13 @@ Content-Type: text/html; charset=utf-8\r\n\r\n\
 <tr><td></td><td class=\"total\">Total</td><td align=\"right\">&euro;4.50</td></tr></table>\
 <p><a href=\"mailto:help@soup.example\">Mail us</a></p><script>alert(1)</script>\
 <img src=\"https://track.soup.example/open.gif\" width=\"1\" height=\"1\"></body></html>\r\n";
+
+const TINY_PNG: &[u8] = &[
+    0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R', 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, b'I',
+    b'D', b'A', b'T', 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00,
+    0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+];
 
 const LOGO: &str = "https://img.soup.example/logo.png";
 /// A picture the mail's own styles show on a narrow screen only: the text view leaves it out.
@@ -169,12 +193,6 @@ fn an_html_mail_is_shown_in_its_original_look(cx: &mut TestAppContext) {
         vec![Command::FetchImages { message: first, urls: vec![LOGO.into(), SMALL.into()] }],
         "all pictures of the page"
     );
-    const TINY_PNG: &[u8] = &[
-        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D', b'R', 0x00, 0x00,
-        0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00,
-        0x0A, b'I', b'D', b'A', b'T', 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D,
-        0xB4, 0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
-    ];
     view.read_with(cx, |v, _| v.state.store().save_web_image(LOGO, "image/png", TINY_PNG).unwrap());
     rec.events.try_send(Event::ImagesReady { message: first }).unwrap();
     cx.run_until_parked();
@@ -363,6 +381,27 @@ fn a_text_mail_and_a_window_without_web_views_use_the_clean_view(cx: &mut TestAp
     assert_eq!(drawn(cx, &["body-text", "page-slot"]), vec!["body-text"]);
 }
 
+#[gpui::test]
+fn leaving_html_for_plain_text_clears_the_web_view_once_per_transition(cx: &mut TestAppContext) {
+    let (view, _rec, cx, seen, ..) = open_shop_mail(cx);
+    cache_for_reading(&view, cx, 2);
+    assert_eq!(seen.borrow().clears, 0);
+    for expected in 1..=2 {
+        assert!(seen.borrow().visible);
+        click(cx, "message-2");
+        assert_eq!(drawn(cx, &["body-text", "page-slot"]), ["body-text"]);
+        assert!(!seen.borrow().visible);
+        assert_eq!(seen.borrow().clears, expected);
+        for _ in 0..10 {
+            view.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+        }
+        assert_eq!(seen.borrow().clears, expected, "redrawing plain text must leave the web view alone");
+        click(cx, "message-0");
+        assert_eq!(seen.borrow().clears, expected);
+    }
+}
+
 /// Jeroen let Claude pick how mail is shown: the original look, with the clean view one click away.
 #[gpui::test]
 fn the_switch_on_a_mail_and_the_setting_choose_the_look(cx: &mut TestAppContext) {
@@ -425,6 +464,23 @@ fn the_clean_setting_starts_no_web_view(cx: &mut TestAppContext) {
     assert_eq!(seen.borrow().asked, 1);
     assert!(seen.borrow().visible && cx.debug_bounds("page-slot").is_some());
     assert_eq!(fetches(&rec), vec![Command::FetchImages { message: first, urls: vec![LOGO.into(), SMALL.into()] }]);
+}
+
+#[gpui::test]
+fn a_trusted_sender_still_applies_to_original_images_after_auto_read(cx: &mut TestAppContext) {
+    let store = store_with_mail_from("orders@soup.example");
+    store.allow_pictures_from("orders@soup.example").unwrap();
+    let (view, rec, cx) = open_with(cx, store);
+    let _seen = fake_web(&view, cx);
+    view.update(cx, |v, cx| v.apply_settings(Settings { mail_look: MailLook::Clean, ..Settings::default() }, cx));
+    click(cx, "quick-unread");
+    let message = open_first_with_body(&view, cx, SHOP_MAIL);
+    assert_eq!(fetches(&rec), vec![Command::FetchImages { message, urls: vec![LOGO.into()] }]);
+    super::reading::acknowledge_read(&view, &rec, cx);
+    let _ = fetches(&rec);
+    click(cx, "look-original");
+    assert_eq!(fetches(&rec), vec![Command::FetchImages { message, urls: vec![LOGO.into(), SMALL.into()] }]);
+    assert!(cx.debug_bounds("pictures-bar").is_none());
 }
 
 /// The web view lies on top of everything the window draws. It is taken away while a
@@ -508,6 +564,11 @@ fn a_click_on_a_link_in_the_page_is_handled_by_rustle(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let compose = compose_of(&view, cx).expect("a mail link starts a new message");
     assert_eq!(compose.read_with(cx, |c, cx| c.to_text(cx)), "help@soup.example");
+    assert_eq!(compose.read_with(cx, |c, cx| c.typed(cx).subject), "Order");
+    let clears = seen.borrow().clears;
+    view.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert_eq!(seen.borrow().clears, clears);
     assert!(!seen.borrow().visible);
 }
 
@@ -649,42 +710,6 @@ fn the_dark_mail_setting_darkens_the_page(cx: &mut TestAppContext) {
     view.update(cx, |v, cx| v.apply_settings(Settings::default(), cx));
     cx.run_until_parked();
     assert!(!seen.borrow().html.contains("rustle-dark"));
-}
-
-/// Windows integration list: print a mail. A print window shows the safe page with the
-/// mail's header on top, then opens Windows' print window by itself.
-#[gpui::test]
-fn print_opens_a_window_with_the_header_and_the_mail(cx: &mut TestAppContext) {
-    let (_view, _rec, cx, seen, first, _) = open_shop_mail(cx);
-    cx.run_until_parked();
-    assert_eq!(seen.borrow().asked, 1, "the reading pane's web view");
-    click(cx, "print");
-    cx.run_until_parked();
-    {
-        let seen = seen.borrow();
-        assert_eq!(seen.asked, 2, "a web view of its own for printing");
-        assert_eq!(seen.loads.last().map(|l| l.0), Some(first.0));
-        assert!(seen.html.contains("rustle-print-head"), "the header is on top");
-        assert!(seen.html.contains("<b>From</b>") && seen.html.contains("Subject 30"), "who sent it, and what about");
-        assert!(seen.html.contains("Thanks for your order"), "the mail itself");
-        assert!(!seen.html.contains("alert(1)"), "the mail's script is still taken out");
-        assert_eq!(seen.policy, rustle_protocol::original::CONTENT_SECURITY_POLICY);
-        assert_eq!(seen.prints, 0, "the page gets a moment to load first");
-    }
-    cx.executor().advance_clock(Duration::from_secs(1));
-    cx.run_until_parked();
-    assert_eq!(seen.borrow().prints, 1);
-}
-
-/// Without a web view (other systems, or RUSTLE_NO_WEBVIEW) there is no Print button.
-#[gpui::test]
-fn no_print_button_without_a_web_view(cx: &mut TestAppContext) {
-    let (view, cx) = open(cx);
-    let id = view.read_with(cx, |v, _| v.state.messages[0].id);
-    view.read_with(cx, |v, _| v.state.store().save_body(id, SHOP_MAIL).unwrap());
-    click(cx, "message-0");
-    cx.run_until_parked();
-    assert!(cx.debug_bounds("print").is_none());
 }
 
 /// Jeroen, Dec 2026: the mouse on a link in the page shows where it goes, in a box the
@@ -849,4 +874,111 @@ fn short_window_with_update_card_keeps_page_slot_usable(cx: &mut TestAppContext)
     cx.run_until_parked();
     let (_, _, _, h) = seen.borrow().placed.expect("still placed in short window");
     assert!(h >= 80.0, "page-slot must keep at least 80px height in short windows, got {h}");
+}
+
+#[gpui::test]
+fn print_waits_for_an_approved_download_before_making_its_snapshot(cx: &mut TestAppContext) {
+    let (view, rec, cx, seen, first, _) = open_shop_mail(cx);
+    click(cx, "show-pictures");
+    view.update(cx, |v, _| v.state.status = Status::Idle);
+    click(cx, "print");
+    assert_eq!(seen.borrow().asked, 1);
+    view.read_with(cx, |v, _| assert_eq!(v.pending_print, Some(first)));
+    rec.events.try_send(Event::ImagesReady { message: first }).unwrap();
+    cx.run_until_parked();
+    assert_eq!(seen.borrow().asked, 2);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.pending_print, None);
+        assert_eq!(v.state.status, Status::Ok("Ready".into()));
+    });
+}
+
+#[gpui::test]
+fn print_waits_for_both_requests_when_switching_to_original(cx: &mut TestAppContext) {
+    let (view, rec, cx, seen, first, _) = open_shop_mail(cx);
+    click(cx, "look-clean");
+    click(cx, "show-pictures");
+    click(cx, "look-original");
+    assert_eq!(fetches(&rec).len(), 2);
+    view.update(cx, |v, _| v.state.status = Status::Ok("Synced".into()));
+    click(cx, "print");
+    rec.events.try_send(Event::ImagesReady { message: first }).unwrap();
+    cx.run_until_parked();
+    assert_eq!(seen.borrow().asked, 1, "the second request is still in flight");
+
+    view.read_with(cx, |v, _| v.state.store().save_web_image(LOGO, "image/png", TINY_PNG).unwrap());
+    rec.events.try_send(Event::ImagesReady { message: first }).unwrap();
+    cx.run_until_parked();
+    assert_eq!(seen.borrow().asked, 2);
+    assert_eq!(seen.borrow().loads.last().unwrap().1, vec![rustle_protocol::original::picture_address(LOGO)]);
+    view.read_with(cx, |v, _| assert_eq!(v.state.status, Status::Ok("Synced".into())));
+}
+
+#[gpui::test]
+fn printing_waits_for_a_scheduled_scan_retry(cx: &mut TestAppContext) {
+    use super::super::picture_check::Check;
+
+    let (view, rec, cx, seen, first, _) = open_shop_mail(cx);
+    click(cx, "show-pictures");
+    view.read_with(cx, |v, _| v.state.store().save_web_image(LOGO, "image/png", TINY_PNG).unwrap());
+    rec.events.try_send(Event::ImagesReady { message: first }).unwrap();
+    cx.run_until_parked();
+    view.update(cx, |v, cx| {
+        let data = v.state.pictures[LOGO].data.clone();
+        v.picture_answered((LOGO.into(), data, Some(Check::Refused(None))), cx);
+    });
+    cx.run_until_parked();
+    click(cx, "print");
+    assert_eq!(seen.borrow().asked, 1);
+    view.read_with(cx, |v, _| assert!(matches!(v.state.status, Status::Error(_))));
+    cx.executor().advance_clock(Duration::from_secs(11));
+    cx.run_until_parked();
+    assert_eq!(seen.borrow().asked, 2);
+    assert_eq!(seen.borrow().loads.last().unwrap().1, vec![rustle_protocol::original::picture_address(LOGO)]);
+}
+
+#[gpui::test]
+fn repeated_scan_timeouts_still_print_the_text_once_without_the_picture(cx: &mut TestAppContext) {
+    use super::super::picture_check::Check;
+
+    let (view, rec, cx, seen, first, _) = open_shop_mail(cx);
+    click(cx, "show-pictures");
+    view.read_with(cx, |v, _| v.state.store().save_web_image(LOGO, "image/png", TINY_PNG).unwrap());
+    rec.events.try_send(Event::ImagesReady { message: first }).unwrap();
+    cx.run_until_parked();
+    let data = view.read_with(cx, |v, _| v.state.pictures[LOGO].data.clone());
+    view.update(cx, |v, cx| v.picture_answered((LOGO.into(), data.clone(), Some(Check::Refused(None))), cx));
+    cx.run_until_parked();
+    click(cx, "print");
+    // Simulate a slow retry instead of letting the synchronous test scanner answer it.
+    view.update(cx, |v, cx| v.picture_answered((LOGO.into(), data.clone(), Some(Check::Running)), cx));
+    cx.executor().advance_clock(Duration::from_secs(12));
+    cx.run_until_parked();
+    assert_eq!(seen.borrow().asked, 1);
+    view.update(cx, |v, cx| v.picture_answered((LOGO.into(), data, Some(Check::Refused(None))), cx));
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(9));
+    cx.run_until_parked();
+    assert_eq!(seen.borrow().asked, 2);
+    assert!(seen.borrow().html.contains("Thanks for your order"));
+    assert!(seen.borrow().loads.last().unwrap().1.is_empty());
+    view.read_with(cx, |v, _| assert_eq!(v.pending_print, None));
+    cx.executor().advance_clock(Duration::from_secs(12));
+    cx.run_until_parked();
+    assert_eq!(seen.borrow().asked, 2, "a later successful retry cannot print again");
+}
+
+#[gpui::test]
+fn leaving_the_mail_cancels_the_print_deadline(cx: &mut TestAppContext) {
+    let (view, _rec, cx, seen, _, second) = open_shop_mail(cx);
+    click(cx, "show-pictures");
+    click(cx, "print");
+    click(cx, "message-1");
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.state.reading().unwrap().id, second);
+        assert!(v.pending_print.is_none() && v.print_timer.is_none());
+    });
+    cx.executor().advance_clock(Duration::from_secs(30));
+    cx.run_until_parked();
+    assert_eq!(seen.borrow().asked, 1);
 }

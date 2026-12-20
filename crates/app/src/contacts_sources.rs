@@ -82,8 +82,13 @@ impl ContactsView {
     }
 
     fn pick_group(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.finish_contact_first(cx) {
+            return;
+        }
+        let Some(id) = self.own.groups.get(ix).map(|g| g.id) else { return };
         self.set_show(Show::Groups, window, cx);
-        self.own.group_selected = Some(ix.min(self.own.groups.len().saturating_sub(1)));
+        let next = self.own.groups.iter().position(|g| g.id == id);
+        self.own.select_group(next, cx);
         cx.notify();
     }
 
@@ -99,8 +104,8 @@ impl ContactsView {
             .filter(|(_, _, n)| *n > 0)
             .collect();
         let own = self.state.count(Show::Own);
-        // One line per address book only when there is more than one to tell apart.
-        let split = books.len() + usize::from(own > 0) > 1;
+        // A single populated book still identifies a sender when there are several accounts.
+        let split = !books.is_empty() && (self.accounts.len() > 1 || own > 0);
 
         let mut col = div()
             .id("contacts-sources")

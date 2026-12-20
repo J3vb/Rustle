@@ -39,6 +39,23 @@ fn walking_down_past_the_last_row_shows_the_next_page() {
 }
 
 #[test]
+fn arrows_stop_if_paging_reloads_an_empty_folder() {
+    let count = MESSAGE_PAGE + 1;
+    let (store, inbox, _) = store_with_many(count);
+    let mut shift = MailState::new(store.clone());
+    let mut plain = MailState::new(store.clone());
+    shift.select_last();
+    plain.select_last();
+    assert_eq!(shift.footer(), ListFooter::MoreHere);
+
+    store.delete_uids(inbox, &(1..=count).collect::<Vec<_>>()).unwrap();
+    assert_eq!(shift.extend_selection(1), None);
+    assert!(shift.messages.is_empty());
+    assert!(shift.selection().is_empty());
+    assert_eq!(plain.move_selection(1), None);
+}
+
+#[test]
 fn a_grown_list_survives_a_sync_and_shrinks_again_in_another_folder() {
     let (store, inbox, sent) = store_with_many(MESSAGE_PAGE + 10);
     let mut s = MailState::new(store);
@@ -115,3 +132,142 @@ fn search_results_do_not_offer_older_mail_of_the_folder() {
 }
 
 // ---- Selecting several messages ----
+
+#[test]
+fn next_unread_loads_the_next_page_before_wrapping() {
+    let (store, inbox, _) = store_with_many(MESSAGE_PAGE + 1);
+    let read = Flags { seen: true, ..Default::default() };
+    let flags: Vec<_> = (2..=MESSAGE_PAGE + 1).map(|uid| (uid, read)).collect();
+    store.update_flags(inbox, &flags, i64::MAX).unwrap();
+    let mut s = MailState::new(store);
+    assert!(s.select_next_unread().is_some());
+    assert_eq!(s.selected().unwrap().uid, 1);
+}
+
+#[test]
+fn the_open_mail_at_the_extra_row_is_kept() {
+    let (store, _, _) = store_with_many(MESSAGE_PAGE + 1);
+    let mut s = MailState::new(store.clone());
+    s.sort_by(rustle_storage::SortBy::Read);
+    s.select_message(0);
+    let message = s.selected().unwrap().id;
+    let flags = Flags { seen: true, ..Default::default() };
+    store.set_message_flags(message, flags).unwrap();
+    s.apply_event(&Event::FlagsUpdated { message, flags });
+    assert_eq!(s.selected().unwrap().id, message);
+    assert_eq!(s.selected_message, Some(MESSAGE_PAGE as usize - 1));
+}
+
+#[test]
+fn the_open_mail_past_a_filtered_page_must_still_match_the_filter() {
+    let (store, _, _) = store_with_many(MESSAGE_PAGE + 3);
+    let mut s = MailState::new(store.clone());
+    s.set_quick_filter(rustle_storage::QuickFilter { text: "a@b.c".into(), ..Default::default() });
+    s.sort_by(rustle_storage::SortBy::Read);
+    s.select_message(0);
+    let message = s.selected().unwrap().id;
+    let flags = Flags { seen: true, ..Default::default() };
+    store.set_message_flags(message, flags).unwrap();
+    s.apply_event(&Event::FlagsUpdated { message, flags });
+    assert_eq!(s.selected().unwrap().id, message);
+    assert_eq!(s.selected_message, Some(MESSAGE_PAGE as usize - 1));
+
+    s.set_quick_filter(rustle_storage::QuickFilter { unread: true, text: "a@b.c".into(), ..Default::default() });
+    assert_eq!(s.messages.len(), MESSAGE_PAGE as usize);
+    assert!(s.messages.iter().all(|m| m.id != message));
+    assert!(s.selected().is_none());
+}
+
+#[test]
+fn the_filtered_extra_row_is_unique_even_with_a_pending_delete() {
+    let (store, _, _) = store_with_many(MESSAGE_PAGE + 1);
+    let mut s = MailState::new(store.clone());
+    s.set_quick_filter(rustle_storage::QuickFilter { text: "a@b.c".into(), ..Default::default() });
+    s.sort_by(rustle_storage::SortBy::Read);
+    s.select_message(0);
+    let message = s.selected().unwrap().id;
+    let held = s.messages[1].id;
+    let first_unread = s.messages[2].id;
+    s.hold_back(&[held]);
+    let flags = Flags { seen: true, ..Default::default() };
+    store.set_message_flags(message, flags).unwrap();
+    s.apply_event(&Event::FlagsUpdated { message, flags });
+    assert_eq!(s.selected().unwrap().id, message);
+    assert_eq!(s.messages.iter().filter(|m| m.id == message).count(), 1);
+    assert_eq!(s.messages.len(), MESSAGE_PAGE as usize);
+    assert!(s.messages.iter().all(|m| m.id != held));
+    assert_eq!(s.selected_message, Some(MESSAGE_PAGE as usize - 1));
+    assert!(s.messages[..MESSAGE_PAGE as usize - 1].iter().all(|m| !m.flags.seen));
+    assert_eq!(s.select_next_unread(), Some(0), "N wraps after the last visible row");
+    assert_eq!(s.selected().unwrap().id, first_unread);
+}
+
+#[test]
+fn a_mail_beyond_the_filtered_page_stays_last_during_a_pending_delete() {
+    let (store, inbox, _) = store_with_many(MESSAGE_PAGE + 2);
+    let mut s = MailState::new(store.clone());
+    s.sort_by(rustle_storage::SortBy::Read);
+    let held = s.messages[1].id;
+    s.hold_back(&[held]);
+    s.select_message(0);
+    let message = s.selected().unwrap().id;
+    store.set_message_flags(message, Flags { seen: true, ..Default::default() }).unwrap();
+
+    // The background quick filter returns a full page and one extra unread mail.
+    let filter = rustle_storage::QuickFilter { text: "a@b.c".into(), ..Default::default() };
+    let found = store.list_messages_filtered(inbox, &filter, s.list_order(), MESSAGE_PAGE + 1, 0).unwrap();
+    assert!(found.iter().all(|m| !m.flags.seen));
+    let before_last = found[MESSAGE_PAGE as usize - 1].id;
+    s.show_quick_filtered(filter, found);
+    assert_eq!(s.messages.len(), MESSAGE_PAGE as usize);
+    assert!(s.messages.iter().all(|m| m.id != held));
+    assert_eq!(s.messages[MESSAGE_PAGE as usize - 2].id, before_last);
+    assert_eq!(s.selected_message, Some(MESSAGE_PAGE as usize - 1));
+    assert_eq!(s.selected().unwrap().id, message);
+}
+
+#[test]
+fn a_notice_can_reach_beyond_ten_pages_in_its_own_folder() {
+    let (store, inbox, _) = store_with_many(MESSAGE_PAGE * 12);
+    let wanted = store.list_messages(inbox, 1, 0).unwrap()[0].id;
+    let mut s = MailState::new(store);
+    s.sort_by(rustle_storage::SortBy::Date);
+    assert!(s.show_message(inbox, wanted));
+    assert_eq!(s.selected().unwrap().id, wanted);
+}
+
+#[test]
+fn an_arrival_keeps_the_open_last_message_on_a_date_sorted_page() {
+    let (store, inbox, _) = store_with_many(MESSAGE_PAGE);
+    let mut s = MailState::new(store.clone());
+    s.select_last();
+    let open = s.selected().unwrap().id;
+    store.set_message_flags(open, Flags { seen: true, ..Default::default() }).unwrap();
+    store.upsert_messages(inbox, &[headers(MESSAGE_PAGE + 1, i64::from(MESSAGE_PAGE) + 1)]).unwrap();
+    s.reload();
+    assert_eq!(s.selected().map(|m| m.id), Some(open));
+    assert_eq!(s.messages[0].uid, MESSAGE_PAGE + 1);
+    assert!(s.show_more());
+    assert_eq!(s.messages.iter().filter(|m| m.id == open).count(), 1);
+}
+
+#[test]
+fn the_last_inbox_mail_is_kept_below_an_expanded_sent_reply() {
+    let (store, inbox, sent) = store_with_many(MESSAGE_PAGE - 1);
+    let lead = talk(MESSAGE_PAGE, 1000, "Plan", "<plan@x>", &[]);
+    store.upsert_messages(inbox, &[lead]).unwrap();
+    let reply = talk(1, 1001, "Re: Plan", "<reply@x>", &["<plan@x>"]);
+    store.upsert_messages(sent, &[reply]).unwrap();
+    let mut s = MailState::new(store.clone());
+    s.set_thread_open(0, true);
+    assert_eq!(s.messages.len(), MESSAGE_PAGE as usize + 1);
+    s.select_last();
+    let open = s.selected().unwrap().id;
+    store.set_message_flags(open, Flags { seen: true, ..Default::default() }).unwrap();
+    store.upsert_messages(inbox, &[headers(MESSAGE_PAGE + 1, 1002)]).unwrap();
+    s.reload();
+    assert_eq!(s.selected().map(|m| m.id), Some(open));
+    assert_eq!(s.messages[0].uid, MESSAGE_PAGE + 1);
+    assert!(s.show_more());
+    assert_eq!(s.messages.iter().filter(|m| m.id == open).count(), 1);
+}

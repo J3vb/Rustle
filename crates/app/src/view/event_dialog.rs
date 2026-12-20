@@ -33,26 +33,35 @@ impl MailView {
     pub(super) fn calendar_sees(&mut self, event: &rustle_engine::Event, cx: &mut Context<Self>) {
         use rustle_engine::Event;
         match event {
-            Event::CalendarSynced { changed, .. } => self.calendar.update(cx, |c, cx| {
-                c.problems.clear();
+            Event::CalendarSynced { account, changed } => self.calendar.update(cx, |c, cx| {
+                c.problems.remove(account);
                 if *changed || !c.state.has_calendars() {
                     c.reload(cx);
                 }
+                cx.notify();
             }),
-            Event::AccountRemoved { .. } => self.calendar.update(cx, |c, cx| c.reload(cx)),
-            Event::EventSaved { .. } => {
+            Event::AccountRemoved { account } => self.calendar.update(cx, |c, cx| {
+                c.problems.remove(account);
+                c.reload(cx);
+            }),
+            Event::InviteAnswerWritten { .. } | Event::WebCalendarAdded { .. } | Event::WebCalendarsChanged { .. } => {
                 self.calendar.update(cx, |c, cx| c.reload(cx));
-                if self.event_form.is_some() {
+            }
+            Event::EventSaved { request, .. } => {
+                self.calendar.update(cx, |c, cx| c.reload(cx));
+                if self.event_form.as_ref().is_some_and(|form| form.read(cx).request == Some(*request)) {
                     self.close_event_form(cx);
                 }
             }
-            Event::EventFailed { error, needs_sign_in } => {
+            Event::EventFailed { error, needs_sign_in, request } => {
                 let text = if *needs_sign_in {
                     "The calendar server refused the login. Sign in to this account again, then retry.".to_string()
                 } else {
                     format!("Not saved: {error}")
                 };
-                if let Some(form) = &self.event_form {
+                if let Some(form) = &self.event_form
+                    && form.read(cx).request == Some(*request)
+                {
                     form.update(cx, |f, cx| f.set_error(text, cx));
                 }
             }
@@ -66,9 +75,9 @@ impl MailView {
                     format!("{email}: {error}")
                 };
                 self.calendar.update(cx, |c, cx| {
-                    c.problems.retain(|p| !p.starts_with(&format!("{email}:")));
-                    c.problems.push(text);
-                    cx.notify();
+                    c.problems.insert(*account, text);
+                    // Other calendars and web subscriptions may already have changed.
+                    c.reload(cx);
                 });
             }
             _ => {}

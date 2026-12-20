@@ -115,7 +115,7 @@ fn a_delete_for_good_asks_with_a_question_that_enter_and_escape_answer(cx: &mut 
     view.read_with(cx, |v, _| assert_eq!(v.state.messages.len(), 29));
     assert!(cx.debug_bounds("undo-delete").is_some());
     undo_time_passes(cx);
-    assert_eq!(moves_and_deletes(&rec), vec![Command::Delete(vec![first])]);
+    assert_eq!(moves_and_deletes(&rec), vec![Command::Expunge(vec![first])]);
 }
 
 #[gpui::test]
@@ -140,7 +140,7 @@ fn the_buttons_of_the_question_answer_it_and_it_counts_the_mail(cx: &mut TestApp
     undo_time_passes(cx);
     let sent = moves_and_deletes(&rec);
     assert!(
-        matches!(&sent[..], [Command::Delete(ids)] if ids.len() == 3 && chosen.iter().all(|c| ids.contains(c))),
+        matches!(&sent[..], [Command::Expunge(ids)] if ids.len() == 3 && chosen.iter().all(|c| ids.contains(c))),
         "{sent:?}"
     );
 }
@@ -175,7 +175,7 @@ fn the_own_window_of_a_mail_asks_before_a_delete_for_good_too(cx: &mut TestAppCo
 
     own.simulate_keystrokes("delete enter");
     own.run_until_parked();
-    assert_eq!(moves_and_deletes(&rec), vec![Command::Delete(vec![first])]);
+    assert_eq!(moves_and_deletes(&rec), vec![Command::Expunge(vec![first])]);
     assert_eq!(cx.windows().len(), 1, "the window of a deleted mail closes");
 }
 
@@ -578,6 +578,7 @@ fn a_new_mail_that_gets_the_row_number_of_a_deleted_one_shows(cx: &mut TestAppCo
             subject: "Brand new".into(),
             from: None,
             to: vec![],
+            cc: Vec::new(),
             date: newest.date + 1,
             flags: Flags::default(),
             size: 1,
@@ -656,6 +657,7 @@ fn a_held_delete_does_not_take_a_new_mail_with_the_same_row_number(cx: &mut Test
             subject: "Brand new".into(),
             from: None,
             to: vec![],
+            cc: Vec::new(),
             date: newest.date + 1,
             flags: Flags::default(),
             size: 1,
@@ -676,4 +678,31 @@ fn a_held_delete_does_not_take_a_new_mail_with_the_same_row_number(cx: &mut Test
     view.read_with(cx, |v, _| assert!(v.state.messages.iter().all(|m| m.subject != "Brand new"), "hidden at once"));
     undo_time_passes(cx);
     assert_eq!(moves_and_deletes(&rec), vec![Command::Delete(vec![new])]);
+}
+
+#[gpui::test]
+fn a_draft_that_vetoes_quit_leaves_delete_undoable(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail_and_trash());
+    cx.update(|_, cx| set_main_window(&view, cx));
+    cx.simulate_keystrokes("ctrl-n");
+    let editor = compose_of(&view, cx).unwrap();
+    click(cx, "compose-pop-out");
+    editor.update(cx, |c, cx| {
+        c.disconnect_store();
+        c.set_body_for_test("Unsaved text", cx);
+    });
+    let first = view.read_with(cx, |v, _| v.state.messages[0].id);
+    cx.simulate_keystrokes("down delete");
+    assert!(cx.debug_bounds("undo-delete").is_some());
+    cx.update(|_, cx| quit_from_anywhere(cx));
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert!(!v.has_quit && !v.quit_wanted);
+        assert!(matches!(&v.state.status, Status::Error(s) if s.contains("draft")));
+    });
+    assert!(moves_and_deletes(&rec).is_empty());
+    click(cx, "undo-delete");
+    undo_time_passes(cx);
+    assert!(moves_and_deletes(&rec).is_empty());
+    view.read_with(cx, |v, _| assert_eq!(v.state.selected().unwrap().id, first));
 }

@@ -1,7 +1,9 @@
 //! Write events as iCalendar text: new ones, and changes to existing ones
 //! that keep everything Rustle doesn't edit (alarms, attendees, ...).
 
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
+
+use crate::{DisplayZone, IcsDuration};
 
 /// What the event form edits.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,10 +21,17 @@ pub enum ReminderChoice {
     /// Leave it as it is. A new event gets what its calendar gives it.
     #[default]
     Keep,
+    /// Keep a floating event's alarms when a move converts its times to UTC.
+    KeepFloating(DisplayZone),
     /// No reminder.
     Off,
     /// This many minutes before the start.
     Before(u32),
+    /// A deliberate day choice. Graph needs elapsed minutes, CalDAV also needs the local rule.
+    BeforeDays { days: u32, minutes: u32, zone: DisplayZone },
+    /// Moving an event changed the length of the local day. Update only
+    /// the matching start-relative trigger, leaving other alarms intact.
+    MoveDay { previous: u32, minutes: u32 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,17 +102,140 @@ fn trigger(minutes: u32) -> String {
     }
 }
 
-fn alarm_lines(f: &EventFields) -> Vec<String> {
-    match f.reminder {
-        ReminderChoice::Before(minutes) => vec![
-            "BEGIN:VALARM".to_string(),
-            "ACTION:DISPLAY".to_string(),
-            format!("DESCRIPTION:{}", escape(&f.summary)),
-            format!("TRIGGER:{}", trigger(minutes)),
-            "END:VALARM".to_string(),
-        ],
-        ReminderChoice::Keep | ReminderChoice::Off => Vec::new(),
+fn alarm_lines(f: &EventFields, floating: bool) -> Vec<String> {
+    let elapsed = match f.reminder {
+        // A floating DTSTART has no offset change. Preserve the nominal day until a move writes UTC.
+        ReminderChoice::BeforeDays { days, .. } if floating => format!("-P{days}D"),
+        ReminderChoice::Before(minutes) | ReminderChoice::BeforeDays { minutes, .. } => trigger(minutes),
+        _ => return Vec::new(),
+    };
+    let mut lines = vec![
+        "BEGIN:VALARM".to_string(),
+        "ACTION:DISPLAY".to_string(),
+        format!("DESCRIPTION:{}", escape(&f.summary)),
+        format!("TRIGGER:{elapsed}"),
+    ];
+    if let ReminderChoice::BeforeDays { days, zone, .. } = f.reminder {
+        lines.push(day_marker(zone, IcsDuration { nominal_days: -i64::from(days), exact_secs: 0 }, &elapsed));
     }
+    lines.push("END:VALARM".to_string());
+    lines
+}
+
+// DTSTART is saved in UTC. Keep the original day count and zone on each
+// converted VALARM, even on dates where the day happens to be 24 hours.
+// Other clients can use the standard TRIGGER without knowing this property.
+const DAY_ALARM: &str = "X-RUSTLE-DAY-ALARM:";
+
+fn day_marker(zone: DisplayZone, offset: IcsDuration, elapsed: &str) -> String {
+    let name = match zone {
+        DisplayZone::Local => "LOCAL",
+        DisplayZone::Zone(tz) => tz.name(),
+    };
+    let IcsDuration { nominal_days: days, exact_secs: seconds } = offset;
+    if seconds == 0 {
+        format!("{DAY_ALARM}{name} {days} {elapsed}")
+    } else {
+        format!("{DAY_ALARM}{name} {days} {elapsed} {seconds}")
+    }
+}
+
+fn saved_day(value: &str, trigger: &str) -> Option<(DisplayZone, IcsDuration)> {
+    let mut parts = value.split_ascii_whitespace();
+    let zone = match parts.next()? {
+        "LOCAL" => DisplayZone::Local,
+        name => DisplayZone::Zone(name.parse().ok()?),
+    };
+    let days = parts.next()?.parse::<i64>().ok()?;
+    // Another client can replace P1D with PT24H without removing the marker.
+    let unchanged = parts.next()? == trigger.trim();
+    let seconds = parts.next().map(str::parse::<i64>).transpose().ok()?.unwrap_or(0);
+    (unchanged && days < 0 && seconds <= 0 && parts.next().is_none())
+        .then_some((zone, IcsDuration { nominal_days: days, exact_secs: seconds }))
+}
+
+fn retime_alarm(block: &mut Vec<String>, fields: &EventFields, zone: Option<DisplayZone>, rustle: bool) {
+    let saved = block.iter().find_map(|l| l.strip_prefix(DAY_ALARM)).map(str::to_owned);
+    block.retain(|l| !l.starts_with(DAY_ALARM));
+    let found = block.iter().enumerate().find_map(|(i, line)| crate::ics::relative_trigger(line).map(|t| (i, t)));
+    let Some((index, (prefix, offset, from_end))) = found else { return };
+    let value = &block[index][prefix.len()..];
+    let day = match saved.as_deref() {
+        Some(marker) => saved_day(marker, value),
+        None if offset.nominal_days < 0 => zone.map(|z| (z, offset)),
+        None => None,
+    };
+    if let Some((tz, offset)) = day {
+        let days = offset.nominal_days;
+        match fields.when {
+            When::Timed { start, end } => {
+                let base = if from_end { end } else { start };
+                let Some(at) = tz
+                    .shift_days(base, days)
+                    .and_then(|at| at.checked_add_signed(Duration::try_seconds(offset.exact_secs)?))
+                else {
+                    return;
+                };
+                let seconds = (base - at).num_seconds();
+                let elapsed = match u32::try_from(seconds / 60) {
+                    Ok(minutes) if seconds % 60 == 0 => trigger(minutes),
+                    _ => format!("-PT{seconds}S"),
+                };
+                block[index] = format!("{prefix}{elapsed}");
+                block.insert(block.len() - 1, day_marker(tz, offset, &elapsed));
+            }
+            When::AllDay { .. } => {
+                let exact = offset.exact_secs.unsigned_abs();
+                block[index] = if exact == 0 {
+                    format!("{prefix}-P{}D", days.unsigned_abs())
+                } else {
+                    format!("{prefix}-P{}DT{exact}S", days.unsigned_abs())
+                };
+            }
+        }
+        return;
+    }
+    // Only Rustle's older files encoded a local day as its elapsed minutes.
+    // An imported PT23H or PT25H can look exactly like a day in the form.
+    if rustle
+        && !from_end
+        && zone.is_none()
+        && let ReminderChoice::MoveDay { previous, minutes } = fields.reminder
+        && saved.is_none()
+        && (offset.nominal_days != 0 || !previous.is_multiple_of(1440))
+        && offset.as_chrono_duration() == Some(-Duration::minutes(i64::from(previous)))
+    {
+        block[index] = format!("{prefix}{}", trigger(minutes));
+    }
+}
+
+/// A move must preserve extra reminders, alarm actions and server metadata.
+fn keep_alarm(
+    mut block: Vec<String>,
+    fields: &EventFields,
+    change_times: bool,
+    zone: Option<DisplayZone>,
+    rustle: bool,
+) -> Vec<String> {
+    let silent = block.iter().any(|l| {
+        crate::ics::name_and_value(l).is_some_and(|(n, v)| {
+            let a = v.trim();
+            n == "ACTION" && (a.eq_ignore_ascii_case("EMAIL") || a.eq_ignore_ascii_case("NONE"))
+        })
+    });
+    if silent {
+        return block;
+    }
+    if !matches!(
+        fields.reminder,
+        ReminderChoice::Keep | ReminderChoice::KeepFloating(_) | ReminderChoice::MoveDay { .. }
+    ) {
+        return Vec::new();
+    }
+    if change_times {
+        retime_alarm(&mut block, fields, zone, rustle);
+    }
+    block
 }
 
 /// A complete new calendar file with one event.
@@ -115,18 +247,57 @@ pub fn new_event_ics(uid: &str, fields: &EventFields, now: DateTime<Utc>) -> Str
     for l in time_lines(&fields.when) {
         out.push_str(&fold(&l));
     }
-    for l in text_lines(fields).into_iter().chain(alarm_lines(fields)) {
+    for l in text_lines(fields).into_iter().chain(alarm_lines(fields, false)) {
         out.push_str(&fold(&l));
     }
     out.push_str("END:VEVENT\r\nEND:VCALENDAR\r\n");
     out
 }
 
+/// Edit exactly one moved instance. Match the original RECURRENCE-ID, never
+/// its displayed start, which can move to another day or even coincide with a sibling.
+pub fn update_exception_ics(
+    existing: &str,
+    uid: &str,
+    recurrence: &crate::EventTime,
+    fields: &EventFields,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    let lines = crate::ics::unfold(existing);
+    let mut start = None;
+    let mut found = None;
+    for (i, line) in lines.iter().enumerate() {
+        if line.trim().eq_ignore_ascii_case("BEGIN:VEVENT") {
+            start = Some(i);
+        } else if line.trim().eq_ignore_ascii_case("END:VEVENT") {
+            let begin = start.take()?;
+            let block = lines[begin..=i].join("\r\n");
+            let event = crate::parse(&block).into_iter().next()?;
+            if event.uid == uid && event.recurrence_id.as_ref() == Some(recurrence) {
+                if found.is_some() || event.recurrence_this_and_future || event.cancelled {
+                    return None;
+                }
+                found = Some((begin, i, update_event_ics(&block, fields, false, now)));
+            }
+        }
+    }
+    let (begin, end, changed) = found?;
+    let mut out = String::new();
+    for line in &lines[..begin] {
+        out.push_str(&fold(line));
+    }
+    out.push_str(&changed);
+    for line in &lines[end + 1..] {
+        out.push_str(&fold(line));
+    }
+    Some(out)
+}
+
 /// Change the main event (the one without RECURRENCE-ID) of an existing file.
 /// With `change_times` false the start and end stay as they are (repeating
-/// events, whose times Rustle doesn't edit). A reminder choice other than
-/// `Keep` replaces the reminders Rustle shows; ones it doesn't show (a mail
-/// from the server) stay. Everything else is kept.
+/// events, whose times Rustle doesn't edit). An explicit reminder change
+/// replaces the reminders Rustle shows. A date move can instead adjust each
+/// day trigger in place. Server mail alarms and unrelated properties stay.
 pub fn update_event_ics(existing: &str, fields: &EventFields, change_times: bool, now: DateTime<Utc>) -> String {
     // Work on unfolded lines, write folded ones.
     let lines = crate::ics::unfold(existing);
@@ -176,7 +347,22 @@ pub fn update_event_ics(existing: &str, fields: &EventFields, change_times: bool
         .and_then(|n| n.trim().parse::<u32>().ok())
         .unwrap_or(0);
     // Only lines at the top level of the event, not inside an alarm.
-    let new_reminder = fields.reminder != ReminderChoice::Keep;
+    let start = lines[b + 1..e].iter().take_while(|l| name_of(l) != "BEGIN").find_map(|l| crate::ics::start_time(l));
+    let floating = !change_times && matches!(start, Some(crate::EventTime::Floating(_)));
+    let zone = match start {
+        Some(crate::EventTime::Floating(_)) => match fields.reminder {
+            ReminderChoice::KeepFloating(zone) => Some(zone),
+            _ => None,
+        },
+        Some(crate::EventTime::Zoned { tzid, .. }) if change_times && matches!(fields.when, When::Timed { .. }) => {
+            crate::recur::known_zone(&tzid).map(DisplayZone::Zone)
+        }
+        _ => None,
+    };
+    let rustle = lines[..b].iter().any(|l| {
+        crate::ics::name_and_value(l).is_some_and(|(n, v)| n == "PRODID" && v.trim() == "-//Rustle//Rustle//EN")
+    });
+    let edit_alarms = fields.reminder != ReminderChoice::Keep || change_times;
     let mut depth = 0usize;
     let mut kept: Vec<String> = Vec::new();
     // The lines of the alarm being read, until its end says if it stays.
@@ -185,7 +371,7 @@ pub fn update_event_ics(existing: &str, fields: &EventFields, change_times: bool
         let name = name_of(l);
         if name == "BEGIN" {
             depth = depth.saturating_add(1);
-            if depth == 1 && new_reminder && is_tag(l, "BEGIN", "VALARM") {
+            if depth == 1 && edit_alarms && is_tag(l, "BEGIN", "VALARM") {
                 alarm = Some(Vec::new());
             }
         } else if name == "END" {
@@ -198,15 +384,7 @@ pub fn update_event_ics(existing: &str, fields: &EventFields, change_times: bool
                 block.push(l.clone());
                 if depth == 0 {
                     let block = alarm.take().unwrap_or_default();
-                    let silent = block.iter().any(|l| {
-                        crate::ics::name_and_value(l).is_some_and(|(n, v)| {
-                            let a = v.trim();
-                            n == "ACTION" && (a.eq_ignore_ascii_case("EMAIL") || a.eq_ignore_ascii_case("NONE"))
-                        })
-                    });
-                    if silent {
-                        kept.extend(block);
-                    }
+                    kept.extend(keep_alarm(block, fields, change_times, zone, rustle));
                 }
             }
             None => kept.push(l.clone()),
@@ -228,7 +406,7 @@ pub fn update_event_ics(existing: &str, fields: &EventFields, change_times: bool
         .cloned()
         .chain(fresh)
         .chain(kept[nested_at..].iter().cloned())
-        .chain(alarm_lines(fields))
+        .chain(alarm_lines(fields, floating))
         .collect();
 
     let mut out = String::new();
@@ -319,10 +497,11 @@ DTSTART;TZID=Europe/Brussels:20261214T110000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
         use crate::Alarm;
         use chrono::Duration;
         let with = |reminder| EventFields { reminder, ..fields("Dentist, 2nd floor") };
+        let offset = crate::IcsDuration { nominal_days: -1, exact_secs: 0 };
         for (choice, want) in [
             (ReminderChoice::Before(15), Some(Alarm::FromStart(-Duration::minutes(15)))),
             (ReminderChoice::Before(0), Some(Alarm::FromStart(Duration::zero()))),
-            (ReminderChoice::Before(1440), Some(Alarm::FromStart(-Duration::days(1)))),
+            (ReminderChoice::Before(1440), Some(Alarm::CalendarDays { offset, from_end: false })),
             (ReminderChoice::Before(90), Some(Alarm::FromStart(-Duration::minutes(90)))),
             (ReminderChoice::Off, None),
             (ReminderChoice::Keep, None),
@@ -334,6 +513,46 @@ DTSTART;TZID=Europe/Brussels:20261214T110000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
         }
         let ics = new_event_ics("abc", &with(ReminderChoice::Before(1440)), now());
         assert!(ics.contains("TRIGGER:-P1D\r\n"), "whole days are written as days");
+    }
+
+    #[test]
+    fn older_rustle_day_reminders_follow_the_local_clock_only_for_rustle_events() {
+        use crate::{DisplayZone, expand};
+        let zone = DisplayZone::Zone(chrono_tz::Europe::Brussels);
+        for (month, day, prior_hour) in [(3, 29, 9), (10, 25, 11)] {
+            let date = NaiveDate::from_ymd_opt(2026, month, day).unwrap();
+            let from = date.and_hms_opt(0, 0, 0).unwrap();
+            let start = zone.to_utc(date.and_hms_opt(10, 0, 0).unwrap()).unwrap();
+            let mut event = fields("Dentist");
+            event.when = When::Timed { start, end: start + chrono::Duration::hours(1) };
+            event.reminder = ReminderChoice::Before(1440);
+            let ics = new_event_ics("day", &event, now());
+            let read = |s: &str| expand(&parse(s), from, from + chrono::Duration::days(1), &zone).remove(0);
+            let prior = date.pred_opt().unwrap();
+            let alarm = prior.and_hms_opt(10, 0, 0).unwrap();
+            assert_eq!(read(&ics).reminders, [alarm]);
+            assert_eq!(read(&ics).reminder_utc, [zone.to_utc(alarm)]);
+            let external = ics.replace("-//Rustle//Rustle//EN", "-//Other//Calendar//EN");
+            assert_eq!(read(&external).reminders, [prior.and_hms_opt(prior_hour, 0, 0).unwrap()]);
+            assert_eq!(read(&ics.replace("-P1D", "-PT24H")).reminders, read(&external).reminders);
+        }
+    }
+
+    #[test]
+    fn moving_a_day_reminder_changes_only_its_start_trigger() {
+        let old = "BEGIN:VCALENDAR\nPRODID:-//Rustle//Rustle//EN\nBEGIN:VEVENT\nUID:u\nDTSTART:20260329T080000Z\n\
+                   BEGIN:VALARM\nACTION:DISPLAY\nDESCRIPTION:Custom\nTRIGGER;RELATED=START:-PT23H\nEND:VALARM\n\
+                   BEGIN:VALARM\nACTION:DISPLAY\nTRIGGER;RELATED=END:-PT23H\nEND:VALARM\n\
+                   BEGIN:VALARM\nACTION:DISPLAY\nTRIGGER:-P2D\nEND:VALARM\n\
+                   BEGIN:VALARM\nACTION:EMAIL\nTRIGGER:-PT23H\nEND:VALARM\nEND:VEVENT\nEND:VCALENDAR\n";
+        let mut moved = fields("Moved");
+        moved.reminder = ReminderChoice::MoveDay { previous: 1380, minutes: 1440 };
+        let new = update_event_ics(old, &moved, true, now());
+        assert_eq!(new.matches("BEGIN:VALARM").count(), 4);
+        assert!(new.contains("DESCRIPTION:Custom\r\nTRIGGER;RELATED=START:-P1D"));
+        assert!(new.contains("TRIGGER;RELATED=END:-PT23H"));
+        assert!(new.contains("TRIGGER:-P2D"));
+        assert!(new.contains("ACTION:EMAIL\r\nTRIGGER:-PT23H"));
     }
 
     #[test]

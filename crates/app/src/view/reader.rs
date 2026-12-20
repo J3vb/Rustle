@@ -14,6 +14,13 @@ struct MainWindow(gpui::WeakEntity<MailView>);
 
 impl gpui::Global for MainWindow {}
 
+pub(super) enum Submission {
+    /// The chosen Send later time, before adding any automatic Undo delay.
+    Reply(Option<i64>),
+    /// Invitation answers and unsubscribe mail have their own success text.
+    Direct,
+}
+
 pub fn set_main_window(view: &Entity<MailView>, cx: &mut gpui::App) {
     cx.set_global(MainWindow(view.downgrade()));
 }
@@ -21,6 +28,9 @@ pub fn set_main_window(view: &Entity<MailView>, cx: &mut gpui::App) {
 /// Ctrl+Q, in whatever window: the main window stops the app, so that every web view is
 /// let go before its window.
 pub fn quit_from_anywhere(cx: &mut gpui::App) {
+    if crate::lock::warn_before_quit(cx) {
+        return;
+    }
     let main = cx.try_global::<MainWindow>().and_then(|main| main.0.upgrade());
     match main {
         // After this key press is done with: until then the window it was pressed in
@@ -31,6 +41,16 @@ pub fn quit_from_anywhere(cx: &mut gpui::App) {
 }
 
 impl MailView {
+    /// A hidden window may not draw again, so cancel its read timer synchronously.
+    pub fn tray_visibility_changed(cx: &mut gpui::App) {
+        if let Some(main) = cx.try_global::<MainWindow>().and_then(|main| main.0.upgrade()) {
+            main.update(cx, |view, cx| {
+                view.read_timer = None;
+                cx.notify();
+            });
+        }
+    }
+
     /// The view of a window that shows one mail. It has no folder list, saves no layout
     /// or settings and shows no notices or reminders: the main window does all that.
     /// `settings` are the main window's, so the text looks the same in both.
@@ -47,20 +67,38 @@ impl MailView {
         let cmds = view.state.set_ask_before_web_pictures(settings.ask_before_web_pictures);
         view.send_all(cmds);
         view.settings = settings;
-        view.after_selection(None, cx);
+        // Check the cache first. If the main window is still fetching this mail, its result
+        // will reach both windows, even when the user has left the editor by then.
+        let mut cmds = view.state.open_selected();
+        if main.upgrade().is_some_and(|v| v.read(cx).state.body == BodyView::Loading(message)) {
+            cmds.retain(|cmd| !matches!(cmd, Command::FetchBody(id) if *id == message));
+        }
+        view.send_all(cmds);
         view.main = Some(main);
         view
     }
 
     /// Open a mail in its own window. A mail that already has one gets that window in front.
     pub(super) fn pop_out(&mut self, message: MessageId, cx: &mut Context<Self>) {
+        self.open_reader(message, false, cx);
+    }
+
+    /// A notice needs the mail itself. Leave a reply covering it in its own window.
+    pub(super) fn open_reader(&mut self, message: MessageId, show_body: bool, cx: &mut Context<Self>) {
         if self.reader {
             return;
         }
-        self.readers.retain(|(_, w)| w.update(cx, |_, _, _| ()).is_ok());
-        if let Some((_, open)) = self.readers.iter().find(|(id, _)| *id == message)
-            && open.update(cx, |_, window, _| window.activate_window()).is_ok()
-        {
+        let mut activated = false;
+        self.readers.retain(|(id, w)| {
+            w.update(cx, |reader, window, _| {
+                if *id == message && !activated && (!show_body || reader.compose.is_none()) {
+                    window.activate_window();
+                    activated = true;
+                }
+            })
+            .is_ok()
+        });
+        if activated {
             return;
         }
         let mail = match self.state.store().message_summary(message) {
@@ -75,6 +113,7 @@ impl MailView {
         let title: SharedString = format!("{subject} - Rustle").into();
         let (store, engine) = (self.state.store().clone(), self.engine.commands_only());
         let (logs, settings, web_maker) = (self.logs.clone(), self.settings.clone(), self.web_maker());
+        let dismissed = self.scam_dismissed.clone();
         let bounds = Bounds::centered(None, size(px(900.), px(720.)), cx);
         // The window is made after this click is done, not in the middle of it.
         cx.spawn(async move |this, cx| {
@@ -88,6 +127,8 @@ impl MailView {
                 move |window, cx| {
                     let view = cx.new(|cx| {
                         let mut view = MailView::reader(store, engine, logs, message, settings, main, cx);
+                        view.observe_mail_window(window, cx);
+                        view.scam_dismissed = dismissed;
                         if let Some(maker) = web_maker {
                             view.use_web(maker, cx);
                         }
@@ -98,7 +139,9 @@ impl MailView {
                     let closing = view.downgrade();
                     window.on_window_should_close(cx, move |_, cx| {
                         let closing = closing.update(cx, |view, cx| {
-                            view.keep_draft(cx);
+                            if !view.keep_draft(cx) {
+                                return false;
+                            }
                             view.close_readers(cx);
                             view.ready_to_close(cx)
                         });
@@ -198,15 +241,19 @@ impl MailView {
     /// window; one that is being made at this moment is waited for, a fraction of a second.
     pub fn quit_app(&mut self, cx: &mut Context<Self>) {
         self.quit_wanted = true;
-        // A delete that still waits for an undo goes to the engine before it stops.
-        self.send_held_delete();
         self.quit_if_ready(cx);
     }
 
     fn quit_if_ready(&mut self, cx: &mut Context<Self>) {
-        if !self.quit_wanted {
+        if !self.quit_wanted || self.away.away.locking {
             return;
         }
+        if !self.keep_drafts_before_closing(cx) {
+            self.quit_wanted = false;
+            return;
+        }
+        // Like closing with X, a veto leaves the delete and its Undo timer intact.
+        self.send_held_delete();
         self.close_readers(cx);
         if self.readers.is_empty() && self.print_windows.is_empty() && self.ready_to_close(cx) {
             self.save_before_closing();
@@ -230,13 +277,15 @@ impl MailView {
     /// The web view this window waited for is there (and dropped): now the window closes,
     /// or the whole app when that was asked.
     pub(super) fn close_after_web(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.quit_wanted {
+        if self.quit_wanted && !self.away.away.locking {
             self.quit_if_ready(cx);
             return;
         }
+        // The window stayed usable while it waited. Keep what was typed since, too.
+        if !self.away.away.locking && !self.keep_drafts_before_closing(cx) {
+            return;
+        }
         self.close_readers(cx);
-        // The window stayed usable while it waited: what was typed since is kept too.
-        self.keep_draft(cx);
         window.remove_window();
         if self.main.is_none() {
             // The main window: closing it ends the engine, as when it closes at once.
@@ -264,18 +313,59 @@ impl MailView {
         self.readers.clone()
     }
 
-    pub(super) fn keep_draft(&mut self, cx: &mut Context<Self>) {
-        if let Some(compose) = self.compose.as_deref().cloned() {
-            compose.update(cx, |c, cx| {
-                if !c.busy {
-                    c.save_draft(cx);
+    pub(super) fn keep_draft(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(compose) = self.compose.as_deref().cloned() else { return true };
+        let saved = compose.update(cx, |c, cx| c.can_close(cx));
+        if saved {
+            self.refresh_drafts(cx);
+        }
+        saved && !compose.read(cx).busy
+    }
+
+    /// Only one submission can await admission across all windows. A later delivery
+    /// or Outbox retry has no such owner and belongs on the main window's status line.
+    fn apply_reader_event(&mut self, event: &Event) {
+        match event {
+            Event::SendQueued { account, id } => {
+                let sent = self.reader_send.take_if(|(owner, _)| *owner == *account);
+                let Some((_, Submission::Reply(at))) = sent else { return };
+                let rejection = self.reader_rejection.take();
+                if matches!(self.state.status, Status::Error(_)) && rejection.as_ref() != Some(&self.state.status) {
+                    return;
                 }
-            });
+                let queued = at
+                    .and_then(|_| self.state.scheduled_status(*id))
+                    .unwrap_or_else(|| self.state.queued_status(*id, "Your message was queued."));
+                if matches!(&queued, Status::Error(_)) {
+                    self.reader_rejection = Some(queued.clone());
+                }
+                if let Some(previous) = &mut self.before_print
+                    && !matches!(self.state.status, Status::Error(_))
+                {
+                    *previous = queued;
+                } else {
+                    self.state.status = queued;
+                }
+            }
+            Event::SendFailed { account, kept: rustle_engine::Kept::No, .. } => {
+                if self.reader_send.take_if(|(owner, _)| *owner == *account).is_some() {
+                    self.state.apply_event(event);
+                    self.reader_rejection = Some(self.state.status.clone());
+                }
+            }
+            Event::MessageSent { .. } | Event::SendFailed { .. } => {}
+            _ => {
+                let previous = self.state.status.clone();
+                self.state.apply_event(event);
+                if matches!(self.state.status, Status::Ok(_)) && !matches!(event, Event::Unsubscribed { .. }) {
+                    self.state.status = previous;
+                }
+            }
         }
     }
 
     fn reader_sees(&mut self, event: &Event, window: &mut Window, cx: &mut Context<Self>) {
-        self.state.apply_event(event);
+        self.apply_reader_event(event);
         // Not every event reads the list again, and this window must notice when its mail is gone.
         self.state.look_for_single_again();
         let cmds = self.state.take_pending();
@@ -289,9 +379,10 @@ impl MailView {
         cx.notify();
     }
 
-    /// The mail was deleted or moved away (here or anywhere else) and no reply is being written.
+    /// A vanished original must not take its reply's Undo button with it.
+    /// Expiring the last button notifies the view and lets render_reader close it.
     fn reader_is_done(&self) -> bool {
-        self.reader && self.compose.is_none() && self.state.single_is_gone()
+        self.reader && self.compose.is_none() && !self.undo_send_showing() && self.state.single_is_gone()
     }
 
     /// This window deleted or moved its mail: the main window takes the row off its list
@@ -307,6 +398,8 @@ impl MailView {
         let (Some(main), Some(id)) = (self.main.clone(), self.state.single_id()) else { return };
         cx.defer(move |cx| {
             let _ = main.update(cx, |main, cx| {
+                main.refresh_snoozed();
+                cx.notify();
                 if main.state.removed_elsewhere(&[id]) {
                     main.after_selection(main.state.selected_message, cx);
                 }
@@ -337,7 +430,8 @@ impl MailView {
         }
         self.state.settle_delete_question();
         let trouble = match &self.state.status {
-            Status::Error(text) => Some(text.clone()),
+            Status::Error(text) => Some((text.clone(), Theme::error())),
+            Status::Ok(text) => Some((text.clone(), Theme::ok())),
             _ => None,
         };
         let name: SharedString = match self.state.selected().map(|m| m.subject.trim()) {
@@ -361,6 +455,11 @@ impl MailView {
             .on_action(cx.listener(Self::delete_message))
             .on_action(cx.listener(Self::archive_message))
             .on_action(cx.listener(Self::open_move_menu))
+            .on_action(cx.listener(Self::open_snooze_menu))
+            .on_action(cx.listener(Self::view_source))
+            .on_action(cx.listener(Self::zoom_in))
+            .on_action(cx.listener(Self::zoom_out))
+            .on_action(cx.listener(Self::zoom_reset))
             .on_action(cx.listener(Self::reader_escape))
             .on_action(cx.listener(Self::copy_text))
             .on_action(cx.listener(Self::read_aloud_key))
@@ -370,7 +469,13 @@ impl MailView {
             .bg(Theme::bg())
             .child(div().flex().flex_1().min_h_0().child(self.render_reading_pane(cx)))
             .children(self.render_undo_send(cx))
-            .when_some(trouble, |d, text| {
+            .when_some(trouble, |d, (text, color)| {
+                let message = div().truncate();
+                #[cfg(test)]
+                let message = {
+                    let label = text.clone();
+                    message.debug_selector(move || format!("reader-status-{label}"))
+                };
                 d.child(
                     div()
                         .debug_selector(|| "reader-status".into())
@@ -386,8 +491,8 @@ impl MailView {
                         .font_family(Theme::mono_family())
                         .text_xs()
                         .text_color(Theme::muted())
-                        .child(div().text_color(Theme::error()).child("●"))
-                        .child(div().truncate().child(text)),
+                        .child(div().text_color(color).child("●"))
+                        .child(message.child(text)),
                 )
             });
         div()

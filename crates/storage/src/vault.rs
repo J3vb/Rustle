@@ -16,6 +16,7 @@ use std::fmt;
 use std::sync::Mutex;
 
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
+use rustle_domain::{AccountId, DraftContent, DraftId};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 use zeroize::Zeroizing;
@@ -77,6 +78,90 @@ impl DbKey {
     /// password step and opening stays fast.
     pub(crate) fn sql_literal(&self) -> Zeroizing<String> {
         Zeroizing::new(format!("\"x'{}'\"", self.to_hex().as_str()))
+    }
+}
+
+/// An in-memory fallback for a draft that could not be written before locking.
+/// Only ciphertext crosses the lock screen. The database key can still be dropped.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LockedDraft {
+    nonce: [u8; NONCE_LEN],
+    sealed: Vec<u8>,
+}
+
+impl fmt::Debug for LockedDraft {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("LockedDraft(hidden)")
+    }
+}
+
+/// Unsaved form fields only. They are never inserted into Drafts or the address book.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockedContact(LockedDraft);
+
+/// Uncommitted text from Contacts. A member belongs to a particular group,
+/// even if another group sorts before it after unlocking.
+#[derive(Default, Serialize, Deserialize)]
+pub struct ContactEdits {
+    pub form: Option<(Option<i64>, String, String)>,
+    pub new_group: String,
+    pub member: Option<(i64, String, String)>,
+}
+
+impl DbKey {
+    fn draft_key(&self) -> Result<LessSafeKey, VaultError> {
+        use aws_lc_rs::hmac;
+        let key = hmac::Key::new(hmac::HMAC_SHA256, self.0.as_ref());
+        let derived = hmac::sign(&key, b"Rustle draft recovery v1");
+        Ok(LessSafeKey::new(UnboundKey::new(&AES_256_GCM, derived.as_ref()).map_err(|_| VaultError::Crypto)?))
+    }
+
+    pub fn lock_draft(
+        &self,
+        id: Option<DraftId>,
+        account: AccountId,
+        draft: &DraftContent,
+    ) -> Result<LockedDraft, VaultError> {
+        self.seal_edits(b"rustle-draft", &(id, account, draft))
+    }
+
+    pub fn unlock_draft(&self, draft: &LockedDraft) -> Result<(Option<DraftId>, AccountId, DraftContent), VaultError> {
+        self.open_edits(b"rustle-draft", draft)
+    }
+
+    pub fn lock_contact(&self, id: Option<i64>, name: &str, addresses: &str) -> Result<LockedContact, VaultError> {
+        let form = Some((id, name.to_owned(), addresses.to_owned()));
+        self.lock_contact_edits(&ContactEdits { form, ..Default::default() })
+    }
+
+    pub fn unlock_contact(&self, contact: &LockedContact) -> Result<(Option<i64>, String, String), VaultError> {
+        self.unlock_contact_edits(contact)?.form.ok_or(VaultError::Crypto)
+    }
+
+    pub fn lock_contact_edits(&self, edits: &ContactEdits) -> Result<LockedContact, VaultError> {
+        self.seal_edits(b"rustle-contact", edits).map(LockedContact)
+    }
+
+    pub fn unlock_contact_edits(&self, contact: &LockedContact) -> Result<ContactEdits, VaultError> {
+        self.open_edits(b"rustle-contact", &contact.0)
+    }
+
+    fn seal_edits(&self, kind: &[u8], edits: &impl Serialize) -> Result<LockedDraft, VaultError> {
+        let nonce = random()?;
+        let mut data = Zeroizing::new(serde_json::to_vec(edits).map_err(|_| VaultError::Crypto)?);
+        self.draft_key()?
+            .seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from(kind), &mut *data)
+            .map_err(|_| VaultError::Crypto)?;
+        Ok(LockedDraft { nonce, sealed: std::mem::take(&mut *data) })
+    }
+
+    fn open_edits<T: serde::de::DeserializeOwned>(&self, kind: &[u8], draft: &LockedDraft) -> Result<T, VaultError> {
+        let mut data = Zeroizing::new(draft.sealed.clone());
+        let opened = self
+            .draft_key()?
+            .open_in_place(Nonce::assume_unique_for_key(draft.nonce), Aad::from(kind), &mut data)
+            .map_err(|_| VaultError::Crypto)?;
+        serde_json::from_slice(opened).map_err(|_| VaultError::Crypto)
     }
 }
 
@@ -311,6 +396,25 @@ fn sealing_key(key: &[u8; KEY_LEN]) -> Result<LessSafeKey, VaultError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contact_edits_require_the_same_profile_and_are_not_mail_drafts() {
+        let key = DbKey::generate().unwrap();
+        let edits = key.lock_contact(Some(42), "Alex", "alex@example.org, partial").unwrap();
+        assert_eq!(key.unlock_contact(&edits).unwrap(), (Some(42), "Alex".into(), "alex@example.org, partial".into()));
+        assert!(DbKey::generate().unwrap().unlock_contact(&edits).is_err());
+        assert!(key.unlock_draft(&edits.0).is_err());
+        assert!(!format!("{edits:?}").contains("Alex"));
+    }
+
+    #[test]
+    fn only_the_same_vault_recovers_unsaved_edits() {
+        let key = DbKey::generate().unwrap();
+        let data = DraftContent { body: "Final edits".into(), ..Default::default() };
+        let backup = key.lock_draft(Some(DraftId(7)), AccountId(1), &data).unwrap();
+        assert_eq!(key.unlock_draft(&backup).unwrap(), (Some(DraftId(7)), AccountId(1), data));
+        assert!(DbKey::generate().unwrap().unlock_draft(&backup).is_err());
+    }
 
     /// A made-up password, different every run (no fixed passwords in the code).
     fn made_up() -> String {

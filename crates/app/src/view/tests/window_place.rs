@@ -115,3 +115,26 @@ fn closing_writes_down_a_change_the_timer_has_not_saved_yet(cx: &mut TestAppCont
     view.update(cx, |v, _| v.save_layout_now());
     assert_eq!(saved_folder_list(&view, cx).last_folder.map(|k| k.path).as_deref(), Some("Sent"));
 }
+
+#[gpui::test]
+fn minimizing_interrupts_reading_until_a_full_interval_after_restore(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    cache_for_reading(&view, cx, 1);
+    click(cx, "message-1");
+    view.read_with(cx, |v, _| assert!(v.read_timer.is_some()));
+    cx.executor().advance_clock(READ_DELAY / 2);
+    view.update(cx, |v, cx| v.set_minimized(true, cx));
+    view.read_with(cx, |v, _| assert!(v.read_timer.is_none()));
+    cx.run_until_parked();
+    cx.executor().advance_clock(READ_DELAY);
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| assert!(!v.state.messages[1].flags.seen));
+    view.update(cx, |v, cx| v.set_minimized(false, cx));
+    cx.run_until_parked();
+    cx.executor().advance_clock(READ_DELAY / 2);
+    cx.run_until_parked();
+    assert!(rec.take().iter().all(|cmd| !matches!(cmd, Command::SetFlags { .. })));
+    cx.executor().advance_clock(READ_DELAY / 2);
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| assert!(v.state.messages[1].flags.seen));
+}

@@ -8,6 +8,7 @@ pub struct ParsedHeaders {
     pub subject: String,
     pub from: Option<Address>,
     pub to: Vec<Address>,
+    pub cc: Vec<Address>,
     /// Unix seconds from the Date header, if it parsed.
     pub date: Option<i64>,
     pub message_id: Option<String>,
@@ -55,6 +56,7 @@ pub fn parse(raw: &[u8]) -> ParsedHeaders {
         subject: one_line(msg.subject().unwrap_or_default()),
         from: addresses(msg.from()).into_iter().next(),
         to: addresses(msg.to()),
+        cc: addresses(msg.cc()),
         date: msg.date().map(|d| d.to_timestamp()),
         message_id,
         has_attachments: msg.content_type().is_some_and(|ct| carries_files(ct.ctype(), ct.subtype())),

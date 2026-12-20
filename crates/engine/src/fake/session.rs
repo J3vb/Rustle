@@ -1,11 +1,19 @@
 //! In-memory IMAP session implementation for [`super::FakeBackend`].
 
 use super::*;
+use rustle_protocol::IdleEnd;
 
 pub(super) struct FakeSession {
     pub(super) state: Arc<Mutex<State>>,
     pub(super) selected: Option<String>,
     pub(super) generation: u32,
+}
+
+async fn pause(gate: Option<CommandGate>) {
+    if let Some((arrived, resume)) = gate {
+        let _ = arrived.send(());
+        let _ = resume.await;
+    }
 }
 
 impl FakeSession {
@@ -14,6 +22,66 @@ impl FakeSession {
         if let Some(gate) = gate {
             gate.acquire().await.expect("the gate is never closed").forget();
         }
+    }
+
+    fn apply_move(&self, uids: &[u32], dest: &str, copied: &mut Vec<(u32, u32)>) -> Result<(), EngineError> {
+        let path = self.selected.clone().ok_or_else(|| EngineError::Server("no folder selected".into()))?;
+        let mut st = self.state.lock().unwrap();
+        if st.no_move && st.no_uidplus {
+            return Err(EngineError::Server("moving mail safely requires MOVE or UIDPLUS".into()));
+        }
+        if let Some((subject, from)) = st.arrives_on_failed_move.take() {
+            super::insert_mail(&mut st, "INBOX", &subject, &from, 900, super::plain_mail(&subject, &from));
+            return Err(st.failure("simulated move failure"));
+        }
+        if st.fail_actions || st.refuse_moves_from.as_ref() == Some(&path) {
+            return Err(st.failure("simulated move failure"));
+        }
+        if !st.folders.contains_key(dest) {
+            return Err(EngineError::Server(format!("no folder {dest}")));
+        }
+        let arrival = st.arrives_after_copy.take();
+        let lost = std::mem::take(&mut st.lose_copy_answer);
+        let copy_only = lost || arrival.is_some();
+        let uidplus = !st.no_uidplus && !lost;
+        let partial = uids.len() > 1 && std::mem::take(&mut st.refuse_after_first_uid);
+        let uids = if partial { &uids[..1] } else { uids };
+        let mut moving = Vec::new();
+        {
+            let src = st.folders.get_mut(&path).ok_or_else(|| EngineError::Server(format!("folder {path} gone")))?;
+            for uid in uids {
+                if copy_only {
+                    if let Some(m) = src.messages.get(uid) {
+                        moving.push((m.clone(), src.raw.get(uid).cloned()));
+                    }
+                } else if let Some(m) = src.messages.remove(uid) {
+                    moving.push((m, src.raw.remove(uid)));
+                }
+            }
+        }
+        let dst = st.folders.get_mut(dest).expect("checked above");
+        for (mut m, raw) in moving {
+            m.uid = dst.next_uid;
+            dst.next_uid += 1;
+            if uidplus {
+                copied.push((dst.uid_validity, m.uid));
+            }
+            if let Some(raw) = raw {
+                dst.raw.insert(m.uid, raw);
+            }
+            dst.messages.insert(m.uid, m);
+        }
+        if partial {
+            return Err(st.failure("NO could not move every message"));
+        }
+        if let Some((subject, from)) = arrival {
+            super::insert_mail(&mut st, "INBOX", &subject, &from, 900, super::plain_mail(&subject, &from));
+            return Err(rustle_protocol::ProtocolError::Copied("STORE refused".into()).into());
+        }
+        if copy_only {
+            return Err(EngineError::Lost("COPY answer lost".into()));
+        }
+        Ok(())
     }
 
     fn with_selected<T>(&self, f: impl FnOnce(&FakeFolder) -> T) -> Result<T, EngineError> {
@@ -42,6 +110,10 @@ impl MailSession for FakeSession {
     }
 
     async fn examine(&mut self, path: &str) -> Result<RemoteFolderStatus, EngineError> {
+        let later = self.state.lock().unwrap().before_examine.take();
+        if let Some(Later(f)) = later {
+            f();
+        }
         let slow = self.state.lock().unwrap().slow_open;
         if let Some(takes) = slow {
             tokio::time::sleep(takes).await;
@@ -130,11 +202,21 @@ impl MailSession for FakeSession {
     }
 
     async fn fetch_headers(&mut self, uids: &[u32]) -> Result<Vec<MessageHeaders>, EngineError> {
-        self.state.lock().unwrap().headers_fetched += uids.len() as u32;
+        {
+            let mut st = self.state.lock().unwrap();
+            if st.refuse_headers_for.is_some_and(|uid| uids.contains(&uid)) {
+                st.refuse_headers_for = None;
+                return Err(EngineError::Server("header query refused".into()));
+            }
+            st.headers_fetched += uids.len() as u32;
+        }
         self.with_selected(|f| uids.iter().filter_map(|u| f.messages.get(u).cloned()).collect())
     }
 
     async fn fetch_flags(&mut self, uids: &[u32]) -> Result<Vec<(u32, Flags)>, EngineError> {
+        if std::mem::take(&mut self.state.lock().unwrap().refuse_flags) {
+            return Err(EngineError::Server("flag query refused".into()));
+        }
         self.state.lock().unwrap().flag_fetches += 1;
         self.with_selected(|f| uids.iter().filter_map(|u| f.messages.get(u).map(|m| (*u, m.flags))).collect())
     }
@@ -164,7 +246,10 @@ impl MailSession for FakeSession {
     }
 
     async fn select(&mut self, path: &str) -> Result<RemoteFolderStatus, EngineError> {
-        self.examine(path).await
+        let status = self.examine(path).await?;
+        let gate = self.state.lock().unwrap().held_select.take();
+        pause(gate).await;
+        Ok(status)
     }
 
     async fn fetch_raw(&mut self, uid: u32) -> Result<Option<Vec<u8>>, EngineError> {
@@ -181,6 +266,14 @@ impl MailSession for FakeSession {
     async fn store_flags(&mut self, uids: &[u32], add: &[&str], remove: &[&str]) -> Result<(), EngineError> {
         let path = self.selected.clone().ok_or_else(|| EngineError::Server("no folder selected".into()))?;
         let mut st = self.state.lock().unwrap();
+        if st.stores_before_lost == Some(0) {
+            st.stores_before_lost = None;
+            st.lose_on.push((path, 1));
+            return Err(EngineError::Lost("simulated STORE connection loss".into()));
+        }
+        if let Some(left) = st.stores_before_lost.as_mut() {
+            *left -= 1;
+        }
         if st.fail_actions || st.stores_before_failing == Some(0) {
             return Err(st.failure("simulated store failure"));
         }
@@ -231,6 +324,7 @@ impl MailSession for FakeSession {
                 subject: h.subject,
                 from: h.from,
                 to: h.to,
+                cc: h.cc,
                 date: h.date.unwrap_or(0),
                 flags: Flags::from_imap(flags.iter().copied()),
                 size: raw.len() as u32,
@@ -239,42 +333,53 @@ impl MailSession for FakeSession {
                 references: h.references,
             },
         );
+        if std::mem::take(&mut st.lose_append_answer) {
+            return Err(EngineError::Lost("append answer lost".into()));
+        }
         Ok(())
     }
 
+    async fn can_move_messages(&mut self) -> Result<bool, EngineError> {
+        let gate = self.state.lock().unwrap().held_capability.take();
+        pause(gate).await;
+        let st = self.state.lock().unwrap();
+        Ok(!st.no_move || !st.no_uidplus)
+    }
+
     async fn move_messages(&mut self, uids: &[u32], dest: &str) -> Result<(), EngineError> {
+        if !self.can_move_messages().await? {
+            return Err(EngineError::Server("moving mail safely requires MOVE or UIDPLUS".into()));
+        }
+        self.move_with_uids(uids, dest, &mut Vec::new()).await
+    }
+
+    async fn move_with_uids(
+        &mut self,
+        uids: &[u32],
+        dest: &str,
+        copied: &mut Vec<(u32, u32)>,
+    ) -> Result<(), EngineError> {
         self.wait_if_held().await;
-        let path = self.selected.clone().ok_or_else(|| EngineError::Server("no folder selected".into()))?;
-        let mut st = self.state.lock().unwrap();
-        if let Some((subject, from)) = st.arrives_on_failed_move.take() {
-            super::insert_mail(&mut st, "INBOX", &subject, &from, 900, super::plain_mail(&subject, &from));
-            return Err(st.failure("simulated move failure"));
-        }
-        if st.fail_actions {
-            return Err(st.failure("simulated move failure"));
-        }
-        if !st.folders.contains_key(dest) {
-            return Err(EngineError::Server(format!("no folder {dest}")));
-        }
-        let mut moving = Vec::new();
-        {
-            let src = st.folders.get_mut(&path).ok_or_else(|| EngineError::Server(format!("folder {path} gone")))?;
-            for uid in uids {
-                if let Some(m) = src.messages.remove(uid) {
-                    moving.push((m, src.raw.remove(uid)));
-                }
+        let result = self.apply_move(uids, dest, copied);
+        if result.is_ok() || result.as_ref().is_err_and(|e| e.connection_lost()) {
+            let signal = self.state.lock().unwrap().move_applied.take();
+            if let Some(signal) = signal {
+                let _ = signal.send(());
+                std::future::pending::<()>().await;
             }
         }
-        let dst = st.folders.get_mut(dest).expect("checked above");
-        for (mut m, raw) in moving {
-            m.uid = dst.next_uid;
-            dst.next_uid += 1;
-            if let Some(raw) = raw {
-                dst.raw.insert(m.uid, raw);
-            }
-            dst.messages.insert(m.uid, m);
+        result
+    }
+
+    async fn move_mapped(&mut self, uids: &[u32], dest: &str) -> Result<Vec<(u32, u32, u32)>, EngineError> {
+        let mut copied = Vec::new();
+        self.move_with_uids(uids, dest, &mut copied).await?;
+        // apply_move assigns UIDs in request order. Simulate a server reporting
+        // the individual COPYUID pairs in reverse order.
+        if copied.len() != uids.len() {
+            return Ok(Vec::new());
         }
-        Ok(())
+        Ok(uids.iter().zip(copied).rev().map(|(&from, (v, to))| (from, v, to)).collect())
     }
 
     async fn expunge_messages(&mut self, uids: &[u32]) -> Result<(), EngineError> {
@@ -317,7 +422,8 @@ impl MailSession for FakeSession {
 
     async fn rename_folder(&mut self, from: &str, to: &str) -> Result<(), EngineError> {
         let mut st = self.state.lock().unwrap();
-        if st.fail_actions {
+        st.renames += 1;
+        if st.fail_actions || st.refuse_rename {
             return Err(st.failure("simulated folder failure"));
         }
         if !st.folders.contains_key(from) {
@@ -335,19 +441,40 @@ impl MailSession for FakeSession {
             let folder = st.folders.remove(&old).expect("listed above");
             st.folders.insert(format!("{to}{}", &old[from.len()..]), folder);
         }
+        if let Some(offline) = st.disconnect_after_rename.take() {
+            st.lose_on.push((to.to_string(), 1));
+            st.unreachable = offline;
+        }
         Ok(())
+    }
+
+    async fn is_subscribed(&mut self, path: &str) -> Result<bool, EngineError> {
+        let mut st = self.state.lock().unwrap();
+        if std::mem::take(&mut st.refuse_lsub) {
+            return Err(st.failure("LSUB refused"));
+        }
+        Ok(st.subscriptions.contains(path))
+    }
+
+    async fn subscribe_folder(&mut self, path: &str) -> Result<(), EngineError> {
+        self.state.lock().unwrap().subscriptions.insert(path.into());
+        Ok(())
+    }
+
+    async fn unsubscribe_folder(&mut self, path: &str) {
+        self.state.lock().unwrap().subscriptions.remove(path);
     }
 
     async fn delete_folder(&mut self, path: &str) -> Result<(), EngineError> {
         let mut st = self.state.lock().unwrap();
-        if st.fail_actions {
+        if st.fail_actions || st.refuse_delete {
             return Err(st.failure("simulated folder failure"));
         }
         if self.selected.as_deref() == Some(path) {
             return Err(EngineError::Server("the selected folder cannot be deleted".into()));
         }
         let inside = format!("{path}/");
-        if st.folders.keys().any(|p| p.starts_with(&inside)) {
+        if !st.allow_parent_delete && st.folders.keys().any(|p| p.starts_with(&inside)) {
             return Err(EngineError::Server(format!("folder {path} has subfolders")));
         }
         st.folders.remove(path).map(|_| ()).ok_or_else(|| EngineError::Server(format!("no folder {path}")))?;
@@ -378,9 +505,12 @@ impl MailSession for FakeSession {
         Ok(())
     }
 
-    async fn idle(self: Box<Self>, max: Duration) -> Result<(Box<dyn MailSession>, bool), EngineError> {
+    async fn idle(self: Box<Self>, max: Duration) -> Result<(Box<dyn MailSession>, IdleEnd), EngineError> {
         let before = self.with_selected(|f| (f.uid_validity, fingerprint(f)))?;
         self.state.lock().unwrap().idles += 1;
+        if self.state.lock().unwrap().refuse_idle {
+            return Err(EngineError::Server("IDLE refused".into()));
+        }
         let _waiting = Idling::start(&self.state);
         let give_up = tokio::time::Instant::now() + max;
         loop {
@@ -388,10 +518,10 @@ impl MailSession for FakeSession {
                 return Err(EngineError::Lost("connection closed by server".into()));
             }
             if self.with_selected(|f| (f.uid_validity, fingerprint(f)))? != before {
-                return Ok((self, true));
+                return Ok((self, IdleEnd::Changed));
             }
             if tokio::time::Instant::now() >= give_up {
-                return Ok((self, false));
+                return Ok((self, IdleEnd::Quiet));
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

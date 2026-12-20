@@ -106,3 +106,12 @@ fn a_huge_text_reaches_the_reader_cut_short(cx: &mut TestAppContext) {
     assert!(text.chars().all(|c| c == 'é'));
     assert_eq!(note, "… (the rest of the text is left out)");
 }
+
+#[gpui::test]
+fn moving_in_mail_announces_the_active_subject_and_read_state(cx: &mut TestAppContext) {
+    let (_view, cx) = open(cx);
+    reader_on(cx);
+    cx.simulate_keystrokes("down down");
+    let label = focused(cx).1;
+    assert!(label.contains("Subject 29") && label.contains("Unread"), "{label}");
+}

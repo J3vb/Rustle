@@ -2,6 +2,8 @@
 
 use super::*;
 
+mod mailto;
+
 /// Where the text lines of the open message are on screen: (line number, layout).
 pub(super) type BodyLayouts = Rc<RefCell<Vec<(usize, gpui::TextLayout)>>>;
 
@@ -258,6 +260,11 @@ impl MailView {
         }
         if self.state.pictures_blocked {
             let sender = self.state.blocked_pictures_sender();
+            let note = if self.state.reading_in_junk(id) {
+                "Pictures from the web are not loaded for mail in Junk."
+            } else {
+                "Pictures from the web are not loaded yet."
+            };
             col = col.child(
                 div()
                     .debug_selector(|| "pictures-bar".into())
@@ -268,11 +275,7 @@ impl MailView {
                     .mb_3()
                     .text_xs()
                     .text_color(Theme::muted())
-                    .child(if sender.is_some() {
-                        "Pictures from the web are not loaded yet."
-                    } else {
-                        "Pictures from the web are not loaded for mail in Junk."
-                    })
+                    .child(div().debug_selector(move || note.into()).child(note))
                     .child(
                         hint_button("show-pictures", "Show pictures", "")
                             .debug_selector(|| "show-pictures".into())
@@ -517,9 +520,12 @@ impl MailView {
     pub(crate) fn open_link(&mut self, url: &str, cx: &mut Context<Self>) {
         let lower = url.to_ascii_lowercase();
         if let Some(rest) = lower.strip_prefix("mailto:").map(|_| &url[7..]) {
-            let address = rest.split('?').next().unwrap_or("").to_string();
-            tracing::info!("mail link opened in compose");
-            self.start_compose_to(ComposeKind::New, Some(address), cx);
+            let Some(seed) = mailto::prefill(rest) else {
+                self.state.status = Status::Error("This email link contains an invalid address or header.".into());
+                cx.notify();
+                return;
+            };
+            self.start_mailto(seed, cx);
         } else if (lower.starts_with("https://") || lower.starts_with("http://"))
             && let Some(open) = self.checked_link(url, cx)
         {

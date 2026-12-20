@@ -14,6 +14,7 @@ use crate::timeout::IdleTimeout;
 use crate::tls::{MaybeTls, wrap_tls};
 use crate::{ProtocolError, headers, uidset};
 
+mod moving;
 mod names;
 pub(crate) use names::{canonical_mailbox, encode_wire_mailbox, validate_search_key};
 
@@ -135,12 +136,14 @@ struct OpenFolder {
 /// The header lines the message list needs. Asking for these alone instead of the
 /// whole header (often 5-20 KB of Received and DKIM lines) makes a sync much smaller.
 pub const LIST_HEADER_FIELDS: &str =
-    "BODY.PEEK[HEADER.FIELDS (DATE FROM TO SUBJECT MESSAGE-ID REFERENCES IN-REPLY-TO CONTENT-TYPE)]";
+    "BODY.PEEK[HEADER.FIELDS (DATE FROM TO CC SUBJECT MESSAGE-ID REFERENCES IN-REPLY-TO CONTENT-TYPE)]";
 
 /// How a wait for news ([`ImapConnection::idle`]) ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdleEnd {
-    /// The server said something changed in the open folder.
+    /// News arrived during an earlier command. No IDLE was attempted.
+    Pending,
+    /// The server said something changed while waiting in IDLE.
     Changed,
     /// Nothing happened for the whole wait.
     Quiet,
@@ -271,7 +274,7 @@ impl ImapConnection {
                 folders.push(RemoteFolder {
                     path: canonical_mailbox(name, utf8_enabled),
                     delimiter: delimiter.as_deref().map(str::to_string),
-                    role: flagged.or_else(|| role_from_name(name)),
+                    role: flagged.or_else(|| listed_role(name, delimiter.as_deref())),
                     selectable: !name_attributes.iter().any(|a| matches!(a, NameAttribute::NoSelect)),
                     special_use: flagged.is_some(),
                 });
@@ -364,7 +367,11 @@ impl ImapConnection {
                     Response::Done { tag: of, status, outcome } if *of == tag => {
                         let said = outcome.information.as_deref().unwrap_or_default().to_string();
                         return match status {
-                            Status::Ok => Ok(()),
+                            Status::Ok => {
+                                // COPYUID can be on the final tagged OK (RFC 4315).
+                                each(line.parsed());
+                                Ok(())
+                            }
                             Status::No => Err(Imap::No(said).into()),
                             Status::Bad => Err(Imap::Bad(said).into()),
                             other => Err(Imap::Io(std::io::Error::other(format!("{other:?}: {said}"))).into()),
@@ -399,18 +406,51 @@ impl ImapConnection {
         Ok(())
     }
 
-    /// Give a folder another name or place. The server moves its subfolders along.
+    /// A temporary name and its reversal must leave the subscription list alone.
     #[instrument(skip(self, from, to), fields(host = %self.host, from = %folder_label(from), to = %folder_label(to)))]
-    pub async fn rename_folder(&mut self, from: &str, to: &str) -> Result<(), ProtocolError> {
+    pub async fn rename_only(&mut self, from: &str, to: &str) -> Result<(), ProtocolError> {
         self.open = None;
         let wire_from = self.wire_mailbox(from).await.into_owned();
         let wire_to = self.wire_mailbox(to).await.into_owned();
         self.reset_budget();
         self.session.rename(&wire_from, &wire_to).await?;
+        Ok(())
+    }
+
+    /// Check exact names locally so wildcards in a server-provided name are literal.
+    pub async fn is_subscribed(&mut self, path: &str) -> Result<bool, ProtocolError> {
+        use async_imap::imap_proto::{MailboxDatum, Response};
+        let utf8 = self.utf8_enabled;
+        let mut found = false;
+        self.ask("LSUB \"\" *", |line| {
+            // imap-proto decodes both LIST and LSUB as List.
+            if let Response::MailboxData(MailboxDatum::List(data)) = line {
+                found |= canonical_mailbox(&data.name, utf8) == path;
+            }
+        })
+        .await?;
+        Ok(found)
+    }
+
+    pub async fn subscribe_folder(&mut self, path: &str) -> Result<(), ProtocolError> {
+        let wire = self.wire_mailbox(path).await.into_owned();
         self.reset_budget();
-        let _ = self.session.unsubscribe(&wire_from).await;
+        self.session.subscribe(&wire).await?;
+        Ok(())
+    }
+
+    /// Best effort after a confirmed deletion or a user-requested rename.
+    pub async fn unsubscribe_folder(&mut self, path: &str) {
+        let wire = self.wire_mailbox(path).await.into_owned();
         self.reset_budget();
-        if let Err(e) = self.session.subscribe(&wire_to).await {
+        let _ = self.session.unsubscribe(&wire).await;
+    }
+
+    /// Give a folder another name or place. The server moves its subfolders along.
+    pub async fn rename_folder(&mut self, from: &str, to: &str) -> Result<(), ProtocolError> {
+        self.rename_only(from, to).await?;
+        self.unsubscribe_folder(from).await;
+        if let Err(e) = self.subscribe_folder(to).await {
             debug!(error = %e, "could not subscribe to the renamed folder");
         }
         debug!("folder renamed");
@@ -621,7 +661,7 @@ impl ImapConnection {
             }
         };
         // Route through `ask` so a NO/BAD from a throttled server returns Err instead of
-        // silently caching `uidplus = false` (which would trigger bare EXPUNGE data loss).
+        // silently caching a partial capability list.
         self.ask("CAPABILITY", |line| match line {
             Response::Capabilities(list) => record(list),
             Response::Data { outcome: Outcome { code: Some(ResponseCode::Capabilities(list)), .. }, .. } => {
@@ -698,7 +738,7 @@ impl ImapConnection {
     pub async fn idle(self, max: Duration) -> Result<(Self, IdleEnd), ProtocolError> {
         if self.news {
             debug!("news came in during the last command; not waiting");
-            return Ok((Self { news: false, ..self }, IdleEnd::Changed));
+            return Ok((Self { news: false, ..self }, IdleEnd::Pending));
         }
         let Self { mut session, host, caps, utf8_enabled, changed_since_refused, open, ever_selected, .. } = self;
         session.as_mut().set_read_budget(Some(COMMAND_READ_BUDGET));
@@ -724,49 +764,23 @@ impl ImapConnection {
         Ok((Self { session, host, caps, utf8_enabled, changed_since_refused, open, ever_selected, news: false }, end))
     }
 
-    /// Move messages from the selected folder to `dest`. Uses MOVE when the
-    /// server has it, otherwise copy, mark deleted and expunge.
-    #[instrument(skip(self, uids, dest), fields(host = %self.host, count = uids.len(), dest = %folder_label(dest)))]
-    pub async fn move_messages(&mut self, uids: &[u32], dest: &str) -> Result<(), ProtocolError> {
-        if uids.is_empty() {
-            return Ok(());
-        }
-        let has_move = self.caps().await?.has_move;
-        let wire_dest = self.wire_mailbox(dest).await.into_owned();
-        for chunk in uidset::chunks(uids, 500) {
-            let set = uidset::format(chunk);
-            if has_move {
-                self.reset_budget();
-                self.session.uid_mv(&set, &wire_dest).await?;
-            } else {
-                self.reset_budget();
-                self.session.uid_copy(&set, &wire_dest).await?;
-                self.expunge_messages(chunk).await?;
-            }
-        }
-        debug!(has_move, "messages moved");
-        Ok(())
-    }
-
     /// Delete messages in the selected folder for good.
     #[instrument(skip(self, uids), fields(host = %self.host, count = uids.len()))]
     pub async fn expunge_messages(&mut self, uids: &[u32]) -> Result<(), ProtocolError> {
         if uids.is_empty() {
             return Ok(());
         }
-        let uidplus = self.caps().await?.uidplus;
+        // Plain EXPUNGE also removes mail marked by other clients. Check before UID STORE.
+        if !self.can_expunge_some().await? {
+            return Err(ProtocolError::Unsupported("deleting individual messages safely requires UIDPLUS"));
+        }
         for chunk in uidset::chunks(uids, 500) {
             let set = uidset::format(chunk);
             // Through `ask`: after a refused mark, the expunge below would delete nothing and say so.
             self.ask(&format!("UID STORE {set} +FLAGS.SILENT (\\Deleted)"), |_| {}).await?;
-            if uidplus {
-                self.ask(&format!("UID EXPUNGE {set}"), |_| {}).await?;
-            }
+            self.ask(&format!("UID EXPUNGE {set}"), |_| {}).await?;
         }
-        if !uidplus {
-            self.ask("EXPUNGE", |_| {}).await?;
-        }
-        debug!(uidplus, "messages expunged");
+        debug!("messages expunged");
         Ok(())
     }
 
@@ -880,6 +894,7 @@ impl HeaderPart {
             subject: parsed.subject,
             from: parsed.from,
             to: parsed.to,
+            cc: parsed.cc,
             date: parsed.date.or(self.arrived).unwrap_or(0),
             flags: {
                 let mut flags = self.flags.unwrap_or_default();
@@ -924,14 +939,24 @@ fn role_from_attributes(attrs: &[NameAttribute<'_>]) -> Option<FolderRole> {
     })
 }
 
+/// LIST supplies the hierarchy delimiter. A period in "Project.Spam" on a slash
+/// server is just another character in the name.
+fn listed_role(path: &str, delimiter: Option<&str>) -> Option<FolderRole> {
+    let last = delimiter.filter(|d| !d.is_empty()).and_then(|d| path.rsplit_once(d)).map_or(path, |(_, s)| s);
+    role_of_segment(path, last)
+}
+
 /// Fallback for servers without SPECIAL-USE (Telenet, older servers).
 /// Covers English and Dutch names.
 pub fn role_from_name(path: &str) -> Option<FolderRole> {
+    role_of_segment(path, path.rsplit(['/', '.']).next().unwrap_or(path))
+}
+
+fn role_of_segment(path: &str, last: &str) -> Option<FolderRole> {
     if path.eq_ignore_ascii_case("INBOX") {
         return Some(FolderRole::Inbox);
     }
-    let last = path.rsplit(['/', '.']).next().unwrap_or(path).to_lowercase();
-    Some(match last.as_str() {
+    Some(match last.to_lowercase().as_str() {
         "sent" | "sent items" | "sent mail" | "sent messages" | "verzonden" | "verzonden items" => FolderRole::Sent,
         "drafts" | "draft" | "concepten" => FolderRole::Drafts,
         "trash" | "deleted" | "deleted items" | "deleted messages" | "prullenbak" | "verwijderde items" => {

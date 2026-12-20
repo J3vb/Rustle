@@ -3,7 +3,7 @@
 use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
 
 /// A start or end time as written in the file.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum EventTime {
     /// All-day: just a date.
     Date(NaiveDate),
@@ -98,6 +98,8 @@ pub enum Alarm {
     FromStart(Duration),
     /// This long after the end (negative: before the end).
     FromEnd(Duration),
+    /// Calendar days advance in wall-clock time, followed by exact elapsed seconds.
+    CalendarDays { offset: IcsDuration, from_end: bool },
     /// At one fixed moment.
     At(DateTime<Utc>),
 }
@@ -165,9 +167,15 @@ pub struct VEvent {
     pub rrule: Option<String>,
     pub exdates: Vec<EventTime>,
     pub rdates: Vec<EventTime>,
+    /// Explicit PERIOD bounds, whose starts are also listed in rdates.
+    pub periods: Vec<(EventTime, EventTime)>,
     pub cancelled: bool,
     /// Reminders to show. Email reminders and switched-off ones are left out.
     pub alarms: Vec<Alarm>,
+    /// Graph supplies one exact lead time, even if it happens to span a local day.
+    pub exact_reminder_minutes: Option<u32>,
+    /// Older Rustle files saved wall-clock day reminders against UTC start times.
+    pub local_day_alarms: bool,
     /// Who sent the invitation, if the event is a meeting.
     pub organizer: Option<Person>,
     pub attendees: Vec<Attendee>,
@@ -189,17 +197,109 @@ impl VEvent {
     }
 }
 
+fn is_event_date(name: &str) -> bool {
+    matches!(name.to_ascii_uppercase().as_str(), "DTSTART" | "DTEND" | "RECURRENCE-ID" | "EXDATE" | "RDATE" | "RRULE")
+}
+
+/// Check a downloaded resource before replacing the cached copy. A complete
+/// calendar may include tasks or undated cancellations, but the normal reader
+/// must be able to read every other event, including individual overrides.
+pub fn complete_calendar_file(ics: &str) -> bool {
+    let mut blocks: Vec<String> = Vec::new();
+    let mut has_component = false;
+    let mut event_count = 0;
+    let lines = unfold(ics.trim_start_matches('\u{feff}'));
+    for line in &lines {
+        let event = blocks.last().is_some_and(|kind| kind == "VEVENT");
+        let Some((name, params, value)) = split_line(line) else {
+            if event && line.split(';').next().is_some_and(|n| is_event_date(n.trim())) {
+                return false;
+            }
+            continue;
+        };
+        // Losing any one member of a list can restore a skipped meeting or erase an extra one.
+        if event {
+            let readable = match name.as_str() {
+                "DTSTART" | "DTEND" | "RECURRENCE-ID" => parse_time(value, &params).is_some(),
+                "EXDATE" => value.split(',').all(|entry| parse_time(entry, &params).is_some()),
+                "RDATE" => value.split(',').all(|entry| parse_rdate(entry, &params).is_some()),
+                "RRULE" => crate::recur::valid_downloaded_rule(value),
+                _ => true,
+            };
+            if !readable {
+                return false;
+            }
+        }
+        match name.as_str() {
+            "BEGIN" => {
+                let kind = value.trim().to_ascii_uppercase();
+                if kind.is_empty() || blocks.is_empty() != (kind == "VCALENDAR") {
+                    return false;
+                }
+                if blocks.len() == 1 && kind != "VTIMEZONE" {
+                    has_component = true;
+                }
+                if kind == "VEVENT" {
+                    if blocks.len() != 1 {
+                        return false;
+                    }
+                    event_count += 1;
+                }
+                blocks.push(kind);
+            }
+            "END" => {
+                let Some(kind) = blocks.pop() else { return false };
+                if !kind.eq_ignore_ascii_case(value.trim()) {
+                    return false;
+                }
+            }
+            _ if blocks.is_empty() => return false,
+            _ => {}
+        }
+    }
+    if !has_component || !blocks.is_empty() {
+        return false;
+    }
+    // Include undated components so a cancellation can be distinguished from
+    // an ordinary event with an absent or invalid DTSTART.
+    let events = parse_event_lines(lines, true);
+    events.len() == event_count
+        && events.iter().all(|ev| !ev.uid.trim().is_empty() && (ev.start.is_some() || ev.cancelled))
+}
+
 /// Read every VEVENT in an `.ics` text. Broken lines are skipped, not fatal.
 pub fn parse(text: &str) -> Vec<VEvent> {
+    parse_events(text, false)
+}
+
+pub(crate) fn parse_events(text: &str, allow_undated: bool) -> Vec<VEvent> {
+    parse_event_lines(unfold(text), allow_undated)
+}
+
+fn parse_event_lines(lines: Vec<String>, allow_undated: bool) -> Vec<VEvent> {
     let mut events = Vec::new();
     let mut current: Option<VEvent> = None;
+    let (mut rustle, mut graph) = (false, false);
     let mut duration: Option<IcsDuration> = None;
     // Blocks inside a VEVENT. Only a VALARM is read; anything else is skipped.
     let mut nested = 0usize;
     let mut alarm: Option<AlarmDraft> = None;
-    for line in unfold(text) {
-        let Some((name, params, value)) = split_line(&line) else { continue };
+    for line in lines {
+        let Some((name, params, value)) = split_line(&line) else {
+            if nested == 0 && line.split(';').next().is_some_and(|n| n.trim().eq_ignore_ascii_case("RECURRENCE-ID")) {
+                current = None;
+            }
+            continue;
+        };
         match (name.as_str(), value.trim()) {
+            ("BEGIN", kind) if current.is_none() && kind.eq_ignore_ascii_case("VCALENDAR") => {
+                rustle = false;
+                graph = false;
+            }
+            ("PRODID", value) if current.is_none() => {
+                rustle = value == "-//Rustle//Rustle//EN";
+                graph = value == "-//Rustle//Graph//EN";
+            }
             ("BEGIN", kind) if current.is_none() && kind.eq_ignore_ascii_case("VEVENT") => {
                 current = Some(VEvent::default());
                 duration = None;
@@ -208,13 +308,25 @@ pub fn parse(text: &str) -> Vec<VEvent> {
             }
             ("END", kind) if nested == 0 && kind.eq_ignore_ascii_case("VEVENT") => {
                 if let Some(mut ev) = current.take() {
+                    if graph {
+                        ev.exact_reminder_minutes = match ev.alarms.as_slice() {
+                            [Alarm::FromStart(offset)] => u32::try_from(-offset.num_minutes()).ok(),
+                            _ => None,
+                        };
+                    }
+                    ev.local_day_alarms = rustle
+                        && matches!(ev.start, Some(EventTime::Utc(_)))
+                        && ev.alarms.iter().any(|a| matches!(a, Alarm::CalendarDays { .. }));
                     if ev.end.is_none()
                         && let (Some(start), Some(d)) = (&ev.start, duration)
                     {
                         ev.duration = Some(d);
                         ev.end = start.plus_ics(d);
                     }
-                    if ev.start.is_some() || (ev.cancelled && ev.recurrence_id.is_some()) {
+                    if ev.start.is_some()
+                        || (ev.cancelled && ev.recurrence_id.is_some())
+                        || (allow_undated && !ev.uid.trim().is_empty())
+                    {
                         events.push(ev);
                     }
                 }
@@ -260,13 +372,18 @@ pub fn parse(text: &str) -> Vec<VEvent> {
                     "DTEND" => ev.end = parse_time(value, &params),
                     "DURATION" => duration = parse_duration_parts(value),
                     "RECURRENCE-ID" => {
-                        ev.recurrence_id = parse_time(value, &params);
+                        // An unreadable instance must never acquire the identity of the entire series.
+                        let Some(id) = parse_time(value, &params).filter(|_| ev.recurrence_id.is_none()) else {
+                            current = None;
+                            continue;
+                        };
+                        ev.recurrence_id = Some(id);
                         ev.recurrence_this_and_future =
                             param(&params, "RANGE").is_some_and(|r| r.eq_ignore_ascii_case("THISANDFUTURE"));
                     }
                     "RRULE" => ev.rrule = Some(value.to_string()),
                     "EXDATE" => ev.exdates.extend(value.split(',').filter_map(|v| parse_time(v, &params))),
-                    "RDATE" => ev.rdates.extend(value.split(',').filter_map(|v| parse_time(v, &params))),
+                    "RDATE" => read_rdates(ev, value, &params),
                     "SEQUENCE" => ev.sequence = value.trim().parse().unwrap_or(0),
                     "ORGANIZER" => ev.organizer = parse_person(value, &params),
                     "ATTENDEE" => {
@@ -301,19 +418,75 @@ impl AlarmDraft {
     }
 }
 
+/// Use the same parser for each list member in the cache check and the ordinary reader.
+fn parse_rdate(entry: &str, params: &Params) -> Option<(EventTime, Option<EventTime>)> {
+    let Some((start, end)) = entry.split_once('/') else {
+        if param(params, "VALUE").is_some_and(|kind| kind.eq_ignore_ascii_case("PERIOD")) {
+            return None;
+        }
+        return Some((parse_time(entry, params)?, None));
+    };
+    let start = parse_time(start, params)?;
+    let end = parse_time(end, params).or_else(|| start.plus_ics(parse_duration_parts(end)?))?;
+    if start.is_date() || end.is_date() || !crate::recur::positive_period(&start, &end) {
+        return None;
+    }
+    Some((start, Some(end)))
+}
+
+fn read_rdates(event: &mut VEvent, value: &str, params: &Params) {
+    for (time, end) in value.split(',').filter_map(|entry| parse_rdate(entry, params)) {
+        if let Some(end) = end {
+            event.periods.push((time.clone(), end));
+        }
+        event.rdates.push(time);
+    }
+}
+
 /// `-PT15M`, `PT0S`, `;RELATED=END:-PT5M` or `;VALUE=DATE-TIME:20261214T080000Z`.
 fn parse_trigger(value: &str, params: &Params) -> Option<Alarm> {
     let value = value.trim();
-    if let Some(d) = parse_duration(value) {
-        return Some(match param(params, "RELATED") {
-            Some(r) if r.eq_ignore_ascii_case("END") => Alarm::FromEnd(d),
-            _ => Alarm::FromStart(d),
-        });
+    if let Some(offset) = parse_duration_parts(value) {
+        let from_end = param(params, "RELATED").is_some_and(|r| r.eq_ignore_ascii_case("END"));
+        if offset.nominal_days != 0 {
+            return Some(Alarm::CalendarDays { offset, from_end });
+        }
+        let d = offset.as_chrono_duration()?;
+        return Some(if from_end { Alarm::FromEnd(d) } else { Alarm::FromStart(d) });
     }
     match parse_time(value, params)? {
         EventTime::Utc(t) => Some(Alarm::At(t)),
         _ => None,
     }
+}
+
+/// The original time frame before the writer changes an event or its alarm.
+pub(crate) fn start_time(line: &str) -> Option<EventTime> {
+    let (name, params, value) = split_line(line)?;
+    if name != "DTSTART" {
+        return None;
+    }
+    parse_time(value, &params)
+}
+
+/// Keep the parameters and distinguish calendar days from exact hours.
+pub(crate) fn relative_trigger(line: &str) -> Option<(&str, IcsDuration, bool)> {
+    let (name, params, value) = split_line(line)?;
+    if name != "TRIGGER" {
+        return None;
+    }
+    let from_end = param(&params, "RELATED").is_some_and(|r| r.eq_ignore_ascii_case("END"));
+    Some((line.strip_suffix(value)?, parse_duration_parts(value)?, from_end))
+}
+
+/// The original header and value for rewriting, with the same identity as the reader.
+pub(crate) fn attendee_line(line: &str) -> Option<(&str, &str, Person)> {
+    let (name, params, value) = split_line(line)?;
+    if name != "ATTENDEE" {
+        return None;
+    }
+    let head = line.strip_suffix(value)?.strip_suffix(':')?;
+    Some((head, value, parse_person(value, &params)?))
 }
 
 /// `;CN=Ann Peeters:mailto:ann@example.org`. `None` without a mail address.
@@ -388,7 +561,7 @@ fn split_line(line: &str) -> Option<(String, Params, &str)> {
     Some((name, params, value))
 }
 
-fn split_outside_quotes(s: &str, sep: char) -> Vec<&str> {
+pub(crate) fn split_outside_quotes(s: &str, sep: char) -> Vec<&str> {
     let mut out = Vec::new();
     let mut in_quotes = false;
     let mut start = 0;
@@ -501,6 +674,7 @@ fn parse_duration_parts(value: &str) -> Option<IcsDuration> {
 }
 
 /// `P1D`, `PT1H30M`, `P2W`, `-PT15M` as a flat `chrono::Duration` (for alarms).
+#[cfg(test)]
 fn parse_duration(value: &str) -> Option<Duration> {
     parse_duration_parts(value).and_then(IcsDuration::as_chrono_duration)
 }

@@ -18,6 +18,8 @@ mod account_setup;
 mod flag_queue;
 #[path = "sync_regression/flags.rs"]
 mod flags;
+#[path = "sync_regression/folder_returns.rs"]
+mod folder_returns;
 #[path = "sync_regression/folders.rs"]
 mod folders;
 #[path = "sync_regression/pool.rs"]
@@ -29,6 +31,8 @@ mod sending;
 #[path = "sync_regression/skipped.rs"]
 mod skipped;
 mod slow_servers;
+#[path = "sync_regression/snooze_recovery.rs"]
+mod snooze_recovery;
 #[path = "sync_regression/stopping.rs"]
 mod stopping;
 #[path = "sync_regression/watch.rs"]

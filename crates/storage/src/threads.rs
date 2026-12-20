@@ -137,6 +137,16 @@ impl Store {
     /// The account's own sent mail in these conversations, newest first, so a
     /// conversation in another folder can show the answers that were sent.
     pub fn sent_in_threads(&self, account: AccountId, threads: &[i64]) -> Result<Vec<MessageSummary>> {
+        let scope = "folder_id IN (SELECT id FROM folders WHERE account_id = ? AND role = 'sent')";
+        self.thread_mail(scope, account.0, threads)
+    }
+
+    /// Include older mail folded into conversations that cross a page boundary.
+    pub fn folder_in_threads(&self, folder: FolderId, threads: &[i64]) -> Result<Vec<MessageSummary>> {
+        self.thread_mail("folder_id = ?", folder.0, threads)
+    }
+
+    fn thread_mail(&self, scope: &str, id: i64, threads: &[i64]) -> Result<Vec<MessageSummary>> {
         let mut threads: Vec<i64> = threads.iter().copied().filter(|t| *t != 0).collect();
         threads.sort_unstable();
         threads.dedup();
@@ -150,10 +160,11 @@ impl Store {
             let places = vec!["?"; part.len()].join(", ");
             let mut stmt = conn.prepare(&format!(
                 "SELECT {SUMMARY_COLUMNS} FROM messages
-                 WHERE folder_id IN (SELECT id FROM folders WHERE account_id = ? AND role = 'sent')
+                 WHERE {scope} AND id NOT IN (SELECT message_id FROM snoozed)
+                   AND id NOT IN (SELECT message_id FROM hidden_messages)
                    AND thread IN ({places})"
             ))?;
-            let params = std::iter::once(account.0).chain(part.iter().copied());
+            let params = std::iter::once(id).chain(part.iter().copied());
             let rows = stmt.query_map(rusqlite::params_from_iter(params), summary_row)?;
             found.extend(rows.collect::<std::result::Result<Vec<_>, _>>()?);
         }
@@ -175,6 +186,7 @@ mod tests {
             subject: subject.into(),
             from: None,
             to: Vec::new(),
+            cc: Vec::new(),
             date: uid as i64 * 100,
             flags: Flags::default(),
             size: 100,

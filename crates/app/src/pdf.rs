@@ -164,7 +164,7 @@ pub mod tests {
     }
 
     /// Empty pages of the given sizes, in points.
-    fn pdf_with_sizes(sizes: &[(u32, u32)]) -> Vec<u8> {
+    pub fn pdf_with_sizes(sizes: &[(u32, u32)]) -> Vec<u8> {
         let kids: Vec<String> = (0..sizes.len()).map(|i| format!("{} 0 R", i + 3)).collect();
         let mut objects = vec![
             "<< /Type /Catalog /Pages 2 0 R >>".to_string(),

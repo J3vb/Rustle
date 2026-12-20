@@ -46,7 +46,14 @@ impl MailView {
         };
         let Some(notice) = notice else { return };
         let serial = self.next_notice_serial();
-        let notice = crate::notify::with_buttons(notice, serial, !hidden && mail.len() == 1);
+        let can_delete = !hidden && matches!(mail.as_slice(), [one] if self.state.can_delete_from_notice(one.folder));
+        let prefix = format!("{}:", notice.tag);
+        if let Some(old) = self.notice_mail.keys().find(|tag| tag.starts_with(&prefix)).cloned() {
+            self.notice_mail.remove(&old);
+            self.noticed.remove(&old);
+            cx.dismiss_system_notification(&old).detach();
+        }
+        let notice = crate::notify::with_buttons(notice, serial, can_delete);
         if let Some(newest) = mail.last() {
             self.noticed.insert(notice.tag.to_string(), newest.clone());
         }
@@ -71,8 +78,23 @@ impl MailView {
         }
         self.notice_mail.remove(tag);
         let Some(mail) = self.noticed.remove(tag) else { return };
+        // Leave dialogs and overlays intact, including their keyboard focus.
+        // Otherwise the newly selected mail would be hidden behind the overlay.
+        if self.has_blocking_dialog()
+            || self.keys_open
+            || self.unsubscribe_ask.is_some()
+            || self.link_warning.is_some()
+            || self.state.delete_question().is_some()
+        {
+            self.open_reader(mail.message, true, cx);
+            return;
+        }
+        let pending_focus = self.pending_focus.take();
         self.show_screen(Screen::Mail, cx);
-        self.move_menu = false;
+        self.show_drafts = false;
+        self.show_outbox = false;
+        self.show_snoozed = false;
+        self.confirm_draft_delete = None;
         if !self.search.read(cx).text().is_empty() {
             self.search.update(cx, |input, cx| input.set_text("", cx));
         }
@@ -82,12 +104,19 @@ impl MailView {
             let ix = self.state.selected_message;
             self.list_scroll.scroll_to_item(ix.unwrap_or(0), ScrollStrategy::Top);
             self.after_selection(ix, cx);
+            if self.compose.is_some() {
+                // Leave the live editor in place, even mid-send. Its pane covers the selected mail.
+                self.open_reader(mail.message, true, cx);
+            }
         } else {
             // Nothing selected, and the list may be another one now: start at its top.
             self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
         }
         if self.compose.is_none() && self.form.is_none() {
             window.focus(&self.focus, cx);
+        } else {
+            // Do not let show_screen move the keyboard out of the editor on the next frame.
+            self.pending_focus = pending_focus;
         }
         cx.notify();
     }
@@ -121,7 +150,8 @@ impl MailView {
         if self.state.update_card().is_some() {
             return None;
         }
-        let (label, clickable) = match &self.state.update {
+        let shown = self.state.update.clone();
+        let (label, clickable) = match &shown {
             crate::state::Update::None => return None,
             crate::state::Update::Available(v) => (format!("Rustle {v} is available · Download"), true),
             crate::state::Update::Downloading(v) => (format!("Downloading Rustle {v}…"), false),
@@ -137,21 +167,38 @@ impl MailView {
                 .when(clickable, |d| {
                     d.cursor_pointer()
                         .hover(|s| s.bg(Theme::hover()))
-                        .on_click(cx.listener(|this, _, _, cx| this.update_clicked(cx)))
+                        .on_click(cx.listener(move |this, _, _, cx| this.update_clicked(&shown, cx)))
                 })
                 .child(label)
                 .into_any_element(),
         )
     }
 
-    pub(super) fn update_clicked(&mut self, cx: &mut Context<Self>) {
-        match self.state.update.clone() {
+    pub(super) fn update_install_failed(&mut self, version: &str, error: &anyhow::Error, cx: &mut Context<Self>) {
+        self.updating = false;
+        if error.is::<crate::installer::InvalidDownload>()
+            && matches!(&self.state.update, crate::state::Update::Ready { version: v, .. } if v == version)
+        {
+            self.state.update = crate::state::Update::Available(version.into());
+            self.state.update_check.card_closed = None;
+            self.settings_see_update(cx);
+        }
+        self.state.status = Status::Error(format!("Update: {error}"));
+        cx.notify();
+    }
+
+    pub(super) fn update_clicked(&mut self, shown: &crate::state::Update, cx: &mut Context<Self>) {
+        // A release may change between painting a button and handling its click.
+        if shown != &self.state.update || self.updating {
+            return;
+        }
+        match shown.clone() {
             crate::state::Update::Available(_) => {
                 let cmds = self.state.download_update();
                 self.send_all(cmds);
             }
             crate::state::Update::Ready { path, version } => {
-                if self.updating {
+                if self.contact_blocks_exit(cx) {
                     return;
                 }
                 let reader_editing = self.readers.iter().any(|(_, w)| {
@@ -180,20 +227,14 @@ impl MailView {
                         let replaced = cx
                             .background_spawn({
                                 let version = version.clone();
-                                async move {
-                                    crate::installer::replace_binary(&path, &version).map_err(|e| e.to_string())
-                                }
+                                async move { crate::installer::replace_binary(&path, &version) }
                             })
                             .await;
                         let exe = match replaced {
                             Ok(exe) => exe,
                             Err(e) => {
                                 tracing::error!(error = %e, "update install failed");
-                                let _ = this.update(cx, |view, cx| {
-                                    view.updating = false;
-                                    view.state.status = Status::Error(format!("Update: {e}"));
-                                    cx.notify();
-                                });
+                                let _ = this.update(cx, |view, cx| view.update_install_failed(&version, &e, cx));
                                 return;
                             }
                         };

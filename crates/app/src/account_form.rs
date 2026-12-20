@@ -7,7 +7,7 @@ use gpui::{
 };
 use rustle_accounts::preset;
 use rustle_accounts::presets::guess_provider;
-use rustle_domain::{AccountConfig, AccountId, AuthKind, Provider, Secret};
+use rustle_domain::{AccountConfig, AccountId, AuthKind, Provider, Secret, ServerConfig};
 use rustle_engine::Command;
 
 use crate::input::{Changed, TextInput};
@@ -141,6 +141,11 @@ pub enum Mode {
 
 pub enum FormEvent {
     Send(Box<Command>),
+    /// Change methods only after the pending sign-in has been cancelled.
+    SwitchSignIn {
+        kind: Kind,
+        app_password: bool,
+    },
     /// Keep this text as the account's signature.
     SaveSignature {
         account: AccountId,
@@ -204,6 +209,7 @@ pub struct AccountForm {
     /// Gmail tab: use an app password instead of signing in through the browser.
     pub app_password: bool,
     confirm_remove: bool,
+    confirm_reset: Option<(ServerConfig, ServerConfig)>,
     /// Server fields the user edited; those are no longer filled in automatically.
     servers_touched: bool,
     /// The account as it is stored, for an existing one: what the fields started with.
@@ -242,7 +248,11 @@ impl AccountForm {
                 cx.notify();
             }));
         }
-        for field in [&name, &password, &imap_port, &smtp_port] {
+        subs.push(cx.subscribe(&name, |this: &mut Self, _, _: &Changed, cx| {
+            this.name_saved = false;
+            cx.notify();
+        }));
+        for field in [&password, &imap_port, &smtp_port] {
             subs.push(cx.subscribe(field, |_: &mut Self, _, _: &Changed, cx| cx.notify()));
         }
         subs.push(cx.subscribe(&calendar_address, |this: &mut Self, field, _: &Changed, cx| {
@@ -261,6 +271,7 @@ impl AccountForm {
             this.aliases_saved = false;
             cx.notify();
         }));
+        let app_password = matches!(mode, Mode::Existing { provider: Provider::Gmail, auth: AuthKind::Password, .. });
         let kind = match &mode {
             Mode::Existing { auth: AuthKind::OAuth2, email, .. } => kind_for(email),
             _ => Kind::Imap,
@@ -290,8 +301,9 @@ impl AccountForm {
             error_details: None,
             details_open: false,
             browser_help_open: false,
-            app_password: false,
+            app_password,
             confirm_remove: false,
+            confirm_reset: None,
             servers_touched: false,
             current: None,
             name_saved: false,
@@ -305,7 +317,7 @@ impl AccountForm {
     pub fn first_field(&self, cx: &App) -> FocusHandle {
         match self.mode {
             Mode::Add => self.email.read(cx).focus_handle(cx),
-            Mode::Existing { .. } => self.password.read(cx).focus_handle(cx),
+            Mode::Existing { .. } => self.password_focus(cx),
         }
     }
 
@@ -325,6 +337,11 @@ impl AccountForm {
 
     pub fn set_error(&mut self, error: String, cx: &mut Context<Self>) {
         self.busy = false;
+        self.show_error(error, cx);
+    }
+
+    fn show_error(&mut self, error: String, cx: &mut Context<Self>) {
+        self.confirm_reset = None;
         self.error = Some(error);
         self.error_steps.clear();
         self.error_details = None;
@@ -351,6 +368,7 @@ impl AccountForm {
     }
 
     fn clear_error(&mut self) {
+        self.confirm_reset = None;
         self.error = None;
         self.error_steps.clear();
         self.error_details = None;
@@ -448,32 +466,31 @@ impl AccountForm {
 
     fn email_changed(&mut self, cx: &mut Context<Self>) {
         let email = self.email.read(cx).text().to_string();
-        let guessed = kind_for(&email);
-        if guessed != Kind::Imap && self.kind != guessed {
-            self.app_password = false;
-            self.kind = guessed;
-        }
         if !self.servers_touched {
             self.suggested = suggested_servers(&email);
             let (imap, smtp) = self.suggested.clone();
             self.imap_host.update(cx, |i, cx| i.set_text(imap, cx));
             self.smtp_host.update(cx, |i, cx| i.set_text(smtp, cx));
         }
-        self.clear_error();
-        cx.notify();
+        let guessed = kind_for(&email);
+        self.set_kind(if guessed == Kind::Imap { self.kind } else { guessed }, cx);
     }
 
     pub fn set_kind(&mut self, kind: Kind, cx: &mut Context<Self>) {
-        if self.kind != kind {
-            self.app_password = false;
-        }
-        self.kind = kind;
-        self.clear_error();
-        cx.notify();
+        self.set_sign_in(kind, self.kind == kind && self.app_password, cx);
     }
 
     pub fn set_app_password(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.app_password = on;
+        self.set_sign_in(self.kind, on, cx);
+    }
+
+    pub fn set_sign_in(&mut self, kind: Kind, app_password: bool, cx: &mut Context<Self>) {
+        if self.busy && (self.kind, self.app_password) != (kind, app_password) {
+            cx.emit(FormEvent::SwitchSignIn { kind, app_password });
+            return;
+        }
+        self.kind = kind;
+        self.app_password = app_password;
         self.clear_error();
         cx.notify();
     }
@@ -481,11 +498,12 @@ impl AccountForm {
     fn uses_password(&self) -> bool {
         match &self.mode {
             Mode::Add => self.kind == Kind::Imap || (self.kind == Kind::Gmail && self.app_password),
+            Mode::Existing { provider: Provider::Gmail, auth: AuthKind::Password, .. } => self.app_password,
             Mode::Existing { auth, .. } => *auth == AuthKind::Password,
         }
     }
 
-    pub fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
+    pub fn submit(&mut self, _: &Submit, window: &mut Window, cx: &mut Context<Self>) {
         // A browser sign-in can be started again while Rustle waits: the page
         // may show an error that Rustle never hears about.
         if self.busy && self.uses_password() {
@@ -499,18 +517,29 @@ impl AccountForm {
         let cmd = match &self.mode {
             Mode::Add => match build_config(self.kind, &v) {
                 Ok(config) => Command::AddAccount { config, password },
-                Err(e) => return self.set_error(e, cx),
+                Err(e) => return self.show_error(e, cx),
             },
+            Mode::Existing { account, provider: Provider::Gmail, auth: AuthKind::Password, .. }
+                if !self.app_password =>
+            {
+                Command::UseGoogle(*account)
+            }
             Mode::Existing { account, .. } => {
                 if password.as_ref().is_some_and(|p| p.expose().is_empty()) {
-                    return self.set_error("Enter your password.".into(), cx);
+                    return self.show_error("Enter your password.".into(), cx);
                 }
                 // Changed servers are tried with this sign-in and only kept when it works.
                 let servers = match self.current.as_ref().filter(|_| self.servers_editable()) {
-                    Some(cur) => match custom_servers(&v) {
+                    Some(cur) => match servers::edited_servers(&v, Some(cur)) {
+                        Ok(new)
+                            if servers::resets_mail(&cur.imap, &new.0) && self.confirm_reset.as_ref() != Some(&new) =>
+                        {
+                            window.focus(&self.focus, cx);
+                            return self.warn_about_reset(new, cx);
+                        }
                         Ok(new) if (&new.0, &new.1) != (&cur.imap, &cur.smtp) => Some(new),
                         Ok(_) => None,
-                        Err(e) => return self.set_error(e, cx),
+                        Err(e) => return self.show_error(e, cx),
                     },
                     None => None,
                 };
@@ -523,19 +552,14 @@ impl AccountForm {
         cx.notify();
     }
 
-    fn cancel(&mut self, _: &Cancel, _: &mut Window, cx: &mut Context<Self>) {
-        cx.emit(FormEvent::Close);
-    }
-
-    fn remove(&mut self, cx: &mut Context<Self>) {
-        let Mode::Existing { account, .. } = self.mode else { return };
-        if !self.confirm_remove {
-            self.confirm_remove = true;
+    fn cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
+        if self.confirm_reset.is_some() {
+            self.clear_error();
+            window.focus(&self.password_focus(cx), cx);
             cx.notify();
             return;
         }
-        self.busy = true;
-        cx.emit(FormEvent::Send(Box::new(Command::RemoveAccount(account))));
+        cx.emit(FormEvent::Close);
     }
 
     fn focus_next(&mut self, _: &FocusNext, window: &mut Window, cx: &mut Context<Self>) {
@@ -728,32 +752,7 @@ impl Render for AccountForm {
                             }
                         }
                     }
-                    Kind::Gmail => {
-                        body = body.child(
-                            div()
-                                .flex()
-                                .gap(px(6.))
-                                .child(
-                                    tab("gmail-browser", "Sign in with Google", !self.app_password)
-                                        .on_click(cx.listener(|t, _, _, cx| t.set_app_password(false, cx))),
-                                )
-                                .child(
-                                    tab("gmail-app-password", "Use an app password", self.app_password)
-                                        .on_click(cx.listener(|t, _, _, cx| t.set_app_password(true, cx))),
-                                ),
-                        );
-                        if self.app_password {
-                            body = body.child(label("App password", self.password.clone())).child(
-                                div().text_xs().text_color(Theme::muted()).child(format!(
-                                    "Create one at {GMAIL_APP_PASSWORDS} (needs 2-step verification). Rustle connects to imap.gmail.com and smtp.gmail.com."
-                                )),
-                            );
-                        } else {
-                            body = body.child(div().text_xs().text_color(Theme::muted()).child(
-                                "Your browser opens so you can sign in with Google. Rustle never sees your password.",
-                            ));
-                        }
-                    }
+                    Kind::Gmail => body = self.gmail_controls(body, cx),
                     Kind::Outlook => {
                         body = body.child(div().text_xs().text_color(Theme::muted()).child(
                             "Your browser opens so you can sign in with Microsoft. Rustle never sees your password.",
@@ -761,11 +760,13 @@ impl Render for AccountForm {
                     }
                 }
             }
-            Mode::Existing { auth, .. } => {
+            Mode::Existing { provider, auth, .. } => {
                 body = body.child(div().text_xs().text_color(Theme::muted()).child(
-                    "Sign in again if your password changed or the server asks for it. Removing the account deletes Rustle's copy of its mail; the mail stays on the server.",
+                    "Removing this account deletes drafts on this PC and all unsent mail. Server copies stay there.",
                 ));
-                if *auth == AuthKind::Password {
+                if *auth == AuthKind::Password && *provider == Provider::Gmail {
+                    body = self.gmail_controls(body, cx);
+                } else if *auth == AuthKind::Password {
                     body = body.child(label("Password", self.password.clone()));
                 }
                 body = self.render_name_and_servers(body, cx);
@@ -906,6 +907,9 @@ impl Render for AccountForm {
                     ),
             );
         }
+        if self.confirm_reset.is_some() {
+            body = div().flex().flex_col().gap_3().px(px(20.)).py(px(18.)).text_sm();
+        }
         if let Some(err) = &self.error {
             body = body.child(self.render_error(err, cx));
         }
@@ -915,6 +919,7 @@ impl Render for AccountForm {
 
         let waiting_for_browser = self.busy && !self.uses_password();
         let primary = match (&self.mode, self.kind) {
+            _ if self.confirm_reset.is_some() => "Reset and sign in",
             _ if waiting_for_browser => "Open the browser again",
             (Mode::Add, _) if self.uses_password() => "Add account",
             (Mode::Add, _) => "Sign in and add",
@@ -929,11 +934,11 @@ impl Render for AccountForm {
             .px_4()
             .border_t_1()
             .border_color(Theme::border());
-        if matches!(self.mode, Mode::Existing { .. }) {
+        if matches!(self.mode, Mode::Existing { .. }) && self.confirm_reset.is_none() && !self.busy {
             footer = footer.child(
                 button(
                     "form-remove",
-                    if self.confirm_remove { "Click again to remove" } else { "Remove account" },
+                    if self.confirm_remove { "Delete local mail and remove" } else { "Remove account" },
                     false,
                 )
                 .when(self.confirm_remove, |d| d.text_color(Theme::error()))

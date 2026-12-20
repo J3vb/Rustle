@@ -27,14 +27,29 @@ impl DavSession for FakeBackend {
         })
     }
 
-    async fn list_calendars(&self, _home: &str) -> Result<Vec<RemoteCalendar>, EngineError> {
+    async fn find_calendar_homes(&self, start: &str, cached: Option<&str>) -> Result<Vec<String>, EngineError> {
+        let homes = self.state.lock().unwrap().dav.homes.clone();
+        if !homes.is_empty() {
+            return Ok(homes);
+        }
+        if let Some(home) = cached {
+            return Ok(vec![home.to_owned()]);
+        }
+        Ok(self.find_calendar_home(start).await?.into_iter().collect())
+    }
+
+    async fn list_calendars(&self, home: &str) -> Result<Vec<RemoteCalendar>, EngineError> {
         let hook = self.during_calendar_list.lock().unwrap().take();
         if let Some(f) = hook {
             f();
         }
         self.dav_state(|d| {
+            if d.broken_homes.contains(home) {
+                return Err(EngineError::Server("503: calendar home temporarily unavailable".into()));
+            }
             Ok(d.calendars
                 .iter()
+                .filter(|(url, _)| d.homes.is_empty() || url.starts_with(home))
                 .map(|(url, c)| RemoteCalendar {
                     url: url.clone(),
                     name: c.name.clone(),
@@ -121,7 +136,7 @@ impl DavSession for FakeBackend {
     }
 
     async fn put_ics(&self, url: &str, ics: &str, etag: Option<&str>) -> Result<DavObject, EngineError> {
-        self.dav_state(|d| {
+        let saved = self.dav_state(|d| {
             if d.fail_writes {
                 return Err(EngineError::Server("fake calendar server said 500".into()));
             }
@@ -144,13 +159,23 @@ impl DavSession for FakeBackend {
             cal.ctag += 1;
             cal.events.insert(url.into(), (etag.clone(), ics.into()));
             Ok(DavObject { url: url.into(), etag, ics: Some(ics.into()) })
-        })
+        })?;
+        let held = self.state.lock().unwrap().dav.held_put.take();
+        if let Some((wrote, resume)) = held {
+            let _ = wrote.send(());
+            // Dropping the confirmation simulates a timeout after the server saved the file.
+            resume.await.map_err(|_| EngineError::Server("calendar PUT timed out".into()))?;
+        }
+        Ok(saved)
     }
 
-    async fn remove_event(&self, url: &str, _etag: &str) -> Result<(), EngineError> {
+    async fn remove_event(&self, url: &str, etag: &str) -> Result<(), EngineError> {
         self.dav_state(|d| {
             if d.fail_writes {
                 return Err(EngineError::Server("fake calendar server said 500".into()));
+            }
+            if d.calendars.values().any(|c| c.events.get(url).is_some_and(|(current, _)| current != etag)) {
+                return Err(EngineError::Server("this event was changed somewhere else".into()));
             }
             d.writes += 1;
             for cal in d.calendars.values_mut() {
@@ -173,12 +198,38 @@ impl crate::contacts::ContactSession for FakeBackend {
         Ok(st.contacts.home.clone())
     }
 
-    async fn contact_versions(&self, _home: &str) -> Result<Vec<(String, String)>, EngineError> {
+    async fn find_homes(&self, start: &str, cached: Option<&str>) -> Result<Vec<String>, EngineError> {
+        let homes = self.state.lock().unwrap().contacts.homes.clone();
+        if !homes.is_empty() {
+            return Ok(homes);
+        }
+        if let Some(home) = cached {
+            return Ok(vec![home.to_owned()]);
+        }
+        Ok(self.find_home(start).await?.into_iter().collect())
+    }
+
+    async fn contact_versions(&self, home: &str) -> Result<Vec<(String, String)>, EngineError> {
         let st = self.state.lock().unwrap();
         if st.contacts.reject {
             return Err(EngineError::Auth("fake address book said 403".into()));
         }
-        Ok(st.contacts.cards.values().map(|c| (c.source.clone(), c.etag.clone())).collect())
+        if st.contacts.broken_homes.contains(home) {
+            return Err(EngineError::Server("503: address book home temporarily unavailable".into()));
+        }
+        if st.contacts.home.as_deref() != Some(home) && !st.contacts.homes.iter().any(|url| url == home) {
+            if st.contacts.deny_old_home {
+                return Err(EngineError::Auth("403: old address book".into()));
+            }
+            return Err(EngineError::Server("404: address book moved".into()));
+        }
+        Ok(st
+            .contacts
+            .cards
+            .values()
+            .filter(|card| st.contacts.homes.is_empty() || card.source.starts_with(home))
+            .map(|card| (card.source.clone(), card.etag.clone()))
+            .collect())
     }
 
     async fn fetch_contacts(&self, sources: &[String]) -> Result<Vec<RemoteContact>, EngineError> {

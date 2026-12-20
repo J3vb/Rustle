@@ -82,20 +82,24 @@ impl MailState {
         }
     }
 
-    /// The places of held mail that the store still has: one look per folder.
+    /// UIDVALIDITY can change during the undo period. A replacement with the same UID
+    /// has a different, non-reusable message ID.
     fn held_in_store(&self) -> HashSet<HeldPlace> {
-        let folders: HashSet<FolderId> = self.held.keys().map(|(folder, _)| *folder).collect();
+        let folders: HashSet<_> = self.held.keys().map(|(folder, _)| *folder).collect();
         let mut found = HashSet::new();
         for folder in folders {
-            let uids: HashSet<u32> = self.store.list_uids(folder).unwrap_or_default().into_iter().collect();
-            found.extend(self.held.keys().filter(|(f, uid)| *f == folder && uids.contains(uid)));
+            for (uid, id) in self.store.visible_mail_ids(folder).unwrap_or_default() {
+                if self.held.get(&(folder, uid)) == Some(&id) {
+                    found.insert((folder, uid));
+                }
+            }
         }
         found
     }
 
     /// True for a row of held mail: the list leaves it out.
     pub(super) fn is_held(&self, m: &rustle_domain::MessageSummary) -> bool {
-        self.held.contains_key(&(m.folder_id, m.uid))
+        self.held.get(&(m.folder_id, m.uid)) == Some(&m.id)
     }
 
     /// Change the counts on screen of `folder` by `by` (-1 or 1) for one mail.
@@ -130,9 +134,9 @@ impl MailState {
     /// The question was about other mail than what is chosen now: it is over, and does
     /// not come back when that mail is chosen again.
     pub fn settle_delete_question(&mut self) {
-        if self.confirm_delete.as_ref().is_some_and(|(asked, _)| *asked != self.selection()) {
+        if self.confirm_delete.as_ref().is_some_and(|(asked, _, _)| *asked != self.selection()) {
             info!("delete for good: the selection changed, question dropped");
-            let (_, question) = self.confirm_delete.take().unwrap_or_default();
+            let (_, _, question) = self.confirm_delete.take().unwrap_or_default();
             if self.status == Status::Ok(question) {
                 self.status = Status::Idle;
             }
@@ -148,8 +152,11 @@ impl MailState {
         // (message, its folder) of everything chosen.
         let chosen: Vec<(MessageId, FolderId)> =
             self.loaded().filter(|m| ids.contains(&m.id)).map(|m| (m.id, m.folder_id)).collect();
-        let for_good = chosen.iter().filter(|(_, folder)| self.deletes_for_good(*folder)).count();
-        if for_good > 0 && self.confirm_delete.as_ref().map(|(asked, _)| asked) != Some(&ids) {
+        let permanent: Vec<_> =
+            chosen.iter().filter(|(_, folder)| self.deletes_for_good(*folder)).map(|m| m.0).collect();
+        let for_good = permanent.len();
+        let confirmed = self.confirm_delete.as_ref().is_some_and(|(all, gone, _)| all == &ids && gone == &permanent);
+        if for_good > 0 && !confirmed {
             let question = match (ids.len(), for_good) {
                 (1, _) => "Delete this message for good?".to_string(),
                 (n, g) if n == g => format!("Delete {n} messages for good?"),
@@ -158,30 +165,39 @@ impl MailState {
             info!(count = ids.len(), for_good, "delete for good: asking first");
             // Not an error: the question is on screen, and nothing went wrong.
             self.status = Status::Ok(question.clone());
-            self.confirm_delete = Some((ids, question));
+            self.confirm_delete = Some((ids, permanent, question));
             return Vec::new();
         }
         self.confirm_delete = None;
-        // One command per account: the engine works on one mailbox at a time.
-        let mut per_account: Vec<(Option<AccountId>, Vec<MessageId>)> = Vec::new();
+        // Keep ordinary moves separate from explicitly confirmed permanent deletions.
+        let mut per_account: Vec<(Option<AccountId>, bool, Vec<MessageId>)> = Vec::new();
         for (id, folder) in &chosen {
             let account = self.folder(*folder).map(|f| f.account_id);
-            match per_account.iter_mut().find(|(a, _)| *a == account) {
-                Some((_, list)) => list.push(*id),
-                None => per_account.push((account, vec![*id])),
+            let permanent = self.deletes_for_good(*folder);
+            match per_account.iter_mut().find(|(a, p, _)| *a == account && *p == permanent) {
+                Some((_, _, list)) => list.push(*id),
+                None => per_account.push((account, permanent, vec![*id])),
             }
         }
         self.taken_seen = self.loaded().filter(|m| ids.contains(&m.id)).map(|m| (m.id, m.flags.seen)).collect();
         self.take_out(&ids);
         info!(count = ids.len(), "delete requested");
-        per_account.into_iter().map(|(_, list)| Command::Delete(list)).collect()
+        per_account
+            .into_iter()
+            .map(|(_, permanent, ids)| if permanent { Command::Expunge(ids) } else { Command::Delete(ids) })
+            .collect()
+    }
+
+    /// Only offer a notice action when a move to a selectable Trash is possible.
+    pub fn can_delete_from_notice(&self, folder: FolderId) -> bool {
+        self.folder(folder).is_some() && !self.deletes_for_good(folder)
     }
 
     /// Move one message to Trash without opening it (a button on a new-mail notice).
     /// Mail in Trash, or in an account without a Trash, is left alone: that would delete it for good.
     pub fn delete_one(&mut self, id: MessageId) -> Vec<Command> {
         let Ok(Some(m)) = self.store.message_summary(id) else { return Vec::new() };
-        if self.folder(m.folder_id).is_none() || self.deletes_for_good(m.folder_id) {
+        if !self.can_delete_from_notice(m.folder_id) {
             return Vec::new();
         }
         self.take_out(&[id]);
@@ -195,12 +211,15 @@ impl MailState {
         let Some(tree) = self.accounts.iter().find(|t| t.folders.iter().any(|f| f.id == folder)) else {
             return false;
         };
-        tree.folders.iter().find(|f| f.role == Some(FolderRole::Trash)).is_none_or(|trash| trash.id == folder)
+        tree.folders
+            .iter()
+            .find(|f| f.role == Some(FolderRole::Trash) && f.selectable)
+            .is_none_or(|trash| trash.id == folder)
     }
 
     /// The question on screen before a delete for good, while the same mail is still selected.
     pub fn delete_question(&self) -> Option<&str> {
-        let (asked, question) = self.confirm_delete.as_ref()?;
+        let (asked, _, question) = self.confirm_delete.as_ref()?;
         (*asked == self.selection()).then_some(question.as_str())
     }
 

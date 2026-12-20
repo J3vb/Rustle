@@ -2,17 +2,19 @@
 
 use super::*;
 
+const OUTSIDE_LIST: &str = "That mail is outside the current list. Check the folder and filters.";
+
 impl MailState {
     /// Show one message: open its folder and select it. False when it is not there (any more).
     pub fn show_message(&mut self, folder: FolderId, message: MessageId) -> bool {
         // Where the mail is now: a sync may have moved it since the notice (out of an Inbox too:
         // then that folder opens, as the user wants to see the mail). A folder not known here yet
         // (made in the same sync) waits for the next reload: the notice's folder is used.
-        let folder = match self.store.message_summary(message) {
+        let folder = match self.store.message_folder_and_snooze(message) {
             // Deleted or marked as spam elsewhere: say so rather than open Trash or Spam.
-            Ok(Some(m))
+            Ok(Some((folder_id, _)))
                 if self
-                    .folder(m.folder_id)
+                    .folder(folder_id)
                     .is_some_and(|f| matches!(f.role, Some(FolderRole::Trash | FolderRole::Junk))) =>
             {
                 if self.all_inboxes {
@@ -21,7 +23,14 @@ impl MailState {
                 self.status = Status::Ok("That mail was moved or deleted".into());
                 return false;
             }
-            Ok(Some(m)) if self.folder(m.folder_id).is_some() => m.folder_id,
+            Ok(Some((_, true))) => {
+                if self.all_inboxes {
+                    self.end_search_on_all_inboxes();
+                }
+                self.status = Status::Ok("That mail is snoozed. Open Snoozed to bring it back.".into());
+                return false;
+            }
+            Ok(Some((id, false))) if self.folder(id).is_some() => id,
             Ok(Some(_)) => folder,
             // Gone (a move on the server is a delete here and a new mail there): open the folder
             // the notice named, as before, and say why nothing is selected.
@@ -51,8 +60,8 @@ impl MailState {
                 return true;
             }
             if !more_to_load {
-                // The whole list is there and the mail is not: it went (as far as this list knows).
-                self.status = Status::Ok("That mail was moved or deleted".into());
+                // The row exists, but even a complete list can exclude hidden mail.
+                self.status = Status::Ok(OUTSIDE_LIST.into());
                 return false;
             }
         }
@@ -64,14 +73,18 @@ impl MailState {
         if self.find_row(message, true) {
             return true;
         }
-        if !from_all_inboxes {
-            // Most likely moved to a folder this window does not know yet.
-            self.status = Status::Ok("That mail was moved or deleted".into());
+        // A known local message may be beyond the extra pages, particularly with oldest first.
+        if self.has_more
+            && let Ok(count) = self.store.count_messages(folder)
+            && count > self.limit
+        {
+            self.limit = count;
+            self.reload_messages();
+            if self.find_row(message, true) {
+                return true;
+            }
         }
-        if from_all_inboxes {
-            self.status =
-                Status::Ok("That mail is too old to open from the notice: it is further down this Inbox".into());
-        }
+        self.status = Status::Ok(OUTSIDE_LIST.into());
         false
     }
 }

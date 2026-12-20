@@ -46,6 +46,12 @@ jobs:
         shell: bash
         run: |
           cp target/release/rustle.exe rustle.exe
+          cp LICENSE Rustle-LICENSE.txt
+          cp assets/fonts/AtkinsonHyperlegible-LICENSE.txt .
+          cp assets/fonts/OpenDyslexic-LICENSE.txt .
+          for file in Rustle-LICENSE.txt AtkinsonHyperlegible-LICENSE.txt OpenDyslexic-LICENSE.txt; do
+            test -s "$file"
+          done
           sha256sum rustle.exe > rustle.exe.sha256
           cat rustle.exe.sha256
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -54,6 +60,9 @@ jobs:
           path: |
             rustle.exe
             rustle.exe.sha256
+            Rustle-LICENSE.txt
+            AtkinsonHyperlegible-LICENSE.txt
+            OpenDyslexic-LICENSE.txt
           if-no-files-found: error
 
   deny:
@@ -157,4 +166,5 @@ jobs:
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then
             args+=(--prerelease)
           fi
-          gh release create "$GITHUB_REF_NAME" rustle.exe rustle.exe.sha256 rustle.exe.minisig "${args[@]}"
+          gh release create "$GITHUB_REF_NAME" rustle.exe rustle.exe.sha256 rustle.exe.minisig \
+            Rustle-LICENSE.txt AtkinsonHyperlegible-LICENSE.txt OpenDyslexic-LICENSE.txt "${args[@]}"

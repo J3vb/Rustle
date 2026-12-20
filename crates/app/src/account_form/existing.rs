@@ -2,14 +2,60 @@
 //! accounts with their own servers, the servers.
 
 use gpui::prelude::*;
-use gpui::{Context, div};
-use rustle_domain::{AccountConfig, AuthKind, Provider};
+use gpui::{App, Context, FocusHandle, Focusable, Window, div, px};
+use rustle_domain::{AccountConfig, AuthKind, Provider, ServerConfig};
+use rustle_engine::Command;
 
-use super::parts::{button, label};
-use super::{AccountForm, FormEvent, Mode};
+use super::parts::{button, label, tab};
+use super::{AccountForm, FormEvent, GMAIL_APP_PASSWORDS, Mode};
 use crate::theme::{Theme, scaled};
 
 impl AccountForm {
+    pub fn password_focus(&self, cx: &App) -> FocusHandle {
+        self.password.read(cx).focus_handle(cx)
+    }
+
+    fn choose_gmail_login(&mut self, app_password: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_app_password(app_password, cx);
+        if app_password && self.app_password {
+            window.focus(&self.password_focus(cx), cx);
+        } else {
+            // Escape still belongs to the dialog when the password field disappears.
+            window.focus(&self.focus, cx);
+        }
+    }
+
+    pub(super) fn gmail_controls(&self, mut body: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
+        body = body.child(
+            div()
+                .flex()
+                .gap(px(6.))
+                .child(
+                    tab("gmail-browser", "Sign in with Google", !self.app_password)
+                        .on_click(cx.listener(|t, _, w, cx| t.choose_gmail_login(false, w, cx))),
+                )
+                .child(
+                    tab("gmail-app-password", "Use an app password", self.app_password)
+                        .on_click(cx.listener(|t, _, w, cx| t.choose_gmail_login(true, w, cx))),
+                ),
+        );
+        if self.app_password {
+            body = body.child(label("App password", self.password.clone())).child(
+                div().text_xs().text_color(Theme::muted()).child(format!(
+                    "Create one at {GMAIL_APP_PASSWORDS} (needs 2-step verification). Rustle connects to imap.gmail.com and smtp.gmail.com."
+                )),
+            );
+        } else {
+            body = body.child(
+                div()
+                    .text_xs()
+                    .text_color(Theme::muted())
+                    .child("Your browser opens so you can sign in with Google. Rustle never sees your password."),
+            );
+        }
+        body
+    }
+
     /// Fill the fields of an existing account with how it is set up now.
     pub fn set_current(&mut self, cfg: &AccountConfig, cx: &mut Context<Self>) {
         self.name.update(cx, |i, cx| i.set_text(cfg.display_name.clone(), cx));
@@ -24,6 +70,33 @@ impl AccountForm {
     /// Servers can be changed for accounts with their own servers and a password.
     pub(super) fn servers_editable(&self) -> bool {
         self.current.as_ref().is_some_and(|c| c.provider == Provider::Custom && c.auth == AuthKind::Password)
+    }
+
+    pub(super) fn remove(&mut self, cx: &mut Context<Self>) {
+        let Mode::Existing { account, .. } = self.mode else { return };
+        let warning = rustle_engine::setup::ACCOUNT_REMOVAL_WARNING;
+        if !self.confirm_remove || self.error.as_deref() != Some(warning) {
+            self.confirm_remove = true;
+            self.show_error(warning.into(), cx);
+            return;
+        }
+        self.busy = true;
+        cx.emit(FormEvent::Send(Box::new(Command::RemoveAccount(account))));
+    }
+
+    pub(super) fn warn_about_reset(&mut self, servers: (ServerConfig, ServerConfig), cx: &mut Context<Self>) {
+        self.show_error(
+            format!(
+                "Changing IMAP to {}:{} clears cached mail and permanently removes local snoozes. \
+                 Rustle will download mail again and pause move rules until you choose their destinations. \
+                 Queued drafts stay local. Reopening and closing a draft uploads it to the new server. \
+                 Copies on the previous server may remain there.",
+                servers.0.host, servers.0.port
+            ),
+            cx,
+        );
+        self.confirm_remove = false;
+        self.confirm_reset = Some(servers);
     }
 
     pub(super) fn save_name(&mut self, cx: &mut Context<Self>) {

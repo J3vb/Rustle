@@ -13,7 +13,13 @@ pub enum Claim {
     Second,
 }
 
-const NAME: &str = "Rustle.Mail";
+pub const NAME: &str = "Rustle.Mail";
+
+/// Guard the interval before the normal instance mutex can be acquired.
+/// An extra start from Explorer must not enter the outbox while the
+/// updater's child waits for its parent to finish a send.
+#[cfg(windows)]
+pub use windows_impl::reserve_start;
 
 /// Become the one running copy, or else (with `wake`) ask the one that runs to show itself.
 /// A start by Windows at sign-in passes `wake: false`: it must not pull a running copy forward.
@@ -21,7 +27,8 @@ pub fn claim(wake: bool) -> Claim {
     claim_named(NAME, wake)
 }
 
-fn claim_named(name: &str, wake: bool) -> Claim {
+/// Use a separate Windows mutex and event, e.g. for an isolated test instance.
+pub fn claim_named(name: &str, wake: bool) -> Claim {
     #[cfg(windows)]
     {
         windows_impl::claim(name, wake)
@@ -107,6 +114,45 @@ mod windows_impl {
         }
     }
 
+    pub struct StartupGuard {
+        _mutex: Handle,
+    }
+
+    pub fn reserve_start(name: &str) -> windows::core::Result<Option<StartupGuard>> {
+        // An Explorer start can get here just before the real updater child.
+        // Give that short check time to finish, but never block another launch
+        // indefinitely behind a retry dialog or a pending send.
+        let since = std::time::Instant::now();
+        reserve_with_retry(name, || {
+            if since.elapsed() >= std::time::Duration::from_secs(2) {
+                tracing::info!("another launch is still checking the previous instance");
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            true
+        })
+    }
+
+    fn reserve_with_retry(name: &str, mut retry: impl FnMut() -> bool) -> windows::core::Result<Option<StartupGuard>> {
+        loop {
+            if let Some(guard) = try_reserve(name)? {
+                return Ok(Some(guard));
+            }
+            if !retry() {
+                return Ok(None);
+            }
+        }
+    }
+
+    fn try_reserve(name: &str) -> windows::core::Result<Option<StartupGuard>> {
+        let start = HSTRING::from(format!("Local\\{name}.Starting"));
+        // SAFETY: the name remains valid throughout the call. Only a new handle is owned.
+        let guard = Handle(unsafe { CreateMutexW(None, false, &start) }?);
+        // SAFETY: read the calling thread's status immediately after CreateMutexW.
+        let busy = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        Ok((!busy).then_some(StartupGuard { _mutex: guard }))
+    }
+
     pub fn claim(name: &str, wake: bool) -> Claim {
         let mutex_name = HSTRING::from(format!("Local\\{name}.Instance"));
         let event_name = HSTRING::from(format!("Local\\{name}.Show"));
@@ -143,6 +189,15 @@ mod windows_impl {
         // We own the single-instance mutex; now set up the wake event and stoppable waiter thread.
         // SAFETY: `event_name` is a valid HSTRING; anonymous stop event uses a null name.
         let wake_event = unsafe { CreateEventW(None, false, false, &event_name) }.map(Handle);
+        // SAFETY: this reads the status of CreateEventW on this thread.
+        let existing_event = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        // 0.2.0 released the mutex but kept its wake thread alive during
+        // shutdown. A manual launch before its child starts, or after the
+        // user cancelled that child, must leave the outbox alone too.
+        if wake_event.is_ok() && existing_event {
+            tracing::info!("the previous instance is still closing");
+            return Claim::Second;
+        }
         // SAFETY: plain anonymous manual-reset event with no security attributes.
         let stop_event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.map(|h| Arc::new(Handle(h)));
         let (tx, asks) = async_channel::bounded(1);
@@ -187,6 +242,28 @@ mod windows_impl {
             waiter,
         });
         Claim::First { asks }
+    }
+
+    #[test]
+    fn replacement_can_still_start_after_an_overlapping_explorer_check() {
+        let name = format!("RustleStartTest.{}", std::process::id());
+        let mut explorer = Some(try_reserve(&name).unwrap().unwrap());
+        let child = reserve_with_retry(&name, || explorer.take().is_some()).unwrap().unwrap();
+        assert!(explorer.is_none());
+        assert!(reserve_with_retry(&name, || false).unwrap().is_none());
+        drop(child);
+        assert!(try_reserve(&name).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_manual_launch_cannot_pass_the_wake_event_held_by_a_closing_copy() {
+        let name = format!("RustleClosingTest.{}", std::process::id());
+        let event_name = HSTRING::from(format!("Local\\{name}.Show"));
+        // SAFETY: the name remains valid. The local handle is closed on return.
+        let _closing = Handle(unsafe { CreateEventW(None, false, false, &event_name) }.unwrap());
+        for wake in [false, true] {
+            assert!(matches!(claim(&name, wake), Claim::Second));
+        }
     }
 
     fn wake_first(event: HANDLE) {

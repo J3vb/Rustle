@@ -165,7 +165,8 @@ impl DavClient {
             if status == StatusCode::UNAUTHORIZED {
                 return Err(ProtocolError::Auth(format!("calendar server said {}", status.as_u16())));
             }
-            if !status.is_success() {
+            // A 206 response can contain well-formed XML and still omit resources.
+            if !matches!(status, StatusCode::OK | StatusCode::MULTI_STATUS) {
                 return Err(ProtocolError::HttpStatus(status.as_u16()));
             }
             let text = crate::answer::text_up_to(resp, crate::answer::MAX_ANSWER).await?;
@@ -186,8 +187,7 @@ impl DavClient {
             .header(header::CONTENT_TYPE, "text/calendar; charset=utf-8")
             .body(ics.to_string());
         req = match etag {
-            // The server gave no etag last time: "it must be there" is all that can be asked.
-            Some("") => req.header(header::IF_MATCH, "*"),
+            Some(tag) if matches!(tag.trim(), "" | "*") => return Err(incomplete_calendar()),
             Some(tag) => req.header(header::IF_MATCH, tag),
             None => req.header(header::IF_NONE_MATCH, "*"),
         };
@@ -247,19 +247,48 @@ impl DavClient {
         secure && url.host_str().is_some_and(|h| host_is_trusted(h, &self.trusted))
     }
 
-    /// Find the folder that holds the user's calendars, starting from a server
-    /// address, a `/.well-known/caldav` address, or a principal URL.
+    /// First calendar home for callers that only need one.
     #[instrument(skip_all)]
     pub async fn find_calendar_home(&self, start: &str) -> Result<Option<String>, ProtocolError> {
-        let body = propfind(&["d:current-user-principal", "c:calendar-home-set"]);
-        let (base, text) = self.request("PROPFIND", start, 0, body.clone()).await?;
-        let first = parse_multistatus(&text, &base)?.into_iter().next().unwrap_or_default();
-        if let Some(home) = first.calendar_home {
-            return Ok(Some(home));
+        Ok(self.find_calendar_homes(start).await?.into_iter().next())
+    }
+
+    /// The complete set is needed before reconciling local collections.
+    #[instrument(skip_all)]
+    pub async fn find_calendar_homes(&self, start: &str) -> Result<Vec<String>, ProtocolError> {
+        self.find_homes(start, "c:calendar-home-set", |row| row.calendar_homes).await
+    }
+
+    async fn find_homes(
+        &self,
+        start: &str,
+        property: &str,
+        select: fn(DavResponse) -> Vec<String>,
+    ) -> Result<Vec<String>, ProtocolError> {
+        let body = propfind(&["d:current-user-principal", property]);
+        let mut next = start.to_owned();
+        for step in 0..2 {
+            let (base, text) = self.request("PROPFIND", &next, 0, body.clone()).await?;
+            let mut rows = parse_multistatus(&text, &base)?;
+            // Depth zero describes a single resource. Never accept a partial set of homes.
+            if rows.len() != 1 || rows[0].incomplete_homes {
+                return Err(ProtocolError::Http("incomplete DAV home discovery, sync again".into()));
+            }
+            let mut row = rows.remove(0);
+            let principal = row.principal.take();
+            let mut homes = select(row);
+            if !homes.is_empty() {
+                let mut seen = std::collections::HashSet::new();
+                homes.retain(|home| seen.insert(home.clone()));
+                return Ok(homes);
+            }
+            let Some(url) = principal else { break };
+            if step > 0 || url == next {
+                break;
+            }
+            next = url;
         }
-        let Some(principal) = first.principal else { return Ok(None) };
-        let (base, text) = self.request("PROPFIND", &principal, 0, body).await?;
-        Ok(parse_multistatus(&text, &base)?.into_iter().find_map(|r| r.calendar_home))
+        Ok(Vec::new())
     }
 
     /// The calendars (that can hold events) inside the home folder.
@@ -273,16 +302,7 @@ impl DavClient {
             "c:supported-calendar-component-set",
         ]);
         let (base, text) = self.request("PROPFIND", home, 1, body).await?;
-        Ok(parse_multistatus(&text, &base)?
-            .into_iter()
-            .filter(|r| r.is_calendar && r.components.as_ref().is_none_or(|c| c.iter().any(|c| c == "VEVENT")))
-            .map(|r| RemoteCalendar {
-                name: r.display_name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| last_segment(&r.url)),
-                url: r.url,
-                color: r.color,
-                ctag: r.ctag,
-            })
-            .collect())
+        calendar_list(&text, &base)
     }
 
     /// Every event in a calendar, with its version tag but not its content.
@@ -296,10 +316,7 @@ impl DavClient {
 </c:calendar-query>"#
         );
         let (base, text) = self.request("REPORT", calendar, 1, body).await?;
-        Ok(parse_multistatus(&text, &base)?
-            .into_iter()
-            .filter_map(|r| Some(DavObject { etag: r.etag?, url: r.url, ics: None }))
-            .collect())
+        calendar_objects(&text, &base)
     }
 
     /// Download these events (full URLs from `list_events`).
@@ -317,48 +334,42 @@ impl DavClient {
 </c:calendar-multiget>"#
             );
             let (base, text) = self.request("REPORT", calendar, 1, body).await?;
-            out.extend(
-                parse_multistatus(&text, &base)?
-                    .into_iter()
-                    .filter_map(|r| Some(DavObject { etag: r.etag?, url: r.url, ics: r.calendar_data })),
-            );
+            out.extend(calendar_objects(&text, &base)?);
         }
         Ok(out)
     }
 }
 
 impl DavClient {
-    /// Find the folder that holds the user's address books (CardDAV), like
-    /// [`DavClient::find_calendar_home`].
+    /// First address book home for callers that only need one.
     #[instrument(skip_all)]
     pub async fn find_addressbook_home(&self, start: &str) -> Result<Option<String>, ProtocolError> {
-        let body = propfind(&["d:current-user-principal", "card:addressbook-home-set"]);
-        let (base, text) = self.request("PROPFIND", start, 0, body.clone()).await?;
-        let first = parse_multistatus(&text, &base)?.into_iter().next().unwrap_or_default();
-        if let Some(home) = first.addressbook_home {
-            return Ok(Some(home));
-        }
-        let Some(principal) = first.principal else { return Ok(None) };
-        let (base, text) = self.request("PROPFIND", &principal, 0, body).await?;
-        Ok(parse_multistatus(&text, &base)?.into_iter().find_map(|r| r.addressbook_home))
+        Ok(self.find_addressbook_homes(start).await?.into_iter().next())
+    }
+
+    /// Find every address book home before listing any cards.
+    #[instrument(skip_all)]
+    pub async fn find_addressbook_homes(&self, start: &str) -> Result<Vec<String>, ProtocolError> {
+        self.find_homes(start, "card:addressbook-home-set", |row| row.addressbook_homes).await
     }
 
     /// The address books inside the home folder (URLs).
     #[instrument(skip_all)]
     pub async fn list_addressbooks(&self, home: &str) -> Result<Vec<String>, ProtocolError> {
         let (base, text) = self.request("PROPFIND", home, 1, propfind(&["d:resourcetype"])).await?;
-        Ok(parse_multistatus(&text, &base)?.into_iter().filter(|r| r.is_addressbook).map(|r| r.url).collect())
+        let rows = collection_rows(&text, &base, incomplete_book)?;
+        Ok(rows.into_iter().filter(|r| r.is_addressbook).map(|r| r.url).collect())
     }
 
     /// Every card in an address book, with its version tag but not its content.
     #[instrument(skip_all)]
     pub async fn list_cards(&self, book: &str) -> Result<Vec<DavObject>, ProtocolError> {
         let (base, text) = self.request("PROPFIND", book, 1, propfind(&["d:getetag", "d:resourcetype"])).await?;
-        Ok(parse_multistatus(&text, &base)?
+        collection_rows(&text, &base, incomplete_book)?
             .into_iter()
-            .filter(|r| !r.is_addressbook && r.url.trim_end_matches('/') != book.trim_end_matches('/'))
-            .filter_map(|r| Some(DavObject { etag: r.etag?, url: r.url, ics: None }))
-            .collect())
+            .filter(|r| !r.is_addressbook && r.url.trim_end_matches('/') != base.as_str().trim_end_matches('/'))
+            .map(|r| Ok(DavObject { etag: r.etag.ok_or_else(incomplete_book)?, url: r.url, ics: None }))
+            .collect()
     }
 
     /// Download these cards; the vCard text comes in `DavObject::ics`.
@@ -376,14 +387,27 @@ impl DavClient {
 </card:addressbook-multiget>"#
             );
             let (base, text) = self.request("REPORT", book, 1, body).await?;
-            out.extend(
-                parse_multistatus(&text, &base)?
-                    .into_iter()
-                    .filter_map(|r| Some(DavObject { etag: r.etag?, url: r.url, ics: r.address_data })),
-            );
+            out.extend(card_objects(&text, &base, chunk)?);
         }
         Ok(out)
     }
+}
+
+/// Only accept complete REPORT batches so a partial response never advances sync.
+fn card_objects(text: &str, base: &Url, requested: &[String]) -> Result<Vec<DavObject>, ProtocolError> {
+    let mut out = Vec::with_capacity(requested.len());
+    let mut missing: std::collections::HashSet<_> = requested.iter().map(String::as_str).collect();
+    for r in parse_rows(text, base, Some(incomplete_book))? {
+        if !missing.remove(r.url.as_str()) {
+            return Err(incomplete_book());
+        }
+        let data = r.address_data.filter(|s| crate::contacts::single_vcard(s)).ok_or_else(incomplete_book)?;
+        out.push(DavObject { etag: r.etag.ok_or_else(incomplete_book)?, url: r.url, ics: Some(data) });
+    }
+    if !missing.is_empty() {
+        return Err(incomplete_book());
+    }
+    Ok(out)
 }
 
 /// Relative `<d:href>` for a multiget request: preserves path and query string, drops fragment.
@@ -419,15 +443,18 @@ struct DavResponse {
     url: String,
     display_name: Option<String>,
     is_calendar: bool,
-    components: Option<Vec<String>>,
+    has_resource_type: bool,
+    is_collection: bool,
+    supports_events: bool,
     principal: Option<String>,
-    calendar_home: Option<String>,
+    calendar_homes: Vec<String>,
+    incomplete_homes: bool,
     etag: Option<String>,
     ctag: Option<String>,
     color: Option<String>,
     calendar_data: Option<String>,
     is_addressbook: bool,
-    addressbook_home: Option<String>,
+    addressbook_homes: Vec<String>,
     address_data: Option<String>,
 }
 
@@ -436,7 +463,168 @@ struct DavResponse {
 /// the answer itself is also capped at 20 MB.
 const MAX_DAV_XML_NODES: u32 = 1_000_000;
 
+fn incomplete_book() -> ProtocolError {
+    ProtocolError::Http("incomplete address book response, sync again".into())
+}
+
+/// Even for an empty collection, Depth:1 PROPFIND must describe the collection itself.
+/// A calendar-query REPORT, in contrast, can legitimately contain no responses.
+fn collection_rows(
+    xml: &str,
+    base: &Url,
+    incomplete: fn() -> ProtocolError,
+) -> Result<Vec<DavResponse>, ProtocolError> {
+    let rows = parse_rows(xml, base, Some(incomplete))?;
+    let mut seen = std::collections::HashSet::new();
+    let mut found = false;
+    for row in &rows {
+        if !row.has_resource_type || !seen.insert(row.url.as_str()) {
+            return Err(incomplete());
+        }
+        if row.url.trim_end_matches('/') == base.as_str().trim_end_matches('/') {
+            if found || !(row.is_collection || row.is_calendar || row.is_addressbook) {
+                return Err(incomplete());
+            }
+            found = true;
+        }
+    }
+    if !found {
+        return Err(incomplete());
+    }
+    Ok(rows)
+}
+
+fn incomplete_calendar() -> ProtocolError {
+    ProtocolError::Http("incomplete calendar listing, sync again".into())
+}
+
+fn calendar_list(xml: &str, base: &Url) -> Result<Vec<RemoteCalendar>, ProtocolError> {
+    Ok(collection_rows(xml, base, incomplete_calendar)?
+        .into_iter()
+        .filter(|r| r.is_calendar && r.supports_events)
+        .map(|r| RemoteCalendar {
+            name: r.display_name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| last_segment(&r.url)),
+            url: r.url,
+            color: r.color,
+            ctag: r.ctag,
+        })
+        .collect())
+}
+
+fn component_content(node: roxmltree::Node<'_, '_>) -> bool {
+    node.is_element() || (node.is_text() && !node.text().unwrap_or("").trim().is_empty())
+}
+
+/// Only a complete component set can rule out events. Skipping even one
+/// unreadable entry could make sync delete a calendar and all its events.
+fn supports_events(set: roxmltree::Node<'_, '_>) -> Result<bool, ProtocolError> {
+    let mut seen = false;
+    let mut events = false;
+    for comp in set.children().filter(|n| component_content(*n)) {
+        if !comp.has_tag_name((CALDAV, "comp")) || comp.children().any(component_content) {
+            return Err(incomplete_calendar());
+        }
+        // A lookup by local name alone can also match a namespaced attribute.
+        let mut names = comp.attributes().filter(|a| a.name().eq_ignore_ascii_case("name"));
+        let attr = names.next().ok_or_else(incomplete_calendar)?;
+        if attr.namespace().is_some() || attr.name() != "name" || names.next().is_some() {
+            return Err(incomplete_calendar());
+        }
+        let name = attr.value().trim();
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+            return Err(incomplete_calendar());
+        }
+        seen = true;
+        events |= name.eq_ignore_ascii_case("VEVENT");
+    }
+    if !seen {
+        return Err(incomplete_calendar());
+    }
+    Ok(events)
+}
+
+fn calendar_objects(xml: &str, base: &Url) -> Result<Vec<DavObject>, ProtocolError> {
+    parse_rows(xml, base, Some(incomplete_calendar))?
+        .into_iter()
+        .map(|r| {
+            let etag = r.etag.ok_or_else(incomplete_calendar)?;
+            Ok(DavObject { etag, url: r.url, ics: r.calendar_data })
+        })
+        .collect()
+}
+
 fn parse_multistatus(xml: &str, base: &Url) -> Result<Vec<DavResponse>, ProtocolError> {
+    parse_rows(xml, base, None)
+}
+
+/// During reconciliation a second href, status or property block can contradict
+/// the first one. Discovery is allowed to be more lenient than a destructive sync.
+fn dav_child<'a, 'input>(
+    parent: roxmltree::Node<'a, 'input>,
+    name: &str,
+    required: Option<fn() -> ProtocolError>,
+) -> Result<Option<roxmltree::Node<'a, 'input>>, ProtocolError> {
+    let mut matching = parent.children().filter(|n| n.has_tag_name((DAV, name)));
+    let child = matching.next();
+    if let Some(incomplete) = required
+        && (child.is_none() || matching.next().is_some())
+    {
+        return Err(incomplete());
+    }
+    Ok(child)
+}
+
+fn ambiguous_resource_type(resource: roxmltree::Node<'_, '_>) -> bool {
+    resource.descendants().any(|n| {
+        if !n.is_element() {
+            return false;
+        }
+        let name = n.tag_name().name();
+        let expected = if name.eq_ignore_ascii_case("calendar") {
+            (CALDAV, "calendar")
+        } else if name.eq_ignore_ascii_case("addressbook") {
+            (CARDDAV, "addressbook")
+        } else {
+            return false;
+        };
+        n.parent() != Some(resource) || !n.has_tag_name(expected)
+    })
+}
+
+// Comments can split a single DAV value. Trim only after joining its text nodes.
+fn fragments(node: roxmltree::Node<'_, '_>) -> String {
+    node.children().filter(|n| n.is_text()).filter_map(|n| n.text()).collect()
+}
+
+fn href_text(node: roxmltree::Node<'_, '_>) -> Option<String> {
+    if node.children().any(|n| n.is_element()) {
+        return None;
+    }
+    let value = fragments(node);
+    (!value.trim().is_empty()).then_some(value)
+}
+
+fn read_home_set(property: roxmltree::Node<'_, '_>, base: &Url, homes: &mut Vec<String>) -> bool {
+    for node in property.children().filter(|n| component_content(*n)) {
+        if !node.has_tag_name((DAV, "href")) {
+            return false;
+        }
+        let Some(url) = href_text(node).and_then(|href| base.join(href.trim()).ok()) else { return false };
+        if is_loopback(&url) && !is_loopback(base) {
+            return false;
+        }
+        homes.push(url.to_string());
+    }
+    true
+}
+
+fn parse_rows(
+    xml: &str,
+    base: &Url,
+    required: Option<fn() -> ProtocolError>,
+) -> Result<Vec<DavResponse>, ProtocolError> {
+    let strict = required.is_some();
+    let incomplete = required.unwrap_or(incomplete_calendar);
     let opts = roxmltree::ParsingOptions { nodes_limit: MAX_DAV_XML_NODES, ..Default::default() };
     let doc = roxmltree::Document::parse_with_options(xml, opts)
         .map_err(|e| ProtocolError::Http(format!("bad server reply: {e}")))?;
@@ -450,50 +638,125 @@ fn parse_multistatus(xml: &str, base: &Url) -> Result<Vec<DavResponse>, Protocol
         Ok(u) => Some(u.to_string()),
         Err(_) => Some(href.trim().to_string()),
     };
-    let child_href =
-        |n: roxmltree::Node| n.children().find(|c| is(c, DAV, "href")).and_then(|h| h.text()).and_then(resolve);
+    let child_href = |n: roxmltree::Node| {
+        let href = n.children().find(|c| is(c, DAV, "href")).and_then(href_text)?;
+        resolve(&href)
+    };
     let mut out = Vec::new();
-    for resp in doc.descendants().filter(|n| is(n, DAV, "response")) {
-        let Some(href) = resp.children().find(|c| is(c, DAV, "href")).and_then(|h| h.text()) else { continue };
-        let Some(url) = resolve(href) else { continue };
-        let mut r = DavResponse { url, ..Default::default() };
-        for propstat in resp.children().filter(|c| is(c, DAV, "propstat")) {
-            let ok = propstat
-                .children()
-                .find(|c| is(c, DAV, "status"))
-                .and_then(|s| s.text())
-                .is_none_or(|s| s.contains(" 200"));
-            if !ok {
-                continue;
+    let root = doc.root_element();
+    if !is(&root, DAV, "multistatus") {
+        return Err(incomplete());
+    }
+    for resp in root.children().filter(|n| n.is_element()) {
+        if !is(&resp, DAV, "response") {
+            if strict && !is(&resp, DAV, "responsedescription") && !is(&resp, DAV, "sync-token") {
+                return Err(incomplete());
             }
-            let Some(prop) = propstat.children().find(|c| is(c, DAV, "prop")) else { continue };
+            continue;
+        }
+        let value = dav_child(resp, "href", required)?.and_then(href_text);
+        let href = value.as_deref().unwrap_or("").trim();
+        if strict && (href.is_empty() || base.join(href).is_err() || resp.children().any(|c| is(&c, DAV, "status"))) {
+            return Err(incomplete());
+        }
+        let Some(url) = resolve(href) else {
+            if strict {
+                return Err(incomplete());
+            }
+            continue;
+        };
+        let mut r = DavResponse { url, ..Default::default() };
+        let mut component_sets = Vec::new();
+        let mut seen_properties = std::collections::HashSet::new();
+        for propstat in resp.children().filter(|c| is(c, DAV, "propstat")) {
+            let status = dav_child(propstat, "status", required)?
+                .and_then(|s| s.text())
+                .and_then(|s| s.split_whitespace().nth(1));
+            let ok = status.map_or(!strict, |code| code == "200");
+            let Some(prop) = dav_child(propstat, "prop", required)? else { continue };
             for p in prop.children().filter(|c| c.is_element()) {
-                let text = || p.text().map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
-                match (p.tag_name().namespace(), p.tag_name().name()) {
+                let property = (p.tag_name().namespace(), p.tag_name().name());
+                let homes = match property {
+                    (Some(CALDAV), "calendar-home-set") => Some(&mut r.calendar_homes),
+                    (Some(CARDDAV), "addressbook-home-set") => Some(&mut r.addressbook_homes),
+                    _ => None,
+                };
+                if let Some(homes) = homes {
+                    r.incomplete_homes |= !seen_properties.insert(property)
+                        || match status {
+                            Some("200") => !read_home_set(p, base, homes),
+                            None => {
+                                read_home_set(p, base, homes);
+                                true
+                            }
+                            Some("404") => false,
+                            _ => true,
+                        };
+                    continue;
+                }
+                // A failed property can contradict a successful one in either order.
+                // Count both before discarding unavailable values.
+                if strict
+                    && matches!(
+                        property,
+                        (Some(DAV), "resourcetype" | "getetag")
+                            | (Some(CALDAV), "calendar-data" | "supported-calendar-component-set")
+                            | (Some(CARDDAV), "address-data")
+                    )
+                    && !seen_properties.insert(property)
+                {
+                    return Err(incomplete());
+                }
+                if !ok {
+                    continue;
+                }
+                let text = || {
+                    let value = fragments(p);
+                    let trimmed = value.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                };
+                if strict
+                    && matches!(property, (Some(DAV), "getetag") | (Some(CARDDAV), "address-data"))
+                    && p.children().any(|n| n.is_element())
+                {
+                    return Err(incomplete());
+                }
+                match property {
                     (Some(DAV), "displayname") => r.display_name = text(),
                     (Some(DAV), "resourcetype") => {
+                        // A misplaced or unqualified marker cannot establish that
+                        // a calendar or address book has become an ordinary folder.
+                        if strict && ambiguous_resource_type(p) {
+                            return Err(incomplete());
+                        }
+                        r.has_resource_type = true;
+                        r.is_collection = p.children().any(|c| is(&c, DAV, "collection"));
                         r.is_calendar = p.children().any(|c| is(&c, CALDAV, "calendar"));
                         r.is_addressbook = p.children().any(|c| is(&c, CARDDAV, "addressbook"));
                     }
-                    (Some(CARDDAV), "addressbook-home-set") => r.addressbook_home = child_href(p),
-                    (Some(CARDDAV), "address-data") => r.address_data = p.text().map(str::to_string),
+                    (Some(CARDDAV), "address-data") => r.address_data = Some(fragments(p)),
                     (Some(DAV), "current-user-principal") => r.principal = child_href(p),
                     (Some(DAV), "getetag") => r.etag = text(),
-                    (Some(CALDAV), "calendar-home-set") => r.calendar_home = child_href(p),
                     (Some(CALDAV), "calendar-data") => r.calendar_data = p.text().map(str::to_string),
-                    (Some(CALDAV), "supported-calendar-component-set") => {
-                        r.components = Some(
-                            p.children()
-                                .filter(|c| is(c, CALDAV, "comp"))
-                                .filter_map(|c| c.attribute("name").map(|n| n.to_ascii_uppercase()))
-                                .collect(),
-                        )
-                    }
+                    (Some(CALDAV), "supported-calendar-component-set") => component_sets.push(p),
                     (Some(CALSERVER), "getctag") => r.ctag = text(),
                     (Some(APPLE), "calendar-color") => r.color = text(),
                     _ => {}
                 }
             }
+        }
+        // Some servers return an empty property on the home collection. A
+        // populated set on a non-calendar instead contradicts the type.
+        let has_components = || component_sets.iter().any(|set| set.children().any(component_content));
+        if strict && !r.is_calendar && has_components() {
+            return Err(incomplete());
+        }
+        if strict && r.is_calendar {
+            r.supports_events = match component_sets.as_slice() {
+                [] => true,
+                [set] => supports_events(*set)?,
+                _ => return Err(incomplete()),
+            };
         }
         out.push(r);
     }
@@ -501,144 +764,4 @@ fn parse_multistatus(xml: &str, base: &Url) -> Result<Vec<DavResponse>, Protocol
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn base() -> Url {
-        Url::parse("https://dav.example.org/dav/calendars/me/").unwrap()
-    }
-
-    #[test]
-    fn a_server_elsewhere_cannot_point_discovery_at_this_computer() {
-        let xml = r#"<?xml version="1.0"?>
-<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
- <d:response><d:href>/.well-known/caldav</d:href>
-  <d:propstat><d:prop><d:current-user-principal><d:href>http://127.0.0.1:9999/capture</d:href></d:current-user-principal>
-   <c:calendar-home-set><d:href>http://localhost:1/home/</d:href></c:calendar-home-set></d:prop>
-   <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
- <d:response><d:href>http://[::1]:8080/x/</d:href>
-  <d:propstat><d:prop><d:displayname>Local</d:displayname></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
-</d:multistatus>"#;
-        let from_web = parse_multistatus(xml, &Url::parse("https://example.org/.well-known/caldav").unwrap()).unwrap();
-        assert_eq!(from_web.len(), 1);
-        assert!(from_web[0].principal.is_none() && from_web[0].calendar_home.is_none(), "{:?}", from_web[0]);
-        // A calendar server on this computer may name addresses on this computer.
-        let local = parse_multistatus(xml, &Url::parse("http://127.0.0.1:1080/").unwrap()).unwrap();
-        assert_eq!(local.len(), 2);
-        assert_eq!(local[0].principal.as_deref(), Some("http://127.0.0.1:9999/capture"));
-    }
-
-    #[test]
-    fn reads_calendar_list_and_skips_task_lists() {
-        let xml = r#"<?xml version="1.0"?>
-<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:cs="http://calendarserver.org/ns/" xmlns:x="http://apple.com/ns/ical/">
- <d:response><d:href>/dav/calendars/me/</d:href>
-  <d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
- <d:response><d:href>/dav/calendars/me/work/</d:href>
-  <d:propstat><d:prop><d:displayname>Work</d:displayname><d:resourcetype><d:collection/><c:calendar/></d:resourcetype>
-   <cs:getctag>"42"</cs:getctag><x:calendar-color>#3A87ADFF</x:calendar-color>
-   <c:supported-calendar-component-set><c:comp name="VEVENT"/></c:supported-calendar-component-set></d:prop>
-   <d:status>HTTP/1.1 200 OK</d:status></d:propstat>
-  <d:propstat><d:prop><d:getetag/></d:prop><d:status>HTTP/1.1 404 Not Found</d:status></d:propstat></d:response>
- <d:response><d:href>/dav/calendars/me/tasks/</d:href>
-  <d:propstat><d:prop><d:resourcetype><d:collection/><c:calendar/></d:resourcetype>
-   <c:supported-calendar-component-set><c:comp name="VTODO"/></c:supported-calendar-component-set></d:prop>
-   <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
-</d:multistatus>"#;
-        let all = parse_multistatus(xml, &base()).unwrap();
-        assert_eq!(all.len(), 3);
-        let work = &all[1];
-        assert!(work.is_calendar);
-        assert_eq!(work.url, "https://dav.example.org/dav/calendars/me/work/");
-        assert_eq!(work.display_name.as_deref(), Some("Work"));
-        assert_eq!(work.ctag.as_deref(), Some("\"42\""));
-        assert_eq!(work.color.as_deref(), Some("#3A87ADFF"));
-        assert_eq!(all[2].components.as_deref(), Some(&["VTODO".to_string()][..]));
-    }
-
-    #[test]
-    fn reads_principal_home_and_event_data() {
-        let xml = r#"<multistatus xmlns="DAV:"><response><href>/p/</href><propstat><prop>
-<current-user-principal><href>/principals/me/</href></current-user-principal>
-<C:calendar-home-set xmlns:C="urn:ietf:params:xml:ns:caldav"><href>https://other.example.org/home/</href></C:calendar-home-set>
-</prop><status>HTTP/1.1 200 OK</status></propstat></response>
-<response><href>/dav/calendars/me/work/a%20b.ics</href><propstat><prop><getetag>"e1"</getetag>
-<calendar-data xmlns="urn:ietf:params:xml:ns:caldav">BEGIN:VCALENDAR&#13;
-END:VCALENDAR</calendar-data></prop></propstat></response></multistatus>"#;
-        let all = parse_multistatus(xml, &base()).unwrap();
-        assert_eq!(all[0].principal.as_deref(), Some("https://dav.example.org/principals/me/"));
-        assert_eq!(all[0].calendar_home.as_deref(), Some("https://other.example.org/home/"));
-        assert_eq!(all[1].url, "https://dav.example.org/dav/calendars/me/work/a%20b.ics");
-        assert_eq!(all[1].etag.as_deref(), Some("\"e1\""));
-        assert!(all[1].calendar_data.as_deref().unwrap().starts_with("BEGIN:VCALENDAR"));
-    }
-
-    #[test]
-    fn reads_address_books_and_cards() {
-        let xml = r#"<d:multistatus xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav">
-<d:response><d:href>/p/</d:href><d:propstat><d:prop>
-<card:addressbook-home-set><d:href>/addressbooks/me/</d:href></card:addressbook-home-set>
-</d:prop></d:propstat></d:response>
-<d:response><d:href>/addressbooks/me/contacts/</d:href><d:propstat><d:prop>
-<d:resourcetype><d:collection/><card:addressbook/></d:resourcetype></d:prop></d:propstat></d:response>
-<d:response><d:href>/addressbooks/me/contacts/1.vcf</d:href><d:propstat><d:prop><d:getetag>"c1"</d:getetag>
-<card:address-data>BEGIN:VCARD&#13;
-FN:Ann&#13;
-END:VCARD</card:address-data></d:prop></d:propstat></d:response></d:multistatus>"#;
-        let all = parse_multistatus(xml, &base()).unwrap();
-        assert_eq!(all[0].addressbook_home.as_deref(), Some("https://dav.example.org/addressbooks/me/"));
-        assert!(all[1].is_addressbook && !all[1].is_calendar);
-        assert!(all[2].address_data.as_deref().unwrap().contains("FN:Ann"));
-    }
-
-    #[test]
-    fn login_only_goes_to_trusted_hosts_over_https() {
-        let dav = DavClient::new("me", Credentials::Password(String::new()), vec!["*.example.org".into()]).unwrap();
-        let ok = |u: &str| dav.may_send_login(&Url::parse(u).unwrap());
-        assert!(!ok("https://example.org/.well-known/caldav"), "the domain's own website");
-        assert!(!ok("https://www.example.org/.well-known/caldav"), "the domain's own website");
-        assert!(ok("https://dav.Example.org/cal/"));
-        let exact = DavClient::new("me", Credentials::Password(String::new()), vec!["example.org".into()]).unwrap();
-        assert!(exact.may_send_login(&Url::parse("https://example.org/dav/").unwrap()), "the mail server itself");
-        assert!(!exact.may_send_login(&Url::parse("https://dav.example.org/").unwrap()), "exact means exact");
-        assert!(!ok("https://attacker.example/cal/"), "redirect or href to another host");
-        assert!(!ok("https://evilexample.org/"), "not a subdomain, just similar");
-        assert!(!ok("http://dav.example.org/"), "never over plain http");
-        let local = DavClient::new("me", Credentials::Password(String::new()), vec!["127.0.0.1".into()]).unwrap();
-        assert!(local.may_send_login(&Url::parse("http://127.0.0.1:5232/").unwrap()), "test servers on this computer");
-        let none = DavClient::new("me", Credentials::Password(String::new()), vec![String::new()]).unwrap();
-        assert!(!none.may_send_login(&Url::parse("https://example.org/").unwrap()));
-    }
-
-    #[test]
-    fn garbage_is_an_error_not_a_panic() {
-        assert!(parse_multistatus("<not closed", &base()).is_err());
-        assert_eq!(last_segment("https://x/cal/home/"), "home");
-    }
-
-    #[test]
-    fn non_public_urls_are_rejected_unless_loopback_is_explicitly_trusted() {
-        let dav = DavClient::new("me", Credentials::Password(String::new()), vec!["*.example.org".into()]).unwrap();
-        assert!(dav.check_url(&Url::parse("https://dav.example.org/cal/").unwrap()).is_ok());
-        assert!(dav.check_url(&Url::parse("http://127.0.0.1:8080/cal/").unwrap()).is_err());
-        assert!(dav.check_url(&Url::parse("http://169.254.169.254/latest/meta-data/").unwrap()).is_err());
-        assert!(dav.check_url(&Url::parse("http://dav.example.org/cal/").unwrap()).is_err());
-        let local = DavClient::new("me", Credentials::Password(String::new()), vec!["127.0.0.1".into()]).unwrap();
-        assert!(local.check_url(&Url::parse("http://127.0.0.1:5232/cal/").unwrap()).is_ok());
-    }
-
-    #[test]
-    fn href_preserves_query_and_xml_node_limit_is_enforced() {
-        assert_eq!(
-            href_from_url("https://dav.example.org/cal/item.ics?rev=42&fmt=ics"),
-            "/cal/item.ics?rev=42&fmt=ics"
-        );
-        assert_eq!(href_from_url("/plain/path?x=1"), "/plain/path?x=1");
-        let mut huge = String::from(r#"<d:multistatus xmlns:d="DAV:">"#);
-        for _ in 0..MAX_DAV_XML_NODES + 10 {
-            huge.push_str("<x/>");
-        }
-        huge.push_str("</d:multistatus>");
-        assert!(parse_multistatus(&huge, &base()).is_err(), "oversized XML node tree must be rejected");
-    }
-}
+mod tests;

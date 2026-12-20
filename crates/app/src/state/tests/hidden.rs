@@ -68,8 +68,12 @@ fn a_closed_account_or_a_search_still_lets_go_of_a_hidden_folder() {
     s.toggle_account(acc);
     assert!(s.hide_folder(sent, false));
     s.select_folder(sent);
+    s.set_search_place(SearchPlace::Folder);
     s.set_search("s1");
+    assert!(s.messages.is_empty());
     assert!(s.hide_folder(sent, true));
+    assert_eq!(s.messages.len(), 1);
+    assert_eq!(s.messages[0].folder_id, inbox);
     assert!(s.search.is_some(), "the search stays");
     assert_eq!(s.selected_folder, Some(inbox), "the folder that shows when it ends");
 }
@@ -97,6 +101,11 @@ fn a_renamed_folder_stays_hidden() {
     let issues = store.upsert_folder(acc, "Sync Issues", Some("/"), None).unwrap();
     let mut s = MailState::new(store.clone());
     s.reload();
+    let email = "me@telenet.be";
+    s.collapsed.toggle_folder(email, "Jobs");
+    s.collapsed.toggle_folder(email, "Jobs/Later");
+    s.order.folders.insert(format!("{email}\n"), vec!["Jobs".into(), "Sent".into()]);
+    s.order.folders.insert(format!("{email}\nJobs"), vec!["Jobs/Later".into()]);
     assert!(s.hide_folder(jobs, true) && s.is_hidden(issues));
     s.note_folder_edit(jobs);
     s.note_folder_edit(issues);
@@ -110,6 +119,11 @@ fn a_renamed_folder_stays_hidden() {
     s.apply_event(&renamed(jobs, "Work"));
     assert_eq!(s.folder(jobs).map(|f| f.path.as_str()), Some("Work"));
     assert!(s.is_hidden(jobs));
+    assert!(s.collapsed.folder_closed(email, "Work"));
+    assert!(s.collapsed.folder_closed(email, "Work/Later"));
+    assert!(!s.collapsed.folder_closed(email, "Jobs"));
+    assert_eq!(s.order.folders[&format!("{email}\n")], ["Work", "Sent"]);
+    assert_eq!(s.order.folders[&format!("{email}\nWork")], ["Work/Later"]);
     assert!(s.hidden.folders.iter().all(|k| !k.ends_with("\nJobs")), "the old name is forgotten");
     assert!(s.is_hidden(issues), "the other edit is still under way");
 

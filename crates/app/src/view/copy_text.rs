@@ -43,8 +43,8 @@ impl MailView {
 
     /// Ctrl+C: the marked text goes to the clipboard, or the whole message if nothing is marked.
     pub(super) fn copy_text(&mut self, _: &CopyText, _: &mut Window, cx: &mut Context<Self>) {
-        let BodyView::Ready(_, body) = &self.state.body else { return };
-        if self.state.selection_len() != 1 {
+        let BodyView::Ready(id, body) = &self.state.body else { return };
+        if self.state.reading().is_none_or(|mail| mail.id != *id) {
             return;
         }
         let (text, what) = match self.marked_text() {

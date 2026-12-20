@@ -32,7 +32,12 @@ fn a_flagged_mail_shows_every_reason_until_not_a_scam(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(cx.debug_bounds("scam-banner").is_none());
     assert!(moves(&rec).is_empty());
-    view.read_with(cx, |v, _| assert!(v.scam_dismissed.contains(&id)));
+    view.read_with(cx, |v, _| assert!(v.scam_dismissed.borrow().contains(&id)));
+    double_click(cx, "message-0");
+    let mut windows = own_windows(&view, cx);
+    let (_, reader, own) = &mut windows[0];
+    reader.read_with(own, |v, _| assert!(v.scam_dismissed.borrow().contains(&id)));
+    assert!(own.debug_bounds("scam-banner").is_none());
 }
 
 #[gpui::test]
@@ -80,6 +85,7 @@ fn sent_headers() -> MessageHeaders {
         subject: "Mine".into(),
         from: Some(Address { name: None, email: "me@telenet.be".into() }),
         to: vec![Address { name: None, email: "anna@example.be".into() }],
+        cc: Vec::new(),
         date: 1_797_000_000,
         flags: Flags::default(),
         size: 100,

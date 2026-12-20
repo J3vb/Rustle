@@ -1,15 +1,20 @@
 //! Turn events (repeating or not) into the concrete times they happen.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, Duration, NaiveDateTime, NaiveTime, Offset, TimeZone, Utc};
-use rrule::{RRule, Tz as RTz, Unvalidated};
+use rrule::Tz as RTz;
 use tracing::debug;
 
 use crate::ics::{Alarm, EventTime, VEvent};
 
+#[path = "recur_interval.rs"]
+mod interval;
+
+use interval::RepeatRule;
+
 /// The time zone the calendar is shown in.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisplayZone {
     /// The computer's own zone.
     Local,
@@ -33,7 +38,17 @@ impl DisplayZone {
         }
     }
 
-    fn show(&self, t: DateTime<Utc>) -> NaiveDateTime {
+    /// Shift a local reminder by calendar dates, preserving the wall clock.
+    /// A time in a gap uses the offset before the jump, like resolve_local_in_zone.
+    pub fn shift_days(&self, instant: DateTime<Utc>, days: i64) -> Option<DateTime<Utc>> {
+        let local = self.show(instant).checked_add_signed(Duration::try_days(days)?)?;
+        self.to_utc(local).or_else(|| {
+            let before = Duration::hours(6);
+            self.to_utc(local.checked_sub_signed(before)?)?.checked_add_signed(before)
+        })
+    }
+
+    pub fn show(&self, t: DateTime<Utc>) -> NaiveDateTime {
         match self {
             DisplayZone::Local => t.with_timezone(&chrono::Local).naive_local(),
             DisplayZone::Zone(z) => t.with_timezone(z).naive_local(),
@@ -45,6 +60,8 @@ impl DisplayZone {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Occurrence {
     pub uid: String,
+    /// The original identifier of the exception that supplied these fields.
+    pub recurrence_id: Option<EventTime>,
     pub summary: String,
     pub location: String,
     pub description: String,
@@ -53,10 +70,23 @@ pub struct Occurrence {
     pub all_day: bool,
     /// When to remind of this occurrence, in the display zone, earliest first.
     pub reminders: Vec<NaiveDateTime>,
+    /// The original minute field when the provider uses an exact interval.
+    pub exact_reminder_minutes: Option<u32>,
+    /// Exact instants disambiguate the repeated local hour when daylight saving ends.
+    pub utc_bounds: Option<(DateTime<Utc>, DateTime<Utc>)>,
+    /// One instant per reminder. Floating times use the display zone.
+    pub reminder_utc: Vec<Option<DateTime<Utc>>>,
 }
 
-/// Most times one repeating event is listed in one range. Stops runaway rules.
-const MAX_PER_EVENT: u16 = 1000;
+/// The six-week grid must fit ten-minute repeats, including any padding for
+/// offsets and earlier starts. Bound each series even for very long events.
+const BASE_WINDOW_LIMIT: usize = 1_200;
+const MAX_WINDOW_LIMIT: usize = 8_192;
+
+fn window_limit(span: Duration) -> usize {
+    let count = span.num_minutes() / 10 + 1;
+    count.clamp(BASE_WINDOW_LIMIT as i64, MAX_WINDOW_LIMIT as i64) as usize
+}
 
 /// Times are worked out in the event's own zone. Dates, floating times and
 /// zones we don't know are kept as plain clock times.
@@ -193,6 +223,12 @@ fn in_frame(t: &EventTime, frame: Frame) -> DateTime<RTz> {
     }
 }
 
+/// Compare a period on its own clock, including durations that cross a repeated hour.
+pub(crate) fn positive_period(start: &EventTime, end: &EventTime) -> bool {
+    let frame = frame_of(start);
+    in_frame(end, frame) > in_frame(start, frame)
+}
+
 fn event_length(ev: &VEvent, start: &EventTime, start_f: DateTime<RTz>, end: &EventTime, frame: Frame) -> Duration {
     if let Some(d) = ev.duration
         && !start.is_date()
@@ -201,6 +237,15 @@ fn event_length(ev: &VEvent, start: &EventTime, start_f: DateTime<RTz>, end: &Ev
         return Duration::seconds(d.exact_secs).max(Duration::zero());
     }
     in_frame(end, frame).signed_duration_since(start_f).max(Duration::zero())
+}
+
+/// Nominal days in a named zone can last longer than the first occurrence.
+fn repeat_lookback(ev: &VEvent, frame: Frame, length: Duration) -> Duration {
+    if matches!(frame, Frame::Real(_)) && ev.duration.is_some_and(|d| d.nominal_days != 0) {
+        length + Duration::days(1)
+    } else {
+        length
+    }
 }
 
 /// End time for one concrete occurrence `s`, applying nominal days in wall-clock time before
@@ -218,6 +263,43 @@ fn end_for_occurrence(ev: &VEvent, s: DateTime<RTz>, fallback_len: Duration, fra
     s.checked_add_signed(fallback_len)
 }
 
+fn alarm_time(
+    alarm: &Alarm,
+    start: DateTime<RTz>,
+    end: DateTime<RTz>,
+    frame: Frame,
+    zone: &DisplayZone,
+    repeats: bool,
+    local_days: bool,
+) -> Option<(NaiveDateTime, Option<DateTime<Utc>>)> {
+    let time = match alarm {
+        Alarm::FromStart(d) => start.checked_add_signed(*d)?,
+        Alarm::FromEnd(d) => end.checked_add_signed(*d)?,
+        Alarm::CalendarDays { offset, from_end } => {
+            let base = if *from_end { end } else { start };
+            if local_days {
+                let day = zone.shift_days(base.with_timezone(&Utc), offset.nominal_days)?;
+                let at = day.checked_add_signed(Duration::try_seconds(offset.exact_secs)?)?;
+                return Some((zone.show(at), Some(at)));
+            }
+            let days = Duration::try_days(offset.nominal_days)?;
+            let shifted = match frame {
+                Frame::Real(z) => resolve_local_in_zone(base.naive_local().checked_add_signed(days)?, z),
+                Frame::Clock => base.checked_add_signed(days)?,
+            };
+            shifted.checked_add_signed(Duration::try_seconds(offset.exact_secs)?)?
+        }
+        // One fixed moment cannot belong to every time a repeating event happens.
+        Alarm::At(t) => return (!repeats).then(|| (zone.show(*t), Some(*t))),
+    };
+    let shown = to_display(time, frame, zone);
+    let instant = match frame {
+        Frame::Real(_) => Some(time.with_timezone(&Utc)),
+        Frame::Clock => zone.to_utc(shown),
+    };
+    Some((shown, instant))
+}
+
 fn to_display(t: DateTime<RTz>, frame: Frame, zone: &DisplayZone) -> NaiveDateTime {
     match frame {
         Frame::Clock => t.naive_local(),
@@ -227,7 +309,6 @@ fn to_display(t: DateTime<RTz>, frame: Frame, zone: &DisplayZone) -> NaiveDateTi
 
 /// A display-zone time in the event's frame (to limit how far rules run).
 fn window_in_frame(t: NaiveDateTime, frame: Frame) -> DateTime<RTz> {
-    // A day of slack on both sides covers every zone offset.
     let rz = match frame {
         Frame::Clock => RTz::Tz(chrono_tz::UTC),
         Frame::Real(z) => RTz::Tz(z),
@@ -307,6 +388,22 @@ impl FutureRule<'_> {
         })
     }
 
+    fn unshift(&self, target: DateTime<RTz>, frame: Frame) -> Option<DateTime<RTz>> {
+        let shift = if self.own_frame.is_some() {
+            self.own_shift
+        } else if self.local_shift == Duration::zero() {
+            return target.checked_sub_signed(self.utc_shift);
+        } else {
+            self.local_shift
+        };
+        let local = target.naive_local().checked_sub_signed(shift)?;
+        let zone = match frame {
+            Frame::Clock => chrono_tz::UTC,
+            Frame::Real(z) => z,
+        };
+        Some(resolve_local_in_zone(local, zone))
+    }
+
     fn shift_bounds(&self) -> (Duration, Duration) {
         let (low, high) = (self.local_shift.min(self.utc_shift), self.local_shift.max(self.utc_shift));
         // Another clock can be up to a day off the master's, on top of its own move.
@@ -324,10 +421,23 @@ fn make_repeat_window(
     max_shift: Duration,
     len: Duration,
     frame: Frame,
+    zone: &DisplayZone,
 ) -> Option<(DateTime<RTz>, DateTime<RTz>)> {
     let min_dt = chrono::NaiveDate::from_ymd_opt(1, 1, 1)?.and_time(NaiveTime::MIN);
     let max_dt = chrono::NaiveDate::from_ymd_opt(9999, 12, 31)?.and_hms_opt(23, 59, 59)?;
-    let base_after = from.checked_sub_signed(Duration::days(1)).unwrap_or(min_dt);
+    // Spend the allowance on the requested display day. Real times use the
+    // first pass of a repeated hour at the start and the last pass at the end.
+    let bounds = match frame {
+        Frame::Clock => Some((from, to)),
+        Frame::Real(_) => zone.to_utc(from).zip(zone.to_utc_latest(to)).map(|(a, b)| (a.naive_utc(), b.naive_utc())),
+    };
+    // A shifted override can change clocks, and a boundary in a gap has no instant.
+    let exact = min_shift == Duration::zero() && max_shift == Duration::zero();
+    let (base_after, base_before) = bounds.filter(|_| exact).unwrap_or_else(|| {
+        let after = from.checked_sub_signed(Duration::days(1)).unwrap_or(min_dt);
+        let before = to.checked_add_signed(Duration::days(1)).unwrap_or(max_dt);
+        (after, before)
+    });
     let after_naive = match base_after.checked_sub_signed(max_shift) {
         Some(t) => t.clamp(min_dt, max_dt),
         None if max_shift > Duration::zero() => min_dt,
@@ -335,7 +445,6 @@ fn make_repeat_window(
     };
     let after = window_in_frame(after_naive, frame);
     let after = after.checked_sub_signed(len).unwrap_or(after);
-    let base_before = to.checked_add_signed(Duration::days(1)).unwrap_or(max_dt);
     let before_naive = match base_before.checked_sub_signed(min_shift) {
         Some(t) => t.clamp(min_dt, max_dt),
         None if min_shift < Duration::zero() => max_dt,
@@ -407,42 +516,45 @@ impl<'a> Overrides<'a> {
         out
     }
 
-    /// Original-time windows that can produce occurrences overlapping `[from, to)`:
-    /// the unshifted window plus one inverse-shifted window per non-cancelled `THISANDFUTURE` rule.
+    /// Original-time windows for overlaps and scheduled alarms, including shifted overrides.
     fn repeat_windows(
         &self,
-        uid: &str,
         frame: Frame,
-        master_len: Duration,
-        from: NaiveDateTime,
-        to: NaiveDateTime,
+        master: &VEvent,
+        length: Duration,
+        (from, to): (NaiveDateTime, NaiveDateTime),
+        zone: &DisplayZone,
+        selection: Selection,
     ) -> Vec<(DateTime<RTz>, DateTime<RTz>)> {
         let mut windows = Vec::new();
-        if let Some(w) = make_repeat_window(from, to, Duration::zero(), Duration::zero(), master_len, frame) {
-            windows.push(w);
-        }
-        let push_rule = |windows: &mut Vec<_>, rule: &FutureRule<'_>| {
-            if !rule.ev.cancelled {
-                let (min_s, max_s) = rule.shift_bounds();
-                let len = rule.length.unwrap_or(master_len);
-                if let Some(w) = make_repeat_window(from, to, min_s, max_s, len, frame) {
-                    windows.push(w);
+        let master_len = repeat_lookback(master, frame, length);
+        let mut push = |(min, max), len, event: &VEvent, duration, rule: Option<&FutureRule<'_>>| {
+            if let Some(window) = make_repeat_window(from, to, min, max, len, frame, zone) {
+                windows.push(window);
+                if let Selection::Earliest(now) = selection {
+                    alarm_windows(&mut windows, window, event, duration, (frame, rule), zone, now);
                 }
             }
         };
+        push((Duration::zero(), Duration::zero()), master_len, master, length, None);
+
+        let mut push_rule = |rule: &FutureRule<'a>| {
+            if !rule.ev.cancelled {
+                let own = rule.own_frame.unwrap_or(frame);
+                let len = rule.length.map_or(master_len, |d| repeat_lookback(rule.ev, own, d));
+                push(rule.shift_bounds(), len, rule.ev, rule.length.unwrap_or(length), Some(rule));
+            }
+        };
+        let uid = master.uid.as_str();
         match frame {
             Frame::Real(_) => {
-                if let Some(list) = self.future_utc.get(uid) {
-                    for (_, rule) in list {
-                        push_rule(&mut windows, rule);
-                    }
+                for (_, rule) in self.future_utc.get(uid).into_iter().flatten() {
+                    push_rule(rule);
                 }
             }
             Frame::Clock => {
-                if let Some(list) = self.future_clock.get(uid) {
-                    for (_, rule) in list {
-                        push_rule(&mut windows, rule);
-                    }
+                for (_, rule) in self.future_clock.get(uid).into_iter().flatten() {
+                    push_rule(rule);
                 }
             }
         }
@@ -450,9 +562,116 @@ impl<'a> Overrides<'a> {
     }
 }
 
-/// Every occurrence that overlaps `[from, to)` in the display zone, sorted by start.
+/// Occurrences overlapping `[from, to)` in the display zone, sorted by start.
 pub fn expand(events: &[VEvent], from: NaiveDateTime, to: NaiveDateTime, zone: &DisplayZone) -> Vec<Occurrence> {
+    expand_with_status(events, from, to, zone).occurrences
+}
+
+/// A bounded result so a calendar can warn when it cannot show every repeat.
+pub struct Expansion {
+    pub occurrences: Vec<Occurrence>,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Selection {
+    Grid,
+    Earliest(NaiveDateTime),
+    Agenda,
+}
+
+impl Selection {
+    fn limit(self, span: Duration) -> usize {
+        match self {
+            // The agenda counts every minute, including the repeated hour and
+            // earlier starts that may overlap midnight. Both window ends are inclusive.
+            Self::Agenda => {
+                let count = span.num_minutes() + 1;
+                count.clamp(BASE_WINDOW_LIMIT as i64, MAX_WINDOW_LIMIT as i64) as usize
+            }
+            Self::Grid | Self::Earliest(_) => window_limit(span),
+        }
+    }
+}
+
+pub fn expand_with_status(events: &[VEvent], from: NaiveDateTime, to: NaiveDateTime, zone: &DisplayZone) -> Expansion {
+    expand_selected(events, from, to, zone, Selection::Grid)
+}
+
+/// Expand a local day for the agenda, independently of the visible month.
+pub fn expand_day(events: &[VEvent], day: chrono::NaiveDate, zone: &DisplayZone) -> Expansion {
+    let from = day.and_time(NaiveTime::MIN);
+    let to = from.checked_add_signed(Duration::days(1)).unwrap_or(NaiveDateTime::MAX);
+    expand_selected(events, from, to, zone, Selection::Agenda)
+}
+
+/// A rolling plan needs consecutive upcoming reminders even when the full horizon cannot fit.
+pub fn expand_for_reminders(
+    events: &[VEvent],
+    plan_at: NaiveDateTime,
+    to: NaiveDateTime,
+    zone: &DisplayZone,
+) -> Expansion {
+    let from = plan_at.checked_sub_signed(Duration::days(1)).unwrap_or(NaiveDateTime::MIN);
+    expand_selected(events, from, to, zone, Selection::Earliest(plan_at))
+}
+
+/// A dense series can fill its quota before reaching a start whose alarm is due now.
+/// Reserve a short run of starts around each lead time in the same recurrence scan.
+/// Allow for clock changes between the alarm and the meeting and the next planning tick.
+fn alarm_windows(
+    windows: &mut Vec<(DateTime<RTz>, DateTime<RTz>)>,
+    (first, last): (DateTime<RTz>, DateTime<RTz>),
+    ev: &VEvent,
+    length: Duration,
+    (frame, rule): (Frame, Option<&FutureRule<'_>>),
+    zone: &DisplayZone,
+    now: NaiveDateTime,
+) {
+    let own = rule.and_then(|r| r.own_frame).unwrap_or(frame);
+    let clock = match own {
+        Frame::Clock => now,
+        Frame::Real(_) => zone.to_utc(now).map_or(now, |t| t.naive_utc()),
+    };
+    let current = window_in_frame(clock, own);
+    let margin = Duration::hours(6);
+    for alarm in &ev.alarms {
+        let (offset, from_end) = match alarm {
+            Alarm::FromStart(d) => (*d, false),
+            Alarm::FromEnd(d) => (*d, true),
+            Alarm::CalendarDays { offset, from_end } => {
+                let Some(d) = offset.as_chrono_duration() else { continue };
+                (d, *from_end)
+            }
+            Alarm::At(_) => continue,
+        };
+        let Some(target) = current
+            .checked_sub_signed(offset)
+            .and_then(|t| t.checked_sub_signed(if from_end { length } else { Duration::zero() }))
+            .and_then(|t| match rule {
+                Some(r) => r.unshift(t, frame),
+                None => Some(t),
+            })
+        else {
+            continue;
+        };
+        let after = target.checked_sub_signed(margin).unwrap_or(first).max(first);
+        let before = target.checked_add_signed(margin).unwrap_or(last).min(last);
+        if after <= before {
+            windows.push((after, before));
+        }
+    }
+}
+
+fn expand_selected(
+    events: &[VEvent],
+    from: NaiveDateTime,
+    to: NaiveDateTime,
+    zone: &DisplayZone,
+    selection: Selection,
+) -> Expansion {
     let overrides = Overrides::collect(events);
+    let mut truncated = false;
     let mut out = Vec::new();
     for ev in events {
         if ev.cancelled {
@@ -463,28 +682,35 @@ pub fn expand(events: &[VEvent], from: NaiveDateTime, to: NaiveDateTime, zone: &
         let start_f = in_frame(&start, frame);
         let length = event_length(ev, &start, start_f, &end, frame);
         let all_day = start.is_date();
+        truncated |= ev.periods.len() > MAX_STEPS || ev.rdates.len() > MAX_STEPS;
+        let periods: HashMap<_, _> = ev
+            .periods
+            .iter()
+            .take(MAX_STEPS)
+            .map(|(s, e)| (in_frame(s, frame), in_frame(e, frame)))
+            .filter(|(s, e)| e > s)
+            .collect();
 
         let starts: Vec<DateTime<RTz>> = match (&ev.rrule, &ev.recurrence_id) {
             (Some(rule), None) => {
-                let windows = overrides.repeat_windows(ev.uid.as_str(), frame, length, from, to);
-                repeat(ev, rule, start_f, frame, &windows).unwrap_or_else(|e| {
-                    debug!(uid = %ev.uid, error = %e, "repeat rule not understood; showing the first time only");
-                    vec![start_f]
-                })
-            }
-            _ => {
-                let exdates: HashSet<DateTime<RTz>> = ev.exdates.iter().map(|d| in_frame(d, frame)).collect();
-                let mut v = Vec::with_capacity(1 + ev.rdates.len());
-                if !exdates.contains(&start_f) {
-                    v.push(start_f);
-                }
-                for d in &ev.rdates {
-                    let dt = in_frame(d, frame);
-                    if !exdates.contains(&dt) && !v.contains(&dt) {
-                        v.push(dt);
+                let windows = overrides.repeat_windows(frame, ev, length, (from, to), zone, selection);
+                match repeat(ev, rule, start_f, frame, &windows, &periods, selection) {
+                    Ok((dates, limited)) => {
+                        truncated |= limited;
+                        dates
+                    }
+                    Err(e) => {
+                        debug!(uid = %ev.uid, error = %e, "repeat rule not understood; showing the first time only");
+                        vec![start_f]
                     }
                 }
-                v
+            }
+            _ => {
+                let mut seen: HashSet<_> = ev.exdates.iter().map(|d| in_frame(d, frame)).collect();
+                std::iter::once(start_f)
+                    .chain(ev.rdates.iter().take(MAX_STEPS).map(|d| in_frame(d, frame)))
+                    .filter(|dt| seen.insert(*dt))
+                    .collect()
             }
         };
         let skip_utc = if ev.recurrence_id.is_none() { overrides.utc.get(ev.uid.as_str()) } else { None };
@@ -521,7 +747,10 @@ pub fn expand(events: &[VEvent], from: NaiveDateTime, to: NaiveDateTime, zone: &
                 (s, length, all_day, ev, frame)
             };
             let shown_start = to_display(eff_s, frame, zone);
-            let Some(end_f) = end_for_occurrence(eff_ev, eff_s, eff_len, frame) else { continue };
+            let period_end = periods.get(&s).copied().filter(|_| active_future.is_none());
+            let Some(end_f) = period_end.or_else(|| end_for_occurrence(eff_ev, eff_s, eff_len, frame)) else {
+                continue;
+            };
             let shown_end = to_display(end_f, frame, zone);
             let overlaps = if end_f > eff_s {
                 match frame {
@@ -537,21 +766,23 @@ pub fn expand(events: &[VEvent], from: NaiveDateTime, to: NaiveDateTime, zone: &
                 shown_start >= from && shown_start < to
             };
             if overlaps {
-                let mut reminders: Vec<NaiveDateTime> = eff_ev
+                let repeats = ev.rrule.is_some() || !ev.rdates.is_empty();
+                let local_days = eff_ev.local_day_alarms;
+                let mut alarms: Vec<_> = eff_ev
                     .alarms
                     .iter()
-                    .filter_map(|a| match a {
-                        Alarm::FromStart(d) => eff_s.checked_add_signed(*d).map(|t| to_display(t, frame, zone)),
-                        Alarm::FromEnd(d) => end_f.checked_add_signed(*d).map(|t| to_display(t, frame, zone)),
-                        // One fixed moment cannot belong to every time a repeating event happens.
-                        Alarm::At(t) if ev.rrule.is_none() && ev.rdates.is_empty() => Some(zone.show(*t)),
-                        Alarm::At(_) => None,
-                    })
+                    .filter_map(|a| alarm_time(a, eff_s, end_f, frame, zone, repeats, local_days))
                     .collect();
-                reminders.sort();
-                reminders.dedup();
+                alarms.sort_unstable();
+                alarms.dedup();
+                let (reminders, reminder_utc) = alarms.into_iter().unzip();
+                let utc_bounds = match frame {
+                    Frame::Real(_) => Some((eff_s.with_timezone(&Utc), end_f.with_timezone(&Utc))),
+                    Frame::Clock => None,
+                };
                 out.push(Occurrence {
                     uid: eff_ev.uid.clone(),
+                    recurrence_id: eff_ev.recurrence_id.clone(),
                     summary: eff_ev.summary.clone(),
                     location: eff_ev.location.clone(),
                     description: eff_ev.description.clone(),
@@ -559,15 +790,17 @@ pub fn expand(events: &[VEvent], from: NaiveDateTime, to: NaiveDateTime, zone: &
                     end: shown_end,
                     all_day: eff_all_day,
                     reminders,
+                    exact_reminder_minutes: eff_ev.exact_reminder_minutes,
+                    reminder_utc,
+                    utc_bounds,
                 });
             }
         }
     }
     out.sort_by(|a, b| (!a.all_day, a.start, &a.summary).cmp(&(!b.all_day, b.start, &b.summary)));
-    out
+    Expansion { occurrences: out, truncated }
 }
 
-const MAX_INTERVAL: u32 = 10_000;
 /// Hard cap on total recurrence steps evaluated (including pre-window occurrences), so an
 /// ancient DTSTART or sub-daily rule can never freeze the UI thread.
 const MAX_STEPS: usize = 100_000;
@@ -578,63 +811,125 @@ fn repeat(
     start: DateTime<RTz>,
     frame: Frame,
     windows: &[(DateTime<RTz>, DateTime<RTz>)],
-) -> Result<Vec<DateTime<RTz>>, String> {
-    // UNTIL is applied here, so its zone can never clash with DTSTART's.
-    let mut until = None;
-    let mut kept = Vec::new();
-    for part in rule.split(';').filter(|p| !p.is_empty()) {
-        match part.split_once('=') {
-            Some((k, v)) if k.eq_ignore_ascii_case("UNTIL") => {
-                until = Some(parse_until(v, frame).ok_or_else(|| "invalid UNTIL".to_string())?);
-            }
-            Some((k, v)) if k.eq_ignore_ascii_case("INTERVAL") => {
-                let n: u32 = v.trim().parse().map_err(|_| "invalid INTERVAL".to_string())?;
-                if n == 0 || n > MAX_INTERVAL {
-                    return Err("INTERVAL out of range".to_string());
-                }
-                kept.push(part);
-            }
-            _ => kept.push(part),
-        }
-    }
-    let parsed: RRule<Unvalidated> = kept.join(";").parse().map_err(|e: rrule::RRuleError| e.to_string())?;
+    periods: &HashMap<DateTime<RTz>, DateTime<RTz>>,
+    selection: Selection,
+) -> Result<(Vec<DateTime<RTz>>, bool), String> {
+    let rule = RepeatRule::parse(rule, frame)?;
     let exdates: HashSet<DateTime<RTz>> = ev.exdates.iter().map(|d| in_frame(d, frame)).collect();
-    let mut set = parsed.build(start).map_err(|e| e.to_string())?;
-    for d in &exdates {
-        set = set.exdate(*d);
-    }
     let Some(max_before) = windows.iter().map(|&(_, b)| b).max() else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     };
-    let rule_before = until.map_or(max_before, |u| u.min(max_before));
-    // Each window has its own budget, so one window full of times leaves room for the others.
-    let cap = usize::from(MAX_PER_EVENT);
-    let mut used = vec![0usize; windows.len()];
-    let mut room_for = |dt: DateTime<RTz>| {
-        let open: Vec<usize> =
-            (0..windows.len()).filter(|&i| windows[i].0 <= dt && dt <= windows[i].1 && used[i] < cap).collect();
-        open.iter().for_each(|&i| used[i] += 1);
-        (!open.is_empty(), used.iter().all(|n| *n >= cap))
-    };
-    let mut dates = Vec::new();
-    for dt in set.into_iter().take(MAX_STEPS).take_while(|dt| rule_before >= start && *dt <= rule_before) {
-        let (room, full) = room_for(dt);
-        if room {
-            dates.push(dt);
+    let rule_before = rule.until.map_or(max_before, |u| u.min(max_before));
+    // Each inverse-shifted window keeps its own quota. A long explicit PERIOD never
+    // expands the rule's lookback or spends the quota needed for ordinary occurrences.
+    let mut explicit_slots: Vec<_> = windows.iter().map(|&(a, b)| selection.limit(b - a)).collect();
+    let (mut dates, mut truncated) = rule.dates(start, windows, rule_before, selection, &exdates)?;
+
+    // UNTIL limits RRULE only. Check each RDATE with its own end, including periods
+    // starting before all regular windows. The final overlap check also applies overrides.
+    for d in ev.rdates.iter().take(MAX_STEPS) {
+        let dt = in_frame(d, frame);
+        if exdates.contains(&dt) || dates.contains(&dt) {
+            continue;
         }
-        if full {
+        let end = periods.get(&dt).copied().unwrap_or(dt);
+        if reserve(windows, &mut explicit_slots, dt, end) {
+            dates.insert(dt);
+        } else if windows.iter().any(|&(after, before)| after <= end && dt <= before) {
+            truncated = true;
+        }
+    }
+    Ok((dates.into_iter().collect(), truncated))
+}
+
+/// Keep at most MAX_STEPS timestamps before allocating any occurrence text.
+/// For a dense grid spread each window's allowance over its whole range, so
+/// later weeks remain visible. Short queries retain the first events in order.
+fn rule_dates(
+    iter: impl Iterator<Item = DateTime<RTz>>,
+    windows: &[(DateTime<RTz>, DateTime<RTz>)],
+    until: DateTime<RTz>,
+    selection: Selection,
+) -> (BTreeSet<DateTime<RTz>>, bool) {
+    let first = windows.iter().map(|&(a, _)| a).min().unwrap_or(until);
+    let first_only = match windows {
+        [(a, b)] if selection != Selection::Grid => Some(selection.limit(*b - *a)),
+        [(a, b)] if window_limit(*b - *a) == BASE_WINDOW_LIMIT => Some(BASE_WINDOW_LIMIT),
+        _ => None,
+    };
+    let mut candidates = Vec::new();
+    let mut truncated = false;
+    for (index, dt) in iter.take(MAX_STEPS).enumerate() {
+        if dt > until {
             break;
         }
-    }
-    // RFC 5545 §3.8.5.2: UNTIL bounds RRULE only, never explicit RDATE entries.
-    for d in &ev.rdates {
-        let dt = in_frame(d, frame);
-        if !exdates.contains(&dt) && !dates.contains(&dt) && room_for(dt).0 {
-            dates.push(dt);
+        if index + 1 == MAX_STEPS && dt < until {
+            truncated = true;
+        }
+        if dt >= first {
+            if first_only == Some(candidates.len()) {
+                truncated = true;
+                break;
+            }
+            candidates.push(dt);
         }
     }
-    dates.sort();
-    Ok(dates)
+    candidates.sort_unstable();
+    candidates.dedup();
+    let mut dates = BTreeSet::new();
+    for &(after, before) in windows {
+        let start = candidates.partition_point(|&dt| dt < after);
+        let end = candidates.partition_point(|&dt| dt <= before);
+        let times = &candidates[start..end];
+        let limit = selection.limit(before - after);
+        if times.len() <= limit || selection != Selection::Grid {
+            truncated |= times.len() > limit;
+            dates.extend(times.iter().take(limit).copied());
+        } else {
+            truncated = true;
+            for slot in 0..limit {
+                dates.insert(times[slot * (times.len() - 1) / (limit - 1)]);
+            }
+        }
+    }
+    (dates, truncated)
+}
+
+/// Admit the date once, charging every matching window with space left.
+fn reserve(
+    windows: &[(DateTime<RTz>, DateTime<RTz>)],
+    remaining: &mut [usize],
+    start: DateTime<RTz>,
+    end: DateTime<RTz>,
+) -> bool {
+    let mut admitted = false;
+    for (&(after, before), slots) in windows.iter().zip(remaining) {
+        if *slots > 0 && after <= end && start <= before {
+            *slots -= 1;
+            admitted = true;
+        }
+    }
+    admitted
+}
+
+/// Validate recurrence input independently of the local expansion budget.
+pub(crate) fn valid_downloaded_rule(rule: &str) -> bool {
+    let mut frequency = false;
+    rule.split(';').all(|part| {
+        let (key, value) = part.split_once('=').unwrap_or((part, ""));
+        match key.trim().to_ascii_uppercase().as_str() {
+            "FREQ" => {
+                !std::mem::replace(&mut frequency, true)
+                    && matches!(
+                        value.trim().to_ascii_uppercase().as_str(),
+                        "SECONDLY" | "MINUTELY" | "HOURLY" | "DAILY" | "WEEKLY" | "MONTHLY" | "YEARLY"
+                    )
+            }
+            "UNTIL" => parse_until(value, Frame::Clock).is_some(),
+            "INTERVAL" => value.trim().parse::<i32>().is_ok_and(|n| n > 0),
+            _ => true,
+        }
+    }) && frequency
 }
 
 fn parse_until(value: &str, frame: Frame) -> Option<DateTime<RTz>> {

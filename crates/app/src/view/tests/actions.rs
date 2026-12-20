@@ -145,6 +145,9 @@ fn in_the_narrowest_window_more_opens_everything_that_can_be_done(cx: &mut TestA
         "menu-move",
     ];
     assert_eq!(drawn(cx, &all), all);
+    let (print, aloud) = view.read_with(cx, |v, _| (v.print_button().is_some(), v.read_aloud_button().is_some()));
+    assert_eq!(cx.debug_bounds("menu-print").is_some(), print);
+    assert_eq!(cx.debug_bounds("menu-read-aloud").is_some(), aloud);
     click(cx, "menu-archive");
     assert_eq!(moves_and_deletes(&rec), vec![Command::Move { messages: vec![store_id], to: archive.unwrap() }]);
 
@@ -154,7 +157,7 @@ fn in_the_narrowest_window_more_opens_everything_that_can_be_done(cx: &mut TestA
     click(cx, "delete-question-yes");
     undo_time_passes(cx);
     let sent = moves_and_deletes(&rec);
-    assert_eq!(sent, vec![Command::Delete(vec![next])], "this account has no Trash: it asks first");
+    assert_eq!(sent, vec![Command::Expunge(vec![next])], "this account has no Trash: it asks first");
 }
 
 #[gpui::test]
@@ -192,9 +195,9 @@ fn the_buttons_do_what_they_did_before(cx: &mut TestAppContext) {
     click(cx, "move");
     assert!(!view.read_with(cx, |v, _| v.move_menu));
 
+    view.read_with(cx, |v, _| v.state.store().save_body(id, RAW_WITH_ATTACHMENT).unwrap());
     click(cx, "forward");
     assert!(view.read_with(cx, |v, _| v.compose.is_some()), "Forward opens the writing window");
-    let _ = id;
 }
 
 #[gpui::test]
@@ -261,7 +264,7 @@ fn in_a_tiny_window_the_folded_row_wraps_and_no_button_is_out_of_reach(cx: &mut 
     click(cx, "delete");
     click(cx, "delete-question-yes");
     undo_time_passes(cx);
-    assert_eq!(moves_and_deletes(&rec), vec![Command::Delete(vec![id])], "and the button on that line works");
+    assert_eq!(moves_and_deletes(&rec), vec![Command::Expunge(vec![id])], "and the button on that line works");
 }
 
 /// Review: a tip under the mouse would lie on the mail, where the web view of an HTML
@@ -335,6 +338,8 @@ fn the_tip_goes_with_its_button(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(cx.debug_bounds("action-tip").is_some());
 
+    let id = view.read_with(cx, |v, _| v.state.selected().unwrap().id);
+    view.read_with(cx, |v, _| v.state.store().save_body(id, RAW_WITH_ATTACHMENT).unwrap());
     // A key opens the writing window: the row is gone, and no "mouse left" was told.
     cx.simulate_keystrokes("ctrl-r");
     cx.run_until_parked();

@@ -46,6 +46,24 @@ pub(super) struct PdfShown {
     pub(super) number: usize,
 }
 
+// In tests in_pool runs the preview jobs inline. Count only the work for
+// previews, independently of opening the message and of other test threads.
+#[cfg(test)]
+thread_local! {
+    pub(super) static PDF_BODY_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static PDF_BODY_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn load_pdf_source(store: &Store, id: MessageId) -> Result<rustle_protocol::mime::AttachmentSource, String> {
+    let unavailable = || "message is not available".to_string();
+    #[cfg(test)]
+    PDF_BODY_READS.set(PDF_BODY_READS.get() + 1);
+    let raw = store.get_body(id).map_err(|e| e.to_string())?.ok_or_else(unavailable)?;
+    #[cfg(test)]
+    PDF_BODY_PARSES.set(PDF_BODY_PARSES.get() + 1);
+    rustle_protocol::mime::AttachmentSource::parse(raw).ok_or_else(unavailable)
+}
+
 impl MailView {
     /// Start drawing previews for the PDFs of the open message; forget the others.
     pub(super) fn sync_pdfs(&mut self, cx: &mut Context<Self>) {
@@ -54,7 +72,7 @@ impl MailView {
             return;
         };
         let id = *id;
-        if self.state.messages.iter().find(|m| m.id == id).is_some_and(|m| self.state.in_junk(m)) {
+        if self.state.reading_in_junk(id) {
             self.pdfs.clear();
             self.pdf_big = None;
             return;
@@ -71,7 +89,12 @@ impl MailView {
             self.pdf_big = None;
             return;
         }
+        if wanted.is_empty() {
+            return;
+        }
+        let source = Arc::new(std::sync::OnceLock::new());
         for att in wanted {
+            let source = source.clone();
             let cancel = crate::pdf::worker::Cancel::new();
             let flag = cancel.0.clone();
             let mine = cancel.0.clone();
@@ -81,18 +104,19 @@ impl MailView {
             let name = att.filename.clone();
             let span = self.attachment_span("pdf_preview", id, Some(index));
             let job = move || {
-                // The pool runs a few jobs at a time and each loads its PDF only when it
-                // starts, so a mail with many big PDFs holds only a few in memory.
+                // Parse once on a worker. Cancelled jobs neither load the mail
+                // nor decode their PDF. The pool bounds concurrent scans.
                 if flag.load(std::sync::atomic::Ordering::Relaxed) {
                     return Err(Drawn::Failed("the preview was no longer needed".into()));
                 }
-                let data = {
-                    let raw = store.get_body(id).map_err(|e| Drawn::Failed(e.to_string()))?;
-                    let raw = raw.ok_or_else(|| Drawn::Failed("message is not downloaded".into()))?;
-                    rustle_protocol::mime::attachment_bytes(&raw, index)
-                        .ok_or_else(|| Drawn::Failed("attachment not found".into()))?
-                };
+                let files = source.get_or_init(|| load_pdf_source(&store, id));
                 drop(store);
+                let files = files.as_ref().map_err(|e| Drawn::Failed(e.clone()))?;
+                if flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err(Drawn::Failed("the preview was no longer needed".into()));
+                }
+                let data = files.bytes(index).ok_or_else(|| Drawn::Failed("attachment not found".into()))?;
+                drop(source);
                 let limit = crate::scan::limit_for(data.len());
                 let (data, verdict) = crate::scan::scan_in_time_cancelable(data, name, limit, Some(&flag))
                     .map_err(|e| Drawn::Failed(e.into()))?;
@@ -160,6 +184,7 @@ impl MailView {
             return Some(flagged_warning(ix, &att.filename, by));
         }
         let a = att.clone();
+        let action = super::save_as::PreviewAction::for_name(&att.filename, "pdf", "Open in PDF app");
         let note = match state {
             PdfView::Loading(_) => "Drawing preview…".to_string(),
             PdfView::Failed(e) => format!("No preview: {e}"),
@@ -187,9 +212,9 @@ impl MailView {
             .child(div().text_color(Theme::bright()).child(crate::attachments::display_name(&att.filename)))
             .child(div().flex_1().min_w_0().truncate().text_color(Theme::muted()).child(note))
             .child(
-                hint_button(("open-pdf", ix), "Open in PDF app", "")
+                hint_button(("open-pdf", ix), action.label(), "")
                     .debug_selector(move || format!("open-pdf-{ix}"))
-                    .on_click(cx.listener(move |this, _, _, cx| this.open_attachment(id, a.clone(), cx))),
+                    .on_click(cx.listener(move |this, _, _, cx| action.run(this, id, a.clone(), cx))),
             );
         let mut col = div()
             .id(("pdf-preview", ix))

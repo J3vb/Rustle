@@ -165,7 +165,7 @@ impl MailView {
             || self.keys_open
             || self.notices_open
             || self.screen != Screen::Mail
-            || self.state.selected().map(|m| m.id) != Some(id)
+            || self.state.reading().map(|m| m.id) != Some(id)
     }
 
     /// Once per frame, before the pictures' virus checks start: the original look
@@ -183,12 +183,14 @@ impl MailView {
         if wanted.is_some() && matches!(self.web, Web::NotStarted) {
             self.start_web(window, cx);
         }
-        self.web_shows = None;
+        let was_showing = self.web_shows.take().is_some();
         let wanted = wanted.map(|(id, html)| (id, self.dark_if_wanted(id, html)));
         let Web::Ready(pane) = &self.web else { return };
         let pane = pane.clone();
         let Some((id, html)) = wanted else {
-            pane.borrow_mut().clear();
+            if was_showing {
+                pane.borrow_mut().clear();
+            }
             return;
         };
         // The page reloads when its pictures change: while checks run it keeps

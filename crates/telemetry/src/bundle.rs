@@ -60,34 +60,22 @@ pub struct Summary {
     pub bytes: u64,
 }
 
-/// The newest log files, newest first, at most [`DAYS`].
+/// Today's log and the two preceding days. The daily tracing appender rolls at UTC midnight.
 pub fn recent_logs(dir: &Path) -> Vec<LogFile> {
-    let Ok(read) = std::fs::read_dir(dir) else { return Vec::new() };
-    let mut logs: Vec<LogFile> = read
-        .flatten()
-        .filter_map(|e| {
-            // Use `file_type()` so symlinks inside `log_dir` are never followed.
-            if !e.file_type().ok()?.is_file() {
-                return None;
-            }
-            let name = e.file_name().to_str()?.to_string();
-            let meta = std::fs::symlink_metadata(e.path()).ok()?;
-            (meta.is_file() && name.starts_with("rustle") && name.ends_with(".jsonl")).then(|| LogFile {
-                path: e.path(),
-                name,
-                bytes: meta.len(),
-            })
-        })
-        .collect();
-    // Sort by the YYYY-MM-DD date suffix (e.g. `rustle.2026-12-17.jsonl`), newest first.
-    logs.sort_by(|a, b| log_date_key(&b.name).cmp(log_date_key(&a.name)).then_with(|| b.name.cmp(&a.name)));
-    logs.truncate(DAYS);
-    logs
+    recent_logs_on(dir, chrono::Utc::now().date_naive())
 }
 
-fn log_date_key(name: &str) -> &str {
-    let stem = name.strip_suffix(".jsonl").unwrap_or(name);
-    stem.rsplit_once('.').map_or("", |(_, date)| date)
+fn recent_logs_on(dir: &Path, today: chrono::NaiveDate) -> Vec<LogFile> {
+    (0..DAYS)
+        .filter_map(|age| {
+            let day = today.checked_sub_days(chrono::Days::new(age as u64))?;
+            let name = format!("rustle.{day}.jsonl");
+            let path = dir.join(&name);
+            // Do not follow symlinks inside the log directory.
+            let meta = std::fs::symlink_metadata(&path).ok()?;
+            meta.is_file().then_some(LogFile { path, name, bytes: meta.len() })
+        })
+        .collect()
 }
 
 /// A name for the zip: `rustle-support-2026-12-17-0413.zip`.
@@ -98,35 +86,26 @@ pub fn file_name(now: chrono::DateTime<chrono::Local>) -> String {
 /// Make the bundle at `dest`. It is written to a fresh temporary file next to it
 /// first and only then gets its name, so a half-made bundle never sits there looking whole.
 pub fn write(parts: &BundleParts, dest: &Path) -> std::io::Result<Summary> {
-    static NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    save(parts, dest, true)
+}
+
+/// For a name changed after the file picker closed, no replacement was authorized.
+pub fn write_new(parts: &BundleParts, dest: &Path) -> std::io::Result<Summary> {
+    save(parts, dest, false)
+}
+
+fn save(parts: &BundleParts, dest: &Path, replace: bool) -> std::io::Result<Summary> {
     let _span = tracing::info_span!("support_bundle").entered();
-    let pid = std::process::id();
-    let (part, file) = loop {
-        let n = NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut candidate = dest.as_os_str().to_owned();
-        candidate.push(format!(".{pid}-{n}.part"));
-        let candidate = PathBuf::from(candidate);
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
-            Ok(f) => break (candidate, f),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
-    };
-    let result = write_zip(parts, file).and_then(|summary| {
-        std::fs::rename(&part, dest)?;
-        Ok(summary)
-    });
-    match result {
-        Ok(summary) => {
-            tracing::info!(files = summary.files.len(), bytes = summary.bytes, "support bundle made");
-            Ok(summary)
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&part);
-            tracing::warn!(error = %e, "support bundle not made");
-            Err(e)
-        }
+    let temp = tempfile::NamedTempFile::new_in(dest.parent().unwrap_or(Path::new(".")))?;
+    let (file, path) = temp.into_parts();
+    let summary = write_zip(parts, file)?;
+    if replace {
+        path.persist(dest).map_err(|e| e.error)?;
+    } else {
+        path.persist_noclobber(dest).map_err(|e| e.error)?;
     }
+    tracing::info!(files = summary.files.len(), bytes = summary.bytes, "support bundle made");
+    Ok(summary)
 }
 
 fn write_zip(parts: &BundleParts, file: std::fs::File) -> std::io::Result<Summary> {
@@ -279,15 +258,29 @@ mod tests {
     }
 
     #[test]
+    fn missing_days_are_never_filled_with_old_or_future_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let today = chrono::NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+        for date in ["2027-01-02", "2026-12-30", "2026-12-29", "2026-12-10", "bad"] {
+            std::fs::write(dir.path().join(format!("rustle.{date}.jsonl")), "line").unwrap();
+        }
+        let logs = recent_logs_on(dir.path(), today);
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].name, "rustle.2026-12-30.jsonl");
+    }
+
+    #[test]
     fn the_bundle_holds_logs_settings_and_system_and_nothing_secret() {
         let dir = tempfile::tempdir().unwrap();
         let logs = dir.path().join("logs");
         std::fs::create_dir_all(&logs).unwrap();
-        for day in ["2026-12-13", "2026-12-14", "2026-12-15", "2026-12-16"] {
+        let today = chrono::Utc::now().date_naive();
+        let day = |age| today - chrono::Days::new(age);
+        for day in [day(4), day(3), day(2), day(1)] {
             std::fs::write(logs.join(format!("rustle.{day}.jsonl")), format!("{{\"day\":\"{day}\"}}\n")).unwrap();
         }
         std::fs::write(
-            logs.join("rustle.2026-12-17.jsonl"),
+            logs.join(format!("rustle.{today}.jsonl")),
             r#"{"fields":{"message":"logged in","username":"jan@firma.be","password":"hunter2"},"spans":[{"name":"sync","host":"imap.firma.be"}]}
 {"fields":{"message":"event","subject":"Salary talk","peer":"81.82.83.84"},"db":"C:\\Users\\Jeroen\\AppData\\Local\\Rustle\\data\\rustle.db"}
 "#,
@@ -307,19 +300,9 @@ mod tests {
         assert!(!dir.path().join("out/bundle.zip.part").exists(), "the half-made file is gone");
         let files = read_zip(&dest);
         let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
-        assert_eq!(
-            names,
-            [
-                "logs/rustle.2026-12-17.jsonl",
-                "logs/rustle.2026-12-16.jsonl",
-                "logs/rustle.2026-12-15.jsonl",
-                "activity.txt",
-                "settings.json",
-                "system.txt",
-                "README.txt"
-            ],
-            "the newest 3 days, nothing that is not a log"
-        );
+        let expected = [0, 1, 2].map(|age| format!("logs/rustle.{}.jsonl", day(age)));
+        assert_eq!(&names[..3], &expected);
+        assert_eq!(&names[3..], ["activity.txt", "settings.json", "system.txt", "README.txt"]);
         assert_eq!(summary.files, names);
         let all: String = files.iter().map(|(_, t)| t.as_str()).collect();
         for gone in ["hunter2", "jan@", "firma.be", "Salary", "81.82.83.84", "Jeroen", "JEROEN-PC", "ya29"] {

@@ -12,6 +12,26 @@ use html5ever::tree_builder::TreeBuilderOpts;
 use html5ever::{ParseOpts, parse_document};
 use markup5ever_rcdom::{NodeData, RcDom, SerializableHandle};
 
+use crate::mime::OriginalPage;
+
+mod embedded;
+mod print_rules;
+
+pub(crate) use embedded::{readable_cids, unusable_cids};
+
+/// Keep an image-only ticket. If it cannot be verified on paper, isolate the
+/// escaped alternative in its own part so sender styles cannot hide it.
+pub(crate) fn keep_embedded_picture(parts: &mut Vec<String>, text: &str) -> bool {
+    let style = match embedded::picture(parts) {
+        Some(embedded::Picture::Verified) => return true,
+        Some(embedded::Picture::ScreenOnly) => "<style media=screen>pre{display:none}</style>",
+        Some(embedded::Picture::Unverified) => "",
+        None => return false,
+    };
+    parts.push(format!("{style}<pre>{}</pre>", escape(text)));
+    true
+}
+
 /// Sent with the page. Even if something slipped through the cleaning: no scripts, no
 /// frames, no forms that send, and pictures only from the app itself or from inside the page.
 pub const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; \
@@ -22,9 +42,9 @@ pub const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; img-src 'self' da
 pub const PICTURE_PATH: &str = "/pic";
 
 /// Comes first in the page, so the mail's own styles win over it.
-const STYLE: &str = "<style>html{background:#fff;color:#1b1d22}\
+const BASE_CSS: &str = "html{background:#fff;color:#1b1d22}\
 body{margin:14px;font-family:\"Segoe UI\",Arial,Helvetica,sans-serif;font-size:14px;line-height:1.45;\
-overflow-wrap:anywhere}</style>";
+overflow-wrap:anywhere}";
 
 /// The first lines of every page: the charset, the policy once more inside the page
 /// itself (in case a web view does not read it from the answer), no looking up of the
@@ -32,7 +52,7 @@ overflow-wrap:anywhere}</style>";
 fn base() -> String {
     format!(
         "<meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"{CONTENT_SECURITY_POLICY}\">\
-         <meta http-equiv=\"x-dns-prefetch-control\" content=\"off\">{STYLE}"
+         <meta http-equiv=\"x-dns-prefetch-control\" content=\"off\"><style>{BASE_CSS}</style>"
     )
 }
 
@@ -71,7 +91,7 @@ pub fn safe_page(html: &str) -> (String, Vec<String>) {
 /// As [`safe_page`], plus a pre-extracted map of normalized link URL -> visible texts
 /// (anchor text and descendant `<img alt>` / `<area alt>`), so link hover checks are O(1).
 pub fn safe_page_with_links(html: &str) -> (String, Vec<String>, std::collections::HashMap<String, Vec<String>>) {
-    let Some((dom, pictures)) = cleaned(html, false) else {
+    let Some((dom, pictures)) = cleaned(html, View::Original) else {
         return (format!("<html><head>{}</head><body></body></html>", base()), Vec::new(), Default::default());
     };
     let links = extract_links_from_dom(&dom);
@@ -90,35 +110,143 @@ pub fn safe_page_with_links(html: &str) -> (String, Vec<String>, std::collection
     (format!("<!DOCTYPE html>{page}"), pictures, links)
 }
 
-/// Pictures that are not meant to be seen (1x1 tracking pixels and hidden images),
-/// extracted with the HTML5 parser so HTML entities like `&amp;` are decoded accurately.
-pub(crate) fn hidden_images(html: &str) -> std::collections::HashSet<String> {
-    let opts = ParseOpts {
-        tree_builder: TreeBuilderOpts { scripting_enabled: false, ..Default::default() },
-        ..Default::default()
-    };
-    let Ok(dom) = parse_document(RcDom::default(), opts).from_utf8().read_from(&mut html.as_bytes()) else {
-        return std::collections::HashSet::new();
-    };
-    let mut found = std::collections::HashSet::new();
-    let mut todo = vec![(dom.document.clone(), false)];
-    while let Some((node, ancestor_hidden)) = todo.pop() {
+/// The web view answers an unavailable picture with a transparent pixel, so
+/// the browser cannot be relied on to show alt text. Keep the image as a
+/// hidden sibling so selectors still see the same element order and types.
+pub(crate) fn show_missing_alts(html: &mut String, missing: &std::collections::HashSet<&str>) {
+    use markup5ever_rcdom::Node;
+
+    let Some(dom) = parse_html(html) else { return };
+    let mut changed = false;
+    let mut todo = vec![dom.document.clone()];
+    while let Some(node) = todo.pop() {
+        let mut children = node.children.borrow_mut();
+        let original = std::mem::take(&mut *children);
+        children.reserve(original.len());
+        for child in original {
+            let alt = match &child.data {
+                NodeData::Element { name, attrs, .. } if &*name.local == "img" => {
+                    missing_alt(&mut attrs.borrow_mut(), missing)
+                }
+                NodeData::Element { .. } => {
+                    todo.push(child.clone());
+                    None
+                }
+                _ => None,
+            };
+            children.push(child);
+            if let Some(alt) = alt {
+                let text = Node::new(NodeData::Text { contents: std::cell::RefCell::new(alt.into()) });
+                text.parent.set(Some(std::rc::Rc::downgrade(&node)));
+                children.push(text);
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        let mut out = Vec::new();
+        let document: SerializableHandle = dom.document.clone().into();
+        let opts = SerializeOpts { scripting_enabled: false, ..Default::default() };
+        if serialize(&mut out, &document, opts).is_ok()
+            && let Ok(result) = String::from_utf8(out)
+        {
+            *html = result;
+        }
+    }
+}
+
+fn missing_alt(attrs: &mut Vec<html5ever::Attribute>, missing: &std::collections::HashSet<&str>) -> Option<String> {
+    let attr = |key: &str| attrs.iter().find(|a| &*a.name.local == key).map(|a| a.value.trim());
+    if !attr("src").is_some_and(|src| missing.contains(src)) || is_element_hidden(attrs) || is_tiny_picture(attrs) {
+        return None;
+    }
+    let alt = attr("alt").filter(|s| !s.is_empty())?.to_string();
+    attrs.retain(|a| !matches!(&*a.name.local, "src" | "srcset" | "alt" | "style"));
+    attrs.push(html5ever::Attribute {
+        name: html5ever::QualName::new(None, Default::default(), "style".into()),
+        value: "display:none!important".into(),
+    });
+    Some(alt)
+}
+
+/// Each MIME part is its own document. Resolve its visibility before joining the
+/// bodies, so a selector in one part can never match an element in the next.
+/// Keep one copy unless the sender asked for different content on paper.
+pub(crate) fn safe_parts(parts: &[String]) -> OriginalPage {
+    if let [part] = parts {
+        let (html, pictures, links) = safe_page_with_links(part);
+        return OriginalPage { html, pictures, links };
+    }
+    let media = "<style>@media screen{.rustle-paper{display:none}}@media print{.rustle-screen{display:none}}</style>";
+    let html = format!("<!DOCTYPE html><html><head>{}{media}</head><body>", base());
+    let mut page = OriginalPage { html, ..Default::default() };
+    for part in parts {
+        let screen = mixed_body(part, View::MixedScreen, &mut page);
+        let paper = mixed_body(part, View::MixedPaper, &mut page);
+        if screen == paper {
+            page.html.push_str("<section>");
+            page.html.push_str(&screen);
+            page.html.push_str("</section>");
+        } else {
+            page.html.push_str("<section class=\"rustle-screen\">");
+            page.html.push_str(&screen);
+            page.html.push_str("</section><section class=\"rustle-paper\">");
+            page.html.push_str(&paper);
+            page.html.push_str("</section>");
+        }
+    }
+    page.html.push_str("</body></html>");
+    page
+}
+
+fn mixed_body(html: &str, view: View, page: &mut OriginalPage) -> String {
+    let Some((dom, pictures)) = cleaned(html, view) else { return String::new() };
+    for src in pictures {
+        if !page.pictures.contains(&src) {
+            page.pictures.push(src);
+        }
+    }
+    for (url, texts) in extract_links_from_dom(&dom) {
+        let names = page.links.entry(url).or_default();
+        for text in texts {
+            if !names.contains(&text) {
+                names.push(text);
+            }
+        }
+    }
+    body_html(&dom)
+}
+
+#[derive(Default)]
+pub(crate) struct ImageInfo {
+    pub hidden: std::collections::HashSet<String>,
+    /// An embedded candidate to check only if a readable text alternative would be lost.
+    pub embedded: bool,
+}
+
+/// Inspect actual image elements, with HTML entities decoded by the same parser as the original page.
+pub(crate) fn image_info(html: &str) -> ImageInfo {
+    let Some(dom) = parse_html(html) else { return ImageInfo::default() };
+    let mut found = ImageInfo::default();
+    let mut todo = vec![(dom.document.clone(), false, false)];
+    while let Some((node, ancestor_hidden, mut banned)) = todo.pop() {
         let mut this_hidden = ancestor_hidden;
         if let NodeData::Element { name, attrs, .. } = &node.data {
             let attrs = attrs.borrow();
-            this_hidden = ancestor_hidden || is_element_hidden(&attrs);
+            banned |= is_banned(&name.local, &*name.ns == "http://www.w3.org/2000/svg");
+            this_hidden = ancestor_hidden || banned || is_element_hidden(&attrs);
             if str::eq_ignore_ascii_case(&name.local, "img")
-                && (this_hidden || is_not_meant_to_be_seen(&attrs))
-                && let Some(src) = attrs
-                    .iter()
-                    .find(|a| str::eq_ignore_ascii_case(&a.name.local, "src"))
-                    .map(|a| a.value.trim().to_string())
+                && let Some(src) = attrs.iter().find(|a| &*a.name.local == "src").map(|a| a.value.trim())
                 && !src.is_empty()
             {
-                found.insert(src);
+                if embedded::is_data_url(src) {
+                    found.embedded |= !banned;
+                } else if this_hidden || is_tiny_picture(&attrs) {
+                    found.hidden.insert(src.to_string());
+                }
             }
         }
-        todo.extend(node.children.borrow().iter().rev().cloned().map(|c| (c, this_hidden)));
+        todo.extend(node.children.borrow().iter().rev().cloned().map(|c| (c, this_hidden, banned)));
     }
     found
 }
@@ -150,25 +278,45 @@ const DARK_STYLE: &str = concat!(
 /// It goes right after our base style, the first thing in the page, so no text of the
 /// mail can stand before it; `!important` makes it win over the mail's own styles.
 pub fn darkened(page: &str) -> String {
-    page.replacen(STYLE, &format!("{STYLE}{DARK_STYLE}"), 1)
+    let style = format!("<style>{BASE_CSS}</style>");
+    page.replacen(&style, &format!("{style}{DARK_STYLE}"), 1)
 }
 
-/// Parse and clean `html`. `plain`: also without any style of the mail's own (for
-/// printing, so the mail can't hide or fake the header above it), keeping picture
-/// addresses that already point inside the app.
-fn cleaned(html: &str, plain: bool) -> Option<(RcDom, Vec<String>)> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    Original,
+    MixedScreen,
+    MixedPaper,
+    /// Rebuild an already sanitized page with the print header above it.
+    Print,
+}
+
+fn parse_html(html: &str) -> Option<RcDom> {
     let opts = ParseOpts {
         tree_builder: TreeBuilderOpts { scripting_enabled: false, ..Default::default() },
         ..Default::default()
     };
-    let dom = parse_document(RcDom::default(), opts).from_utf8().read_from(&mut html.as_bytes()).ok()?;
+    parse_document(RcDom::default(), opts).from_utf8().read_from(&mut html.as_bytes()).ok()
+}
+
+fn cleaned(html: &str, view: View) -> Option<(RcDom, Vec<String>)> {
+    let dom = parse_html(html)?;
+    let internal_pictures = view == View::Print;
+    let plain = view != View::Original;
+    let resolved = match view {
+        View::Original => Default::default(),
+        View::MixedScreen => print_rules::prune_screen(&dom),
+        View::MixedPaper | View::Print => print_rules::prune(&dom),
+    };
     let mut pictures: Vec<String> = Vec::new();
     let mut todo = vec![(dom.document.clone(), false)];
     while let Some((node, ancestor_hidden)) = todo.pop() {
         node.children.borrow_mut().retain(|child| match &child.data {
             NodeData::Element { name, .. } => {
                 let in_svg = &*name.ns == "http://www.w3.org/2000/svg";
-                !is_banned(&name.local, in_svg) && !(plain && str::eq_ignore_ascii_case(&name.local, "style"))
+                // After resolving visibility, no sender rules may affect sibling parts or the print header.
+                let omit = plain && str::eq_ignore_ascii_case(&name.local, "style");
+                !is_banned(&name.local, in_svg) && !omit
             }
             // Comments can hide markup for other mail programs; a doctype of the mail's
             // own choosing can switch the web view to an old layout mode.
@@ -179,6 +327,9 @@ fn cleaned(html: &str, plain: bool) -> Option<(RcDom, Vec<String>)> {
         if let NodeData::Element { name, attrs, .. } = &node.data {
             let tag = str::to_ascii_lowercase(&name.local);
             let mut attrs = attrs.borrow_mut();
+            // Check tracking dimensions before stripping inline styles from a mixed part.
+            this_hidden = ancestor_hidden || is_element_hidden(&attrs);
+            let unseen = tag == "img" && (this_hidden || is_tiny_picture(&attrs));
             // MathML can make any element a link the checks below never see; and an SVG link
             // with both `href` and `xlink:href` goes where `href` says, so the other one goes.
             let in_mathml = &*name.ns == "http://www.w3.org/1998/Math/MathML";
@@ -218,7 +369,6 @@ fn cleaned(html: &str, plain: bool) -> Option<(RcDom, Vec<String>)> {
                     }
                 }
             }
-            this_hidden = ancestor_hidden || is_element_hidden(&attrs);
             if tag == "style" && !plain {
                 for child in node.children.borrow().iter() {
                     if let NodeData::Text { contents } = &child.data {
@@ -231,7 +381,6 @@ fn cleaned(html: &str, plain: bool) -> Option<(RcDom, Vec<String>)> {
                 }
             }
             if matches!(tag.as_str(), "img" | "input" | "source" | "video" | "audio" | "track" | "image") {
-                let unseen = tag == "img" && (this_hidden || is_not_meant_to_be_seen(&attrs));
                 for a in attrs.iter_mut().filter(|a| matches!(&*a.name.local, "src" | "poster")) {
                     let src = a.value.trim().to_string();
                     let lower = src.to_ascii_lowercase();
@@ -242,7 +391,7 @@ fn cleaned(html: &str, plain: bool) -> Option<(RcDom, Vec<String>)> {
                         if !unseen && !pictures.contains(&src) {
                             pictures.push(src);
                         }
-                    } else if plain && tag == "img" && src.starts_with(&format!("{PICTURE_PATH}?src=")) {
+                    } else if internal_pictures && tag == "img" && src.starts_with(&format!("{PICTURE_PATH}?src=")) {
                         // Already an address inside the app (a page that was cleaned before).
                     } else if !(tag == "img" && is_safe_raster_data_image(&lower)) {
                         a.value = "".into();
@@ -251,6 +400,28 @@ fn cleaned(html: &str, plain: bool) -> Option<(RcDom, Vec<String>)> {
             }
         }
         todo.extend(node.children.borrow().iter().rev().cloned().map(|c| (c, this_hidden)));
+    }
+    // Only visible, non-tiny images reach this list. Once CSS is removed,
+    // a superseded width=1 must not shrink a local ticket back to a pixel.
+    for node in resolved.images {
+        let NodeData::Element { attrs, .. } = &node.data else { continue };
+        let mut attrs = attrs.borrow_mut();
+        if attrs.iter().any(|a| &*a.name.local == "src" && embedded::is_data_url(a.value.trim())) {
+            attrs.retain(|a| {
+                !matches!(&*a.name.local, "width" | "height")
+                    || !is_tiny_css_length(&a.value.trim_ascii().to_ascii_lowercase())
+            });
+        }
+    }
+    // Preserve crossed-out prices and their inline boundaries with fixed declarations
+    // after removing sender styles, so they cannot change another part or the header.
+    for (node, style) in resolved.formatting {
+        if let NodeData::Element { attrs, .. } = &node.data {
+            attrs.borrow_mut().push(html5ever::Attribute {
+                name: html5ever::QualName::new(None, Default::default(), "style".into()),
+                value: style.into(),
+            });
+        }
     }
     Some((dom, pictures))
 }
@@ -500,7 +671,13 @@ fn find_css_paren(s: &str) -> Option<usize> {
 fn body_html(dom: &RcDom) -> String {
     let element = |node: &markup5ever_rcdom::Handle, tag: &str| matches!(&node.data, NodeData::Element { name, .. } if &*name.local == tag);
     let html = dom.document.children.borrow().iter().find(|n| element(n, "html")).cloned();
-    let body = html.and_then(|h| h.children.borrow().iter().find(|n| element(n, "body")).cloned());
+    let body = html.as_ref().and_then(|h| h.children.borrow().iter().find(|n| element(n, "body")).cloned());
+    // The part loses its html and body wrappers when joined. Preserve only
+    // the local strike already resolved by the cleaner on those two nodes.
+    let struck = html.iter().chain(&body).any(|node| {
+        let NodeData::Element { attrs, .. } = &node.data else { return false };
+        attrs.borrow().iter().any(|a| &*a.name.local == "style" && &*a.value == "text-decoration:line-through")
+    });
     let mut out = Vec::new();
     for child in body.map(|b| b.children.borrow().clone()).unwrap_or_default() {
         let handle: SerializableHandle = child.into();
@@ -513,7 +690,8 @@ fn body_html(dom: &RcDom) -> String {
             return String::new();
         }
     }
-    String::from_utf8(out).unwrap_or_default()
+    let content = String::from_utf8(out).unwrap_or_default();
+    if struck { format!(r#"<div style="text-decoration:line-through">{content}</div>"#) } else { content }
 }
 
 fn normalized_inline_style(attrs: &[html5ever::Attribute]) -> String {
@@ -555,12 +733,8 @@ fn is_tiny_css_length(v: &str) -> bool {
     !num.is_empty() && num.parse::<f32>().ok().is_some_and(|n| n <= 0.0)
 }
 
-/// A tracking pixel or a hidden picture: at most 3 pixels wide or high, or hidden by its
-/// own style. Its place in the page stays, but it is never downloaded (as in the clean view).
-fn is_not_meant_to_be_seen(attrs: &[html5ever::Attribute]) -> bool {
-    if is_element_hidden(attrs) {
-        return true;
-    }
+/// A tracking pixel is at most 3 pixels wide or high.
+fn is_tiny_picture(attrs: &[html5ever::Attribute]) -> bool {
     let value = |name: &str| {
         attrs.iter().find(|a| str::eq_ignore_ascii_case(&a.name.local, name)).map(|a| a.value.to_ascii_lowercase())
     };
@@ -771,7 +945,7 @@ pub fn print_page(subject: &str, header: &[(&str, String)], page: Option<&str>, 
     let mail = match page {
         // Built again from the cleaned tree, without the mail's own styles: our header is
         // ours alone, and the mail can't hide it, cover it or put a false one in its place.
-        Some(page) => cleaned(page, true).map(|(dom, _)| body_html(&dom)).unwrap_or_default(),
+        Some(page) => cleaned(page, View::Print).map(|(dom, _)| body_html(&dom)).unwrap_or_default(),
         None => format!("<div class=\"rustle-print-text\">{}</div>", escape(text)),
     };
     format!("<!DOCTYPE html><html><head>{}{PRINT_STYLE}</head><body>{head}{mail}</body></html>", base())

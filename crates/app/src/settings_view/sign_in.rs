@@ -23,6 +23,7 @@ const HELP: &str = "Rustle comes without sign-in ids of its own. Register it wit
 /// The three boxes and where they are saved.
 pub struct SignInFields {
     file: PathBuf,
+    _edits: Vec<gpui::Subscription>,
     google_id: Entity<TextInput>,
     google_secret: Entity<TextInput>,
     microsoft_id: Entity<TextInput>,
@@ -103,7 +104,20 @@ impl SettingsView {
         });
         let microsoft = own.microsoft.as_ref().map(|m| m.client_id.clone()).unwrap_or_default();
         let microsoft_id = field("Application (client) ID", "Outlook client ID", microsoft, cx);
-        self.sign_in = Some(SignInFields { file, google_id, google_secret, microsoft_id, note });
+        let edits = [&google_id, &google_secret, &microsoft_id]
+            .into_iter()
+            .map(|field| {
+                cx.subscribe(field, |this: &mut Self, _, _: &crate::input::Changed, cx| {
+                    if let Some(f) = &mut this.sign_in
+                        && matches!(f.note, Some(Ok(_)))
+                    {
+                        f.note = None;
+                        cx.notify();
+                    }
+                })
+            })
+            .collect();
+        self.sign_in = Some(SignInFields { file, google_id, google_secret, microsoft_id, note, _edits: edits });
     }
 
     /// A sign-in box has the keyboard: the arrow keys are for the text, not for the tabs.

@@ -3,7 +3,21 @@
 
 use mail_parser::MessageParser;
 
-use super::body_of;
+use super::{body_of, file_parts};
+
+/// A batch of previews shares a single parsed mail. Each worker decodes only
+/// its requested attachment, so the pool still bounds the live decoded bytes.
+pub struct AttachmentSource(mail_parser::Message<'static>);
+
+impl AttachmentSource {
+    pub fn parse(raw: Vec<u8>) -> Option<Self> {
+        MessageParser::default().parse_owned(raw).map(Self)
+    }
+
+    pub fn bytes(&self, index: usize) -> Option<Vec<u8>> {
+        file_parts(&self.0).nth(index).map(|p| p.decoded().into_owned())
+    }
+}
 
 /// A file name as it may be shown: no control characters and no marks that turn the
 /// writing direction, so `invoice\u{202E}fdp.exe` cannot pass for a PDF.
@@ -84,7 +98,20 @@ pub fn every_file_part(raw: &[u8]) -> Vec<(String, Vec<u8>)> {
 
 #[cfg(test)]
 mod tests {
-    use super::shown_name;
+    use super::{AttachmentSource, shown_name};
+
+    #[test]
+    fn one_owned_source_serves_multiple_preview_workers() {
+        fn shareable<T: Send + Sync>() {}
+        shareable::<AttachmentSource>();
+        let mail = b"Content-Type: multipart/mixed; boundary=X\r\n\r\n\
+                     --X\r\nContent-Type: application/pdf\r\n\r\nfirst\r\n\
+                     --X\r\nContent-Type: application/pdf\r\n\r\nsecond\r\n--X--\r\n";
+        let files = AttachmentSource::parse(mail.to_vec()).unwrap();
+        assert_eq!(files.bytes(1).unwrap(), b"second");
+        assert_eq!(files.bytes(0).unwrap(), b"first");
+        assert!(files.bytes(2).is_none());
+    }
 
     #[test]
     fn shown_name_strips_bidi_and_zero_width_characters() {

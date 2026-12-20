@@ -3,6 +3,25 @@
 use super::*;
 
 #[test]
+fn every_mix_of_recovered_and_disk_files_preserves_order_and_allows_appending() {
+    for mask in 0..64 {
+        let mut saved = Vec::new();
+        let mut files = Vec::new();
+        let mut placements = Vec::new();
+        for i in 0..6 {
+            if mask & (1 << i) == 0 {
+                saved.push(i);
+            } else {
+                placements.push(FilePlacement { saved_before: saved.len(), older_copy: None });
+                files.push(i);
+            }
+        }
+        files.push(6);
+        assert_eq!(merge_attachments(saved, files, &placements), [0, 1, 2, 3, 4, 5, 6]);
+    }
+}
+
+#[test]
 fn flags_roundtrip_through_bits() {
     for bits in 0..32 {
         assert_eq!(Flags::from_bits(bits).to_bits(), bits);

@@ -2,7 +2,7 @@
 //! a change made here shortly before wins over it.
 
 use rusqlite::params;
-use rustle_domain::{Flags, FolderId, MessageId};
+use rustle_domain::{AccountId, Flags, FolderId, MessageId, ServerConfig};
 
 use crate::{Result, Store, write_tx};
 
@@ -11,7 +11,49 @@ use crate::{Result, Store, write_tx};
 /// change made in another mail app still arrives with the next sync.
 pub const LOCAL_FLAGS_WIN: i64 = 60;
 
+// While offline a snooze can already have returned unread locally. Keep
+// its read bit until STORE succeeds, while syncing all the other bits.
+const SYNC_FLAGS: &str = "UPDATE messages SET flags = CASE
+    WHEN id IN (SELECT message_id FROM pending_wakes) THEN (?3 & ~1) | (flags & 1)
+    ELSE ?3 END WHERE folder_id = ?1 AND uid = ?2 AND flags != ?3 AND flags_changed_at <= ?4
+    AND ((flags & ~1) != (?3 & ~1) OR id NOT IN (SELECT message_id FROM pending_wakes))";
+
 impl Store {
+    /// Check the mailbox and the connection's endpoint together. A server change
+    /// removes the old folder id even when the new server uses identical UIDs.
+    pub fn flag_folder_matches(
+        &self,
+        server: &ServerConfig,
+        account: AccountId,
+        folder: FolderId,
+        path: &str,
+        validity: Option<u32>,
+    ) -> Result<bool> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM folders f JOIN accounts a ON a.id = f.account_id
+             WHERE f.id = ?1 AND a.id = ?2 AND f.path = ?3 AND f.selectable = 1
+               AND f.uid_validity = ?4 AND f.uid_validity > 0
+               AND a.imap_host = ?5 COLLATE NOCASE AND a.imap_port = ?6 AND a.imap_security = ?7
+               AND NOT EXISTS (SELECT 1 FROM pending_folder_renames WHERE folder_id = f.id))",
+        )?;
+        let security = server.security.as_str();
+        let args = params![folder.0, account.0, path, validity, server.host, server.port, security];
+        Ok(stmt.query_row(args, |r| r.get(0))?)
+    }
+
+    /// Upper bound for the mail deliberately left on the server by the first
+    /// sync. Never include a delivery made after the last known UID.
+    pub fn older_uid_limit(&self, folder: FolderId) -> Result<Option<u32>> {
+        Ok(self.conn().query_row(
+            "SELECT CASE WHEN older_on_server > 0
+                THEN coalesce((SELECT min(uid) - 1 FROM messages WHERE folder_id = ?1), highest_seen_uid)
+             END FROM folders WHERE id = ?1",
+            [folder.0],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Make "read" and "flagged" of the folder's mail match the server's lists of
     /// unread and flagged UIDs. Other flags stay. Returns how many messages changed.
     /// `keep_after`: see [`Store::update_flags`].
@@ -34,10 +76,7 @@ impl Store {
                 stmt.query_map(params![folder.0, keep_after], |r| Ok((r.get(0)?, r.get(1)?)))?
                     .collect::<rusqlite::Result<_>>()?
             };
-            let mut upd = tx.prepare(
-                "UPDATE messages SET flags = ?3
-                 WHERE folder_id = ?1 AND uid = ?2 AND flags != ?3 AND flags_changed_at <= ?4",
-            )?;
+            let mut upd = tx.prepare(SYNC_FLAGS)?;
             for (uid, bits) in rows {
                 let old = Flags::from_bits(bits);
                 let new = Flags { seen: !unseen.contains(&uid), flagged: flagged.contains(&uid), ..old };
@@ -59,10 +98,7 @@ impl Store {
         let tx = write_tx(&mut conn)?;
         let mut changed = 0;
         {
-            let mut stmt = tx.prepare(
-                "UPDATE messages SET flags = ?3
-                 WHERE folder_id = ?1 AND uid = ?2 AND flags != ?3 AND flags_changed_at <= ?4",
-            )?;
+            let mut stmt = tx.prepare(SYNC_FLAGS)?;
             for (uid, f) in flags {
                 changed += stmt.execute(params![folder.0, *uid as i64, f.to_bits(), keep_after])?;
             }
@@ -87,6 +123,47 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Propagate only flags the server acknowledged, preserving independent
+    /// changes already visible on the source message and on its label copies.
+    pub fn apply_label_flags(&self, ids: &[MessageId], set: i64, clear: i64) -> Result<usize> {
+        let mut conn = self.conn();
+        let tx = write_tx(&mut conn)?;
+        let mut changed = 0;
+        {
+            // A shared Message-ID alone can identify different deliveries. Include
+            // the same headers as Inbox returns before sharing flags or confirming a wake.
+            const COPIES: &str = "id != ?1 AND message_id_header IS NOT NULL
+                AND folder_id != (SELECT folder_id FROM messages WHERE id = ?1)
+                AND message_id_header = (SELECT message_id_header FROM messages WHERE id = ?1)
+                AND cc_json = (SELECT cc_json FROM messages WHERE id = ?1)
+                AND (subject, from_name, from_email, to_json, date, size) IS
+                    (SELECT subject, from_name, from_email, to_json, date, size FROM messages WHERE id = ?1)
+                AND folder_id IN (SELECT id FROM folders WHERE account_id =
+                    (SELECT f.account_id FROM messages m JOIN folders f ON f.id = m.folder_id WHERE m.id = ?1))";
+            let mut stmt = tx.prepare(&format!(
+                "UPDATE messages SET flags = (flags & ~?3) | ?2, flags_changed_at = unixepoch()
+                 WHERE {COPIES} AND flags != ((flags & ~?3) | ?2)"
+            ))?;
+            // A confirmed Seen change also settles a wake on another label,
+            // even if that copy already shows the acknowledged read bit.
+            let mut finish = tx.prepare(&format!(
+                "DELETE FROM pending_wakes
+                 WHERE message_id IN (SELECT id FROM messages WHERE {COPIES})"
+            ))?;
+            for id in ids {
+                changed += stmt.execute(params![id.0, set, clear])?;
+                if (set | clear) & 1 != 0 {
+                    finish.execute([id.0])?;
+                }
+                if set & 1 != 0 {
+                    changed += settle_legacy_label_wakes(&tx, *id)?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
     }
 
     /// Copy flags across Gmail label copies for many messages in one transaction.
@@ -206,5 +283,139 @@ impl Store {
             }
         }
         Ok(out)
+    }
+}
+
+fn settle_legacy_label_wakes(tx: &rusqlite::Transaction<'_>, id: MessageId) -> Result<usize> {
+    // Keep the pre-Cc match for two legacy headers if the old fields pick one
+    // delivery per folder. A missing Cc on just one side could hide a different
+    // recipient list, so wait for both headers to have Cc before matching them.
+    let mut read = tx.prepare_cached(
+        "UPDATE messages SET flags = flags | 1, flags_changed_at = unixepoch()
+         WHERE id IN (
+             SELECT copy.id FROM pending_wakes w
+             JOIN messages copy ON copy.id = w.message_id
+             JOIN folders cf ON cf.id = copy.folder_id
+             JOIN messages src ON src.id = ?1
+             JOIN folders sf ON sf.id = src.folder_id
+             WHERE cf.account_id = sf.account_id AND cf.id != sf.id
+               AND trim(src.message_id_header) != '' AND copy.message_id_header = src.message_id_header
+               AND copy.cc_json IS NULL AND src.cc_json IS NULL
+               AND (copy.subject, copy.from_name, copy.from_email, copy.to_json, copy.date, copy.size) IS
+                   (src.subject, src.from_name, src.from_email, src.to_json, src.date, src.size)
+               AND NOT EXISTS (
+                   SELECT 1 FROM messages d
+                   WHERE d.folder_id IN (src.folder_id, copy.folder_id) AND d.id NOT IN (src.id, copy.id)
+                     AND d.message_id_header = src.message_id_header
+                     AND (d.subject, d.from_name, d.from_email, d.to_json, d.date, d.size) IS
+                         (src.subject, src.from_name, src.from_email, src.to_json, src.date, src.size)
+               )
+         ) RETURNING id",
+    )?;
+    let ids = read.query_map([id.0], |r| r.get::<_, i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut finish = tx.prepare_cached("DELETE FROM pending_wakes WHERE message_id = ?1")?;
+    for id in &ids {
+        finish.execute([id])?;
+    }
+    Ok(ids.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use rustle_domain::{Address, FolderRole, MessageHeaders};
+
+    use super::*;
+    use crate::tests::sample_config;
+
+    #[test]
+    fn reading_a_different_cc_delivery_does_not_settle_an_offline_wake() {
+        for legacy_copy in [None, Some("INBOX"), Some("All")] {
+            let store = Store::open_in_memory().unwrap();
+            let account = store.insert_account(&sample_config("me@example.org")).unwrap();
+            let inbox = store.upsert_folder(account, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+            let all = store.upsert_folder(account, "All", Some("/"), Some(FolderRole::All)).unwrap();
+            let recipient = |email: &str| Address { name: None, email: email.into() };
+            let first = MessageHeaders {
+                uid: 1,
+                subject: "Notice".into(),
+                from: Some(recipient("sender@example.org")),
+                to: vec![recipient("shared@example.org")],
+                cc: vec![recipient("first@example.org")],
+                date: 100,
+                flags: Flags { seen: true, ..Default::default() },
+                size: 1024,
+                message_id_header: Some("<collision@example.org>".into()),
+                has_attachments: false,
+                references: Vec::new(),
+            };
+            let other = MessageHeaders { cc: vec![recipient("other@example.org")], ..first.clone() };
+            let inbox_id = store.upsert_messages(inbox, &[first]).unwrap()[0].1;
+            let all_id = store.upsert_messages(all, &[other]).unwrap()[0].1;
+            if let Some(path) = legacy_copy {
+                let legacy_id = if path == "INBOX" { inbox_id } else { all_id };
+                // A cached header from before Cc was stored.
+                store.conn().execute("UPDATE messages SET cc_json = NULL WHERE id = ?1", [legacy_id.0]).unwrap();
+            }
+            store.snooze(&[inbox_id], 500).unwrap();
+            assert_eq!(store.take_due_snoozes(500).unwrap(), [inbox_id]);
+            assert!(store.has_pending_wake(inbox_id).unwrap());
+            assert!(!store.message_flags(inbox_id).unwrap().seen);
+
+            store.apply_label_flags(&[all_id], 1, 0).unwrap();
+
+            assert_eq!(
+                (store.pending_wakes(account).unwrap(), store.message_flags(inbox_id).unwrap().seen),
+                (vec![inbox_id], false),
+                "legacy cache in {legacy_copy:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn reading_legacy_label_copies_supersedes_an_offline_wake() {
+        for bulk in [false, true] {
+            let store = Store::open_in_memory().unwrap();
+            let account = store.insert_account(&sample_config("me@example.org")).unwrap();
+            let inbox = store.upsert_folder(account, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+            let all = store.upsert_folder(account, "All", Some("/"), Some(FolderRole::All)).unwrap();
+            let header = MessageHeaders {
+                uid: 1,
+                subject: "Old delivery".into(),
+                from: Some(Address { name: None, email: "sender@example.org".into() }),
+                to: Vec::new(),
+                cc: Vec::new(),
+                date: 100,
+                flags: Flags::default(),
+                size: 1024,
+                message_id_header: Some("<old@example.org>".into()),
+                has_attachments: false,
+                references: Vec::new(),
+            };
+            let inbox_id = store.upsert_messages(inbox, std::slice::from_ref(&header)).unwrap()[0].1;
+            let all_id = store.upsert_messages(all, std::slice::from_ref(&header)).unwrap()[0].1;
+            // The state left by migration 62 for headers already cached before Cc was stored.
+            store.conn().execute("UPDATE messages SET cc_json = NULL", []).unwrap();
+            let duplicate = MessageHeaders { uid: 2, ..header.clone() };
+            let second = MessageHeaders { uid: 2, message_id_header: Some("<second@example.org>".into()), ..header };
+            let second_id = store.upsert_messages(all, &[second]).unwrap()[0].1;
+            store.snooze(&[inbox_id], 500).unwrap();
+            assert_eq!(store.take_due_snoozes(500).unwrap(), [inbox_id]);
+            assert!(store.has_pending_wake(inbox_id).unwrap());
+
+            let ids = if bulk { vec![all_id, second_id] } else { vec![all_id] };
+            store.apply_label_flags(&ids, 2, 0).unwrap();
+            assert!(store.has_pending_wake(inbox_id).unwrap(), "starring does not supersede a wake");
+            store.apply_label_flags(&ids, 1, 0).unwrap();
+
+            assert!(store.message_flags(inbox_id).unwrap().seen);
+            assert!(store.pending_wakes(account).unwrap().is_empty());
+
+            store.upsert_messages(inbox, &[duplicate]).unwrap();
+            store.snooze(&[inbox_id], 600).unwrap();
+            assert_eq!(store.take_due_snoozes(600).unwrap(), [inbox_id]);
+            store.apply_label_flags(&ids, 1, 0).unwrap();
+            assert!(store.has_pending_wake(inbox_id).unwrap(), "two matching Inbox deliveries are ambiguous");
+            assert!(!store.message_flags(inbox_id).unwrap().seen);
+        }
     }
 }

@@ -414,7 +414,7 @@ async fn delete_and_move_over_real_imap() {
     sync().await.unwrap();
     let in_trash = store.list_messages(folder("Trash").id, 10, 0).unwrap();
     assert_eq!(in_trash.len(), 1);
-    pool.delete_messages(&[in_trash[0].id]).await.unwrap();
+    pool.delete_confirmed(&[in_trash[0].id], true).await.unwrap();
     pool.close_all().await;
     assert_eq!(count_on_server("Trash").await, 0, "delete inside Trash is for good");
     sync().await.unwrap();

@@ -7,6 +7,7 @@ use super::*;
 fn gmail_style_letters_reply_archive_and_start_a_new_mail_but_not_while_typing(cx: &mut TestAppContext) {
     let (store, _, _, _) = store_with_archive_and_junk();
     let (view, rec, cx) = open_with(cx, store);
+    cache_for_reading(&view, cx, 0);
     cx.simulate_keystrokes("down");
     let first = view.read_with(cx, |v, _| v.state.messages[0].id);
     rec.take();
@@ -42,6 +43,15 @@ fn keys_that_change_mail_do_nothing_on_the_other_screens(cx: &mut TestAppContext
         view.update(cx, |v, cx| v.show_screen(screen, cx));
         cx.run_until_parked();
         rec.take();
+        cx.simulate_keystrokes("u f shift-u n");
+        let sent = rec.take();
+        assert!(
+            !sent.iter().any(|c| matches!(
+                c,
+                Command::SetFlags { .. } | Command::SetFlagsMany { .. } | Command::MarkFolderRead(_)
+            )),
+            "{screen:?}"
+        );
         cx.simulate_keystrokes("e a r c m delete ctrl-d");
         assert_eq!(moves_and_deletes(&rec), vec![], "{screen:?}");
         view.read_with(cx, |v, _| {

@@ -104,6 +104,7 @@ impl MailView {
             None => format!("Page {} of {total}", page.number),
         };
         let (width, height) = fitted_page(page.width, page.height, window_w);
+        let action = super::save_as::PreviewAction::for_name(&att.filename, "pdf", "Open in PDF app");
         let bar = div()
             .id("pdf-big-bar")
             .flex()
@@ -148,10 +149,10 @@ impl MailView {
                 )
             })
             .child(
-                hint_button("pdf-big-open", "Open in PDF app", "")
+                hint_button("pdf-big-open", action.label(), "")
                     .flex_none()
                     .debug_selector(|| "pdf-big-open".into())
-                    .on_click(cx.listener(move |this, _, _, cx| this.open_attachment(id, att.clone(), cx))),
+                    .on_click(cx.listener(move |this, _, _, cx| action.run(this, id, att.clone(), cx))),
             )
             .child(
                 hint_button("pdf-big-close", "Close", "Esc")

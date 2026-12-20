@@ -2,6 +2,9 @@
 //! read-only handle, stage the verified bytes into a fresh file, swap the running exe,
 //! and run the restarted copy only after the full shutdown sequence finishes.
 
+#[cfg(any(windows, test))]
+pub mod previous;
+
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -125,13 +128,28 @@ fn write_staged(target_exe: &Path, bytes: &[u8]) -> anyhow::Result<(PathBuf, std
     bail!("could not create staged update file")
 }
 
+/// Distinguish a missing or invalid download from a problem writing to the
+/// install directory. Only the former needs a new download.
+#[derive(Debug)]
+pub struct InvalidDownload;
+
+impl std::fmt::Display for InvalidDownload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The update files are missing or invalid. Download the update again.")
+    }
+}
+
+pub fn verified_download(new_exe: &Path, version: &str) -> anyhow::Result<Vec<u8>> {
+    verify_update_bytes(new_exe, version, SIGNING_KEY).context(InvalidDownload)
+}
+
 /// Re-verify the downloaded update, stage the verified bytes next to the running binary, and
 /// swap the executable on disk. Runs while the engine is still alive so any failure (e.g.
 /// non-writable install directory) leaves the app completely unaffected.
 pub fn replace_binary(new_exe: &Path, version: &str) -> anyhow::Result<PathBuf> {
     let sig_path = sig_path_for(new_exe);
     let exe = std::env::current_exe().context("finding rustle.exe")?;
-    let bytes = verify_update_bytes(new_exe, version, SIGNING_KEY)?;
+    let bytes = verified_download(new_exe, version)?;
     let (staged, held) = write_staged(&exe, &bytes)?;
     let replaced = self_replace::self_replace(&staged).context("replacing rustle.exe");
     drop(held);
@@ -169,7 +187,9 @@ mod tests {
     fn rejects_missing_corrupt_oversized_or_symlinked_update_files() {
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("rustle-0.2.0.exe");
+        assert!(verified_download(&exe, "0.2.0").unwrap_err().is::<InvalidDownload>());
         std::fs::write(&exe, b"not-valid-exe").unwrap();
+        assert!(verified_download(&exe, "0.2.0").unwrap_err().is::<InvalidDownload>());
         assert!(verify_update_bytes(&exe, "0.2.0", SIGNING_KEY).is_err(), "missing .minisig");
 
         std::fs::write(sig_path_for(&exe), b"forged").unwrap();

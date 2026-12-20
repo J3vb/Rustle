@@ -30,6 +30,23 @@ fn send_waits_once_when_the_text_mentions_a_missing_attachment(cx: &mut TestAppC
 }
 
 #[gpui::test]
+fn a_postscript_below_the_signature_can_trigger_the_attachment_warning(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let account = store.list_accounts().unwrap()[0].id;
+    store.set_signature(account, "Kind regards,\nJan").unwrap();
+    let (view, rec, cx) = open_with(cx, store);
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("anna@example.be");
+    let compose = compose_of(&view, cx).unwrap();
+    let signature = compose.read_with(cx, |c, cx| c.fields(cx).3);
+    let body = format!("Tot morgen!{signature}\n\nP.S. Zie bijlage.");
+    compose.update(cx, |c, cx| c.set_body_for_test(&body, cx));
+    cx.simulate_keystrokes("ctrl-enter");
+    assert!(rec.take().is_empty());
+    assert_eq!(compose.read_with(cx, |c, _| c.error.clone()).as_deref(), Some(FORGOT_ATTACHMENT));
+}
+
+#[gpui::test]
 fn a_second_send_goes_out_without_the_attachment(cx: &mut TestAppContext) {
     let (view, rec, cx) = open_with(cx, store_with_mail());
     cx.simulate_keystrokes("ctrl-n");
@@ -66,6 +83,7 @@ fn a_reply_to_a_subject_about_an_attachment_is_not_held(cx: &mut TestAppContext)
         subject: "Invoice attached".into(),
         from: Some(Address { name: None, email: "shop@example.be".into() }),
         to: Vec::new(),
+        cc: Vec::new(),
         date: 1_798_000_000,
         flags: Flags::default(),
         size: 100,
@@ -73,7 +91,8 @@ fn a_reply_to_a_subject_about_an_attachment_is_not_held(cx: &mut TestAppContext)
         has_attachments: false,
         references: Vec::new(),
     };
-    store.upsert_messages(inbox, &[invoice]).unwrap();
+    let id = store.upsert_messages(inbox, &[invoice]).unwrap()[0].1;
+    store.save_body(id, b"From: shop@example.be\r\n\r\nInvoice").unwrap();
     let (view, rec, cx) = open_with(cx, store);
     cx.simulate_keystrokes("down");
     rec.take();
@@ -132,6 +151,29 @@ fn send_later_puts_a_time_on_the_message(cx: &mut TestAppContext) {
     }
 }
 
+#[gpui::test]
+fn changing_a_legacy_message_keeps_the_time_missing_from_its_editor(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let account = store.list_accounts().unwrap()[0].id;
+    let at = chrono::Utc::now().timestamp_millis() + 86_400_000;
+    // 0.3.0 saved the new time on the outgoing message alone.
+    let to = "later@example.org";
+    let draft = rustle_domain::OutgoingDraft { to: vec![to.into()], send_at: Some(at), ..Default::default() };
+    let source = rustle_domain::DraftContent { kind: "new".into(), to: to.into(), ..Default::default() };
+    store.outbox_add(account, &draft, Some(&source)).unwrap();
+
+    let (view, rec, cx) = open_with(cx, store.clone());
+    click(cx, "outbox-button");
+    click(cx, "outbox-edit-0");
+    assert_eq!(store.list_drafts().unwrap()[0].content.send_at, Some(at));
+    assert!(cx.debug_bounds("compose-scheduled").is_some());
+
+    cx.simulate_keystrokes("ctrl-enter");
+    assert_eq!(queue_sent(&view, &rec, cx).send_at, Some(at));
+    assert!(store.outbox_due(at - 1).unwrap().is_empty());
+    assert!(cx.debug_bounds("undo-send").is_none());
+}
+
 /// Review: "Change" on a message set for later must not make Send send it at once.
 #[gpui::test]
 fn a_scheduled_message_taken_back_keeps_its_time(cx: &mut TestAppContext) {
@@ -175,7 +217,8 @@ fn a_scheduled_message_taken_back_keeps_its_time(cx: &mut TestAppContext) {
     match &rec.take()[..] {
         // At once: only the few seconds to undo it.
         [Command::Send { draft, .. }] => {
-            assert!(draft.send_at.is_none_or(|t| t < chrono::Utc::now().timestamp_millis() + 11_000))
+            assert!(draft.undo_delay);
+            assert!(draft.send_at.is_some_and(|t| t < chrono::Utc::now().timestamp_millis() + 11_000));
         }
         other => panic!("{other:?}"),
     }
@@ -265,6 +308,93 @@ fn undo_send_takes_the_message_back_into_the_compose_screen(cx: &mut TestAppCont
         }
         other => panic!("{other:?}"),
     }
+}
+
+#[gpui::test]
+fn the_undo_bar_expires_at_the_deadline_recorded_after_checks(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let (view, rec, cx) = open_with(cx, store.clone());
+    view.update(cx, |v, _| v.settings.undo_send_seconds = 5);
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("anna@example.be");
+    cx.simulate_keystrokes("ctrl-enter");
+
+    // Model an acknowledgement with a later deadline, without sleeping in the test.
+    let (account, mut draft, source) = match rec.take().pop() {
+        Some(Command::Send { account, draft, source }) => (account, draft, source),
+        other => panic!("{other:?}"),
+    };
+    draft.send_at = Some(chrono::Utc::now().timestamp_millis() + 15_000);
+    let id = store.outbox_add(account, &draft, source.as_deref()).unwrap();
+    rec.events.try_send(Event::SendQueued { account, id }).unwrap();
+    cx.run_until_parked();
+    cx.executor().advance_clock(std::time::Duration::from_secs(6));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("undo-send").is_some());
+    cx.executor().advance_clock(std::time::Duration::from_secs(10));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("undo-send").is_none());
+}
+
+#[gpui::test]
+fn changing_an_immediate_send_starts_a_fresh_undo_delay(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let (view, rec, cx) = open_with(cx, store.clone());
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("anna@example.be");
+    cx.simulate_keystrokes("ctrl-enter");
+    let first = queue_sent(&view, &rec, cx).send_at.unwrap();
+    assert_eq!(store.outbox_list().unwrap()[0].scheduled_at(), None);
+    assert!(cx.debug_bounds("undo-send").is_some());
+    view.read_with(cx, |v, _| assert_eq!(v.state.status, Status::Ok("Sending…".into())));
+
+    click(cx, "outbox-button");
+    click(cx, "outbox-edit-0");
+    assert!(cx.debug_bounds("undo-send").is_none());
+    assert!(cx.debug_bounds("compose-scheduled").is_none());
+    assert_eq!(store.list_drafts().unwrap()[0].content.send_at, None);
+    view.read_with(cx, |v, _| assert_eq!(v.state.status, Status::Ok("Ready".into())));
+
+    // Make the second deadline distinguishable without sleeping.
+    view.update(cx, |v, _| v.settings.undo_send_seconds = 20);
+    let before = chrono::Utc::now().timestamp_millis();
+    cx.simulate_keystrokes("ctrl-enter");
+    let next = queue_sent(&view, &rec, cx).send_at.unwrap();
+    assert!(next > first && next >= before + 20_000);
+    assert!(cx.debug_bounds("undo-send").is_some());
+    click(cx, "undo-send-button");
+    assert_eq!(store.outbox_count().unwrap(), 0);
+}
+
+#[gpui::test]
+fn two_accepted_sends_can_both_be_undone(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let (view, rec, cx) = open_with(cx, store.clone());
+    let send = |cx: &mut VisualTestContext, to: &str| {
+        cx.simulate_keystrokes("ctrl-n");
+        cx.simulate_input(to);
+        cx.simulate_keystrokes("ctrl-enter");
+        queue_sent(&view, &rec, cx);
+    };
+    send(cx, "first@example.be");
+    let height = cx.debug_bounds("undo-send").unwrap().size.height;
+    send(cx, "second@example.be");
+    let bars = cx.debug_bounds("undo-send").unwrap();
+    assert_eq!(bars.size.height, height * 2.);
+    assert_eq!(store.outbox_count().unwrap(), 2);
+
+    // Both rows use the same Undo button. Click the top one first.
+    let first = gpui::point(center(cx, "undo-send-button").x, bars.top() + height / 2.);
+    cx.simulate_click(first, Modifiers::none());
+    let compose = compose_of(&view, cx).unwrap();
+    assert_eq!(compose.read_with(cx, |c, cx| c.to_text(cx)), "first@example.be");
+    assert_eq!(store.outbox_count().unwrap(), 1);
+    cx.simulate_keystrokes("escape");
+    click(cx, "undo-send-button");
+    let compose = compose_of(&view, cx).unwrap();
+    assert_eq!(compose.read_with(cx, |c, cx| c.to_text(cx)), "second@example.be");
+    assert_eq!(store.outbox_count().unwrap(), 0);
+    assert!(cx.debug_bounds("undo-send").is_none());
 }
 
 /// Review: Undo while another message is open must not drop the bar and still send.
@@ -370,6 +500,7 @@ fn mail_sent_to_an_alias_is_answered_from_it_and_a_draft_remembers_it(cx: &mut T
         subject: "Order".into(),
         from: Some(Address { name: None, email: "client@example.org".into() }),
         to: vec![Address { name: None, email: "INFO@example.be".into() }],
+        cc: Vec::new(),
         date: 1_798_000_000,
         flags: Flags::default(),
         size: 100,
@@ -377,7 +508,8 @@ fn mail_sent_to_an_alias_is_answered_from_it_and_a_draft_remembers_it(cx: &mut T
         has_attachments: false,
         references: Vec::new(),
     };
-    store.upsert_messages(inbox, &[order]).unwrap();
+    let id = store.upsert_messages(inbox, &[order]).unwrap()[0].1;
+    store.save_body(id, b"From: client@example.org\r\n\r\nOrder").unwrap();
     let (view, rec, cx) = open_with(cx, store);
     cx.simulate_keystrokes("down");
     rec.take();
@@ -416,6 +548,7 @@ fn reply_all_from_an_alias_in_cc_leaves_out_all_my_addresses(cx: &mut TestAppCon
         subject: "Order".into(),
         from: Some(Address { name: None, email: "client@example.org".into() }),
         to: vec![Address { name: None, email: me.clone() }],
+        cc: Vec::new(),
         date: 1_798_000_000,
         flags: Flags::default(),
         size: 100,
@@ -527,4 +660,68 @@ fn closing_the_main_window_keeps_what_is_being_written(cx: &mut TestAppContext) 
     let store = view.read_with(cx, |v, _| v.state.store().clone());
     let drafts = store.list_drafts().unwrap();
     assert!(drafts.iter().any(|d| d.content.body.contains("Typed just now")), "{drafts:?}");
+}
+
+#[gpui::test]
+fn confirming_a_missing_attachment_keeps_the_schedule(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("anna@example.be");
+    let editor = compose_of(&view, cx).unwrap();
+    let at = chrono::Utc::now().timestamp_millis() + 86_400_000;
+    editor.update(cx, |c, cx| c.set_body_for_test("See the attached plan.", cx));
+    editor.update(cx, |c, cx| c.send_at(Some(at), cx));
+    assert!(rec.take().is_empty());
+    cx.simulate_keystrokes("ctrl-enter");
+    match &rec.take()[..] {
+        [Command::Send { draft, .. }] => assert_eq!(draft.send_at, Some(at)),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[gpui::test]
+fn closing_during_send_keeps_the_latest_text(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("anna@example.be");
+    cx.simulate_keystrokes("tab tab tab");
+    cx.simulate_input("Original");
+    cx.simulate_keystrokes("ctrl-enter");
+    cx.simulate_input(" plus my last edits");
+    assert!(view.update(cx, |v, cx| v.keep_drafts_before_closing(cx)));
+    let saved = stored_drafts(&view, cx).remove(0);
+    assert_eq!(saved.content.body, "Original plus my last edits");
+    rec.events.try_send(Event::SendQueued { account: saved.account, id: rustle_domain::OutboxId(1) }).unwrap();
+    cx.run_until_parked();
+    assert!(compose_of(&view, cx).is_some());
+    assert_eq!(stored_drafts(&view, cx)[0].content.body, saved.content.body);
+}
+
+#[gpui::test]
+fn a_stopped_undo_send_says_the_outbox_needs_attention(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let (view, rec, cx) = open_with(cx, store.clone());
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("anna@example.be");
+    let editor = compose_of(&view, cx).unwrap();
+    editor.update(cx, |c, cx| c.set_body_for_test("The retained version.", cx));
+    cx.simulate_keystrokes("ctrl-enter");
+
+    let (account, draft, source) = match rec.take().pop() {
+        Some(Command::Send { account, draft, source }) => (account, draft, source),
+        other => panic!("{other:?}"),
+    };
+    assert!(draft.undo_delay);
+    let id = store.outbox_add(account, &draft, source.as_deref()).unwrap();
+    // The durable first write succeeded; only starting the undo timer failed.
+    store.outbox_failed(id, rustle_domain::OutboxState::Stopped, "The undo timer could not start.", 0).unwrap();
+    rec.events.try_send(Event::SendQueued { account, id }).unwrap();
+    cx.run_until_parked();
+
+    assert!(compose_of(&view, cx).is_none(), "submitting the same copy again would duplicate it");
+    assert_eq!(store.outbox_get(id).unwrap().unwrap().draft.body, "The retained version.");
+    view.read_with(cx, |v, _| {
+        assert!(matches!(&v.state.status, Status::Error(text) if text.contains("Outbox") && text.contains("Send now")));
+    });
+    assert!(cx.debug_bounds("undo-send").is_none());
 }

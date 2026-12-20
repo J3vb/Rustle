@@ -56,7 +56,7 @@ pub enum SettingsEvent {
     /// Look for a newer Rustle now.
     CheckUpdate,
     /// The update button once a newer Rustle is known: download it, or restart into it.
-    UpdateButton,
+    UpdateButton(crate::state::Update),
     /// Open one of Rustle's own pages (About tab) in the browser.
     OpenLink(String),
     Close,
@@ -77,6 +77,7 @@ pub fn fonts_to_offer(cx: &App) -> Vec<String> {
 
 pub struct SettingsView {
     pub settings: Settings,
+    pub save_failed: bool,
     fonts: Vec<String>,
     /// How many senders are on the "always show pictures" list.
     picture_senders: usize,
@@ -104,6 +105,7 @@ pub struct SettingsView {
     pub about: AboutUpdate,
     /// "Copy version info" was clicked.
     version_copied: bool,
+    show_licenses: bool,
     /// The boxes for the user's own Gmail and Outlook sign-in ids (not in the demo).
     pub sign_in: Option<sign_in::SignInFields>,
     search: Entity<TextInput>,
@@ -142,6 +144,16 @@ impl SettingsView {
         if !settings.font.is_empty() && !fonts.contains(&settings.font) {
             fonts.push(settings.font.clone());
         }
+        if rustle_winshell::spell::AVAILABLE {
+            cx.spawn(async move |this, cx| {
+                let languages = cx.background_spawn(async { crate::spellcheck::languages() }).await;
+                let _ = this.update(cx, |view, cx| {
+                    view.spell_languages = languages;
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
         let search = cx.new(|cx| TextInput::new("Search settings", 0, cx));
         let _search_sub = cx.subscribe(&search, |this: &mut Self, _, _: &Changed, cx| {
             // A new search starts at the top of what it found.
@@ -150,11 +162,12 @@ impl SettingsView {
         });
         Self {
             settings,
+            save_failed: false,
             fonts,
             picture_senders,
             lock: None,
             tray: false,
-            spell_languages: crate::spellcheck::languages(),
+            spell_languages: Vec::new(),
             autostart: None,
             autostart_switch: crate::autostart::switch,
             autostart_problem: None,
@@ -165,6 +178,7 @@ impl SettingsView {
             bundle_note: None,
             about: AboutUpdate::default(),
             version_copied: false,
+            show_licenses: false,
             sign_in: None,
             search,
             tab: 0,
@@ -831,7 +845,15 @@ impl Render for SettingsView {
                             .child(self.search.clone()),
                     )
                     .child(div().flex_1())
-                    .child(div().text_xs().text_color(Theme::muted()).child("Changes apply right away."))
+                    .child(if self.save_failed {
+                        div()
+                            .debug_selector(|| "settings-save-failed".into())
+                            .text_xs()
+                            .text_color(Theme::error())
+                            .child("Save failed. Changes apply only until you quit.")
+                    } else {
+                        div().text_xs().text_color(Theme::muted()).child("Changes apply right away.")
+                    })
                     .child(
                         crate::account_form::button("settings-close", "Close", true)
                             .on_click(cx.listener(|t, _, w, cx| t.close(&CloseSettings, w, cx))),

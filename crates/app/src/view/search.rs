@@ -50,10 +50,8 @@ impl MailView {
         let typed = super::search_suggest::typed_word(&query);
         // The word changed: a pick from the old list must not be used by Enter.
         self.search_panel.pick = None;
-        if typed.is_none() {
-            self.search_panel.suggestions.clear();
-            self.close_suggestions(cx);
-        }
+        self.search_panel.suggestions.clear();
+        self.close_suggestions(cx);
         if wanted.is_empty() {
             // Back to the folder: nothing to wait for.
             self.state.set_search("");
@@ -72,6 +70,7 @@ impl MailView {
             let (found, people) = cx
                 .background_spawn({
                     let query = wanted.clone();
+                    let scope = scope.clone();
                     let needle = typed.as_ref().map(|(_, needle)| needle.clone());
                     async move {
                         let found = store.search_in(&query, &scope, order, crate::state::MESSAGE_PAGE + 1);
@@ -85,11 +84,17 @@ impl MailView {
                 if view.search_round != round {
                     return;
                 }
-                let found = found.unwrap_or_else(|e| {
-                    tracing::error!(error = %e, "search failed");
-                    Vec::new()
-                });
-                view.state.show_search(&wanted, found);
+                if view.state.search_scope() != scope || view.state.search_order() != order {
+                    return view.search_typed(wanted, cx);
+                }
+                match found {
+                    Ok(found) => view.state.show_search(&wanted, found),
+                    Err(e) => {
+                        view.state.search = Some(wanted);
+                        view.state.list_failed(e);
+                        return cx.notify();
+                    }
+                }
                 if let (Some((key, needle)), Some(people)) = (typed, people)
                     && view.search_panel.quiet_round != round
                 {

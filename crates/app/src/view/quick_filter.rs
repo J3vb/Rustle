@@ -92,9 +92,11 @@ impl MailView {
             cx.background_executor().timer(QUICK_FILTER_DELAY).await;
             let Some((filter, folders, order)) = this
                 .read_with(cx, |view, _| {
-                    (view.quick_filter_round == round && view.state.search.is_none()).then(|| {
-                        (view.state.quick_filter().clone(), view.state.active_folder_ids(), view.state.list_order())
-                    })
+                    if view.quick_filter_round != round || view.state.search.is_some() {
+                        return None;
+                    }
+                    let filter = view.state.pending_quick_filter()?.clone();
+                    Some((filter, view.state.active_folder_ids(), view.state.list_order()))
                 })
                 .ok()
                 .flatten()
@@ -106,28 +108,27 @@ impl MailView {
                     let filter = filter.clone();
                     let folders = folders.clone();
                     async move {
-                        let res = match folders.as_slice() {
+                        match folders.as_slice() {
                             [] => Ok(Vec::new()),
                             [folder] => store.list_messages_filtered(*folder, &filter, order, ask, 0),
                             many => store.list_messages_in(many, &filter, order, ask),
-                        };
-                        res.unwrap_or_else(|e| {
-                            tracing::error!(error = %e, "quick filter query failed");
-                            Vec::new()
-                        })
+                        }
                     }
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 if view.quick_filter_round != round
                     || view.state.search.is_some()
-                    || *view.state.quick_filter() != filter
+                    || view.state.pending_quick_filter() != Some(&filter)
                     || view.state.active_folder_ids() != folders
                     || view.state.list_order() != order
                 {
                     return;
                 }
-                view.state.show_quick_filtered(filter, found);
+                match found {
+                    Ok(found) => view.state.show_quick_filtered(filter, found),
+                    Err(e) => view.state.list_failed(e),
+                }
                 view.after_list_change(cx);
             });
         })
@@ -144,7 +145,7 @@ impl MailView {
         self.quick_filter_round = self.quick_filter_round.wrapping_add(1);
         self.state.sort_by(by);
         self.settings.list_order = self.state.list_order();
-        self.settings_file.save(&self.settings);
+        self.save_settings(cx);
         self.after_list_change(cx);
     }
 
@@ -171,6 +172,14 @@ impl MailView {
 
     /// What the mail list shows when it is empty.
     pub(super) fn render_empty_list(&self) -> gpui::Div {
+        if let Some(message) = &self.state.list_error {
+            return div()
+                .debug_selector(|| "list-load-error".into())
+                .p_3()
+                .text_sm()
+                .text_color(Theme::error())
+                .child(message.clone());
+        }
         let text = if self.state.search.is_some() {
             "Nothing found"
         } else if !self.state.quick_filter().is_empty() {

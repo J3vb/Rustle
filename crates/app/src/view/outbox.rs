@@ -13,7 +13,7 @@ use crate::theme::{Theme, scaled};
 /// What the outbox says about a message, in one line.
 pub fn state_line(item: &OutboxItem) -> String {
     let why = item.last_error.as_deref().unwrap_or("no reason given");
-    let later = item.send_at > chrono::Utc::now().timestamp_millis();
+    let later = item.scheduled_at().is_some_and(|at| at > chrono::Utc::now().timestamp_millis());
     match item.state {
         OutboxState::Sending => "Sending…".into(),
         OutboxState::Waiting if later && item.attempts == 0 => format!("Sends {}", local_time(item.send_at)),
@@ -31,7 +31,7 @@ pub fn state_line(item: &OutboxItem) -> String {
 
 /// The compose screen for a message taken back out of the outbox.
 pub fn as_draft(item: &OutboxItem) -> DraftContent {
-    let send_at = (item.send_at > 0).then_some(item.send_at);
+    let send_at = item.scheduled_at();
     if let Some(source) = &item.source {
         return DraftContent { send_at, ..source.clone() };
     }
@@ -57,15 +57,64 @@ pub fn as_draft(item: &OutboxItem) -> DraftContent {
 impl MailView {
     /// Read the outbox again after something in it changed.
     pub(super) fn refresh_outbox(&mut self, cx: &mut Context<Self>) {
-        self.outbox = self.state.store().outbox_list().unwrap_or_else(|e| {
+        self.refresh_after_change(None, cx);
+    }
+
+    fn refresh_after_change(&mut self, changed: Option<OutboxId>, cx: &mut Context<Self>) {
+        // Undo in a reader changes the main window's Outbox without an engine event.
+        // Let the main window refresh all readers after this one's click has finished.
+        if let Some(main) = self.main.clone() {
+            cx.defer(move |cx| {
+                let _ = main.update(cx, |main, cx| main.refresh_after_change(changed, cx));
+            });
+            return;
+        }
+        let items = self.state.store().outbox_list().inspect_err(|e| {
             tracing::error!(error = %e, "could not read the outbox");
-            Vec::new()
         });
+        self.update_schedules(items.as_deref().ok(), changed, cx);
+        if let Ok(items) = items {
+            self.outbox = items;
+        } else if let Some(id) = changed {
+            // The action succeeded. Drop the obsolete row even when the list cannot be reloaded.
+            self.outbox.retain(|item| item.id != id);
+        }
         if self.outbox.is_empty() {
             self.show_outbox = false;
         }
         self.confirm_outbox_delete = None;
         cx.notify();
+    }
+
+    pub(super) fn update_schedules(
+        &mut self,
+        items: Option<&[OutboxItem]>,
+        changed: Option<OutboxId>,
+        cx: &mut Context<Self>,
+    ) {
+        let check = |view: &mut Self, cx: &mut Context<Self>| {
+            if let Some(id) = changed {
+                view.expire_undo(id, cx);
+                // Deleting an unsent reply changes the invitation card without an engine event.
+                if view.invite_shown.take().is_some() {
+                    cx.notify();
+                }
+            }
+            if let Some(old) = view.state.retire_schedule(items, changed) {
+                // Idle hides a reader's status bar but reads as "Starting" in the main window.
+                if !view.reader && view.state.status == Status::Idle {
+                    view.state.status = Status::Ok("Ready".into());
+                }
+                if view.before_print.as_ref() == Some(&old) {
+                    view.before_print = Some(Status::Idle);
+                }
+                cx.notify();
+            }
+        };
+        check(self, cx);
+        for (_, reader) in &self.readers {
+            let _ = reader.update(cx, |view, _, cx| check(view, cx));
+        }
     }
 
     pub(super) fn outbox_sees(&mut self, event: &Event, cx: &mut Context<Self>) {
@@ -92,6 +141,8 @@ impl MailView {
             Ok(true) => {
                 tracing::info!(outbox = id.0, "send now asked for");
                 self.engine.send(Command::SendOutbox);
+                self.refresh_after_change(Some(id), cx);
+                return;
             }
             Ok(false) => {}
             Err(e) => self.state.status = Status::Error(format!("Could not read the Outbox: {e}")),
@@ -104,7 +155,7 @@ impl MailView {
         match self.state.store().outbox_take(id) {
             Ok(Some(item)) => Some(item),
             Ok(None) => {
-                self.state.status = Status::Error("That message is being sent right now.".into());
+                self.state.status = Status::Error("That message is being sent or has left the Outbox.".into());
                 None
             }
             Err(e) => {
@@ -119,28 +170,31 @@ impl MailView {
         if self.compose.is_some() {
             return;
         }
-        // The writing window cannot hold the calendar part of an invitation answer.
-        if self.outbox.iter().any(|item| item.id == id && item.draft.calendar.is_some()) {
-            return;
-        }
-        if let Some(item) = self.take_from_outbox(id) {
-            match self.state.store().save_draft(None, item.account, &as_draft(&item)) {
-                Ok(draft) => {
-                    tracing::info!(outbox = id.0, draft = draft.0, "message taken back to change it");
-                    self.refresh_drafts(cx);
-                    self.resume_draft(draft, cx);
-                }
-                Err(e) => {
-                    // Nothing may get lost: back into the outbox it goes, parked.
-                    tracing::error!(error = %e, "could not make a draft of an outbox message");
-                    let store = self.state.store();
-                    if let Ok(back) = store.outbox_add(item.account, &item.draft, item.source.as_ref()) {
-                        let _ = store.outbox_claim(back);
-                        let _ =
-                            store.outbox_failed(back, OutboxState::Stopped, "It could not be opened as a draft.", 0);
-                    }
-                    self.state.status = Status::Error(format!("Could not open it as a draft: {e}"));
-                }
+        self.take_as_draft(id, false, cx);
+    }
+
+    pub(super) fn take_as_draft(&mut self, id: OutboxId, undo: bool, cx: &mut Context<Self>) {
+        let result = self.state.store().outbox_to_draft(id, |item| {
+            let mut draft = as_draft(item);
+            if undo {
+                draft.send_at = None;
+            }
+            draft
+        });
+        match result {
+            Ok(Some(draft)) => {
+                tracing::info!(outbox = id.0, draft = draft.0, "message taken back to change it");
+                self.refresh_drafts(cx);
+                self.resume_draft(draft, cx);
+                self.refresh_after_change(Some(id), cx);
+                return;
+            }
+            Ok(None) => {
+                self.state.status = Status::Error("That message is no longer available to change.".into());
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "could not make a draft of an outbox message");
+                self.state.status = Status::Error(format!("Could not open it as a draft: {e}"));
             }
         }
         self.refresh_outbox(cx);
@@ -153,9 +207,21 @@ impl MailView {
             cx.notify();
             return;
         }
-        if self.take_from_outbox(id).is_some() {
+        // The Outbox ID cannot be reused. On deletion the pending answer
+        // disappears too, so check before taking it. Be cautious on read errors.
+        let deferred = self.state.store().calendar_reply_deferred(id).unwrap_or(false);
+        if let Some(item) = self.take_from_outbox(id) {
             tracing::info!(outbox = id.0, "unsent message deleted");
-            self.state.status = Status::Ok("Deleted. It was not sent.".into());
+            let note = if deferred {
+                "Reply removed. Rustle did not update your calendar for this answer."
+            } else if item.draft.calendar.as_ref().is_some_and(|part| part.method == "REPLY") {
+                "Reply removed. Check your calendar. An earlier version may already have updated it."
+            } else {
+                "Deleted. It was not sent."
+            };
+            self.state.status = Status::Ok(note.into());
+            self.refresh_after_change(Some(id), cx);
+            return;
         }
         self.refresh_outbox(cx);
     }
@@ -311,6 +377,25 @@ mod tests {
         assert!(
             state_line(&item(OutboxState::SignIn, 1, Some("login failed"))).contains("Sign in to the account again")
         );
+    }
+
+    #[test]
+    fn change_distinguishes_identical_deadlines_even_without_the_editor() {
+        let mut it = item(OutboxState::Waiting, 0, None);
+        let at = chrono::Utc::now().timestamp_millis() + 10_000;
+        it.send_at = at;
+        it.draft.send_at = Some(at);
+        assert_eq!(as_draft(&it).send_at, Some(at));
+
+        it.draft.undo_delay = true;
+        assert_eq!(as_draft(&it).send_at, None);
+        assert_eq!(state_line(&it), "Waiting to be sent");
+
+        // Outbox → Send now clears only the row, leaving both saved times behind.
+        it.send_at = 0;
+        it.draft.undo_delay = false;
+        it.source = Some(DraftContent { send_at: Some(at), ..Default::default() });
+        assert_eq!(as_draft(&it).send_at, None);
     }
 
     #[test]

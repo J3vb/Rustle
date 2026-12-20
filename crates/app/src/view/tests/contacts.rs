@@ -84,13 +84,15 @@ fn from_a_contact_you_can_write_mail_see_your_mail_and_copy_the_address(cx: &mut
     let all = center(cx, "contacts-show-mail");
     cx.simulate_click(all, Modifiers::none());
     cx.simulate_input("carl");
+    view.update(cx, |v, _| v.state.set_search_place(crate::state::SearchPlace::Folder));
     let show = center(cx, "contact-mail-0");
     cx.simulate_click(show, Modifiers::none());
     cx.executor().advance_clock(SEARCH_DELAY + Duration::from_millis(50));
     cx.run_until_parked();
     view.read_with(cx, |v, cx| {
         assert_eq!(v.screen, Screen::Mail);
-        assert_eq!(v.search.read(cx).text(), "carl@example.org");
+        assert_eq!(v.search.read(cx).text(), "with:carl@example.org");
+        assert_eq!(v.state.search_place(), crate::state::SearchPlace::All);
         let subjects: Vec<&str> = v.state.messages.iter().map(|m| m.subject.as_str()).collect();
         assert_eq!(subjects, ["Subject 3"], "the one mail Carl sent");
     });
@@ -204,4 +206,190 @@ fn the_left_column_splits_the_address_books_when_there_is_more_than_one(cx: &mut
     let all_books = center(cx, "contacts-show-book");
     cx.simulate_click(all_books, Modifiers::none());
     assert_eq!(contact_names(&view, cx), ["Ann Janssens", "Bob Peeters", "Dirk"]);
+}
+
+#[gpui::test]
+fn writing_from_a_work_address_book_uses_its_sender_and_the_matched_address(cx: &mut TestAppContext) {
+    let store = crate::contacts_state::tests::store_with_people();
+    let work = store.insert_account(&preset(Provider::Custom, "work@example.org", "Work")).unwrap();
+    store.upsert_folder(work, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+    store.upsert_contact(work, "c1", "e", "Ann Janssens", &["ann@work.example".into()]).unwrap();
+    let (view, _rec, cx) = open_with(cx, store);
+    cx.simulate_keystrokes("down ctrl-3");
+    let book = center(cx, "contacts-show-account-1");
+    cx.simulate_click(book, Modifiers::none());
+    cx.simulate_input("ann@work.example");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let compose = compose_of(&view, cx).unwrap();
+    compose.read_with(cx, |c, cx| {
+        assert_eq!(c.sender().unwrap().account, work);
+        assert_eq!(c.to_text(cx), "Ann Janssens <ann@work.example>");
+    });
+}
+
+#[gpui::test]
+fn the_only_populated_book_supplies_the_sender_even_from_the_combined_list(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let work = store.insert_account(&preset(Provider::Custom, "work@example.org", "Work")).unwrap();
+    store.upsert_folder(work, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+    store.upsert_contact(work, "c1", "e", "Ann Janssens", &["ann@work.example".into()]).unwrap();
+    let (view, _rec, cx) = open_with(cx, store);
+    cx.simulate_keystrokes("down ctrl-3");
+    assert!(cx.debug_bounds("contacts-show-account-0").is_some());
+    assert!(cx.debug_bounds("contacts-show-own").is_none());
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let compose = compose_of(&view, cx).unwrap();
+    assert_eq!(compose.read_with(cx, |c, _| c.sender().unwrap().account), work);
+    cx.simulate_keystrokes("escape ctrl-3");
+    click(cx, "contacts-show-all");
+    cx.simulate_input("ann@work.example");
+    click(cx, "contact-write-0");
+    cx.run_until_parked();
+    let compose = compose_of(&view, cx).unwrap();
+    assert_eq!(compose.read_with(cx, |c, _| c.sender().unwrap().account), work);
+}
+
+#[gpui::test]
+fn a_merged_contact_uses_the_book_of_the_chosen_address(cx: &mut TestAppContext) {
+    let store = crate::contacts_state::tests::store_with_people();
+    let home = store.list_accounts().unwrap()[0].id;
+    let work = store.insert_account(&preset(Provider::Custom, "work@example.org", "Work")).unwrap();
+    store.upsert_folder(work, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+    store.upsert_contact(work, "c1", "e", "Ann Janssens", &["ann@work.example".into()]).unwrap();
+    let (view, _rec, cx) = open_with(cx, store);
+    cx.simulate_keystrokes("down ctrl-3");
+    view.read_with(cx, |v, _| assert_eq!(v.state.sender_account(v.state.selected()), Some(home)));
+    click(cx, "contacts-show-all");
+    cx.simulate_input("ann@work.example");
+    view.read_with(cx, |v, cx| assert_eq!(v.contacts.read(cx).state.selected().unwrap().entries, 2));
+    click(cx, "contact-write-0");
+    let compose = compose_of(&view, cx).unwrap();
+    compose.read_with(cx, |c, cx| {
+        assert_eq!(c.to_text(cx), "Ann Janssens <ann@work.example>");
+        assert_eq!(c.sender().unwrap().account, work);
+    });
+
+    // Enter uses the same address after the search put it first.
+    cx.simulate_keystrokes("escape ctrl-3 enter");
+    cx.run_until_parked();
+    let compose = compose_of(&view, cx).unwrap();
+    assert_eq!(compose.read_with(cx, |c, _| c.sender().unwrap().account), work);
+}
+
+#[gpui::test]
+fn returning_to_contacts_keeps_the_selected_book_and_sender_for_a_shared_address(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let home = store.list_accounts().unwrap()[0].id;
+    let work = store.insert_account(&preset(Provider::Custom, "work@example.org", "Work")).unwrap();
+    store.upsert_folder(work, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+    let shared = ["team@example.org".into()];
+    store.upsert_contact(home, "c1", "e", "Ann Janssens", &shared).unwrap();
+    store.upsert_contact(work, "c2", "e", "Bob Peeters", &shared).unwrap();
+    let (view, _rec, cx) = open_with(cx, store);
+    cx.simulate_keystrokes("down ctrl-3 down");
+    assert_eq!(selected_contact(&view, cx).as_deref(), Some("Bob Peeters"));
+
+    cx.simulate_keystrokes("ctrl-1 ctrl-3 enter");
+    cx.run_until_parked();
+    let compose = compose_of(&view, cx).unwrap();
+    compose.read_with(cx, |c, cx| {
+        assert_eq!(c.sender().unwrap().account, work);
+        assert_eq!(c.to_text(cx), "Bob Peeters <team@example.org>");
+    });
+}
+
+#[gpui::test]
+fn enter_after_a_merge_keeps_the_selected_recipient_and_sender(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let home = store.list_accounts().unwrap()[0].id;
+    let work = store.insert_account(&preset(Provider::Custom, "work@example.org", "Work")).unwrap();
+    store.upsert_folder(work, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+    let addresses = ["zoe@example.org".into(), "team@example.org".into()];
+    store.upsert_contact(home, "c1", "e", "Zoe", &addresses).unwrap();
+    let (view, rec, cx) = open_with(cx, store.clone());
+    cx.simulate_keystrokes("down ctrl-3");
+    assert_eq!(selected_contact(&view, cx).as_deref(), Some("Zoe"));
+
+    store.upsert_contact(work, "c2", "e", "Ada", &["ada@example.org".into()]).unwrap();
+    store.upsert_contact(work, "c3", "e", "Zoe", &addresses[1..]).unwrap();
+    rec.events.try_send(Event::ContactsSynced { account: work, changed: true }).unwrap();
+    cx.run_until_parked();
+    assert_eq!(contact_names(&view, cx), ["Ada", "Zoe"]);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    compose_of(&view, cx).unwrap().read_with(cx, |c, cx| {
+        assert_eq!(c.to_text(cx), "Zoe <zoe@example.org>");
+        assert_eq!(c.sender().unwrap().account, home);
+    });
+}
+
+#[gpui::test]
+fn writing_from_contacts_explains_why_an_open_draft_blocks_a_new_message(cx: &mut TestAppContext) {
+    let (view, store, _rec, cx) = open_contacts(cx);
+    let group = store.add_group("Team").unwrap().unwrap();
+    store.add_to_group(group, "Alex", "alex@example.org").unwrap();
+    click(cx, "contact-write-1");
+    let draft = compose_of(&view, cx).unwrap();
+    click(cx, "screen-contacts");
+    cx.simulate_keystrokes("down");
+    assert_eq!(selected_contact(&view, cx).as_deref(), Some("Bob Peeters"));
+    click(cx, "contact-write-0");
+    assert_eq!(view.read_with(cx, |v, _| v.screen), Screen::Contacts);
+    assert!(cx.debug_bounds("contact-error").is_some());
+
+    click(cx, "contacts-group-0");
+    click(cx, "group-write");
+    assert_eq!(view.read_with(cx, |v, _| v.screen), Screen::Contacts);
+    assert!(cx.debug_bounds("groups-error").is_some());
+    let current = compose_of(&view, cx).unwrap();
+    assert_eq!(current.entity_id(), draft.entity_id());
+    assert_eq!(current.read_with(cx, |c, cx| c.to_text(cx)), "Ann Janssens <ann@home.example>");
+}
+
+#[gpui::test]
+fn enter_after_an_address_change_stays_with_the_selected_server_card(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let account = store.list_accounts().unwrap()[0].id;
+    let shared = "team@example.org";
+    store.upsert_contact(account, "ada", "1", "Ada", &["ada@example.org".into(), shared.into()]).unwrap();
+    store.upsert_contact(account, "zoe", "1", "Zoe", &[shared.into()]).unwrap();
+    let (view, rec, cx) = open_with(cx, store.clone());
+    cx.simulate_keystrokes("ctrl-3 down");
+    assert_eq!(contact_names(&view, cx), ["Ada", "Zoe"]);
+    assert_eq!(selected_contact(&view, cx).as_deref(), Some("Zoe"));
+
+    store.upsert_contact(account, "zoe", "2", "Zoe", &["zoe@example.org".into()]).unwrap();
+    store.upsert_contact(account, "ben", "1", "Ben", &["ben@example.org".into()]).unwrap();
+    rec.events.try_send(Event::ContactsSynced { account, changed: true }).unwrap();
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    compose_of(&view, cx).unwrap().read_with(cx, |c, cx| {
+        assert_eq!(c.to_text(cx), "Zoe <zoe@example.org>");
+        assert_eq!(c.sender().unwrap().account, account);
+    });
+}
+
+#[gpui::test]
+fn closing_the_draft_clears_the_contact_write_warning(cx: &mut TestAppContext) {
+    let (view, _store, _rec, cx) = open_contacts(cx);
+    click(cx, "contact-write-1");
+    assert!(compose_of(&view, cx).is_some());
+    click(cx, "screen-contacts");
+    cx.simulate_keystrokes("down");
+    assert_eq!(selected_contact(&view, cx).as_deref(), Some("Bob Peeters"));
+    click(cx, "contact-write-0");
+    assert!(cx.debug_bounds("contact-error").is_some());
+
+    cx.simulate_keystrokes("ctrl-1");
+    click(cx, "compose-close");
+    cx.simulate_keystrokes("ctrl-3");
+    assert!(compose_of(&view, cx).is_none());
+    assert!(cx.debug_bounds("contact-error").is_none());
+    click(cx, "contact-write-0");
+    assert_eq!(compose_of(&view, cx).unwrap().read_with(cx, |c, cx| c.to_text(cx)), "Bob Peeters <bob@example.org>");
+    cx.simulate_keystrokes("ctrl-3");
+    assert!(cx.debug_bounds("contact-error").is_none());
 }

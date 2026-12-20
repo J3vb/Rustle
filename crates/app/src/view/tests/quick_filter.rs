@@ -45,6 +45,60 @@ fn typed_words_filter_and_ctrl_shift_k_goes_to_the_box(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
+fn next_unread_during_the_filter_delay_keeps_the_second_page_open(cx: &mut TestAppContext) {
+    let store = Store::open_in_memory().unwrap();
+    let account = store.insert_account(&preset(Provider::Telenet, "me@telenet.be", "Me")).unwrap();
+    let inbox = store.upsert_folder(account, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+    let page = crate::state::MESSAGE_PAGE;
+    let mut mail = store_headers(page + 1);
+    mail[0].flags.seen = false; // Oldest, just beyond the first page.
+    store.upsert_messages(inbox, &mail).unwrap();
+    let last = store.list_messages(inbox, 1, page).unwrap()[0].id;
+    store.save_body(last, b"Subject: Deleted 1\r\n\r\nStill here.").unwrap();
+    let (view, _rec, cx) = open_with(cx, store);
+
+    cx.simulate_keystrokes("ctrl-shift-k");
+    cx.simulate_input("Deleted");
+    cx.run_until_parked();
+    click(cx, "message-0");
+    assert_eq!(subjects(&view, cx).len(), page as usize);
+    cx.simulate_keystrokes("n");
+    view.read_with(cx, |v, _| assert_eq!(v.state.selected().unwrap().id, last));
+
+    cx.executor().advance_clock(crate::view::quick_filter::QUICK_FILTER_DELAY);
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.state.quick_filter().text, "Deleted");
+        assert_eq!(v.state.messages.len(), page as usize + 1);
+        assert_eq!(v.state.selected_message, Some(page as usize));
+        assert!(matches!(&v.state.body, BodyView::Ready(id, _) if *id == last));
+    });
+    assert!(cx.debug_bounds("body").is_some());
+}
+
+#[gpui::test]
+fn delete_during_the_filter_delay_only_takes_the_mail_shown(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_conversation());
+    click(cx, "message-0");
+    let lead = view.read_with(cx, |v, _| v.state.messages[0].id);
+    assert!(cx.debug_bounds("thread-note").is_some());
+
+    cx.simulate_keystrokes("ctrl-shift-k");
+    cx.simulate_input("Plan");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("thread-note").is_none());
+    assert_eq!(subjects(&view, cx).len(), 31, "still waiting for the filter");
+    click(cx, "message-0");
+    cx.simulate_keystrokes("delete");
+
+    cx.executor().advance_clock(crate::view::quick_filter::QUICK_FILTER_DELAY);
+    cx.run_until_parked();
+    assert_eq!(subjects(&view, cx), ["Re: Plan", "Plan"]);
+    undo_time_passes(cx);
+    assert_eq!(moves_and_deletes(&rec), vec![Command::Delete(vec![lead])]);
+}
+
+#[gpui::test]
 fn nothing_matching_says_so(cx: &mut TestAppContext) {
     let (view, cx) = open(cx);
     click(cx, "quick-flagged");
@@ -155,4 +209,15 @@ fn switching_folders_during_debounce_preserves_pending_filter_text(cx: &mut Test
         );
         assert!(v.state.messages.iter().all(|m| m.subject == "Deleted 1"));
     });
+}
+
+#[gpui::test]
+fn filtering_a_selection_down_to_one_opens_the_remaining_mail(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_keystrokes("down shift-down");
+    let id = view.read_with(cx, |v, _| v.state.messages[1].id);
+    rec.take();
+    click(cx, "quick-unread");
+    assert!(rec.take().contains(&Command::FetchBody(id)));
+    view.read_with(cx, |v, _| assert_eq!(v.state.body, BodyView::Loading(id)));
 }

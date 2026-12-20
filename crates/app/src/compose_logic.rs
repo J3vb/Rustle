@@ -2,6 +2,7 @@
 
 use rustle_domain::{Address, MessageId, MessageSummary, OutgoingDraft};
 use rustle_protocol::mime::ThreadInfo;
+use rustle_protocol::smtp::mailbox_without_trailing_comments;
 
 use crate::rich::{Spans, to_html, wants_html};
 
@@ -85,7 +86,7 @@ pub fn fmt(a: &Address) -> String {
 
 /// The email inside "Name <email>" or a bare address, lowercased.
 pub fn email_of(entry: &str) -> String {
-    let e = entry.trim();
+    let e = mailbox_without_trailing_comments(entry);
     match (e.rfind('<'), e.rfind('>')) {
         (Some(a), Some(b)) if a < b => e[a + 1..b].trim().to_lowercase(),
         _ => e.to_lowercase(),
@@ -97,10 +98,11 @@ pub fn email_of(entry: &str) -> String {
 pub fn parse_aliases(text: &str, own: &str) -> Result<Vec<Address>, String> {
     let mut out: Vec<Address> = Vec::new();
     for entry in text.lines().flat_map(split_recipients) {
-        let email = email_of(&entry);
+        let entry = mailbox_without_trailing_comments(&entry);
+        let email = email_of(entry);
         let ok = matches!(email.split_once('@'), Some((u, d)) if !u.is_empty() && d.contains('.') && !d.starts_with('.'))
             && !email.chars().any(|c| c.is_whitespace() || matches!(c, '<' | '>' | ',' | ';' | '"'));
-        if !ok {
+        if !ok || !is_address(entry) {
             return Err(format!("\"{entry}\" is not an email address."));
         }
         if email == own.trim().to_lowercase() || out.iter().any(|a| a.email == email) {
@@ -112,28 +114,51 @@ pub fn parse_aliases(text: &str, own: &str) -> Result<Vec<Address>, String> {
     Ok(out)
 }
 
-/// Split what the user typed in To/Cc into separate addresses. Commas inside quotes are kept.
+/// Keep delimiters outside quoted words and comments, including the opening and closing
+/// delimiters themselves so validation can spot an unfinished name. Comments can nest.
+fn recipient_syntax(text: &str) -> impl Iterator<Item = (usize, char)> {
+    let (mut quoted, mut escaped, mut depth) = (false, false, 0usize);
+    text.char_indices().filter(move |&(_, ch)| {
+        if escaped {
+            escaped = false;
+            return false;
+        }
+        if ch == '\\' && (quoted || depth > 0) {
+            escaped = true;
+            return false;
+        }
+        if !quoted && ch == '(' {
+            depth += 1;
+            return depth == 1;
+        }
+        if depth > 0 {
+            if ch == ')' {
+                depth -= 1;
+            }
+            return depth == 0;
+        }
+        if ch == '"' {
+            quoted = !quoted;
+            return true;
+        }
+        !quoted
+    })
+}
+
+fn separators(text: &str) -> impl Iterator<Item = usize> {
+    recipient_syntax(text).filter_map(|(i, ch)| matches!(ch, ',' | ';' | '\n').then_some(i))
+}
+
+/// Split To/Cc into addresses, keeping commas inside quoted words and comments.
 pub fn split_recipients(text: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut quoted = false;
-    for c in text.chars() {
-        match c {
-            '"' => {
-                quoted = !quoted;
-                cur.push(c);
-            }
-            ',' | ';' | '\n' if !quoted => {
-                if !cur.trim().is_empty() {
-                    out.push(cur.trim().to_string());
-                }
-                cur.clear();
-            }
-            _ => cur.push(c),
+    let mut start = 0;
+    for end in separators(text).chain(std::iter::once(text.len())) {
+        let address = text[start..end].trim();
+        if !address.is_empty() {
+            out.push(address.to_string());
         }
-    }
-    if !cur.trim().is_empty() {
-        out.push(cur.trim().to_string());
+        start = end + 1;
     }
     out
 }
@@ -201,9 +226,10 @@ pub fn seed(
         ComposeKind::Reply | ComposeKind::ReplyAll => {
             let mut reply_target: Vec<String> =
                 if thread.reply_to.is_empty() { m.from.iter().map(fmt).collect() } else { thread.reply_to.clone() };
-            // Replying to mail I sent myself: answer the people I wrote to, like webmail does.
-            let from_me = reply_target.iter().all(|e| me.contains(&email_of(e)));
-            if from_me {
+            // A sender can direct replies to one of my aliases. Only infer the
+            // recipients from my own sent mail when there is no explicit Reply-To.
+            let from_me = m.from.as_ref().is_some_and(|from| me.contains(&from.email.trim().to_lowercase()));
+            if thread.reply_to.is_empty() && from_me {
                 let others: Vec<String> = m.to.iter().map(fmt).filter(|e| !me.contains(&email_of(e))).collect();
                 if !others.is_empty() {
                     reply_target = others;
@@ -318,8 +344,32 @@ pub fn to_draft(seed: &Seed, typed: &Typed) -> Result<OutgoingDraft, String> {
 
 /// `name@domain`, with or without a name in front.
 fn is_address(entry: &str) -> bool {
+    // Never let the last pair of brackets hide a second pasted recipient.
+    let entry = mailbox_without_trailing_comments(entry);
+    if let Some((name, rest)) = entry.rsplit_once('<') {
+        let name = name.trim();
+        let Some(address) = rest.strip_suffix('>') else { return false };
+        // Address syntax outside quotes and comments suggests a missing separator.
+        let mut quoted = false;
+        let mut comment = false;
+        for (_, ch) in recipient_syntax(name) {
+            match ch {
+                '"' => quoted = !quoted,
+                '(' => comment = true,
+                ')' if !comment => return false,
+                ')' => comment = false,
+                '<' | '>' | '@' if !name.eq_ignore_ascii_case(address.trim()) => return false,
+                _ => {}
+            }
+        }
+        if quoted || comment {
+            return false;
+        }
+    }
     let addr = email_of(entry);
-    matches!(addr.split_once('@'), Some((u, d)) if !u.is_empty() && !d.is_empty() && !addr.contains(' '))
+    matches!(addr.split_once('@'), Some((u, d)) if !u.is_empty() && !d.is_empty() && !d.contains('@'))
+        && !addr.contains(['<', '>'])
+        && !addr.chars().any(char::is_whitespace)
 }
 
 fn draft_with(seed: &Seed, typed: &Typed, to: Vec<String>, cc: Vec<String>, bcc: Vec<String>) -> OutgoingDraft {
@@ -334,11 +384,17 @@ fn draft_with(seed: &Seed, typed: &Typed, to: Vec<String>, cc: Vec<String>, bcc:
         references: seed.references.clone(),
         replying_to: seed.replying_to,
         attachments_from: seed.attachments_from,
+        saved_attachments: Vec::new(),
+        file_selection: 0,
+        file_tokens: Vec::new(),
+        file_placements: Vec::new(),
         files: Vec::new(),
         calendar: None,
         send_at: None,
+        undo_delay: false,
         from: None,
         message_id: None,
+        upload_revision: None,
     }
 }
 
@@ -348,7 +404,27 @@ pub fn to_server_draft(seed: &Seed, typed: &Typed) -> OutgoingDraft {
     // Only what the mail builder takes: one half-typed address ("anna@example.") must
     // not cost the whole copy.
     let ok = |e: &String| is_address(e) && rustle_protocol::smtp::parse_recipient(e).is_ok();
-    let usable = |text: &str| split_recipients(text).into_iter().filter(ok).collect::<Vec<_>>();
+    // An unfinished comment is not an address list. Only retain a single
+    // complete trailing mailbox, never an address embedded in a longer note.
+    let usable = |text: &str| {
+        let mut list = Vec::new();
+        for entry in split_recipients(text) {
+            if ok(&entry) {
+                list.push(entry);
+                continue;
+            }
+            let boundary = recipient_syntax(&entry).filter(|(_, c)| matches!(c, '(' | ')')).last();
+            if let Some((start, '(')) = boundary
+                && let Some((_, rest)) = entry[start..].split_once([',', ';', '\n'])
+            {
+                let tail = rest.trim().to_owned();
+                if separators(rest).next().is_none() && ok(&tail) {
+                    list.push(tail);
+                }
+            }
+        }
+        list
+    };
     draft_with(seed, typed, usable(&typed.to), usable(&typed.cc), usable(&typed.bcc))
 }
 
@@ -374,22 +450,27 @@ const ATTACHMENT_WORDS: &[&str] = &[
 /// Whether the text the user wrote speaks of an attachment. The quoted or
 /// forwarded mail (`tail`), quote lines and the signature don't count.
 pub fn mentions_attachment(subject: &str, body: &str, tail: &str) -> bool {
-    let mut own = match body.find(tail).filter(|_| !tail.trim().is_empty()) {
+    let own = match body.find(tail).filter(|_| !tail.trim().is_empty()) {
         Some(at) => &body[..at],
         None => body,
     };
-    // Also when the quoted part was changed: cut at where it starts.
-    for start in [FORWARD_LINE, "\n-- \n"] {
-        if let Some(at) = own.find(start) {
-            own = &own[..at];
-        }
-    }
-    if own.starts_with("-- \n") {
-        own = "";
-    }
-
+    let own = own.split_once(FORWARD_LINE).map_or(own, |(before, _)| before);
+    // A manually typed signature can contain several paragraphs. Only an
+    // explicit postscript marks a return to the message, even on the next line.
+    let (before, signed) = match own.strip_prefix("-- \n") {
+        Some(signed) => ("", signed),
+        None => own.split_once("\n-- \n").unwrap_or((own, "")),
+    };
+    let postscript = signed.lines().skip_while(|line| {
+        let line = line.trim_start().to_ascii_lowercase();
+        !["p.s.", "p.s", "ps.", "ps"].iter().any(|prefix| {
+            line.strip_prefix(*prefix)
+                .is_some_and(|s| s.is_empty() || s.starts_with(':') || s.starts_with(char::is_whitespace))
+        })
+    });
+    let lines = before.lines().chain(postscript);
     let text: String = std::iter::once(subject)
-        .chain(own.lines().filter(|l| !l.trim_start().starts_with('>')))
+        .chain(lines.filter(|l| !l.trim_start().starts_with('>')))
         .collect::<Vec<_>>()
         .join("\n")
         .to_lowercase();
@@ -441,15 +522,12 @@ pub fn parse_send_time<Tz: chrono::TimeZone>(
                 .iter()
                 .find_map(|f| NaiveDate::parse_from_str(date, f).ok())
                 .or_else(|| {
-                    // Day and month only: this year, or next year when that date has passed.
+                    // Try next year too if the date has passed or this year has no leap day.
                     let (d, m) = date.split_once('/').or_else(|| date.split_once('-'))?;
                     let (d, m) = (d.parse().ok()?, m.parse().ok()?);
-                    let this_year = NaiveDate::from_ymd_opt(local_now.year(), m, d)?;
-                    if this_year.and_time(time) > local_now {
-                        Some(this_year)
-                    } else {
-                        NaiveDate::from_ymd_opt(local_now.year() + 1, m, d)
-                    }
+                    NaiveDate::from_ymd_opt(local_now.year(), m, d)
+                        .filter(|date| date.and_time(time) > local_now)
+                        .or_else(|| NaiveDate::from_ymd_opt(local_now.year() + 1, m, d))
                 })
                 .ok_or_else(bad)?;
             date.and_time(time)
@@ -468,18 +546,9 @@ pub fn parse_send_time<Tz: chrono::TimeZone>(
 }
 
 /// Where the address being typed starts: after the last comma or semicolon
-/// that is not inside quotes.
+/// that is not inside quotes or a comment.
 fn term_start(text: &str) -> usize {
-    let mut quoted = false;
-    let mut start = 0;
-    for (i, c) in text.char_indices() {
-        match c {
-            '"' => quoted = !quoted,
-            ',' | ';' if !quoted => start = i + 1,
-            _ => {}
-        }
-    }
-    start
+    separators(text).last().map_or(0, |i| i + 1)
 }
 
 /// The address being typed at the end of a To/Cc field.
@@ -498,7 +567,7 @@ pub fn complete(text: &str, a: &Address) -> String {
 /// and not addresses that are already in it.
 pub fn worth_suggesting(text: &str, found: Vec<Address>) -> Vec<Address> {
     let term = typed_term(text);
-    if term.chars().count() < 2 {
+    if term.chars().count() < 2 || is_address(term) {
         return Vec::new();
     }
     let head = &text[..term_start(text)];
@@ -508,6 +577,9 @@ pub fn worth_suggesting(text: &str, found: Vec<Address>) -> Vec<Address> {
         .filter(|a| !present.contains(&a.email.to_lowercase()) && a.email.to_lowercase() != term.to_lowercase())
         .collect()
 }
+
+#[cfg(test)]
+mod recipient_tests;
 
 #[cfg(test)]
 mod tests {
@@ -569,6 +641,22 @@ mod tests {
         let t = ThreadInfo { reply_to: vec!["List <list@x.be>".into()], ..Default::default() };
         let s = seed(ComposeKind::Reply, Some(&original()), "", &t, vec![], &["me@telenet.be"]);
         assert_eq!(s.to, "List <list@x.be>");
+    }
+
+    #[test]
+    fn reply_to_my_team_alias_does_not_redirect_to_a_colleague() {
+        let me = ["me@telenet.be", "team@example.org"];
+        let thread = ThreadInfo {
+            reply_to: vec!["Team <TEAM@example.org>".into()],
+            cc: vec!["team@example.org".into(), "carla@example.org".into()],
+            ..Default::default()
+        };
+        let reply = seed(ComposeKind::Reply, Some(&original()), "", &thread, vec![], &me);
+        assert_eq!(reply.to, "Team <TEAM@example.org>");
+        assert!(reply.cc.is_empty());
+        let all = seed(ComposeKind::ReplyAll, Some(&original()), "", &thread, vec![], &me);
+        assert_eq!(all.to, "Bart <bart@example.com>");
+        assert_eq!(all.cc, "carla@example.org");
     }
 
     #[test]
@@ -710,6 +798,10 @@ mod tests {
         m.to = vec![addr(Some("Anna"), "anna@example.be")];
         let s = seed(ComposeKind::Reply, Some(&m), "", &ThreadInfo::default(), vec![], &["ME@telenet.be"]);
         assert_eq!(s.to, "Anna <anna@example.be>");
+
+        let thread = ThreadInfo { reply_to: vec!["list@example.org".into()], ..Default::default() };
+        let s = seed(ComposeKind::Reply, Some(&m), "", &thread, vec![], &["me@telenet.be"]);
+        assert_eq!(s.to, "list@example.org");
     }
 
     #[test]
@@ -731,7 +823,56 @@ mod tests {
         assert!(worth_suggesting("a", vec![ann.clone()]).is_empty());
         assert_eq!(worth_suggesting("an", vec![ann.clone(), anna.clone()]).len(), 2);
         assert_eq!(worth_suggesting("Ann <ann@example.net>, an", vec![ann.clone(), anna.clone()]), vec![anna]);
-        assert!(worth_suggesting("ann@example.net", vec![ann]).is_empty(), "typed in full already");
+        let joann = addr(None, "joann@example.net");
+        assert!(worth_suggesting("ann@example.net", vec![ann, joann.clone()]).is_empty());
+        assert!(worth_suggesting("Ann <ann@example.net>", vec![joann]).is_empty());
+    }
+
+    #[test]
+    fn valid_display_names_keep_both_recipients_when_sending_or_saving() {
+        let same = "sam@gmail.com <sam@gmail.com>";
+        let quoted = r#""Shop \"West, HQ\" @ Work" <shop@example.org>"#;
+        let typed = Typed { to: format!("{same}, {quoted}"), ..Default::default() };
+        let seed = Seed::default();
+        assert_eq!(to_draft(&seed, &typed).unwrap().to, [same, quoted]);
+        assert_eq!(to_server_draft(&seed, &typed).to, [same, quoted]);
+        assert_eq!(typed_term(&format!("{quoted}, jo")), "jo");
+        assert!(!is_address("other@example.org <sam@gmail.com>"));
+        assert!(!is_address(r#""Shop \"West\"" <a@example.org> "Bill" <b@example.org>"#));
+    }
+
+    #[test]
+    fn address_comments_keep_both_recipients_in_sent_and_server_drafts() {
+        let seed = Seed::default();
+        for team in ["Team (Support @ HQ) <help@example.org>", "Team (Support, HQ) <help@example.org>"] {
+            let other = "other@example.org";
+            let typed = Typed { to: format!("{team}, {other}"), ..Default::default() };
+            assert_eq!(to_server_draft(&seed, &typed).to, [team, other]);
+            assert_eq!(to_draft(&seed, &typed).unwrap().to, [team, other]);
+            assert!(!is_address(&format!("{other} {team}")));
+        }
+    }
+
+    #[test]
+    fn address_comments_can_nest_but_cannot_hide_a_second_recipient() {
+        let team = r"Team (Support (HQ, sales) \) @ work) <help@example.org>";
+        assert!(is_address(team));
+        assert_eq!(split_recipients(&format!("{team}; a@example.org")), [team, "a@example.org"]);
+        assert!(!is_address("Team (Support @ HQ <help@example.org>"));
+        assert!(!is_address("Team (Support) a@example.org <help@example.org>"));
+    }
+
+    #[test]
+    fn joined_addresses_cannot_hide_a_recipient() {
+        assert!(!is_address("Anne <a@example.org> Bill <b@example.org>"));
+        assert!(!is_address("\"Anne\" <a@example.org> \"Bill\" <b@example.org>"));
+        assert!(!is_address("a@example.org Bill <b@example.org>"));
+        assert!(!is_address("Anne <a@example.org> b@example.org"));
+        assert!(is_address("\"Jones, Anne\" <a@example.org>"));
+        assert!(is_address(r#"Team "Support @ HQ" West <help@example.org>"#));
+        assert!(!is_address(r#"Team "Support @ HQ" <a@example.org> Bill <b@example.org>"#));
+        assert!(!is_address(r#"a@example.org Team "Support @ HQ" <b@example.org>"#));
+        assert!(!is_address(r#"Team "Support @ HQ <a@example.org>"#));
     }
 
     #[test]
@@ -750,6 +891,25 @@ mod tests {
         let fwd = format!("FYI\n\n{FORWARD_LINE}\nSubject: plan\n\nThe plan is attached.");
         assert!(!mentions_attachment("Fwd: plan", &fwd, "something else"));
         assert!(!mentions_attachment("", "-- \nAttached Ltd.", ""));
+    }
+
+    #[test]
+    fn postscripts_after_a_typed_signature_exclude_the_quoted_mail() {
+        let tail = "\n\nOn Monday Ann wrote:\n> see attachment";
+        let signed = "Thanks!\n\n-- \nAttached Ltd.\n\n";
+        assert!(mentions_attachment("", &format!("{signed}P.S. In bijlage.{tail}"), tail));
+        assert!(!mentions_attachment("", &format!("{signed}P.S. See you soon.{tail}"), tail));
+    }
+
+    #[test]
+    fn yearless_leap_day_can_fall_in_the_next_year() {
+        use chrono::{TimeZone, Utc};
+        let now = Utc.with_ymd_and_hms(2027, 3, 1, 12, 0, 0).unwrap();
+        let leap_day = Utc.with_ymd_and_hms(2028, 2, 29, 8, 0, 0).unwrap();
+        assert_eq!(parse_send_time("29/02/2028 08:00", &now), Ok(leap_day));
+        assert_eq!(parse_send_time("29/02 08:00", &now), Ok(leap_day));
+        assert_eq!(parse_send_time("29-02 08:00", &now), Ok(leap_day));
+        assert!(parse_send_time("29/02/2027 08:00", &now).is_err());
     }
 
     #[test]

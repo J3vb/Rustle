@@ -11,7 +11,11 @@ use std::time::Duration;
 
 use gpui::{Context, EntityId, KeyBinding, Window, actions};
 use rustle_domain::MessageId;
-use rustle_winshell::speech::{AVAILABLE, Voice, mail_text};
+#[cfg(not(test))]
+use rustle_winshell::speech::Voice;
+use rustle_winshell::speech::{AVAILABLE, mail_text};
+#[cfg(test)]
+use tests::FakeVoice as Voice;
 
 use super::actions::{Act, Button};
 use super::{MailView, Screen};
@@ -35,6 +39,7 @@ pub(super) trait Speaker {
     fn take_error(&self) -> Option<String>;
 }
 
+#[cfg(not(test))]
 impl Speaker for Voice {
     fn speak(&self, text: &str) -> Result<(), String> {
         Voice::speak(self, text)
@@ -189,26 +194,45 @@ impl MailView {
         }
     }
 
+    /// Only the message pane has the voice controls. A context menu can itself
+    /// contain Stop, so opening it must leave the current reading alone.
+    pub(super) fn voice_can_read(&self, id: MessageId) -> bool {
+        (self.reader || self.screen == Screen::Mail)
+            && self.compose.is_none()
+            && !self.show_drafts
+            && !self.show_outbox
+            && !self.show_snoozed
+            && self.state.reading().is_some_and(|mail| mail.id == id)
+    }
+
     /// Called on every draw: stop when the mail that is read is no longer on screen.
     /// `shown` is the mail in the reading pane (also while it loads again).
     pub(super) fn sync_reading(&self, shown: Option<MessageId>, cx: &Context<Self>) {
-        let shown = shown.filter(|_| self.reader || self.screen == Screen::Mail);
+        let shown = shown.filter(|id| self.voice_can_read(*id));
         if READING.with_borrow_mut(|r| r.keep_in_step(cx.entity_id(), shown)) {
             tracing::info!("reading aloud stopped: the mail is no longer on screen");
         }
     }
 
+    pub(super) fn voice_text(&self) -> Option<String> {
+        let BodyView::Ready(id, body) = &self.state.body else { return None };
+        if !self.voice_can_read(*id) {
+            return None;
+        }
+        let m = self.state.reading()?;
+        let from = m.from.as_ref().map(|a| a.display().to_string()).unwrap_or_default();
+        Some(mail_text(&from, &m.subject, &body.text))
+    }
+
     pub(super) fn toggle_read_aloud(&mut self, cx: &mut Context<Self>) {
-        let BodyView::Ready(id, body) = &self.state.body else { return };
+        let BodyView::Ready(id, _) = &self.state.body else { return };
         let id = *id;
         if READING.with_borrow(|r| r.reads(id)) {
             stop_reading();
             cx.notify();
             return;
         }
-        let Some(m) = self.state.selected() else { return };
-        let from = m.from.as_ref().map(|a| a.display().to_string()).unwrap_or_default();
-        let text = mail_text(&from, &m.subject, &body.text);
+        let Some(text) = self.voice_text() else { return };
         match READING.with_borrow_mut(|r| r.start(cx.entity_id(), id, &text, Voice::new)) {
             Ok(round) => {
                 tracing::info!(chars = text.len(), "reading a mail aloud");
@@ -253,6 +277,28 @@ impl MailView {
     }
 }
 
+/// Verify the same utterance is still playing, without a stop or restart.
+#[cfg(test)]
+pub(super) fn assert_reading(id: MessageId, text: &str) {
+    READING.with_borrow(|r| {
+        let voice = r.voice.as_ref().expect("test voice was started");
+        assert!(r.reads(id));
+        assert!(voice.is_speaking());
+        assert_eq!(voice.said.borrow().as_slice(), [text]);
+    });
+}
+
+#[cfg(test)]
+pub(super) fn assert_stopped(text: &str) {
+    READING.with_borrow(|r| {
+        let voice = r.voice.as_ref().expect("test voice was started");
+        assert!(r.now.is_none());
+        assert!(!voice.is_speaking());
+        assert_eq!(voice.said.borrow().as_slice(), [text, "<stop>"]);
+    });
+    let_go_of_voice();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,11 +307,17 @@ mod tests {
 
     /// A voice that writes down what it was told.
     #[derive(Default)]
-    struct FakeVoice {
-        said: Rc<Log<Vec<String>>>,
+    pub(super) struct FakeVoice {
+        pub(super) said: Rc<Log<Vec<String>>>,
         speaking: Rc<Cell<bool>>,
         error: Rc<Log<Option<String>>>,
         fail_to_start: bool,
+    }
+
+    impl FakeVoice {
+        pub(super) fn new() -> Option<Self> {
+            Some(Self::default())
+        }
     }
 
     impl Speaker for FakeVoice {

@@ -7,13 +7,13 @@ use gpui::{Context, FontWeight, SystemNotification, Window, div, px};
 use rustle_domain::{MessageId, NewMail};
 use rustle_engine::{Command, FlagChange};
 
-use super::{MailView, OpenSnoozeMenu, Screen, format_date, hint_button};
+use super::{MailView, OpenSnoozeMenu, Screen, Status, format_date, hint_button};
 use crate::icons::Icon;
 use crate::snooze::{choices, from_unix, to_unix, when};
 use crate::theme::{Theme, scaled};
 
-/// The notice for mail that came back; a newer one replaces it.
-pub const BACK_TAG: &str = "snooze-back";
+/// A newer return replaces the previous notice, but its clicks get their own tag.
+const BACK_PREFIX: &str = "snooze-back:";
 
 impl MailView {
     /// The time snooze goes by: the computer's clock, or the one a test set.
@@ -24,6 +24,7 @@ impl MailView {
     /// The Snooze button and the B key: show the return times, or hide them.
     pub(super) fn open_snooze_menu(&mut self, _: &OpenSnoozeMenu, _: &mut Window, cx: &mut Context<Self>) {
         if self.state.selection_len() > 0 {
+            self.menu_targets = self.state.selection();
             self.snooze_menu = !self.snooze_menu;
             self.move_menu = false;
             cx.notify();
@@ -32,7 +33,9 @@ impl MailView {
 
     /// Hide the selected mail until `at` (local time).
     pub fn snooze_until(&mut self, at: NaiveDateTime, cx: &mut Context<Self>) {
-        self.snooze_menu = false;
+        if !std::mem::take(&mut self.snooze_menu) || !self.picker_still_applies(cx) {
+            return;
+        }
         if self.state.snooze_selected(to_unix(at)) > 0 {
             self.refresh_snoozed();
             self.after_selection(self.state.selected_message, cx);
@@ -69,18 +72,28 @@ impl MailView {
 
     /// The "Back now" button of one snoozed mail.
     fn unsnooze(&mut self, id: MessageId, cx: &mut Context<Self>) {
-        match self.state.store().unsnooze(&[id]) {
-            Ok(n) if n > 0 => {
+        let Some((mail, until)) = self.snoozed.iter().find(|(mail, _)| mail.id == id) else { return };
+        match self.state.store().unsnooze_row(mail, *until) {
+            Ok(Some(current)) => {
                 tracing::info!("snooze ended by hand");
-                self.bring_back(vec![id], false, cx);
+                self.bring_back(vec![current], false, cx);
+                return;
             }
-            Ok(_) => {}
-            Err(e) => tracing::error!(error = %e, "could not end the snooze"),
+            Ok(None) => {
+                self.state.status = Status::Error("The snoozed mail changed. Check the refreshed list.".into());
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "could not end the snooze");
+                self.state.status = Status::Error(format!("Could not bring the mail back: {e}"));
+            }
         }
+        self.refresh_snoozed();
+        cx.notify();
     }
 
     fn bring_back(&mut self, ids: Vec<MessageId>, notice: bool, cx: &mut Context<Self>) {
-        let back: Vec<_> = self.snoozed.iter().filter(|(m, _)| ids.contains(&m.id)).map(|(m, _)| m.clone()).collect();
+        // A sync may have reassigned the row id, or another window snoozed this message.
+        let back: Vec<_> = ids.iter().filter_map(|id| self.state.store().message_summary(*id).ok().flatten()).collect();
         self.send_all(vec![Command::SetFlagsMany {
             messages: ids,
             change: FlagChange { seen: Some(false), flagged: None, answered: None, tag: None },
@@ -101,10 +114,14 @@ impl MailView {
                 (false, 1) => format!("{from}: {subject}"),
                 (false, n) => format!("{from}: {subject}\nand {} more", n - 1),
             };
-            self.noticed
-                .insert(BACK_TAG.to_string(), NewMail { message: first.id, folder: first.folder_id, from, subject });
+            if let Some(old) = self.noticed.keys().find(|tag| tag.starts_with(BACK_PREFIX)).cloned() {
+                self.noticed.remove(&old);
+                cx.dismiss_system_notification(&old).detach();
+            }
+            let tag = format!("{BACK_PREFIX}{}", self.next_notice_serial());
+            self.noticed.insert(tag.clone(), NewMail { message: first.id, folder: first.folder_id, from, subject });
             cx.show_system_notification(SystemNotification {
-                tag: BACK_TAG.into(),
+                tag: tag.into(),
                 title: "Snoozed mail is back".into(),
                 body: body.into(),
                 actions: Vec::new(),

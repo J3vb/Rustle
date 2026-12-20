@@ -15,6 +15,30 @@ impl MailView {
         pane
     }
 
+    fn message_buttons(&self, id: MessageId, cx: &mut Context<Self>) -> gpui::AnyElement {
+        if self.state.selected().is_some() {
+            return self.render_actions("message-actions", cx).into_any_element();
+        }
+        // The voice follows the visible body. Row actions are available in the dedicated reader.
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .child(
+                hint_button("open-filtered-mail", "Open in its own window", "")
+                    .debug_selector(|| "open-filtered-mail".into())
+                    .on_click(cx.listener(move |this, _, _, cx| this.pop_out(id, cx))),
+            )
+            .when_some(self.read_aloud_button(), |row, button| {
+                row.child(
+                    hint_button(button.name, button.label, "Ctrl Shift U")
+                        .debug_selector(move || button.name.into())
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_read_aloud(cx))),
+                )
+            })
+            .into_any_element()
+    }
+
     pub(super) fn render_message_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let pane = div()
             .id("reading")
@@ -50,7 +74,7 @@ impl MailView {
                         .child("Ctrl+click adds a message, Shift+click selects a range, Esc goes back to one."),
                 );
         }
-        let Some(m) = self.state.selected() else {
+        let Some(m) = self.state.reading() else {
             return pane.items_center().justify_center().text_sm().text_color(Theme::muted()).child("Select a message");
         };
 
@@ -65,11 +89,32 @@ impl MailView {
             .find(|t| t.folders.iter().any(|f| f.id == m.folder_id))
             .map(|t| t.account.config.display_name.clone())
             .unwrap_or_default();
-        let to = if m.to.is_empty() {
-            "to (no recipients)".to_string()
-        } else {
-            format!("to {}", one_line(&m.to.iter().map(|a| a.display().to_string()).collect::<Vec<_>>().join(", ")))
+        let mut recipients = Vec::new();
+        let names = |list: &[rustle_domain::Address]| {
+            one_line(&list.iter().map(|a| a.display().to_string()).collect::<Vec<_>>().join(", "))
         };
+        if !m.to.is_empty() {
+            recipients.push(format!("to {}", names(&m.to)));
+        }
+        if let BodyView::Ready(id, body) = &self.state.body
+            && *id == m.id
+            && !body.cc.is_empty()
+        {
+            recipients.push(format!("cc {}", names(&body.cc)));
+        }
+        if recipients.is_empty() {
+            recipients.push("no visible recipients".to_string());
+        }
+        let to = recipients.join(" · ");
+        let details = div()
+            .flex()
+            .gap_1()
+            .text_xs()
+            .text_color(Theme::muted())
+            .child(format!("{to} · {account} ·"))
+            .child(div().font_family(Theme::mono_family()).child(format_date_long(m.date)));
+        #[cfg(test)]
+        let details = details.debug_selector(move || format!("mail-recipients-{to}"));
 
         let head = div()
             .flex()
@@ -113,20 +158,12 @@ impl MailView {
                                     )
                                     .child(div().text_color(Theme::muted()).child(email)),
                             )
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap_1()
-                                    .text_xs()
-                                    .text_color(Theme::muted())
-                                    .child(format!("{to} · {account} ·"))
-                                    .child(div().font_family(Theme::mono_family()).child(format_date_long(m.date))),
-                            ),
+                            .child(details),
                     ),
             )
-            .child(self.render_actions("message-actions", cx))
-            .when(self.move_menu, |d| d.child(self.render_move_menu(cx)))
-            .when(self.snooze_menu, |d| d.child(self.render_snooze_menu(cx)))
+            .child(self.message_buttons(m.id, cx))
+            .when(count == 1 && self.move_menu, |d| d.child(self.render_move_menu(cx)))
+            .when(count == 1 && self.snooze_menu, |d| d.child(self.render_snooze_menu(cx)))
             .children(self.render_thread_note(cx))
             .child(self.render_body(m.id, cx));
         if !self.shows_page(m.id) {

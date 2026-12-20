@@ -304,6 +304,39 @@ impl WebPane for SystemPane {
         }
     }
 
+    fn check_print_ready(&self, ready: async_channel::Sender<bool>) -> Result<(), String> {
+        // A fixed host script, with only our numeric navigation ID and internal
+        // origin. Never enable page scripts or interpolate mail content here.
+        // Page callbacks (including animation frames) may be suspended while
+        // WebView2 is occluded. Check the actual layout and force a synchronous
+        // raster of each loaded image. No pixel data leaves the document.
+        let script = r#"(() => {
+            if (location.href !== 'PAGE_URL' || document.readyState !== 'complete') return false;
+            const images = Array.from(document.images);
+            for (const image of images) {
+                if (image.loading === 'lazy') image.loading = 'eager';
+            }
+            if (!images.every(image => image.complete && image.naturalWidth > 0)) return false;
+            if (document.documentElement.getBoundingClientRect().width <= 0) return false;
+            if (!images.length) return true;
+            const canvas = document.createElement('canvas');
+            canvas.width = canvas.height = 1;
+            const context = canvas.getContext('2d', {willReadFrequently: true});
+            if (!context) return false;
+            for (const image of images) {
+                context.drawImage(image, 0, 0, 1, 1);
+                context.getImageData(0, 0, 1, 1);
+            }
+            return true;
+        })()"#
+            .replace("PAGE_URL", &format!("{ORIGIN}{PAGE_PATH}?v={}", self.loads));
+        self.view
+            .evaluate_script_with_callback(&script, move |result| {
+                let _ = ready.try_send(result == "true");
+            })
+            .map_err(|e| e.to_string())
+    }
+
     fn print(&mut self) -> Result<(), String> {
         // Runs from the app (ExecuteScript), not from the page: page scripts stay off.
         self.view.print().map_err(|e| e.to_string())
@@ -750,6 +783,54 @@ mod tests {
         unsafe {
             let _ = DestroyWindow(hwnd);
         }
+    }
+
+    #[test]
+    #[ignore = "needs the WebView2 runtime and a desktop session"]
+    fn print_readiness_waits_for_webview2_decoding_and_paint_of_the_current_page() {
+        let (hwnd, parent) = test_window();
+        let dir = tempfile::tempdir().unwrap();
+        let (links, _) = async_channel::unbounded::<FromPage>();
+        let mut pane = SystemPane::create(parent, dir.path().join("webview"), links).unwrap();
+        let mut page = Page {
+            id: 1,
+            html: r#"<!doctype html><img src="/pic?src=ticket">"#.into(),
+            policy: "default-src 'none'; img-src 'self'".into(),
+            files: HashMap::new(),
+        };
+        page.files.insert("/pic?src=ticket".into(), ("image/gif".into(), Arc::new(crate::NOTHING.to_vec())));
+        pane.place(0., 0., 600., 400.);
+        pane.show(&page).unwrap();
+        let (tx, rx) = async_channel::bounded(1);
+        let mut last = None;
+        pump_until("image decoded and painted", &pane, |asked| {
+            if rx.try_recv() == Ok(true) {
+                assert!(asked.iter().any(|a| a == "/pic?src=ticket"));
+                return true;
+            }
+            if last.is_none_or(|t: Instant| t.elapsed() >= Duration::from_millis(100)) {
+                pane.check_print_ready(tx.clone()).unwrap();
+                last = Some(Instant::now());
+            }
+            false
+        });
+        // A new document must never borrow the previous image's ready state.
+        let (tx, rx) = async_channel::bounded(1);
+        page.id = 2;
+        page.html = r#"<!doctype html><img src="/pic?src=broken">"#.into();
+        page.files.insert("/pic?src=broken".into(), ("image/gif".into(), Arc::new(b"invalid image".to_vec())));
+        pane.show(&page).unwrap();
+        pump_until("second image", &pane, |asked| asked.iter().any(|a| a == "/pic?src=broken"));
+        pump_for(Duration::from_millis(800), &pane);
+        for _ in 0..2 {
+            pane.check_print_ready(tx.clone()).unwrap();
+            pump_until("readiness result", &pane, |_| !rx.is_empty());
+            assert!(!rx.try_recv().unwrap());
+            pump_for(Duration::from_millis(100), &pane);
+        }
+        drop(pane);
+        // SAFETY: our own window, made above.
+        unsafe { DestroyWindow(hwnd).unwrap() };
     }
 
     /// Jeroen, Dec 2026: hovering a link, button or picture in a mail shows where it goes.

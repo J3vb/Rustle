@@ -2,7 +2,7 @@
 //! meeting is already in one of the account's calendars.
 
 use rusqlite::{OptionalExtension, params};
-use rustle_domain::{AccountId, CalendarId};
+use rustle_domain::{AccountId, CalendarId, OutboxId};
 
 use crate::{Result, Store};
 
@@ -17,6 +17,28 @@ pub struct InviteAnswer {
     pub answered_at: i64,
 }
 
+/// The original request and validated sender, retained until the calendar write
+/// following SMTP acceptance. An old Outbox entry has no such data.
+pub struct CalendarReply {
+    pub account: AccountId,
+    pub key: String,
+    pub sender: String,
+    pub invite: String,
+    pub answer: String,
+    pub started: bool,
+}
+
+impl InviteAnswer {
+    /// Keep the original meeting/occurrence key for the primary address. An alias
+    /// answers as a separate attendee, even on the same account and occurrence.
+    pub fn key_for(uid: &str, alias: Option<&rustle_domain::Address>) -> String {
+        match alias {
+            Some(a) => format!("{uid}\0ATTENDEE:{}", a.email.trim().to_ascii_lowercase()),
+            None => uid.to_string(),
+        }
+    }
+}
+
 impl Store {
     /// Remember the answer to the meeting with this UID. A newer answer replaces the old one.
     pub fn set_invite_answer(
@@ -27,23 +49,135 @@ impl Store {
         answer: &str,
         now: i64,
     ) -> Result<()> {
-        self.conn().execute(
-            "INSERT INTO invite_answers (account_id, uid, sequence, answer, answered_at) VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT (account_id, uid) DO UPDATE SET sequence = ?3, answer = ?4, answered_at = ?5",
+        let mut conn = self.conn();
+        let tx = crate::write_tx(&mut conn)?;
+        tx.execute(
+            "INSERT INTO invite_answers (account_id, uid, sequence, answer, answered_at)
+             SELECT ?1, ?2, ?3, ?4, ?5 WHERE NOT EXISTS (
+                 SELECT 1 FROM current_invite_answers WHERE account_id = ?1 AND uid = ?2 AND sequence > ?3
+             )
+             ON CONFLICT (account_id, uid) DO UPDATE SET
+                 sequence = ?3, answer = ?4, answered_at = ?5, reply_id = NULL,
+                 calendar_request = NULL, calendar_sender = NULL, calendar_started = 0",
             params![account.0, uid, sequence, answer, now],
         )?;
+        tx.execute(
+            "DELETE FROM pending_invite_answers WHERE account_id = ?1 AND uid = ?2 AND sequence <= ?3",
+            params![account.0, uid, sequence],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
     pub fn invite_answer(&self, account: AccountId, uid: &str) -> Result<Option<InviteAnswer>> {
+        Ok(self.invite_answer_status(account, uid)?.map(|(choice, _)| choice))
+    }
+
+    /// The choice to show on the card and whether it is still in the Outbox.
+    pub fn invite_answer_status(&self, account: AccountId, uid: &str) -> Result<Option<(InviteAnswer, bool)>> {
         Ok(self
             .conn()
             .query_row(
-                "SELECT answer, sequence, answered_at FROM invite_answers WHERE account_id = ?1 AND uid = ?2",
+                "SELECT answer, sequence, answered_at,
+                        EXISTS(SELECT 1 FROM pending_invite_answers p WHERE p.reply_id = a.reply_id)
+                 FROM current_invite_answers a WHERE account_id = ?1 AND uid = ?2",
                 params![account.0, uid],
-                |r| Ok(InviteAnswer { answer: r.get(0)?, sequence: r.get(1)?, answered_at: r.get(2)? }),
+                |r| {
+                    let choice = InviteAnswer { answer: r.get(0)?, sequence: r.get(1)?, answered_at: r.get(2)? };
+                    Ok((choice, r.get(3)?))
+                },
             )
             .optional()?)
+    }
+
+    /// Only confirmed replies can cause a calendar write. An unsent replacement
+    /// can still be cancelled, so it must not discard this work.
+    pub fn delivered_calendar_replies(&self) -> Result<Vec<OutboxId>> {
+        let conn = self.conn();
+        let sql = "SELECT reply_id FROM invite_answers WHERE calendar_request IS NOT NULL ORDER BY reply_id";
+        let mut query = conn.prepare(sql)?;
+        let ids = query.query_map([], |r| Ok(OutboxId(r.get(0)?)))?;
+        Ok(ids.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn calendar_reply(&self, id: OutboxId) -> Result<Option<CalendarReply>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT account_id, uid, calendar_sender, calendar_request, answer, calendar_started
+                 FROM invite_answers WHERE reply_id = ?1 AND calendar_request IS NOT NULL",
+                [id.0],
+                |r| {
+                    Ok(CalendarReply {
+                        account: AccountId(r.get(0)?),
+                        key: r.get(1)?,
+                        sender: r.get(2)?,
+                        invite: r.get(3)?,
+                        answer: r.get(4)?,
+                        started: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Claim immediately before PUT. If the process dies afterwards, the server
+    /// may have accepted the write. Never replay that PUT blindly on restart.
+    pub fn start_calendar_reply(&self, account: AccountId, uid: &str, id: OutboxId) -> Result<bool> {
+        self.durable(|conn| {
+            let changed = conn.execute(
+                "UPDATE invite_answers SET calendar_started = 1
+                 WHERE account_id = ?1 AND uid = ?2 AND reply_id = ?3
+                   AND calendar_request IS NOT NULL AND calendar_started = 0",
+                params![account.0, uid, id.0],
+            )?;
+            Ok(changed == 1)
+        })
+    }
+
+    /// A decline can be reconsidered once a complete server read has checked
+    /// for the effects of any earlier PUT. Never reopen another answer's claim.
+    pub fn resume_calendar_decline(&self, id: OutboxId) -> Result<bool> {
+        self.durable(|conn| {
+            let changed = conn.execute(
+                "UPDATE invite_answers SET calendar_started = 0
+                 WHERE reply_id = ?1 AND answer = 'declined' AND calendar_request IS NOT NULL AND calendar_started = 1",
+                [id.0],
+            )?;
+            Ok(changed == 1)
+        })
+    }
+
+    pub fn pending_calendar_declines(&self, account: AccountId) -> Result<Vec<OutboxId>> {
+        let conn = self.conn();
+        let mut query = conn.prepare(
+            "SELECT reply_id FROM invite_answers WHERE account_id = ?1 AND answer = 'declined'
+             AND calendar_request IS NOT NULL AND calendar_started = 1 ORDER BY reply_id",
+        )?;
+        let ids = query.query_map([account.0], |r| Ok(OutboxId(r.get(0)?)))?;
+        Ok(ids.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// A newer delivered reply might have replaced this one during the PUT.
+    pub fn finish_calendar_reply(&self, id: OutboxId) -> Result<bool> {
+        self.durable(|conn| {
+            let changed = conn.execute(
+                "UPDATE invite_answers SET calendar_request = NULL, calendar_sender = NULL, calendar_started = 0
+                 WHERE reply_id = ?1 AND calendar_request IS NOT NULL",
+                [id.0],
+            )?;
+            Ok(changed == 1)
+        })
+    }
+
+    /// Was calendar work deferred until delivery? Older versions may have
+    /// already written to the calendar before this Outbox entry is deleted.
+    pub fn calendar_reply_deferred(&self, id: OutboxId) -> Result<bool> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM pending_invite_answers WHERE reply_id = ?1 AND calendar_request IS NOT NULL)",
+            [id.0],
+            |r| r.get(0),
+        )?)
     }
 
     /// True when one of the account's calendars holds an event with this UID.
@@ -54,34 +188,36 @@ impl Store {
     /// The stored event file with this UID in one of the account's calendars:
     /// calendar, file address, etag and text.
     pub fn event_by_uid(&self, account: AccountId, uid: &str) -> Result<Option<(CalendarId, String, String, String)>> {
+        self.event_by_uid_where(account, uid, |_, _, _| true)
+    }
+
+    /// The first stored event file with this UID that passes a caller's snapshot and meeting checks.
+    /// The predicate runs while the store connection is held.
+    pub fn event_by_uid_where(
+        &self,
+        account: AccountId,
+        uid: &str,
+        mut eligible: impl FnMut(CalendarId, &str, &str) -> bool,
+    ) -> Result<Option<(CalendarId, String, String, String)>> {
         let uid = uid.trim();
         if uid.is_empty() || uid == MULTI_UID_SENTINEL {
             return Ok(None);
         }
         let conn = self.conn();
-        let fast = conn
-            .query_row(
-                "SELECT o.calendar_id, o.url, o.etag, o.ics FROM calendar_objects o JOIN calendars c ON c.id = o.calendar_id
-                 WHERE c.account_id = ?1 AND c.source = 'dav' AND o.uid = ?2 ORDER BY c.id, o.url LIMIT 1",
-                params![account.0, uid],
-                |r| Ok((CalendarId(r.get(0)?), r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)),
-            )
-            .optional()?;
-        if fast.is_some() {
-            return Ok(fast);
-        }
-        // Fallback only for rare DAV resources that bundle multiple distinct UIDs in one .ics file.
         let mut stmt = conn.prepare(
             "SELECT o.calendar_id, o.url, o.etag, o.ics FROM calendar_objects o JOIN calendars c ON c.id = o.calendar_id
              WHERE c.account_id = ?1 AND c.source = 'dav' AND o.uid = ?2 ORDER BY c.id, o.url",
         )?;
-        let rows = stmt.query_map(params![account.0, MULTI_UID_SENTINEL], |r| {
-            Ok((CalendarId(r.get(0)?), r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
-        })?;
-        for row in rows {
-            let row = row?;
-            if ics_has_uid(&row.3, uid) {
-                return Ok(Some(row));
+        // Normally a file holds one UID. Check bundled files only after the indexed matches.
+        for (indexed_uid, bundled) in [(uid, false), (MULTI_UID_SENTINEL, true)] {
+            let rows = stmt.query_map(params![account.0, indexed_uid], |r| {
+                Ok((CalendarId(r.get(0)?), r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
+            })?;
+            for row in rows {
+                let row = row?;
+                if (!bundled || ics_has_uid(&row.3, uid)) && eligible(row.0, &row.1, &row.3) {
+                    return Ok(Some(row));
+                }
             }
         }
         Ok(None)
@@ -106,33 +242,34 @@ pub(crate) fn extract_ics_uid(ics: &str) -> String {
     found.unwrap_or_default()
 }
 
-/// Populate `calendar_objects.uid` for existing rows, once: after migration 33 added the
-/// column and after 35 cleared the ones a reminder's UID had spoiled. `from` is the
-/// version the database had before it was opened.
-pub(crate) fn backfill_calendar_uids(conn: &mut rusqlite::Connection, from: u32) -> Result<()> {
-    if from >= 35 {
-        return Ok(());
-    }
-    let missing: Vec<(i64, String)> = {
-        let mut stmt = conn.prepare("SELECT id, ics FROM calendar_objects WHERE uid IS NULL")?;
-        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
-    };
-    if missing.is_empty() {
-        return Ok(());
-    }
-    let tx = crate::write_tx(conn)?;
-    {
-        let mut upd = tx.prepare("UPDATE calendar_objects SET uid = ?2 WHERE id = ?1 AND uid IS NULL")?;
-        for (id, ics) in &missing {
-            upd.execute(params![id, extract_ics_uid(ics)])?;
+/// Backfill in the migration transaction so a crash cannot advance the schema
+/// version without its index data. Bound memory even on a large calendar.
+pub(crate) fn backfill_calendar_uids(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    let query = "SELECT id, ics FROM calendar_objects WHERE uid IS NULL AND id > ?1 ORDER BY id LIMIT 128";
+    let mut read = tx.prepare(query)?;
+    let mut update = tx.prepare("UPDATE calendar_objects SET uid = ?2 WHERE id = ?1")?;
+    let mut last = i64::MIN;
+    loop {
+        let batch: Vec<(i64, String)> =
+            read.query_map([last], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        if batch.is_empty() {
+            break;
+        }
+        for (id, ics) in batch {
+            update.execute(params![id, extract_ics_uid(&ics)])?;
+            last = id;
         }
     }
-    tx.commit()?;
     Ok(())
 }
 
 /// Unfolded `UID` property values in `ics` (handling CRLF, LF, and bare CR line endings).
 fn ics_uids(ics: &str) -> Vec<String> {
+    ics_values(ics, "UID")
+}
+
+/// Unfold properties and skip quoted parameters, including colons in names.
+pub(crate) fn ics_values(ics: &str, property: &str) -> Vec<String> {
     let normalized = ics.replace("\r\n", "\n").replace('\r', "\n");
     // Components open around each line: a reminder (VALARM, RFC 9074) and the time zone
     // parts can have a UID of their own, which is not the event's.
@@ -173,7 +310,7 @@ fn ics_uids(ics: &str) -> Vec<String> {
             })?;
             let head = &line[..colon];
             let name = head.split(';').next().unwrap_or("").trim();
-            if name.eq_ignore_ascii_case("UID") {
+            if name.eq_ignore_ascii_case(property) {
                 let value = line[colon + 1..].trim();
                 (!value.is_empty()).then(|| value.to_string())
             } else {

@@ -157,6 +157,13 @@ fn sent_mail_waits_in_the_outbox_and_the_window_shows_it(cx: &mut TestAppContext
     view.read_with(cx, |v, _| assert_eq!(v.state.status, Status::Ok("Sending…".into())));
     assert!(cx.debug_bounds("outbox-button").is_some());
 
+    // Follow the worker's admission step before advancing to the send attempt.
+    let due = store.outbox_next_due().unwrap().unwrap();
+    assert!(store.outbox_due(due - 1).unwrap().is_empty());
+    assert!(!store.outbox_claim(id).unwrap());
+    store.outbox_persist_undo_delays().unwrap();
+    assert_eq!(store.outbox_due(due).unwrap()[0].id, id);
+
     // The server cannot be reached: it stays, and the window says so.
     assert!(store.outbox_claim(id).unwrap());
     store.outbox_failed(id, OutboxState::Waiting, "server: no connection", i64::MAX / 2).unwrap();
@@ -343,6 +350,19 @@ fn a_reply_draft_keeps_its_thread_bcc_and_signature(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_drafts_list_mentions_a_possible_server_copy(cx: &mut TestAppContext) {
+    use rustle_domain::DraftContent;
+
+    let store = store_with_mail();
+    let account = store.list_accounts().unwrap()[0].id;
+    store.save_draft(None, account, &DraftContent { subject: "Plans".into(), ..Default::default() }).unwrap();
+    let (_view, _rec, cx) = open_with(cx, store);
+    click(cx, "drafts-button");
+    let note = "Saved on this computer. A copy may also be saved in your account’s Drafts folder.";
+    assert_eq!(drawn(cx, &["draft-0", note]), ["draft-0", note]);
+}
+
+#[gpui::test]
 fn a_draft_can_be_deleted_from_the_list_after_asking(cx: &mut TestAppContext) {
     use rustle_domain::DraftContent;
     let store = store_with_mail();
@@ -366,4 +386,87 @@ fn a_draft_can_be_deleted_from_the_list_after_asking(cx: &mut TestAppContext) {
     cx.simulate_click(delete, Modifiers::none());
     assert!(stored_drafts(&view, cx).is_empty());
     assert!(cx.debug_bounds("drafts").is_none(), "nothing left, so the list closes");
+}
+
+#[gpui::test]
+fn unavailable_legacy_attachments_need_a_choice_before_send_or_server_copy(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let account = store.list_accounts().unwrap()[0].id;
+    let content = rustle_domain::DraftContent {
+        kind: "forward".into(),
+        to: "anna@example.be".into(),
+        subject: "Invoice".into(),
+        attachment_names: vec!["invoice.pdf".into()],
+        ..Default::default()
+    };
+    let id = store.save_draft(None, account, &content).unwrap();
+    let (view, rec, cx) = open_with(cx, store.clone());
+    view.update(cx, |v, cx| v.resume_draft(id, cx));
+    cx.run_until_parked();
+    rec.take();
+    cx.simulate_keystrokes("ctrl-enter ctrl-enter");
+    assert!(rec.take().is_empty());
+    cx.simulate_keystrokes("escape");
+    assert!(rec.take().is_empty(), "never upload an incomplete draft");
+    assert_eq!(store.get_draft(id).unwrap().unwrap().content.attachment_names, ["invoice.pdf"]);
+    view.update(cx, |v, cx| v.resume_draft(id, cx));
+    cx.run_until_parked();
+    let remove = center(cx, "remove-unavailable");
+    cx.simulate_click(remove, Modifiers::none());
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("checked.pdf");
+    std::fs::write(&file, b"checked").unwrap();
+    let compose = compose_of(&view, cx).unwrap();
+    compose.update(cx, |c, cx| c.add_files([file.clone()], cx));
+    cx.simulate_keystrokes("ctrl-enter");
+    match &rec.take()[..] {
+        [Command::Send { draft, .. }] => {
+            assert_eq!(draft.files, [file]);
+            assert!(draft.attachments_from.is_none());
+            assert!(draft.saved_attachments.is_empty());
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[gpui::test]
+fn changing_and_reopening_a_message_keeps_the_saved_copy_until_removed(cx: &mut TestAppContext) {
+    use rustle_domain::{OutgoingAttachment, OutgoingDraft};
+
+    let store = store_with_mail();
+    let account = store.list_accounts().unwrap()[0].id;
+    let mail = OutgoingDraft {
+        to: vec!["anna@example.be".into()],
+        subject: "Plans".into(),
+        files: vec!["missing.pdf".into()],
+        ..Default::default()
+    };
+    let part = OutgoingAttachment { filename: "missing.pdf".into(), mime: "application/pdf".into(), data: vec![1] };
+    let id = store.outbox_add_with_attachments(account, &mail, None, &[part]).unwrap();
+    let (view, rec, cx) = open_with(cx, store.clone());
+    view.update(cx, |v, cx| v.outbox_edit(id, cx));
+    cx.run_until_parked();
+    rec.take();
+    cx.simulate_keystrokes("escape");
+    let saved = store.list_drafts().unwrap().remove(0);
+    assert_eq!(saved.content.saved_attachments.len(), 1);
+    assert!(saved.content.files.is_empty());
+    match &rec.take()[..] {
+        [Command::SaveDraftOnServer { draft, .. }] => {
+            assert_eq!(draft.saved_attachments, saved.content.saved_attachments);
+        }
+        other => panic!("{other:?}"),
+    }
+    view.update(cx, |v, cx| v.resume_draft(saved.id, cx));
+    cx.run_until_parked();
+    let remove = center(cx, "remove-copy-0");
+    cx.simulate_click(remove, Modifiers::none());
+    cx.simulate_keystrokes("ctrl-enter");
+    match &rec.take()[..] {
+        [Command::Send { draft, .. }] => {
+            assert!(draft.files.is_empty());
+            assert!(draft.saved_attachments.is_empty());
+        }
+        other => panic!("{other:?}"),
+    }
 }

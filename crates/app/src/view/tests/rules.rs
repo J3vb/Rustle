@@ -73,6 +73,79 @@ fn rules_can_be_turned_off_and_deleted_and_escape_closes(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+fn saving_a_rule_left_open_during_sync_cannot_restore_a_replaced_destination(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let account = store.list_accounts().unwrap()[0].id;
+    let work = store.upsert_folder(account, "Work", Some("/"), None).unwrap();
+    store.set_uid_validity(work, 7).unwrap();
+    let id = store
+        .save_rule(&rustle_domain::Rule {
+            id: None,
+            account,
+            field: RuleField::Subject,
+            contains: "plan".into(),
+            action: RuleAction::Move(work),
+            enabled: true,
+        })
+        .unwrap();
+    let (view, _rec, cx) = open_with(cx, store.clone());
+    let name: &'static str = Box::leak(format!("account-{}", account.0).into_boxed_str());
+    right_click(cx, name);
+    pick(cx, "menu-rules");
+    click(cx, "rule-edit-0");
+    assert!(store.set_uid_validity(work, 8).unwrap());
+    click(cx, "rule-save");
+    assert!(cx.debug_bounds("rules-problem").is_some());
+    let rule = &stored_rules(&view, cx)[0];
+    assert_eq!(rule.id, Some(id));
+    assert_eq!(rule.action, RuleAction::DetachedMove);
+    assert!(!rule.enabled);
+    assert_eq!(store.detached_move_paths(account).unwrap()[&id], "Work");
+}
+
+#[gpui::test]
+fn saving_a_trash_rule_left_open_during_sync_keeps_it_paused(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let account = store.list_accounts().unwrap()[0].id;
+    let trash = store.upsert_folder(account, "Trash", Some("/"), Some(rustle_domain::FolderRole::Trash)).unwrap();
+    store.set_uid_validity(trash, 7).unwrap();
+    let id = store
+        .save_rule(&rustle_domain::Rule {
+            id: None,
+            account,
+            field: RuleField::Subject,
+            contains: "offer".into(),
+            action: RuleAction::Trash,
+            enabled: true,
+        })
+        .unwrap();
+    let (view, rec, cx) = open_with(cx, store.clone());
+    let name: &'static str = Box::leak(format!("account-{}", account.0).into_boxed_str());
+    right_click(cx, name);
+    pick(cx, "menu-rules");
+    click(cx, "rule-edit-0");
+    assert!(store.set_uid_validity(trash, 8).unwrap());
+    rec.events.try_send(Event::FoldersRefreshed { account }).unwrap();
+    cx.run_until_parked();
+    assert!(!stored_rules(&view, cx)[0].enabled);
+    click(cx, "rule-save");
+    assert!(cx.debug_bounds("rules-problem").is_some());
+    let rule = &stored_rules(&view, cx)[0];
+    assert_eq!(rule.id, Some(id));
+    assert_eq!(rule.action, RuleAction::Trash);
+    assert!(!rule.enabled);
+
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    right_click(cx, name);
+    pick(cx, "menu-rules");
+    click(cx, "rule-toggle-0");
+    assert!(stored_rules(&view, cx)[0].enabled);
+}
+
+#[gpui::test]
 fn the_engine_answer_is_shown_in_the_status_bar(cx: &mut TestAppContext) {
     let (view, rec, cx) = open_with(cx, store_with_mail());
     let inbox = view.read_with(cx, |v, _| v.state.selected_folder.unwrap());

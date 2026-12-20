@@ -301,3 +301,393 @@ async fn a_click_right_after_mark_folder_read_has_the_last_word() {
     assert!(!s.server.flags("INBOX", uid).unwrap().seen, "the last click was unread");
     assert!(!s.store.message_flags(m.id).unwrap().seen);
 }
+
+#[tokio::test]
+async fn a_move_waits_for_a_flag_requested_before_it() {
+    let s = setup();
+    s.server.add_folder("Archive", Some(FolderRole::Archive));
+    s.server.deliver("INBOX", "A", "a@example.com", 100);
+    s.sync().await;
+    let pool = s.pool();
+    let ids = [s.first_inbox_message().id];
+    let flag = pool.start_flags(ids[0], rustle_engine::FlagChange { flagged: Some(true), ..Default::default() });
+    let moving = pool.move_messages(&ids, folder_id(&s, "Archive"));
+    let (moved, flagged) = tokio::join!(biased; moving, pool.send_flags(flag));
+    flagged.unwrap();
+    moved.unwrap();
+    assert!(s.server.flags("Archive", 1).unwrap().flagged);
+}
+
+#[tokio::test]
+async fn only_acknowledged_flags_reach_other_gmail_labels() {
+    let s = setup();
+    s.server.add_folder("All", Some(FolderRole::All));
+    for path in ["INBOX", "All"] {
+        s.server.deliver(path, "A", "a@example.com", 100);
+    }
+    s.sync().await;
+    s.server.slow_open(Some(Duration::from_millis(20)));
+    s.server.fail_stores_after(1);
+    let pool = s.pool();
+    let id = s.first_inbox_message().id;
+    let first = pool.start_flags(id, read());
+    let second = pool.start_flags(id, rustle_engine::FlagChange { flagged: Some(true), ..Default::default() });
+    let (seen, rejected) = tokio::join!(pool.send_flags(first), pool.send_flags(second));
+    seen.unwrap();
+    assert!(rejected.is_err());
+    let copy = s.store.list_messages(folder_id(&s, "All"), 1, 0).unwrap();
+    assert!(copy[0].flags.seen && !copy[0].flags.flagged);
+    assert_eq!(copy[0].flags, s.store.message_flags(id).unwrap());
+}
+
+#[tokio::test]
+async fn mark_folder_read_includes_older_mail_and_leaves_snoozes_and_new_deliveries_alone() {
+    let s = setup();
+    for date in 1..=5 {
+        s.server.deliver("INBOX", "A", "a@example.com", date);
+    }
+    s.sync_with(&SyncOptions { initial_window: 2, ..Default::default() }).await;
+    let inbox = s.inbox().id;
+    let snoozed = s.first_inbox_message();
+    s.store.snooze(&[snoozed.id], i64::MAX).unwrap();
+    let later = s.server.deliver("INBOX", "After the sync", "a@example.com", 6);
+    let report = s.pool().mark_folder_read(inbox).await;
+    assert!(report.error.is_none());
+    assert_eq!(report.changed, 4);
+    assert_eq!(s.store.list_uids(inbox).unwrap(), [4, 5]);
+    for uid in 1..=5 {
+        assert_eq!(s.server.flags("INBOX", uid).unwrap().seen, uid != snoozed.uid);
+    }
+    assert!(!s.server.flags("INBOX", later).unwrap().seen);
+    s.server.set_flags("INBOX", 1, Flags::default());
+    assert_eq!(s.inbox().unread, 0);
+    assert_eq!(s.pool().mark_folder_read(inbox).await.changed, 1, "no local unread mail");
+    assert!(s.server.flags("INBOX", 1).unwrap().seen);
+}
+
+#[test]
+fn an_offline_wake_returns_unread_once_and_retries_after_restarting() {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let s = setup();
+    let uid = s.server.deliver("INBOX", "A", "a@example.com", 100);
+    let read = Flags { seen: true, ..Default::default() };
+    s.server.set_flags("INBOX", uid, read);
+    rt.block_on(s.sync());
+    let id = s.first_inbox_message().id;
+    s.store.snooze(&[id], 100).unwrap();
+    s.server.unreachable(true);
+    let due = s.store.take_due_snoozes(100).unwrap();
+    assert_eq!(due, [id]);
+    assert!(s.store.take_due_snoozes(101).unwrap().is_empty());
+    assert!(rt.block_on(s.pool().set_flags_many(&due, unread())).error.is_some());
+    assert!(s.store.has_pending_wake(id).unwrap());
+    assert!(!s.store.message_flags(id).unwrap().seen);
+    s.store.update_flags(s.inbox().id, &[(uid, read)], i64::MAX).unwrap();
+    assert!(!s.store.message_flags(id).unwrap().seen, "a stale server answer must not undo the wake");
+
+    s.server.unreachable(false);
+    let handle = watching_engine(&s);
+    handle.send(Command::SyncAccount(s.account.id));
+    wait_until("the server confirmed the wake", || !s.store.has_pending_wake(id).unwrap());
+    assert!(!s.server.flags("INBOX", uid).unwrap().seen);
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn explicit_mark_read_supersedes_a_pending_wake() {
+    let s = setup();
+    let uid = s.server.deliver("INBOX", "A", "a@example.com", 100);
+    s.sync().await;
+    let id = s.first_inbox_message().id;
+    s.store.snooze(&[id], 100).unwrap();
+    s.store.unsnooze(&[id]).unwrap();
+    assert!(s.store.has_pending_wake(id).unwrap());
+    s.pool().set_flags(id, read()).await.unwrap();
+    assert!(s.server.flags("INBOX", uid).unwrap().seen);
+    assert!(!s.store.has_pending_wake(id).unwrap());
+}
+
+#[tokio::test]
+async fn reading_another_label_settles_an_offline_wake_and_allows_later_server_changes() {
+    for bulk in [false, true] {
+        let s = setup();
+        s.server.add_folder("All", Some(FolderRole::All));
+        let uid = s.server.deliver("INBOX", "A", "a@example.com", 100);
+        s.server.deliver("All", "A", "a@example.com", 100);
+        s.sync().await;
+        let inbox = s.first_inbox_message().id;
+        let all = s.store.list_messages(folder_id(&s, "All"), 1, 0).unwrap()[0].id;
+        s.store.snooze(&[inbox], 100).unwrap();
+        s.server.unreachable(true);
+        let due = s.store.take_due_snoozes(100).unwrap();
+        assert!(s.pool().set_flags_many(&due, unread()).await.error.is_some());
+        s.server.unreachable(false);
+
+        let pool = s.pool();
+        let flag = rustle_engine::FlagChange { flagged: Some(true), ..Default::default() };
+        pool.set_flags(all, flag).await.unwrap();
+        assert!(s.store.has_pending_wake(inbox).unwrap());
+        if bulk {
+            assert!(pool.set_flags_many(&[all], read()).await.error.is_none());
+        } else {
+            pool.set_flags(all, read()).await.unwrap();
+        }
+        assert!(s.store.message_flags(inbox).unwrap().seen);
+        assert!(!s.store.has_pending_wake(inbox).unwrap());
+        s.store.apply_unseen_and_flagged(s.inbox().id, &[uid], &[uid], i64::MAX).unwrap();
+        assert!(!s.store.message_flags(inbox).unwrap().seen);
+    }
+}
+
+/// The first change is opening the folder. Both other changes already know
+/// their UIDs, but will get a connection only after the account has moved.
+#[tokio::test(start_paused = true)]
+async fn pending_flags_do_not_follow_identical_uids_to_a_new_server() {
+    let mut s = setup();
+    let uid = s.server.deliver("INBOX", "Original", "a@example.com", 100);
+    s.sync().await;
+    let old = s.inbox();
+    let id = s.first_inbox_message().id;
+    let pool = s.pool();
+    s.server.slow_open(Some(Duration::from_secs(10)));
+    let first = pool.set_flags(id, rustle_engine::FlagChange { answered: Some(true), ..Default::default() });
+    let click = pool.set_flags(id, rustle_engine::FlagChange { flagged: Some(true), ..Default::default() });
+    let ids = [id];
+    let bulk = pool.set_flags_many(&ids, read());
+    tokio::pin!(first, click, bulk);
+    assert!(futures::poll!(&mut first).is_pending());
+    assert!(futures::poll!(&mut click).is_pending());
+    assert!(futures::poll!(&mut bulk).is_pending());
+    assert_eq!(pool.flag_changes_on_their_way(id), 3);
+
+    let mut config = s.account.config.clone();
+    config.imap.host = "other.example.org".into();
+    s.store.set_servers(s.account.id, &config.imap, &config.smtp).unwrap();
+    pool.forget(s.account.id).await;
+    s.account = s.store.get_account(s.account.id).unwrap();
+    s.server.slow_open(None);
+    s.server.remove_folder("INBOX");
+    s.server.add_folder("INBOX", Some(FolderRole::Inbox));
+    assert_eq!(s.server.deliver("INBOX", "Unrelated", "b@example.com", 200), uid);
+    s.sync().await;
+    assert_eq!(s.inbox().uid_validity, old.uid_validity);
+    assert_ne!(s.inbox().id, old.id);
+
+    assert!(first.await.is_err());
+    assert!(click.await.is_err());
+    let report = bulk.await;
+    assert!(report.error.is_some());
+    assert_eq!(report.changed, 0);
+    assert_eq!(pool.flag_changes_on_their_way(id), 0);
+    let new = s.first_inbox_message();
+    assert_eq!(s.server.flags("INBOX", uid), Some(Flags::default()));
+    assert_eq!(new.flags, Flags::default());
+    assert_eq!(pool.set_flags_many(&[new.id], read()).await.changed, 1);
+    assert!(s.server.flags("INBOX", uid).unwrap().seen);
+}
+
+/// A lost connection makes the pool retry. The old name can already
+/// identify another mailbox by the time the replacement connects.
+#[tokio::test(start_paused = true)]
+async fn a_retry_after_rename_leaves_the_old_path_alone() {
+    let s = setup();
+    s.server.add_folder("Work", None);
+    let uid = s.server.deliver("Work", "Original", "a@example.com", 100);
+    s.sync().await;
+    let id = s.store.list_messages(folder_id(&s, "Work"), 1, 0).unwrap()[0].id;
+    let pool = s.pool();
+    pool.fetch_body(id).await.unwrap();
+    let before = s.server.connect_count();
+    s.server.slow_open(Some(Duration::from_secs(10)));
+    s.server.lose_connection_on("Work", 1);
+    let change = pool.set_flags(id, read());
+    tokio::pin!(change);
+    assert!(futures::poll!(&mut change).is_pending());
+
+    s.store.rename_folder(s.account.id, "Work", "Renamed", "/").unwrap();
+    s.server.add_folder("Renamed", None);
+    assert_eq!(s.server.deliver("Renamed", "Original", "a@example.com", 100), uid);
+    s.server.slow_open(None);
+    assert!(change.await.is_err());
+    assert_eq!(s.server.connect_count(), before + 1);
+    assert!(!s.server.flags("Work", uid).unwrap().seen);
+    assert!(!s.store.message_flags(id).unwrap().seen);
+    assert!(pool.set_flags(id, read()).await.unwrap().seen);
+    assert!(s.server.flags("Renamed", uid).unwrap().seen);
+}
+
+#[tokio::test]
+async fn an_interrupted_rename_blocks_only_its_own_part_of_a_bulk_change() {
+    let s = setup();
+    s.server.add_folder("Work", None);
+    let work_uid = s.server.deliver("Work", "Original", "a@example.com", 100);
+    let inbox_uid = s.server.deliver("INBOX", "Other", "b@example.com", 200);
+    s.sync().await;
+    let work = s.store.folder(folder_id(&s, "Work")).unwrap();
+    let id = s.store.list_messages(work.id, 1, 0).unwrap()[0].id;
+    let pool = s.pool();
+    s.store.begin_folder_rename(&work, "temporary").unwrap();
+    let report = pool.set_flags_many(&[id, s.first_inbox_message().id], read()).await;
+    assert!(report.error.is_some());
+    assert_eq!(report.changed, 1);
+    assert!(!s.store.message_flags(id).unwrap().seen);
+    assert!(!s.server.flags("Work", work_uid).unwrap().seen);
+    assert!(s.server.flags("INBOX", inbox_uid).unwrap().seen);
+    s.store.finish_folder_rename(work.id, "temporary", false).unwrap();
+    assert!(pool.set_flags(id, read()).await.unwrap().seen);
+    assert!(s.server.flags("Work", work_uid).unwrap().seen);
+}
+
+#[tokio::test]
+async fn same_folder_message_id_collision_cannot_acknowledge_another_wake() {
+    for bulk in [false, true] {
+        let s = setup();
+        s.server.add_folder("All", Some(FolderRole::All));
+        let deliver = |recipient: &str| {
+            let raw = b"Message-ID: <collision@example.org>\r\nSubject: Notice\r\n\r\nHello";
+            let uid = s.server.deliver_with_raw("INBOX", "Notice", "a@example.org", 100, raw.to_vec());
+            s.server.set_recipient("INBOX", uid, recipient);
+            s.server.set_flags("INBOX", uid, Flags { seen: true, ..Default::default() });
+            uid
+        };
+        let a = deliver("first@example.org");
+        let b = deliver("second@example.org");
+        s.sync().await;
+        let mail = s.store.list_messages(s.inbox().id, 10, 0).unwrap();
+        let find = |uid| mail.iter().find(|m| m.uid == uid).unwrap();
+        assert_eq!(find(a).message_id_header.as_deref(), Some("<collision@example.org>"));
+        assert_eq!(find(a).message_id_header, find(b).message_id_header);
+        let (first, second) = (find(a).id, find(b).id);
+        s.store.snooze(&[first], 100).unwrap();
+        s.server.unreachable(true);
+        let due = s.store.take_due_snoozes(100).unwrap();
+        assert!(s.pool().set_flags_many(&due, unread()).await.error.is_some());
+        s.server.unreachable(false);
+        let pool = s.pool();
+        if bulk {
+            assert!(pool.set_flags_many(&[second], unread()).await.error.is_none());
+        } else {
+            pool.set_flags(second, unread()).await.unwrap();
+        }
+        assert!(s.store.has_pending_wake(first).unwrap());
+        assert!(s.server.flags("INBOX", a).unwrap().seen);
+        assert!(pool.set_flags_many(&[first], unread()).await.error.is_none());
+        assert!(!s.store.has_pending_wake(first).unwrap());
+        assert!(!s.server.flags("INBOX", a).unwrap().seen);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_queued_wake_follows_the_uid_returned_after_a_refused_delete() {
+    let s = setup();
+    s.server.add_folder("Trash", Some(FolderRole::Trash));
+    s.server.add_folder("Work", None);
+    for path in ["INBOX", "Work"] {
+        let uid = s.server.deliver(path, path, "a@example.org", 100);
+        s.server.set_flags(path, uid, Flags { seen: true, ..Default::default() });
+    }
+    s.sync().await;
+    let work = folder_id(&s, "Work");
+    let first = s.first_inbox_message().id;
+    let second = s.store.list_messages(work, 1, 0).unwrap()[0].id;
+    s.store.snooze(&[first, second], 100).unwrap();
+    let due = s.store.take_due_snoozes(100).unwrap();
+    assert_eq!(due, [first, second]);
+
+    // The batch already knows both UIDs but is still opening the first mailbox.
+    let pool = s.pool();
+    s.server.slow_open(Some(Duration::from_secs(10)));
+    let wakes = pool.set_flags_many(&due, unread());
+    tokio::pin!(wakes);
+    assert!(futures::poll!(&mut wakes).is_pending());
+    s.server.slow_open(None);
+    s.server.refuse_folder_delete();
+    assert!(s.pool().delete_folder(work).await.is_err());
+    let returned = s.store.message_location(second).unwrap().uid;
+    assert_eq!(returned, 2);
+    assert_eq!(s.server.uids("Work"), [returned]);
+
+    assert!(wakes.await.error.is_none());
+    assert!(!s.server.flags("Work", returned).unwrap().seen);
+    assert!(s.store.pending_wakes(s.account.id).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_different_recipient_in_another_folder_cannot_confirm_a_wake() {
+    for bulk in [false, true] {
+        let s = setup();
+        s.server.add_folder("All", Some(FolderRole::All));
+        s.server.add_folder("Work", None);
+        for (path, recipient) in [("INBOX", "one@example.org"), ("Work", "two@example.org")] {
+            let raw = b"Message-ID: <collision@example.org>\r\n\r\nHello";
+            let uid = s.server.deliver_with_raw(path, "Notice", "a@example.org", 100, raw.to_vec());
+            s.server.set_recipient(path, uid, recipient);
+            s.server.set_flags(path, uid, Flags { seen: true, ..Default::default() });
+        }
+        s.sync().await;
+        let first = s.first_inbox_message();
+        let other = &s.store.list_messages(folder_id(&s, "Work"), 1, 0).unwrap()[0];
+        assert_eq!(first.message_id_header.as_deref(), Some("<collision@example.org>"));
+        assert_eq!(first.message_id_header, other.message_id_header);
+        s.store.snooze(&[first.id], 100).unwrap();
+        s.server.unreachable(true);
+        let due = s.store.take_due_snoozes(100).unwrap();
+        assert!(s.pool().set_flags_many(&due, unread()).await.error.is_some());
+        s.server.unreachable(false);
+
+        let pool = s.pool();
+        if bulk {
+            assert!(pool.set_flags_many(&[other.id], unread()).await.error.is_none());
+        } else {
+            pool.set_flags(other.id, unread()).await.unwrap();
+        }
+        assert!(!s.server.flags("Work", other.uid).unwrap().seen);
+        assert!(s.server.flags("INBOX", first.uid).unwrap().seen);
+        assert_eq!(s.store.pending_wakes(s.account.id).unwrap(), [first.id]);
+        assert!(pool.set_flags_many(&due, unread()).await.error.is_none());
+        assert!(!s.server.flags("INBOX", first.uid).unwrap().seen);
+    }
+}
+
+#[tokio::test]
+async fn a_refused_flag_click_keeps_the_flag_set_by_an_earlier_rule() {
+    let s = setup();
+    let uid = s.server.deliver("INBOX", "Invoice", "a@example.org", 1);
+    s.sync().await;
+    s.store
+        .save_rule(&rustle_domain::Rule {
+            id: None,
+            account: s.account.id,
+            field: rustle_domain::RuleField::Subject,
+            contains: "Invoice".into(),
+            action: rustle_domain::RuleAction::Flag,
+            enabled: true,
+        })
+        .unwrap();
+    let mail = s.first_inbox_message().id;
+    let inbox = s.inbox().id;
+    let pool = s.pool();
+    s.server.slow_open(Some(Duration::from_millis(20)));
+    s.server.fail_stores_after(1);
+    let rule = rustle_engine::rules::on_folder(&s.store, &pool, inbox);
+    tokio::pin!(rule);
+    assert!(futures::poll!(&mut rule).is_pending());
+    assert_eq!(pool.flag_changes_on_their_way(mail), 1);
+    assert!(!s.store.message_flags(mail).unwrap().flagged);
+    assert!(!s.server.flags("INBOX", uid).unwrap().flagged);
+
+    let click = pool.set_flags(mail, rustle_engine::FlagChange { flagged: Some(true), ..Default::default() });
+    tokio::pin!(click);
+    assert!(futures::poll!(&mut click).is_pending());
+    assert_eq!(pool.flag_changes_on_their_way(mail), 2);
+    assert!(s.store.message_flags(mail).unwrap().flagged);
+
+    let (report, click) = tokio::join!(rule, click);
+    let report = report.unwrap();
+    assert_eq!(report.error, None);
+    assert_eq!(report.acted, 1);
+    assert!(click.is_err());
+    assert!(s.server.flags("INBOX", uid).unwrap().flagged);
+    assert!(s.store.message_flags(mail).unwrap().flagged);
+    assert_eq!(pool.flag_changes_on_their_way(mail), 0);
+}

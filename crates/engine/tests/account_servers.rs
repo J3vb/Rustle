@@ -193,7 +193,9 @@ async fn servers_and_password_change_together_or_not_at_all() {
     let mut own = preset(Provider::Custom, "me@example.org", "Me");
     own.imap = ServerConfig { host: "imap.example.org".into(), port: 993, security: Security::Tls };
     own.smtp = ServerConfig { host: "smtp.example.org".into(), port: 587, security: Security::StartTls };
-    let id = w.setup().add(own.clone(), Some(Secret::new("old-pw"))).await.unwrap();
+    // An account created before passwords were bound to its servers.
+    let id = w.store.insert_account(&own).unwrap();
+    w.secrets.set(id, SecretKind::Password, "old-pw").unwrap();
     let imap = ServerConfig { host: "mail.example.org".into(), port: 993, security: Security::Tls };
     let smtp = ServerConfig { host: "mail.example.org".into(), port: 465, security: Security::Tls };
 
@@ -203,4 +205,157 @@ async fn servers_and_password_change_together_or_not_at_all() {
     let cfg = w.store.get_account(id).unwrap().config;
     assert_eq!((cfg.imap, cfg.smtp), (own.imap, own.smtp), "the old servers stay");
     assert_eq!(w.secrets.get(id, SecretKind::Password).unwrap().as_deref(), Some("old-pw"));
+}
+
+#[tokio::test]
+async fn a_restored_database_can_reuse_an_account_id_without_reusing_its_password() {
+    use rustle_accounts::{CredentialSource, Credentials, SecretKind, SecretStore};
+
+    for same_servers in [true, false] {
+        let mut w = world();
+        let mut cfg = telenet();
+        cfg.provider = Provider::Custom;
+        let id = w.setup().add(cfg.clone(), Some(Secret::new("first"))).await.unwrap();
+        w.setup().sign_in(id, Some(Secret::new("old")), None).await.unwrap();
+        w.secrets.set(id, SecretKind::Password, "legacy").unwrap();
+
+        // Restore a snapshot from before the first account was added, keeping the same keyring.
+        w.store = Store::open_in_memory().unwrap();
+        cfg.email = "other@example.org".into();
+        cfg.username.clone_from(&cfg.email);
+        if !same_servers {
+            cfg.imap.host = "imap.example.org".into();
+        }
+
+        let added = w.setup().add(cfg, Some(Secret::new("new"))).await.unwrap();
+        assert_eq!(added, id);
+        let account = w.store.get_account(added).unwrap();
+        assert_eq!(w.creds.credentials(&account).await.unwrap(), Credentials::Password("new".into()));
+        assert!(w.secrets.get(added, SecretKind::Password).unwrap().is_none());
+        w.setup().sign_in(added, Some(Secret::new("updated")), None).await.unwrap();
+        assert_eq!(w.creds.credentials(&account).await.unwrap(), Credentials::Password("updated".into()));
+    }
+}
+
+#[tokio::test]
+async fn restored_preset_accounts_stay_hidden_until_the_verified_credential_is_saved() {
+    use rustle_accounts::{AccountsError, SecretKind, SecretStore};
+    use rustle_domain::{AccountId, AuthKind};
+    use rustle_storage::DbKey;
+
+    struct Observed<'a> {
+        reader: Store,
+        secrets: &'a MemorySecrets,
+        locked: bool,
+    }
+
+    impl SecretStore for Observed<'_> {
+        fn get(&self, id: AccountId, kind: SecretKind) -> Result<Option<String>, AccountsError> {
+            self.secrets.get(id, kind)
+        }
+
+        fn set(&self, id: AccountId, kind: SecretKind, value: &str) -> Result<(), AccountsError> {
+            assert!(self.reader.list_accounts().unwrap().is_empty(), "account visible before keyring write");
+            if self.locked {
+                return Err(AccountsError::Secret("locked".into()));
+            }
+            self.secrets.set(id, kind, value)
+        }
+
+        fn delete(&self, id: AccountId, kind: SecretKind) -> Result<(), AccountsError> {
+            self.secrets.delete(id, kind)
+        }
+    }
+
+    let cases = [
+        (Provider::Gmail, AuthKind::OAuth2),
+        (Provider::Microsoft, AuthKind::OAuth2),
+        (Provider::Gmail, AuthKind::Password),
+        (Provider::Telenet, AuthKind::Password),
+    ];
+    for (provider, auth) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = world();
+        let id = w.store.insert_account(&preset(provider, "old@example.org", "Old")).unwrap();
+        let (kind, expected) = match auth {
+            AuthKind::OAuth2 => (SecretKind::RefreshToken, "fake-refresh"),
+            AuthKind::Password => (SecretKind::Password, "new"),
+        };
+        w.secrets.set(id, kind, "old").unwrap();
+        let db = dir.path().join("restored.db");
+        let key = DbKey::generate().unwrap();
+        w.store = Store::open(&db, &key).unwrap();
+        let reader = Store::open(&db, &key).unwrap();
+        let mut observed = Observed { reader, secrets: &w.secrets, locked: true };
+        let mut cfg = preset(provider, "new@example.org", "New");
+        cfg.auth = auth;
+        let password = || (auth == AuthKind::Password).then(|| Secret::new("new"));
+        let setup = AccountSetup { secrets: &observed, ..w.setup() };
+        assert!(setup.add(cfg.clone(), password()).await.is_err());
+        assert!(observed.reader.list_accounts().unwrap().is_empty());
+        assert_eq!(w.secrets.get(id, kind).unwrap().as_deref(), Some("old"));
+
+        observed.locked = false;
+        let setup = AccountSetup { secrets: &observed, ..w.setup() };
+        assert_eq!(setup.add(cfg.clone(), password()).await.unwrap(), id);
+        assert_eq!(observed.reader.get_account(id).unwrap().config, cfg);
+        assert_eq!(w.secrets.get(id, kind).unwrap().as_deref(), Some(expected));
+    }
+}
+
+#[tokio::test]
+async fn a_failed_keyring_write_leaves_the_restored_database_and_password_unchanged() {
+    use rustle_accounts::{CredentialSource, Credentials};
+
+    let mut w = world();
+    let mut cfg = telenet();
+    cfg.provider = Provider::Custom;
+    let id = w.setup().add(cfg.clone(), Some(Secret::new("old"))).await.unwrap();
+    let previous = w.store.get_account(id).unwrap();
+    w.store = Store::open_in_memory().unwrap();
+    let locked = LockedSecrets(&w.secrets);
+    let setup = AccountSetup { secrets: &locked, ..w.setup() };
+    assert!(setup.add(cfg, Some(Secret::new("failed"))).await.is_err());
+    assert!(w.store.list_accounts().unwrap().is_empty());
+    assert_eq!(w.creds.credentials(&previous).await.unwrap(), Credentials::Password("old".into()));
+}
+
+#[tokio::test]
+async fn smtp_must_accept_add_and_password_only_sign_in_before_any_secret_is_saved() {
+    use rustle_accounts::{SecretKind, SecretStore};
+    let w = world();
+    let refusing = RefusingSmtp(&w.server);
+    let setup = AccountSetup { backend: &refusing, ..w.setup() };
+    assert!(setup.add(telenet(), Some(Secret::new("bad"))).await.is_err());
+    assert!(w.store.list_accounts().unwrap().is_empty());
+    let id = w.setup().add(telenet(), Some(Secret::new("old"))).await.unwrap();
+    assert!(setup.sign_in(id, Some(Secret::new("bad")), None).await.is_err());
+    assert_eq!(w.secrets.get(id, SecretKind::Password).unwrap().as_deref(), Some("old"));
+}
+
+#[tokio::test]
+async fn a_server_change_binds_the_password_and_later_password_edits_to_those_servers() {
+    use rustle_accounts::{CredentialSource, Credentials, SecretKind, SecretStore};
+
+    let w = world();
+    let mut cfg = telenet();
+    cfg.provider = Provider::Custom;
+    let id = w.setup().add(cfg.clone(), Some(Secret::new("first"))).await.unwrap();
+    let original = w.store.get_account(id).unwrap();
+    cfg.imap.port += 1;
+    w.setup().sign_in(id, Some(Secret::new("second")), Some((cfg.imap, cfg.smtp))).await.unwrap();
+    let updated = w.store.get_account(id).unwrap();
+    let stale_prompt = w.setup().sign_in_existing(&original, Some(Secret::new("stale"))).await;
+    assert!(stale_prompt.unwrap_err().to_string().contains("account changed"));
+    assert!(w.creds.credentials(&original).await.is_err(), "a stale reader cannot use the new password");
+    assert_eq!(w.creds.credentials(&updated).await.unwrap(), Credentials::Password("second".into()));
+    assert!(w.secrets.get(id, SecretKind::Password).unwrap().is_none());
+
+    w.setup().sign_in(id, Some(Secret::new("third")), None).await.unwrap();
+    assert_eq!(w.creds.credentials(&updated).await.unwrap(), Credentials::Password("third".into()));
+    let mut stale = updated;
+    stale.config.smtp.host = "different.example.org".into();
+    assert!(w.creds.credentials(&stale).await.is_err());
+    w.setup().remove(id).unwrap();
+    assert!(w.secrets.get(id, SecretKind::ServerPassword).unwrap().is_none());
 }

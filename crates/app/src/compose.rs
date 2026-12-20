@@ -7,7 +7,7 @@ use gpui::{
     App, Context, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, FontWeight, KeyBinding, SharedString,
     Subscription, Window, actions, div, px,
 };
-use rustle_domain::{AccountId, Address, DraftContent, DraftId, SavedDraft};
+use rustle_domain::{AccountId, Address, DraftAttachment, DraftContent, DraftId, SavedDraft};
 use rustle_engine::Command;
 use rustle_storage::Store;
 use tracing::{debug, warn};
@@ -22,8 +22,10 @@ use crate::textarea::TextArea;
 use crate::theme::{Theme, scaled};
 
 mod bars;
+mod drafts;
 mod editing;
 mod later;
+mod saved_forward;
 mod server_copy;
 mod templates;
 
@@ -34,6 +36,11 @@ actions!(
 
 pub const FORGOT_ATTACHMENT: &str =
     "You mention an attachment, but nothing is attached. Press Send again to send anyway.";
+
+const MISSING_COPIES: &str =
+    "Some attachments are unavailable. Remove the unavailable entries and attach any files again.";
+
+const SAVE_FAILED: &str = "Could not save your latest changes. Free some space and try again before closing.";
 
 /// How long after the last change a draft is saved.
 pub const AUTOSAVE_DELAY: std::time::Duration = std::time::Duration::from_millis(1500);
@@ -79,7 +86,7 @@ pub enum ComposeEvent {
     },
     /// Thrown away, draft and all.
     Discard,
-    /// A draft was saved for the first time.
+    /// A new or updated draft should be reflected in the list.
     DraftSaved,
     /// "Own window": write it in a window of its own.
     PopOut,
@@ -91,6 +98,8 @@ pub struct ComposeView {
     pub kind: ComposeKind,
     senders: Vec<Sender>,
     sender_ix: usize,
+    /// Keep a removed alias in the draft until its owner explicitly chooses another sender.
+    missing_sender: Option<(AccountId, Option<Address>)>,
     seed: Seed,
     to: Entity<TextInput>,
     cc: Entity<TextInput>,
@@ -102,8 +111,14 @@ pub struct ComposeView {
     /// The quoted or forwarded mail the body started with, without signature.
     tail: String,
     /// Files from disk to attach, with their size in bytes.
-    files: Vec<(PathBuf, u64)>,
+    files: Vec<(PathBuf, Option<u64>)>,
+    file_selection: u64,
+    file_tokens: Vec<String>,
+    file_placements: Vec<rustle_domain::FilePlacement>,
+    saved_attachments: Vec<DraftAttachment>,
+    saved_check: saved_forward::Check,
     pub busy: bool,
+    sending: Option<DraftContent>,
     /// Shown in a window of its own.
     popped: bool,
     pub error: Option<String>,
@@ -121,6 +136,7 @@ pub struct ComposeView {
     store: Option<Store>,
     /// The saved draft of this message, once there is one.
     draft_id: Option<DraftId>,
+    recovered: bool,
     /// Counts changes, so only the last one in a row saves the draft.
     save_round: u64,
     /// Addresses offered under To or Cc while typing.
@@ -151,8 +167,10 @@ impl ComposeView {
         cx: &mut Context<Self>,
     ) -> Self {
         let sender_ix = senders.iter().position(|s| s.account == sender).unwrap_or(0);
-        let tail = seed.body.clone();
-        seed.body = with_signature(&tail, senders.get(sender_ix).map_or("", |s| s.signature.as_str()));
+        // A mailto body is message text. Only replies and forwards start with quoted mail.
+        let tail = if kind == ComposeKind::New { String::new() } else { std::mem::take(&mut seed.body) };
+        let signature = senders.get(sender_ix).map_or("", |s| s.signature.as_str());
+        seed.body.push_str(&with_signature(&tail, signature));
         Self::build(kind, seed, tail, senders, sender_ix, cx)
     }
 
@@ -177,37 +195,33 @@ impl ComposeView {
             attachment_names: c.attachment_names.clone(),
         };
         let from = c.from.as_ref().map(|a| a.email.as_str());
-        let matched = senders
-            .iter()
-            .position(|s| s.account == draft.account && from.is_none_or(|e| s.alias && s.email.eq_ignore_ascii_case(e)))
-            .or_else(|| senders.iter().position(|s| s.account == draft.account));
-        let account_missing = matched.is_none();
-        let sender_ix = matched.unwrap_or(0);
+        let matched = senders.iter().position(|s| {
+            s.account == draft.account && from.is_none_or(|e| s.alias && s.email.eq_ignore_ascii_case(e))
+        });
+        let sender_ix = matched.or_else(|| senders.iter().position(|s| s.account == draft.account)).unwrap_or(0);
         let mut view = Self::build(ComposeKind::from_name(&c.kind), seed, c.tail.clone(), senders, sender_ix, cx);
         let marks = Spans::from_saved(&c.marks, &c.body);
         view.body.update(cx, |a, cx| a.set_spans(marks, cx));
         view.draft_id = Some(draft.id);
+        view.saved_attachments = c.saved_attachments.clone();
+        view.file_selection = c.file_selection;
+        view.file_tokens = c.file_tokens.clone();
+        view.file_placements = c.file_placements.clone();
         view.scheduled = c.send_at;
         view.server_token = c.server_token.clone();
         view.server_account = c.server_token.as_ref().map(|_| c.server_account.unwrap_or(draft.account));
-        let mut missing_files = Vec::new();
-        for path in &c.files {
-            match std::fs::metadata(path) {
-                Ok(meta) if meta.is_file() => view.files.push((path.clone(), meta.len())),
-                _ => {
-                    warn!("a file attached to the draft is gone");
-                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    missing_files.push(if name.is_empty() { "an attached file".into() } else { name });
-                }
-            }
-        }
+        let missing_files = view.resume_files(&c.files);
         let mut warnings = Vec::new();
-        if account_missing {
-            warnings.push("The original account for this draft was removed; check From before sending.".to_string());
+        if view.missing_copies() {
+            warnings.push(MISSING_COPIES.into());
+        }
+        if matched.is_none() {
+            view.missing_sender = Some((draft.account, c.from.clone()));
+            warnings.push("The original sender is unavailable. Click From to choose a new address.".to_string());
         }
         if !missing_files.is_empty() {
             warnings.push(format!(
-                "Could not re-attach missing file(s): {}. Attach them again before sending.",
+                "Unavailable file(s): {}. Restore or remove them before sending.",
                 missing_files.join(", ")
             ));
         }
@@ -225,9 +239,9 @@ impl ComposeView {
         sender_ix: usize,
         cx: &mut Context<Self>,
     ) -> Self {
-        let to = cx.new(|cx| TextInput::new("Recipients, separated by commas", 1, cx).named("To"));
-        let cc = cx.new(|cx| TextInput::new("", 2, cx).named("Cc"));
-        let bcc = cx.new(|cx| TextInput::new("Hidden from the other recipients", 3, cx).named("Bcc"));
+        let to = cx.new(|cx| TextInput::new("Recipients, separated by commas", 1, cx).named("To").recipients());
+        let cc = cx.new(|cx| TextInput::new("", 2, cx).named("Cc").recipients());
+        let bcc = cx.new(|cx| TextInput::new("Hidden from the other recipients", 3, cx).named("Bcc").recipients());
         let subject = cx.new(|cx| TextInput::new("Subject", 4, cx));
         let body = cx.new(TextArea::message);
         to.update(cx, |i, cx| i.set_text(seed.to.clone(), cx));
@@ -252,15 +266,14 @@ impl ComposeView {
         subs.push(cx.subscribe(&body, |this: &mut Self, _, _: &Changed, cx| this.touched(cx)));
         // Quitting in the middle of a message keeps it as a draft.
         subs.push(cx.on_app_quit(|this: &mut Self, cx| {
-            if !this.busy {
-                this.save_draft(cx);
-            }
+            this.save_draft(cx);
             async {}
         }));
         Self {
             kind,
             senders,
             sender_ix,
+            missing_sender: None,
             show_bcc: !seed.bcc.is_empty(),
             seed,
             to,
@@ -270,7 +283,13 @@ impl ComposeView {
             body,
             tail,
             files: Vec::new(),
+            file_selection: 0,
+            file_tokens: Vec::new(),
+            file_placements: Vec::new(),
+            saved_attachments: Vec::new(),
+            saved_check: saved_forward::Check::Waiting,
             busy: false,
+            sending: None,
             popped: false,
             error: None,
             confirm_discard: false,
@@ -281,6 +300,7 @@ impl ComposeView {
             server_account: None,
             store: None,
             draft_id: None,
+            recovered: false,
             save_round: 0,
             suggestions: Vec::new(),
             suggest_field: None,
@@ -318,9 +338,16 @@ impl ComposeView {
             replying_to: s.replying_to,
             attachments_from: s.attachments_from,
             attachment_names: s.attachment_names.clone(),
+            saved_attachments: self.saved_attachments.clone(),
             files: self.files.iter().map(|(p, _)| p.clone()).collect(),
+            file_selection: self.file_selection,
+            file_tokens: self.file_tokens.clone(),
+            file_placements: self.file_placements.clone(),
             marks: t.marks.to_saved(),
-            from: self.sender().and_then(Sender::alias_address),
+            from: match &self.missing_sender {
+                Some((_, address)) => address.clone(),
+                None => self.sender().and_then(Sender::alias_address),
+            },
             send_at: self.scheduled,
             server_token: self.server_token.clone(),
             server_account: self.server_account,
@@ -329,65 +356,14 @@ impl ComposeView {
 
     /// Start from this address of the account, when it is one of its aliases (a reply to mail sent to it).
     pub fn prefer_sender(mut self, email: Option<&str>) -> Self {
-        let found = email.and_then(|e| self.senders.iter().position(|s| s.alias && s.email.eq_ignore_ascii_case(e)));
-        if let Some(ix) = found
-            && self.senders.get(ix).map(|s| s.account) == self.sender().map(|s| s.account)
+        if let Some(email) = email
+            && let Some(account) = self.sender().map(|s| s.account)
+            && let Some(ix) =
+                self.senders.iter().position(|s| s.account == account && s.alias && s.email.eq_ignore_ascii_case(email))
         {
             self.sender_ix = ix;
         }
         self
-    }
-
-    /// Save the draft now, if there is something worth keeping. True if a draft exists afterwards.
-    pub fn save_draft(&mut self, cx: &mut Context<Self>) -> bool {
-        let (Some(store), Some(sender)) = (self.store.clone(), self.sender().cloned()) else { return false };
-        if self.draft_id.is_none() && !self.is_edited(cx) {
-            return false;
-        }
-        match store.save_draft(self.draft_id, sender.account, &self.content(cx)) {
-            Ok(id) => {
-                if self.draft_id.replace(id).is_none() {
-                    cx.emit(ComposeEvent::DraftSaved);
-                }
-                true
-            }
-            Err(e) => {
-                warn!(error = %e, "could not save the draft");
-                self.draft_id.is_some()
-            }
-        }
-    }
-
-    /// Save the draft a moment after the last change.
-    fn save_soon(&mut self, cx: &mut Context<Self>) {
-        if self.store.is_none() {
-            return;
-        }
-        self.save_round += 1;
-        let round = self.save_round;
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(AUTOSAVE_DELAY).await;
-            let _ = this.update(cx, |t, cx| {
-                if t.save_round == round && !t.busy {
-                    t.save_draft(cx);
-                }
-            });
-        })
-        .detach();
-    }
-
-    /// Delete the saved draft: the message was sent or thrown away. Gives the
-    /// engine work that removes its copy from the server, if it has one.
-    #[must_use]
-    pub fn drop_draft(&mut self) -> Option<Command> {
-        // No late autosave may bring it back.
-        self.save_round += 1;
-        if let (Some(store), Some(id)) = (&self.store, self.draft_id.take())
-            && let Err(e) = store.delete_draft(id)
-        {
-            warn!(error = %e, "could not delete the draft");
-        }
-        self.forget_server_copy()
     }
 
     fn field(&self, f: Field) -> &Entity<TextInput> {
@@ -434,16 +410,20 @@ impl ComposeView {
         self.hide_suggestions(cx);
     }
 
-    fn suggest_down(&mut self, _: &SuggestDown, _: &mut Window, cx: &mut Context<Self>) {
-        if self.suggestions.is_empty() {
+    fn active_suggestions(&self, window: &Window, cx: &App) -> bool {
+        self.suggest_field.is_some_and(|field| self.field(field).read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    fn suggest_down(&mut self, _: &SuggestDown, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.active_suggestions(window, cx) {
             return cx.propagate();
         }
         self.suggest_ix = (self.suggest_ix + 1) % self.suggestions.len();
         cx.notify();
     }
 
-    fn suggest_up(&mut self, _: &SuggestUp, _: &mut Window, cx: &mut Context<Self>) {
-        if self.suggestions.is_empty() {
+    fn suggest_up(&mut self, _: &SuggestUp, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.active_suggestions(window, cx) {
             return cx.propagate();
         }
         self.suggest_ix = (self.suggest_ix + self.suggestions.len() - 1) % self.suggestions.len();
@@ -451,7 +431,7 @@ impl ComposeView {
     }
 
     fn accept(&mut self, _: &AcceptSuggestion, window: &mut Window, cx: &mut Context<Self>) {
-        if self.suggestions.is_empty() {
+        if !self.active_suggestions(window, cx) {
             // Enter in the "Send later" box schedules.
             if self.later.as_ref().is_some_and(|l| l.read(cx).focus_handle(cx).is_focused(window)) {
                 return self.schedule_typed(cx);
@@ -488,6 +468,8 @@ impl ComposeView {
                     .hover(|s| s.bg(Theme::hover()))
                     .child(div().text_color(Theme::bright()).child(a.name.clone().unwrap_or_default()))
                     .child(div().text_color(Theme::muted()).child(a.email.clone()))
+                    // Keep the address field focused until the click accepts this suggestion.
+                    .on_mouse_down(gpui::MouseButton::Left, |_, window, _| window.prevent_default())
                     .on_click(cx.listener(move |t, _, window, cx| t.accept_suggestion(ix, window, cx))),
             );
         }
@@ -516,7 +498,7 @@ impl ComposeView {
             body: s.body.clone(),
             marks: Spans::default(),
         };
-        !self.files.is_empty() || self.typed(cx) != start
+        self.recovered || self.scheduled.is_some() || !self.files.is_empty() || self.typed(cx) != start
     }
 
     /// Everything the user filled in.
@@ -557,9 +539,9 @@ impl ComposeView {
         self.body.update(cx, |b, cx| b.set_line_px(line_px, cx));
     }
 
-    /// It moved to a window of its own.
-    pub fn set_popped(&mut self, cx: &mut Context<Self>) {
-        self.popped = true;
+    /// A failed window open can bring the editor back to the main window.
+    pub fn set_popped(&mut self, popped: bool, cx: &mut Context<Self>) {
+        self.popped = popped;
         cx.notify();
     }
 
@@ -576,10 +558,15 @@ impl ComposeView {
     }
 
     pub fn sender(&self) -> Option<&Sender> {
-        self.senders.get(self.sender_ix)
+        self.senders.get(self.sender_ix).filter(|_| self.missing_sender.is_none())
+    }
+
+    pub fn changed_during_send(&self, cx: &App) -> bool {
+        self.sending.as_ref().is_some_and(|sent| *sent != self.content(cx))
     }
 
     pub fn set_error(&mut self, error: String, cx: &mut Context<Self>) {
+        self.sending = None;
         self.busy = false;
         self.error = Some(error);
         cx.notify();
@@ -611,18 +598,39 @@ impl ComposeView {
         if self.busy {
             return;
         }
+        // Keep the user's choice across validation errors and the missing attachment warning.
+        self.scheduled = at;
+        self.later = None;
+        self.save_soon(cx);
+        if self.missing_sender.is_some() {
+            return self.set_error("Choose a new From address before sending.".into(), cx);
+        }
         let Some(sender) = self.sender().cloned() else {
             return self.set_error("Add an account first.".into(), cx);
         };
+        if self.missing_copies() {
+            return self.set_error(MISSING_COPIES.into(), cx);
+        }
+        // A missing disk selection needs a new pick or an explicit recovery choice.
+        // Permit retry when a disconnected volume has become available again.
+        if self.files.iter().any(|(path, size)| size.is_none() && !path.is_file()) {
+            return self.set_error("Unavailable file(s): restore or remove them before sending.".into(), cx);
+        }
+        if let Some(reason) = self.saved_forward_blocked(cx) {
+            return self.set_error(reason, cx);
+        }
         let typed = self.typed(cx);
         match to_draft(&self.seed, &typed) {
-            Ok(_) if self.forgot_attachment(&typed) => {
+            Ok(_) if self.forgot_attachment(&typed, &sender.signature) => {
                 self.warned_attachment = true;
                 debug!("send held: the text mentions an attachment and none is added");
                 self.set_error(FORGOT_ATTACHMENT.into(), cx);
             }
             Ok(mut draft) => {
                 draft.files = self.files.iter().map(|(p, _)| p.clone()).collect();
+                draft.saved_attachments = self.saved_attachments.clone();
+                draft.file_selection = self.file_selection;
+                draft.file_placements = self.file_placements.clone();
                 draft.send_at = at;
                 draft.from = sender.alias_address();
                 if at.is_some() {
@@ -630,7 +638,8 @@ impl ComposeView {
                 }
                 self.busy = true;
                 self.error = None;
-                let source = Some(Box::new(self.content(cx)));
+                self.sending = Some(self.content(cx));
+                let source = self.sending.clone().map(Box::new);
                 cx.emit(ComposeEvent::Send(Box::new(Command::Send { account: sender.account, draft, source })));
                 cx.notify();
             }
@@ -638,42 +647,51 @@ impl ComposeView {
         }
     }
 
+    fn missing_copies(&self) -> bool {
+        self.seed.attachments_from.is_none() && !self.seed.attachment_names.is_empty()
+    }
+
     /// The text speaks of an attachment, nothing is attached and the user wasn't told yet.
-    fn forgot_attachment(&self, typed: &Typed) -> bool {
+    fn forgot_attachment(&self, typed: &Typed, signature: &str) -> bool {
         // A subject that came with a reply or forward ("Re: invoice attached") is not the user's words.
         let given = self.kind != ComposeKind::New && typed.subject.trim() == self.seed.subject.trim();
         let subject = if given { "" } else { typed.subject.as_str() };
+        // Remove only the signature itself, even when a postscript follows directly.
         !self.warned_attachment
             && self.files.is_empty()
+            && self.saved_attachments.is_empty()
             && self.seed.attachment_names.is_empty()
-            && mentions_attachment(subject, &typed.body, &self.tail)
+            && mentions_attachment(subject, &swap_signature(&typed.body, &self.tail, signature, ""), &self.tail)
     }
 
     /// Save the draft locally and return `(kept, server_commands)` so closing via Esc
     /// or via the window's X both sync the draft to the server's Drafts folder.
-    pub fn save_draft_for_close(&mut self, cx: &mut Context<Self>) -> (bool, Vec<Command>) {
-        self.server_token.get_or_insert_with(rustle_protocol::smtp::draft_token);
-        // Where the copy goes is decided first, so the draft here remembers that account.
-        let (before, copy) = (self.server_account, self.server_copy(cx));
-        let kept = self.save_draft(cx);
-        self.save_round += 1;
-        if kept {
-            (true, copy)
-        } else {
-            self.server_account = before;
-            (false, Vec::new())
+    pub fn save_draft_for_close(&mut self, cx: &mut Context<Self>) -> Option<(bool, Vec<Command>)> {
+        if !self.missing_copies() && self.saved_forward_ready() {
+            self.server_token.get_or_insert_with(rustle_protocol::smtp::draft_token);
         }
+        // Where the copy goes is decided first, so the draft here remembers that account.
+        // Even a close with a missing file supersedes an in-flight snapshot.
+        let revision = self.server_token.as_ref().map(|_| rustle_protocol::smtp::draft_token());
+        let (before, copy) = (self.server_account, self.server_copy(cx, revision.clone()));
+        let kept = self.try_save(revision.as_deref(), cx);
+        if kept != Some(true) {
+            self.server_account = before;
+        }
+        let kept = kept?;
+        self.save_round += 1;
+        Some((kept, if kept { copy } else { Vec::new() }))
     }
 
     /// Esc: close the screen. What was typed is kept as a draft.
-    pub fn close(&mut self, _: &CloseCompose, _: &mut Window, cx: &mut Context<Self>) {
+    pub fn close(&mut self, _: &CloseCompose, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
-        if !self.suggestions.is_empty() {
+        if self.active_suggestions(window, cx) {
             return self.hide_suggestions(cx);
         }
-        let (kept, copy) = self.save_draft_for_close(cx);
+        let Some((kept, copy)) = self.save_draft_for_close(cx) else { return };
         for cmd in copy {
             cx.emit(ComposeEvent::Engine(Box::new(cmd)));
         }
@@ -697,11 +715,15 @@ impl ComposeView {
     }
 
     fn next_sender(&mut self, cx: &mut Context<Self>) {
-        if self.senders.is_empty() {
+        if self.busy || self.senders.is_empty() {
             return;
         }
-        let old = self.sender().map(|s| s.signature.clone()).unwrap_or_default();
-        self.sender_ix = (self.sender_ix + 1) % self.senders.len();
+        let old = self.senders.get(self.sender_ix).map(|s| s.signature.clone()).unwrap_or_default();
+        if self.missing_sender.take().is_some() {
+            self.error = None;
+        } else {
+            self.sender_ix = (self.sender_ix + 1) % self.senders.len();
+        }
         self.save_soon(cx);
         let new = self.sender().map(|s| s.signature.clone()).unwrap_or_default();
         // The other account's signature takes the place of this one's.
@@ -721,7 +743,7 @@ impl ComposeView {
     }
 
     fn next_field(&mut self, _: &NextField, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.suggestions.is_empty() {
+        if self.active_suggestions(window, cx) {
             return self.accept_suggestion(self.suggest_ix, window, cx);
         }
         window.focus_next(cx);
@@ -758,8 +780,7 @@ fn row(label: &'static str, field: impl IntoElement) -> impl IntoElement {
 }
 
 impl Render for ComposeView {
-    #[expect(clippy::too_many_lines, reason = "one GPUI builder; split when it next grows")]
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let from = self
             .sender()
             .map(|s| {
@@ -769,9 +790,10 @@ impl Render for ComposeView {
                     format!("{} <{}>", s.name, s.email)
                 }
             })
-            .unwrap_or_else(|| "(no account)".into());
-        let many = self.senders.len() > 1;
+            .unwrap_or_else(|| "Choose a From address".into());
+        let many = self.senders.len() > 1 || self.missing_sender.is_some();
         let bcc_shown = self.bcc_shown(cx);
+        let suggestions = self.active_suggestions(window, cx);
 
         let mut fields = div()
             .flex()
@@ -794,7 +816,7 @@ impl Render for ComposeView {
                     .child(if many { format!("{from}  ▾") } else { from }),
             ))
             .child(row("To", self.to.clone()))
-            .when(self.suggest_field == Some(Field::To), |d| d.child(self.render_suggestions(cx)))
+            .when(suggestions && self.suggest_field == Some(Field::To), |d| d.child(self.render_suggestions(cx)))
             .child(row(
                 "Cc",
                 div().flex().items_center().gap_2().child(div().flex_1().min_w_0().child(self.cc.clone())).when(
@@ -815,50 +837,22 @@ impl Render for ComposeView {
                     },
                 ),
             ))
-            .when(self.suggest_field == Some(Field::Cc), |d| d.child(self.render_suggestions(cx)))
+            .when(suggestions && self.suggest_field == Some(Field::Cc), |d| d.child(self.render_suggestions(cx)))
             .when(bcc_shown, |d| {
                 d.child(div().debug_selector(|| "compose-bcc".into()).child(row("Bcc", self.bcc.clone())))
             })
-            .when(self.suggest_field == Some(Field::Bcc), |d| d.child(self.render_suggestions(cx)))
+            .when(suggestions && self.suggest_field == Some(Field::Bcc), |d| d.child(self.render_suggestions(cx)))
             .child(row("Subject", self.subject.clone()));
-        if !self.seed.attachment_names.is_empty() || !self.files.is_empty() {
-            let chip = || {
-                div()
-                    .h(scaled(24.))
-                    .px_2()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .rounded(px(3.))
-                    .border_1()
-                    .border_color(Theme::border())
-                    .bg(Theme::sidebar())
-                    .text_xs()
-            };
-            let mut chips = div().flex().flex_wrap().gap_2();
-            for name in &self.seed.attachment_names {
-                chips = chips.child(chip().child(crate::attachments::display_name(name)));
-            }
-            for (ix, (path, size)) in self.files.iter().enumerate() {
-                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                chips = chips.child(
-                    chip()
-                        .debug_selector(move || format!("compose-file-{ix}"))
-                        .child(crate::attachments::display_name(&name))
-                        .child(div().text_color(Theme::muted()).child(crate::view::human_size(*size as usize)))
-                        .child(
-                            div()
-                                .id(("remove-file", ix))
-                                .debug_selector(move || format!("compose-remove-file-{ix}"))
-                                .cursor_pointer()
-                                .text_color(Theme::muted())
-                                .hover(|s| s.text_color(Theme::error()))
-                                .on_click(cx.listener(move |t, _, _, cx| t.remove_file(ix, cx)))
-                                .child("×"),
-                        ),
+        if !self.seed.attachment_names.is_empty() || !self.files.is_empty() || !self.saved_attachments.is_empty() {
+            fields = fields.child(row("Attached", self.attachment_chips(cx)));
+            if matches!(self.saved_check, saved_forward::Check::Running) {
+                fields = fields.child(
+                    div()
+                        .text_xs()
+                        .text_color(Theme::muted())
+                        .child("Checking forwarded files. Closing now keeps this draft on this computer only."),
                 );
             }
-            fields = fields.child(row("Attached", chips));
         }
 
         div()

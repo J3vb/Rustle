@@ -51,17 +51,27 @@ impl MailState {
 
     /// Shift+arrow: grow or shrink the selection by `delta` rows. Returns the row now under the cursor.
     pub fn extend_selection(&mut self, delta: isize) -> Option<usize> {
-        if self.messages.is_empty() {
-            return None;
-        }
         if delta > 0 && self.selected_message.is_some_and(|i| i + 1 == self.messages.len()) {
             self.show_more();
         }
-        let last = self.messages.len() as isize - 1;
-        let next = match self.selected_message {
+        // Paging may have reloaded an empty folder.
+        let last = self.messages.len().checked_sub(1)? as isize;
+        let mut next = match self.selected_message {
             Some(i) => (i as isize + delta).clamp(0, last) as usize,
             None => 0,
         };
+        while self.lives_elsewhere(&self.messages[next]) {
+            if delta == 0 || (delta < 0 && next == 0) {
+                return self.selected_message;
+            }
+            if delta > 0 && next + 1 == self.messages.len() && !self.show_more() {
+                return self.selected_message;
+            }
+            next = next.saturating_add_signed(delta.signum());
+            if next >= self.messages.len() {
+                return self.selected_message;
+            }
+        }
         self.select_range_to(next);
         Some(next)
     }
@@ -143,14 +153,12 @@ impl MailState {
 
     /// Move the message selection by `delta` rows (negative is up). Returns the new index.
     pub fn move_selection(&mut self, delta: isize) -> Option<usize> {
-        if self.messages.is_empty() {
-            return None;
-        }
         // Walking past the last row pulls in the next page.
         if delta > 0 && self.selected_message.is_some_and(|i| i + 1 == self.messages.len()) {
             self.show_more();
         }
-        let last = self.messages.len() as isize - 1;
+        // Paging may have reloaded an empty folder.
+        let last = self.messages.len().checked_sub(1)? as isize;
         let next = match self.selected_message {
             Some(i) => (i as isize + delta).clamp(0, last),
             None if delta >= 0 => 0,
@@ -164,20 +172,31 @@ impl MailState {
     /// first unread one from the top. A closed conversation with unread mail inside
     /// is opened at that mail. None when nothing else in the list is unread.
     pub fn select_next_unread(&mut self) -> Option<usize> {
-        let n = self.messages.len();
-        let sel = self.selected_message;
-        let start = sel.map_or(0, |i| i + 1).min(n);
-        let row = sel
-            .filter(|&i| self.folded_unread(i))
-            .or_else(|| (start..n).chain(0..start).find(|&i| Some(i) != sel && self.has_unread(i)))?;
+        let row = loop {
+            let n = self.messages.len();
+            let sel = self.selected_message;
+            let start = sel.map_or(0, |i| i + 1).min(n);
+            let inside = sel.filter(|&i| self.folded_unread(i));
+            if let Some(ix) = inside.or_else(|| (start..n).find(|&i| self.has_unread(i))) {
+                break ix;
+            }
+            // Look beyond this page before wrapping back to the first row.
+            if !self.has_more || self.limit == u32::MAX {
+                break (0..start).find(|&i| Some(i) != sel && self.has_unread(i))?;
+            }
+            self.limit = self.limit.saturating_mul(2);
+            self.reload_messages();
+        };
         self.clear_marks();
         // A closed conversation whose unread mail is inside: open it and go to that mail.
         let found = if self.folded_unread(row) {
+            // The chosen head may still be unread while its read timer runs.
+            let start = if self.selected_message == Some(row) { row + 1 } else { row };
             self.set_thread_open(row, true);
             let key = thread_key(&self.messages[row]);
-            (row..self.messages.len())
+            (start..self.messages.len())
                 .take_while(|&i| thread_key(&self.messages[i]) == key)
-                .find(|&i| !self.messages[i].flags.seen)
+                .find(|&i| !self.messages[i].flags.seen && !self.lives_elsewhere(&self.messages[i]))
                 .unwrap_or(row)
         } else {
             row
@@ -188,12 +207,14 @@ impl MailState {
 
     /// Row `i` is unread, or stands for a closed conversation with unread mail in it.
     pub(super) fn has_unread(&self, i: usize) -> bool {
-        !self.messages[i].flags.seen || self.folded_unread(i)
+        (!self.messages[i].flags.seen && !self.lives_elsewhere(&self.messages[i])) || self.folded_unread(i)
     }
 
     /// Row `i` stands for a closed conversation with unread mail folded inside.
     pub(super) fn folded_unread(&self, i: usize) -> bool {
-        self.folded.get(&self.messages[i].id).is_some_and(|rest| rest.iter().any(|m| !m.flags.seen))
+        self.folded
+            .get(&self.messages[i].id)
+            .is_some_and(|rest| rest.iter().any(|m| !m.flags.seen && !self.lives_elsewhere(m)))
     }
 
     pub fn select_first(&mut self) -> Option<usize> {

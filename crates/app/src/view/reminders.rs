@@ -7,7 +7,7 @@ use gpui::{Context, FontWeight, Window, div, px};
 use rustle_engine::Event;
 
 use super::{MailView, Screen};
-use crate::reminders::{ACTION_DISMISS, ACTION_SNOOZE, KEEP_DONE_DAYS, Reminders, SNOOZE_MINUTES, TAG_PREFIX, find};
+use crate::reminders::{ACTION_DISMISS, ACTION_SNOOZE, Reminders, SNOOZE_MINUTES, TAG_PREFIX, find_for_plan};
 use crate::theme::{Theme, scaled};
 
 /// Lines the bar shows before "and N more".
@@ -17,16 +17,21 @@ const MAX_LINES: usize = 3;
 const CHECKS_PER_PLAN: u32 = 30;
 
 impl MailView {
-    /// The dismissed reminders from earlier runs. Called once at startup.
+    /// Dismissals and snoozes from earlier runs. Called once at startup.
     pub(super) fn stored_reminders(store: &rustle_storage::Store) -> Reminders {
-        let now = chrono::Utc::now().timestamp();
-        if let Err(e) = store.reminders_forget_before(now - KEEP_DONE_DAYS * 86_400) {
-            tracing::warn!(error = %e, "could not tidy the dismissed reminders");
-        }
-        Reminders::with_done(store.reminders_done().unwrap_or_else(|e| {
+        let mut reminders = Reminders::with_done(store.reminders_done().unwrap_or_else(|e| {
             tracing::warn!(error = %e, "could not read the dismissed reminders");
             Default::default()
-        }))
+        }));
+        match store.reminder_snoozes() {
+            Ok(deadlines) => reminders.restore_snoozes(deadlines),
+            Err(e) => tracing::warn!(error = %e, "could not read snoozed reminders"),
+        }
+        reminders
+    }
+
+    fn reminder_instant(&self, cx: &gpui::App) -> chrono::DateTime<chrono::Utc> {
+        self.fixed_now.and_then(|t| self.calendar.read(cx).state.zone().to_utc(t)).unwrap_or_else(chrono::Utc::now)
     }
 
     /// The time reminders go by: the computer's clock, in the calendar's zone.
@@ -41,14 +46,22 @@ impl MailView {
         let now = self.reminder_time(cx);
         let zone = self.calendar.read(cx).state.zone();
         let store = self.state.store().clone();
-        let work = cx.background_spawn(async move { find(&store, &zone, now) });
+        let work = cx.background_spawn(async move { find_for_plan(&store, &zone, now, generation == 1) });
         cx.spawn(async move |this, cx| {
             let found = work.await;
             let _ = this.update(cx, |view, cx| {
                 if view.reminder_plan_gen != generation || view.store_if_unlocked(cx).is_none() {
                     return;
                 }
-                view.reminders.plan(found);
+                let previous: Vec<_> = view.reminders.showing.iter().map(|r| r.tag()).collect();
+                let instant = view.reminder_instant(cx);
+                view.reminders.plan_saved(found, view.state.store(), instant);
+                for tag in previous {
+                    if view.reminders.by_tag(&tag).is_none() {
+                        cx.dismiss_system_notification(&tag).detach();
+                        cx.notify();
+                    }
+                }
                 tracing::debug!(next = ?view.reminders.next(now), "reminders planned");
                 view.check_reminders(cx);
             });
@@ -58,21 +71,27 @@ impl MailView {
 
     /// Show what became due: a line in the bar and a notice from the system.
     pub fn check_reminders(&mut self, cx: &mut Context<Self>) {
+        // Today's agenda changes at midnight and as events end, independently of notices.
+        if self.settings.show_agenda && self.screen == Screen::Mail {
+            cx.notify();
+        }
         if !self.settings.calendar_reminders {
             return;
         }
-        let now = self.reminder_time(cx);
-        let fresh = self.reminders.tick(now);
+        let instant = self.reminder_instant(cx);
+        let zone = self.calendar.read(cx).state.zone();
+        let now = zone.show(instant);
+        let displayed = !self.reminders.showing.is_empty();
+        let fresh = self.reminders.tick_at(now, Some(instant));
         if !fresh.is_empty() {
             tracing::info!(count = fresh.len(), "calendar reminder shown");
         }
         let private = !fresh.is_empty() && self.hide_notice_details();
         for r in &fresh {
-            cx.show_system_notification(r.notice(now, private));
+            cx.show_system_notification(r.notice(&zone, instant, private));
         }
-        // Also without anything new: "in 15 minutes" becomes "in 14 minutes",
-        // and the agenda dims what is over and moves on at midnight.
-        if !self.reminders.showing.is_empty() || (self.settings.show_agenda && self.screen == super::Screen::Mail) {
+        // Redraw when the last line goes away, or "in 15 minutes" becomes "in 14 minutes".
+        if displayed || !self.reminders.showing.is_empty() {
             cx.notify();
         }
     }
@@ -94,7 +113,12 @@ impl MailView {
     pub(super) fn reminders_see(&mut self, event: &Event, cx: &mut Context<Self>) {
         let changed = match event {
             Event::CalendarSynced { changed, .. } => *changed,
-            Event::EventSaved { .. } | Event::AccountRemoved { .. } => true,
+            Event::EventSaved { .. }
+            | Event::WebCalendarAdded { .. }
+            | Event::WebCalendarsChanged { .. }
+            | Event::InviteAnswerWritten { .. }
+            | Event::CalendarFailed { .. }
+            | Event::AccountRemoved { .. } => true,
             _ => false,
         };
         if changed {
@@ -104,11 +128,16 @@ impl MailView {
     }
 
     fn reminder_snooze(&mut self, event: &str, cx: &mut Context<Self>) {
-        let now = self.reminder_time(cx);
+        let now = self.reminder_instant(cx);
         if let Some(r) = self.reminders.showing.iter().find(|r| r.event == event) {
+            let until = now + chrono::Duration::minutes(SNOOZE_MINUTES);
+            let ids: Vec<_> = r.identities().collect();
+            if let Err(e) = self.state.store().snooze_reminders(&ids, until.timestamp()) {
+                tracing::error!(error = %e, "could not save the snoozed reminder");
+            }
             cx.dismiss_system_notification(&r.tag()).detach();
         }
-        self.reminders.snooze(event, now);
+        self.reminders.snooze(event, now.naive_utc());
         cx.notify();
     }
 
@@ -167,7 +196,8 @@ impl MailView {
         if !self.settings.calendar_reminders || self.reminders.showing.is_empty() {
             return None;
         }
-        let now = self.reminder_time(cx);
+        let instant = self.reminder_instant(cx);
+        let zone = self.calendar.read(cx).state.zone();
         let link = |name: String, label: String| {
             div()
                 .id(gpui::SharedString::from(name.clone()))
@@ -194,7 +224,7 @@ impl MailView {
         for (ix, r) in showing.iter().rev().take(MAX_LINES).enumerate() {
             let event = r.event.clone();
             let (open, snooze, dismiss) = (event.clone(), event.clone(), event);
-            let mut text = r.when_text(now);
+            let mut text = r.when_text(&zone, instant);
             if !r.location.trim().is_empty() {
                 text = format!("{text} · {}", r.location.trim());
             }

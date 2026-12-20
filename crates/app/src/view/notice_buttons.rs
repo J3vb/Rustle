@@ -28,13 +28,20 @@ impl MailView {
         // A notice's buttons work once.
         self.noticed.remove(tag);
         let Some((_, ids)) = self.notice_mail.remove(tag) else { return true };
+        let selection = |view: &Self| (view.state.selected().map(|m| m.id), view.state.selection_len());
+        let before = selection(self);
         let cmds = match (action, ids.as_slice()) {
             (ACTION_DELETE, [one]) => self.state.delete_one(*one),
             (ACTION_DELETE, _) => Vec::new(),
             _ => self.state.mark_read(&ids),
         };
         self.send_all(cmds);
-        cx.notify();
+        if selection(self) != before {
+            // A notice can remove the open mail or reduce a multi-selection to one.
+            self.after_selection(self.state.selected_message, cx);
+        } else {
+            cx.notify();
+        }
         true
     }
 }

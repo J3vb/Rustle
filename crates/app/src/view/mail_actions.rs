@@ -53,7 +53,9 @@ impl MailView {
     }
 
     pub(super) fn move_selected_to(&mut self, to: rustle_domain::FolderId, cx: &mut Context<Self>) {
-        self.move_menu = false;
+        if !std::mem::take(&mut self.move_menu) || !self.picker_still_applies(cx) {
+            return;
+        }
         let cmds = self.state.move_selected(to);
         self.send_all(cmds);
         self.after_selection(self.state.selected_message, cx);

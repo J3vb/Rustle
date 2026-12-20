@@ -54,7 +54,9 @@ roxmltree = "0.21"
 rrule = "0.14"
 psl = "2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }
+base64 = "0.22.1"
 imagesize = "0.15"
+png = "0.18.1"
 open = { version = "5", features = ["shellexecute-on-windows"] }
 rpassword = "7.5"
 rusqlite = { version = "0.44", features = ["bundled-sqlcipher"] }

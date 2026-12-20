@@ -53,8 +53,13 @@ impl MailView {
     /// Keep a delete back for [`UNDO_TIME`]. The mail is out of the list already; Undo brings it
     /// back without the mail server ever hearing of it. A delete that was still waiting goes out now.
     fn hold_delete(&mut self, cmds: Vec<Command>, cx: &mut Context<Self>) {
-        let ids: Vec<MessageId> =
-            cmds.iter().flat_map(|c| if let Command::Delete(ids) = c { ids.clone() } else { Vec::new() }).collect();
+        let ids: Vec<MessageId> = cmds
+            .iter()
+            .flat_map(|c| match c {
+                Command::Delete(ids) | Command::Expunge(ids) => ids.clone(),
+                _ => Vec::new(),
+            })
+            .collect();
         // Held first: when the delete before this one is refused, the list is read again.
         self.state.hold_back(&ids);
         if self.send_held_delete() {
@@ -87,6 +92,10 @@ impl MailView {
                 Command::Delete(ids) => {
                     let ids = self.state.still_held(&ids);
                     (!ids.is_empty()).then_some(Command::Delete(ids))
+                }
+                Command::Expunge(ids) => {
+                    let ids = self.state.still_held(&ids);
+                    (!ids.is_empty()).then_some(Command::Expunge(ids))
                 }
                 other => Some(other),
             })
@@ -140,6 +149,17 @@ impl MailView {
         self.answer_delete_question(false, cx);
     }
 
+    pub(super) fn has_blocking_dialog(&self) -> bool {
+        self.folder_dialog.is_some()
+            || self.settings_view.is_some()
+            || self.event_form.is_some()
+            || self.form.is_some()
+            || self.password_dialog.is_some()
+            || self.rules_dialog.is_some()
+            || self.web_form.is_some()
+            || self.pdf_big.is_some()
+    }
+
     /// Which keys work now. While the question before a delete for good or a modal dialog is
     /// on screen, main-window shortcuts do not reach the mail behind it. The keys that write,
     /// delete or move mail need the mail itself on screen (`MailScreen`).
@@ -150,15 +170,7 @@ impl MailView {
             return keys;
         }
         // Blocking dialogs handle their own keys and Esc.
-        let modal = self.folder_dialog.is_some()
-            || self.settings_view.is_some()
-            || self.event_form.is_some()
-            || self.form.is_some()
-            || self.password_dialog.is_some()
-            || self.rules_dialog.is_some()
-            || self.web_form.is_some()
-            || self.pdf_big.is_some();
-        if modal {
+        if self.has_blocking_dialog() {
             return keys;
         }
         // MailView-owned overlays: only Esc (and ?/F1 for the key list) work until dismissed.

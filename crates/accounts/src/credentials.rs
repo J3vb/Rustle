@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
-use rustle_domain::{Account, AccountId, AuthKind};
+use rustle_domain::{Account, AccountConfig, AccountId, AuthKind, Provider, Secret, ServerConfig};
 use tracing::{debug, instrument};
 
 use crate::AccountsError;
@@ -83,6 +83,23 @@ impl TokenCache {
         self.mail.remove(&account);
         self.calendar.remove(&account);
     }
+}
+
+/// Length-prefix the host names so even an unusual host or password cannot change the boundary.
+/// Keep the binding in the same keyring record as the password, never in the SQLite cache.
+fn server_prefix(cfg: &AccountConfig) -> String {
+    fn endpoint(server: &ServerConfig) -> String {
+        let host = server.host.to_ascii_lowercase();
+        format!("{}:{host}:{}:{};", host.len(), server.port, server.security.as_str())
+    }
+    format!("v1;{}{}", endpoint(&cfg.imap), endpoint(&cfg.smtp))
+}
+
+/// Only the credential store may receive this record. The protocol layer gets the password alone.
+pub fn server_password(cfg: &AccountConfig, password: &Secret) -> Secret {
+    let mut record = server_prefix(cfg);
+    record.push_str(password.expose());
+    Secret::new(record)
 }
 
 /// Reads secrets from a [`SecretStore`] and keeps access tokens in memory.
@@ -182,6 +199,15 @@ impl CredentialSource for StoredCredentials {
     async fn credentials(&self, account: &Account) -> Result<Credentials, AccountsError> {
         match account.config.auth {
             AuthKind::Password => {
+                if account.config.provider == Provider::Custom
+                    && let Some(record) = self.secrets.get(account.id, SecretKind::ServerPassword)?.map(Secret::new)
+                {
+                    // A stale account, an interrupted commit or even a failed rollback must fail closed.
+                    let pw = record.expose().strip_prefix(&server_prefix(&account.config)).ok_or_else(|| {
+                        AccountsError::Setup("The saved servers changed. Please sign in again.".into())
+                    })?;
+                    return Ok(Credentials::Password(pw.to_owned()));
+                }
                 let pw = self
                     .secrets
                     .get(account.id, SecretKind::Password)?
@@ -216,7 +242,6 @@ mod tests {
     use crate::oauth::OAuthClients;
     use crate::presets::preset;
     use crate::secrets::MemorySecrets;
-    use rustle_domain::Provider;
 
     fn account(provider: Provider) -> Account {
         Account { id: AccountId(1), config: preset(provider, "me@example.com", "Me") }

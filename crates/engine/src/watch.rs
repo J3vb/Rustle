@@ -15,6 +15,7 @@ use async_channel::Sender;
 use rustle_accounts::CredentialSource;
 use rustle_domain::folder_label;
 use rustle_domain::{AccountId, FolderRole};
+use rustle_protocol::IdleEnd;
 use rustle_storage::Store;
 use std::sync::Arc;
 use tracing::{Instrument, debug, info, info_span, warn};
@@ -139,6 +140,7 @@ impl Watcher {
             // Look first, then wait: mail that came in while we were not waiting is not missed.
             let mut report =
                 sync_folder(&self.store, session.as_mut(), inbox.id, &inbox.path, &self.sync_options).await?;
+            report.collect_arrivals(&self.store, &[inbox.id])?;
             if report.new_messages + report.flag_changes + report.removed_messages > 0 {
                 debug!(
                     new = report.new_messages,
@@ -152,16 +154,22 @@ impl Watcher {
             // Mail found in the Inbox again while the rules' folders were looked at goes
             // through the rules too (a few rounds at most; what is left after that only
             // gets its notice).
-            let mut pending = std::mem::take(&mut report.new_mail);
+            let mut pending = report.take_arrivals();
             let mut rounds = 0;
+            let mut retry = Vec::new();
             while !pending.is_empty() {
                 rounds += 1;
                 let new = std::mem::take(&mut pending);
-                let (keep, done) = if rounds <= RULE_ROUNDS {
-                    crate::rules::on_new_mail(&self.store, &self.rules, account, new).await
-                } else {
-                    (new, Default::default())
-                };
+                let (keep, done) = crate::rules::on_arrivals(
+                    &self.store,
+                    &self.rules,
+                    account,
+                    new.clone(),
+                    &retry,
+                    rounds <= RULE_ROUNDS,
+                )
+                .await;
+                retry.clear();
                 let mut fatal_err: Option<EngineError> = None;
                 // On the watch's own connection: no extra login. When rules refreshed another
                 // folder, loop back to re-sync the Inbox before IDLE so mail arriving in the
@@ -178,9 +186,13 @@ impl Watcher {
                         left_inbox = true;
                     }
                     match sync_folder(&self.store, session.as_mut(), *folder, &path, &self.sync_options).await {
-                        Ok(refreshed) if *folder == inbox.id => {
+                        Ok(mut refreshed) if *folder == inbox.id => {
+                            refreshed.collect_arrivals(&self.store, &[inbox.id])?;
                             pending.extend(
-                                refreshed.new_mail.into_iter().filter(|m| !keep.iter().any(|k| k.message == m.message)),
+                                refreshed
+                                    .take_arrivals()
+                                    .into_iter()
+                                    .filter(|m| !keep.iter().any(|k| k.message == m.message)),
                             );
                         }
                         Ok(_) => {}
@@ -194,6 +206,12 @@ impl Watcher {
                         }
                     }
                 }
+                // A failed move keeps its original row now. If a new delivery already
+                // requires another rules pass, include definitively refused moves once more.
+                if !pending.is_empty() && rounds < RULE_ROUNDS {
+                    retry = done.retry;
+                    pending.extend(new.into_iter().filter(|n| retry.contains(&n.message)));
+                }
                 if done.acted > 0 || !done.refresh.is_empty() {
                     let _ = self.events.send(Event::FoldersRefreshed { account }).await;
                 }
@@ -204,14 +222,42 @@ impl Watcher {
                     return Err(e);
                 }
             }
-            *pause = self.options.retry;
             if left_inbox {
                 continue;
             }
 
-            let (back, changed) = session.idle(self.options.idle_for).await?;
+            let (back, end) = session.idle(self.options.idle_for).await?;
+            *pause = self.options.after_wait(*pause, end);
             session = back;
-            debug!(changed, "inbox wait ended");
+            debug!(?end, "inbox wait ended");
         }
+    }
+}
+
+impl WatchOptions {
+    fn after_wait(&self, pause: Duration, end: IdleEnd) -> Duration {
+        match end {
+            // An EXISTS during FETCH asks for another sync, but tells us nothing about IDLE.
+            IdleEnd::Pending => pause,
+            IdleEnd::Changed | IdleEnd::Quiet => self.retry,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn news_before_idle_preserves_the_backoff_between_refusals() {
+        let options = WatchOptions::default();
+        let mut pause = options.retry;
+        for seconds in [10, 20, 40, 80, 160, 300, 300] {
+            pause = options.after_wait(pause, IdleEnd::Pending);
+            assert_eq!(pause, Duration::from_secs(seconds));
+            pause = (pause * 2).min(options.max_retry);
+        }
+        assert_eq!(options.after_wait(pause, IdleEnd::Changed), options.retry);
+        assert_eq!(options.after_wait(pause, IdleEnd::Quiet), options.retry);
     }
 }

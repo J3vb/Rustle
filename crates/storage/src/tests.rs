@@ -1,6 +1,9 @@
 //! Tests for the store: accounts, folders, messages, search, encryption and migrations.
 
 use super::*;
+use rustle_domain::MessageHeaders;
+
+mod delivery;
 
 fn test_key() -> DbKey {
     DbKey::from_bytes([7; vault::KEY_LEN])
@@ -60,10 +63,7 @@ fn another_key_cannot_open_the_database() {
 fn make_plain_database(path: &Path) {
     let conn = rusqlite::Connection::open(path).unwrap();
     conn.pragma_update(None, "journal_mode", "WAL").unwrap();
-    conn.pragma_update(None, "foreign_keys", "ON").unwrap();
-    let mut conn = conn;
-    migrate(&mut conn).unwrap();
-    let store = Store { conn: Arc::new(Mutex::new(conn)) };
+    let store = Store::init(conn).unwrap();
     store_with_marker(&store);
     store.save_draft_for_test();
 }
@@ -182,6 +182,7 @@ fn msg(uid: u32, date: i64, seen: bool) -> MessageHeaders {
         subject: format!("Subject {uid}"),
         from: Some(Address { name: Some("Sender".into()), email: "s@example.com".into() }),
         to: vec![Address { name: None, email: "me@example.com".into() }],
+        cc: Vec::new(),
         date,
         flags: Flags { seen, ..Default::default() },
         size: 1000 + uid,
@@ -1127,7 +1128,7 @@ fn people_from_mail_are_remembered_once_per_address() {
     let from_bart = mail_to(1, ("Bart", "Bart@Example.org"), &[("", "me@example.com")]);
     store.upsert_messages(inbox, &[from_bart.clone(), mail_to(2, ("", "bart@example.org"), &[])]).unwrap();
     store
-        .upsert_messages(sent, &[mail_to(1, ("Me", "me@example.com"), &[("Carla", "carla@example.org"), ("", "junk")])])
+        .upsert_messages(sent, &[mail_to(3, ("Me", "me@example.com"), &[("Carla", "carla@example.org"), ("", "junk")])])
         .unwrap();
     assert_eq!(
         known(),
@@ -1481,6 +1482,7 @@ fn the_answer_to_an_invitation_is_kept_per_account_and_meeting() {
     assert_eq!(s.invite_answer(a, "meet-1").unwrap(), None);
     s.set_invite_answer(a, "meet-1", 0, "tentative", 100).unwrap();
     s.set_invite_answer(a, "meet-1", 1, "accepted", 200).unwrap();
+    s.set_invite_answer(a, "meet-1", 0, "declined", 300).unwrap();
     let got = s.invite_answer(a, "meet-1").unwrap().unwrap();
     assert_eq!((got.answer.as_str(), got.sequence, got.answered_at), ("accepted", 1, 200), "the newer answer wins");
     assert_eq!(s.invite_answer(b, "meet-1").unwrap(), None, "another account did not answer");

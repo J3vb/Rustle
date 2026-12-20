@@ -36,6 +36,7 @@ fn store_with_mail_from(sender: &str) -> Store {
             subject: format!("Subject {uid}"),
             from: Some(Address { name: Some("Anna".into()), email: sender.into() }),
             to: vec![Address { name: None, email: "me@telenet.be".into() }],
+            cc: Vec::new(),
             date: 1_797_000_000 + uid as i64,
             flags: Flags { seen: uid % 2 == 0, ..Default::default() },
             size: 2048,
@@ -55,6 +56,7 @@ fn store_headers(count: u32) -> Vec<MessageHeaders> {
             subject: format!("Deleted {uid}"),
             from: None,
             to: vec![],
+            cc: Vec::new(),
             date: uid as i64,
             flags: Flags { seen: true, ..Default::default() },
             size: 1,
@@ -262,11 +264,21 @@ pub(super) fn undo_time_passes(cx: &mut VisualTestContext) {
 }
 
 fn moves_and_deletes(rec: &crate::link::Recorder) -> Vec<Command> {
-    rec.take().into_iter().filter(|c| matches!(c, Command::Move { .. } | Command::Delete(_))).collect()
+    rec.take()
+        .into_iter()
+        .filter(|c| matches!(c, Command::Move { .. } | Command::Delete(_) | Command::Expunge(_)))
+        .collect()
 }
 
 pub(super) fn search_text(view: &Entity<MailView>, cx: &mut VisualTestContext) -> String {
     view.read_with(cx, |v, cx| v.search.read(cx).text().to_string())
+}
+
+/// Simulate a completed download before testing reading, replying or the read timer.
+fn cache_for_reading(view: &Entity<MailView>, cx: &mut VisualTestContext, row: usize) {
+    view.read_with(cx, |v, _| {
+        v.state.store().save_body(v.state.messages[row].id, b"Subject: Test\r\n\r\nHello").unwrap();
+    });
 }
 
 /// Open the first message with a stored body and return its id.
@@ -309,6 +321,7 @@ fn deliver_new(store: &Store, uid: u32, from: &str, subject: &str) -> rustle_dom
                 subject: subject.into(),
                 from: Some(Address { name: Some(from.into()), email: "sender@example.com".into() }),
                 to: vec![],
+                cc: Vec::new(),
                 date: 1_797_100_000 + uid as i64,
                 flags: Flags::default(),
                 size: 100,
@@ -386,6 +399,7 @@ fn store_with_conversation() -> Store {
         subject: subject.into(),
         from: Some(Address { name: Some("Bert".into()), email: "bert@example.be".into() }),
         to: vec![Address { name: None, email: "me@telenet.be".into() }],
+        cc: Vec::new(),
         date: 1_797_000_100 + uid as i64,
         flags: Flags { seen, ..Default::default() },
         size: 2048,

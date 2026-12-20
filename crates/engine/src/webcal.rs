@@ -91,6 +91,7 @@ fn check_feed(data: Vec<u8>) -> Result<String, EngineError> {
     let mut out = String::with_capacity(text.len());
     let mut stack: Vec<String> = Vec::new();
     let mut event: Option<(String, bool, usize)> = None;
+    let mut has_kept_event = false;
     let (mut alarm_depth, mut events) = (0usize, 0usize);
     for line in &lines {
         let (name, value) = name_and_value(line);
@@ -154,6 +155,7 @@ fn check_feed(data: Vec<u8>) -> Result<String, EngineError> {
                     if too_often {
                         debug!("event that repeats too often left out");
                     } else {
+                        has_kept_event = true;
                         out.push_str(&block);
                     }
                 } else {
@@ -171,6 +173,12 @@ fn check_feed(data: Vec<u8>) -> Result<String, EngineError> {
         return Err(EngineError::Server("the calendar is incomplete (unclosed block)".into()));
     }
     // Cross-check with the real calendar parser so parser differentials cannot slip through.
+    // The ordinary reader skips invalid dates. Check the retained events
+    // before replacing a good subscription, but allow genuinely empty feeds
+    // and feeds whose events were deliberately filtered above.
+    if has_kept_event && !rustle_calendar::complete_calendar_file(&out) {
+        return Err(EngineError::Server("the calendar contains an unreadable event".into()));
+    }
     let parsed = rustle_calendar::parse(&out);
     if parsed.len() > MAX_EVENTS
         || parsed.iter().any(|e| {

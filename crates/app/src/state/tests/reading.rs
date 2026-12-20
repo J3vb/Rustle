@@ -13,6 +13,9 @@ fn opening_uncached_unread_message_fetches_and_marks_read() {
     assert_eq!(s.body, BodyView::Loading(id));
     assert_eq!(s.read_later, Some(id), "read after a moment, not right away");
     assert!(!s.selected().unwrap().flags.seen);
+    assert!(s.mark_read_if_still_open(id).is_empty(), "still downloading");
+    s.store().save_body(id, b"Subject: s2\r\n\r\nHello there\r\n").unwrap();
+    s.apply_event(&Event::BodyReady { message: id });
     let cmds = s.mark_read_if_still_open(id);
     assert!(matches!(cmds[..], [Command::SetFlags { change: FlagChange { seen: Some(true), .. }, .. }]));
     assert!(s.selected().unwrap().flags.seen);
@@ -132,4 +135,104 @@ fn opening_a_message_corrects_its_paperclip() {
         .unwrap();
     let fresh = MailState::new(store.clone());
     assert_eq!(clips(&fresh), [false, true, false]);
+}
+
+#[test]
+fn an_auto_read_search_result_stays_open_without_selecting_its_neighbour() {
+    let (store, ..) = store_with_mail();
+    let mut s = MailState::new(store.clone());
+    s.set_search("is:unread");
+    let message = s.messages[0].id;
+    let next = s.messages[1].id;
+    store.save_body(message, b"Subject: test\r\n\r\nKeep this text").unwrap();
+    s.select_message(0);
+    s.open_selected();
+    s.mark_read_if_still_open(message);
+    let flags = Flags { seen: true, ..Default::default() };
+    store.set_message_flags(message, flags).unwrap();
+    s.apply_event(&Event::FlagsUpdated { message, flags });
+    s.reload();
+    assert_eq!(s.messages[0].id, next);
+    assert_eq!(s.selected_message, None);
+    assert!(s.toggle_flag().is_empty());
+    assert!(s.delete_selected().is_empty());
+    assert!(matches!(&s.body, BodyView::Ready(id, b) if *id == message && b.text.contains("Keep this text")));
+    s.set_search("is:unread other");
+    assert_eq!(s.body, BodyView::Nothing);
+}
+
+#[test]
+fn a_mail_kept_after_auto_read_leaves_when_deleted() {
+    let (store, _, inbox, _) = store_with_mail();
+    let mut s = MailState::new(store.clone());
+    s.set_quick_filter(rustle_storage::QuickFilter { unread: true, ..Default::default() });
+    let message = s.messages[0].id;
+    let uid = s.messages[0].uid;
+    store.save_body(message, b"Subject: test\r\n\r\nKeep this text").unwrap();
+    s.select_message(0);
+    s.open_selected();
+    s.mark_read_if_still_open(message);
+    store.set_message_flags(message, Flags { seen: true, ..Default::default() }).unwrap();
+    s.reload();
+    assert_eq!(s.reading().unwrap().id, message);
+    store.delete_uids(inbox, &[uid]).unwrap();
+    s.reload();
+    assert_eq!(s.body, BodyView::Nothing);
+    assert!(s.reading().is_none());
+}
+
+#[test]
+fn explicitly_marking_an_unread_result_read_does_not_keep_its_body() {
+    for row_button in [false, true] {
+        let (store, ..) = store_with_mail();
+        let mut s = MailState::new(store.clone());
+        s.set_quick_filter(rustle_storage::QuickFilter { unread: true, ..Default::default() });
+        let message = s.messages[0].id;
+        store.save_body(message, b"Subject: test\r\n\r\nManual").unwrap();
+        s.select_message(0);
+        s.open_selected();
+        let cmds = if row_button { s.toggle_read_at(0) } else { s.toggle_read() };
+        assert!(matches!(cmds.as_slice(), [Command::SetFlags { message: id, .. }] if *id == message));
+        let flags = Flags { seen: true, ..Default::default() };
+        store.set_message_flags(message, flags).unwrap();
+        s.reload();
+        assert_eq!(s.body, BodyView::Nothing);
+        s.apply_event(&Event::FlagsUpdated { message, flags });
+        assert!(s.reading().is_none());
+        assert!(s.selection().is_empty());
+    }
+}
+
+#[test]
+fn changing_an_unread_query_before_the_read_is_confirmed_drops_the_body() {
+    let (store, ..) = store_with_mail();
+    let mut s = MailState::new(store.clone());
+    s.set_search("is:unread");
+    let message = s.messages[0].id;
+    store.save_body(message, b"Subject: test\r\n\r\nOld query").unwrap();
+    s.select_message(0);
+    s.open_selected();
+    let flags = Flags { seen: true, ..Default::default() };
+    store.set_message_flags(message, flags).unwrap();
+    s.set_search("is:unread other");
+    assert_eq!(s.body, BodyView::Nothing);
+    s.apply_event(&Event::FlagsUpdated { message, flags });
+    assert!(s.reading().is_none());
+}
+
+#[test]
+fn the_read_confirmation_can_also_be_the_first_refresh() {
+    let (store, ..) = store_with_mail();
+    let mut s = MailState::new(store.clone());
+    s.select_message(0);
+    let message = s.selected().unwrap().id;
+    store.save_body(message, b"Subject: test\r\n\r\nStill here").unwrap();
+    s.open_selected();
+    s.set_quick_filter(rustle_storage::QuickFilter { unread: true, ..Default::default() });
+    let flags = Flags { seen: true, ..Default::default() };
+    store.set_message_flags(message, flags).unwrap();
+    s.apply_event(&Event::FlagsUpdated { message, flags });
+    assert!(s.selection().is_empty());
+    assert_eq!(s.reading().map(|m| (m.id, m.flags.seen)), Some((message, true)));
+    assert!(s.mark_read_if_still_open(message).is_empty());
 }

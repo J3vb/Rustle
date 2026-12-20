@@ -1,12 +1,14 @@
 //! Sending mail over SMTP.
 
+use lettre::Message;
 use lettre::message::{
     Attachment, Mailbox, Mailboxes, MultiPart, SinglePart,
     header::{Bcc, Cc, ContentType, To},
 };
 use lettre::transport::smtp::authentication::{Credentials as SmtpCreds, Mechanism};
+use lettre::transport::smtp::client::{AsyncSmtpConnection, TlsParameters};
+use lettre::transport::smtp::extension::ClientId;
 use lettre::transport::smtp::response::{Category, Detail, Severity};
-use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use rustle_accounts::Credentials;
 use rustle_domain::{OutgoingAttachment, OutgoingDraft, Security, ServerConfig};
 use tracing::{info, instrument};
@@ -39,15 +41,67 @@ pub fn build(d: &Draft<'_>) -> Result<Message, ProtocolError> {
 /// display names are stripped so headers cannot be corrupted or split.
 pub fn parse_recipient(entry: &str) -> Result<Mailbox, ProtocolError> {
     let bad = |e: &dyn std::fmt::Display| ProtocolError::Smtp(format!("bad address {entry}: {e}"));
-    let e = entry.trim();
+    let e = mailbox_without_trailing_comments(entry);
     let (name, addr) = match split_angle_recipient(e) {
         Some((n, a)) => (n, a),
         None => ("", e),
     };
-    let name = headers::one_line(name.trim_matches('"').replace("\\\"", "\"").trim());
+    // A phrase can contain both atoms and quoted words. Strip paired
+    // delimiters while keeping escaped punctuation in the displayed name.
+    let mut display = String::with_capacity(name.len());
+    let mut quoted = false;
+    let mut depth = 0usize;
+    let mut chars = name.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' if depth == 0 => quoted = !quoted,
+            '\\' if quoted || depth > 0 => display.push(chars.next().unwrap_or(c)),
+            '(' if !quoted => {
+                depth += 1;
+                display.push(c);
+            }
+            ')' if depth > 0 => {
+                depth -= 1;
+                display.push(c);
+            }
+            _ => display.push(c),
+        }
+    }
+    let name = headers::one_line(display.trim());
     let address = addr.parse().map_err(|err| bad(&err))?;
     let name = (!name.is_empty() && !name.eq_ignore_ascii_case(addr)).then_some(name);
     Ok(Mailbox::new(name, address))
+}
+
+/// Remove complete comments after an angle address, never part of a name or
+/// a second address. Sharing this boundary keeps aliases and delivery in sync.
+pub fn mailbox_without_trailing_comments(entry: &str) -> &str {
+    let entry = entry.trim();
+    if !entry.ends_with(')') {
+        return entry;
+    }
+    let (mut depth, mut quoted, mut escaped) = (0usize, false, false);
+    let mut end = None;
+    for (i, ch) in entry.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if quoted || depth > 0 => escaped = true,
+            '(' if !quoted => depth += 1,
+            ')' if depth > 0 => depth -= 1,
+            _ if depth > 0 => {}
+            _ if end.is_some() && !ch.is_whitespace() => return entry,
+            '"' => quoted = !quoted,
+            '>' if !quoted => end = Some(i + 1),
+            _ => {}
+        }
+    }
+    match end {
+        Some(i) if depth == 0 && entry[..i].contains('<') => &entry[..i],
+        _ => entry,
+    }
 }
 
 fn split_angle_recipient(entry: &str) -> Option<(&str, &str)> {
@@ -56,15 +110,18 @@ fn split_angle_recipient(entry: &str) -> Option<(&str, &str)> {
         return None;
     }
     let (mut in_quotes, mut escaped, mut last_lt) = (false, false, None);
+    let mut depth = 0usize;
     for (i, byte) in entry[..b].bytes().enumerate() {
         if escaped {
             escaped = false;
             continue;
         }
         match byte {
-            b'\\' if in_quotes => escaped = true,
-            b'"' => in_quotes = !in_quotes,
-            b'<' if !in_quotes => last_lt = Some(i),
+            b'\\' if in_quotes || depth > 0 => escaped = true,
+            b'(' if !in_quotes => depth += 1,
+            b')' if depth > 0 => depth -= 1,
+            b'"' if depth == 0 => in_quotes = !in_quotes,
+            b'<' if !in_quotes && depth == 0 => last_lt = Some(i),
             _ => {}
         }
     }
@@ -257,35 +314,30 @@ fn compose_inner(
     Ok(Composed { message, sent_copy })
 }
 
-fn transport(
+/// Keep setup separate from delivery. Any number of DNS results, a stalled
+/// TLS handshake or a slow login can exhaust the deadline before MAIL FROM.
+async fn login(
     server: &ServerConfig,
     username: &str,
     creds: &Credentials,
-) -> Result<AsyncSmtpTransport<Tokio1Executor>, ProtocolError> {
-    let err = |e: lettre::transport::smtp::Error| ProtocolError::Smtp(e.to_string());
-    let builder = match server.security {
-        Security::Tls => AsyncSmtpTransport::<Tokio1Executor>::relay(&server.host).map_err(err)?,
-        Security::StartTls => AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&server.host).map_err(err)?,
-        Security::Plain => AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&server.host),
+) -> Result<AsyncSmtpConnection, lettre::transport::smtp::Error> {
+    let hello = ClientId::default();
+    let tls = match server.security {
+        Security::Tls => Some(TlsParameters::new(server.host.clone())?),
+        Security::StartTls | Security::Plain => None,
     };
+    let address = (server.host.as_str(), server.port);
+    let per_address = Some(std::time::Duration::from_secs(60));
+    let mut conn = AsyncSmtpConnection::connect_tokio1(address, per_address, &hello, tls, None).await?;
+    if server.security == Security::StartTls {
+        conn.starttls(TlsParameters::new(server.host.clone())?, &hello).await?;
+    }
     let (secret, mechanisms) = match creds {
         Credentials::Password(pw) => (pw.clone(), vec![Mechanism::Plain, Mechanism::Login]),
         Credentials::OAuth2 { access_token } => (access_token.clone(), vec![Mechanism::Xoauth2]),
     };
-    Ok(builder
-        .port(server.port)
-        .credentials(SmtpCreds::new(username.to_string(), secret))
-        .authentication(mechanisms)
-        .build())
-}
-
-/// The connection broke after it was set up (a reset, or the server hung up without an
-/// answer). The server may have taken the mail just before, so sending it again by itself
-/// could send it twice. Failing to connect at all is a different kind and is retried.
-fn cut_off_mid_session(e: &lettre::transport::smtp::Error) -> bool {
-    // lettre has no `is_network()`; its kind shows only in the debug text. A test with a
-    // server that hangs up after the mail pins this down.
-    e.is_response() || format!("{e:?}").contains("kind: Network")
+    conn.auth(&mechanisms, &SmtpCreds::new(username.to_string(), secret)).await?;
+    Ok(conn)
 }
 
 /// True when the SMTP server returned a structured RFC 4954 permanent authentication failure
@@ -301,13 +353,38 @@ fn is_smtp_auth_error(e: &lettre::transport::smtp::Error) -> bool {
 const SMTP_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const SMTP_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
+fn send_error(e: lettre::transport::smtp::Error, delivery_started: bool) -> ProtocolError {
+    if is_smtp_auth_error(&e) {
+        ProtocolError::Auth(e.to_string())
+    } else if e.is_permanent() {
+        ProtocolError::Rejected(e.to_string())
+    } else if !delivery_started || e.is_transient() || e.is_client() {
+        ProtocolError::Smtp(e.to_string())
+    } else {
+        ProtocolError::SendUncertain(e.to_string())
+    }
+}
+
+/// A missing reply to QUIT cannot undo a confirmed delivery.
+fn finish(mut conn: AsyncSmtpConnection) {
+    tokio::spawn(async move {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), conn.quit()).await;
+    });
+}
+
 /// Sign in to the outgoing server without sending anything, to check the server and the login.
 #[instrument(skip(server, username, creds), fields(host = %server.host, port = server.port))]
 pub async fn check(server: &ServerConfig, username: &str, creds: &Credentials) -> Result<(), ProtocolError> {
-    let t = transport(server, username, creds)?;
-    let res = tokio::time::timeout(SMTP_CHECK_TIMEOUT, t.test_connection())
-        .await
-        .map_err(|_| ProtocolError::Timeout(SMTP_CHECK_TIMEOUT.as_secs()))?;
+    let res = tokio::time::timeout(SMTP_CHECK_TIMEOUT, async {
+        let mut conn = login(server, username, creds).await?;
+        let connected = conn.test_connected().await;
+        if connected {
+            finish(conn);
+        }
+        Ok::<_, lettre::transport::smtp::Error>(connected)
+    })
+    .await
+    .map_err(|_| ProtocolError::Timeout(SMTP_CHECK_TIMEOUT.as_secs()))?;
     match res {
         Ok(true) => {
             info!("outgoing server accepted the login");
@@ -326,21 +403,22 @@ pub async fn send(
     creds: &Credentials,
     message: Message,
 ) -> Result<(), ProtocolError> {
-    let t = transport(server, username, creds)?;
-    let resp = tokio::time::timeout(SMTP_SEND_TIMEOUT, t.send(message))
+    let deadline = tokio::time::Instant::now() + SMTP_SEND_TIMEOUT;
+    let mut conn = tokio::time::timeout_at(deadline, login(server, username, creds))
+        .await
+        .map_err(|_| ProtocolError::Timeout(SMTP_SEND_TIMEOUT.as_secs()))?
+        .map_err(|e| send_error(e, false))?;
+    // Once delivery starts, silence is ambiguous. Only an explicit refusal
+    // or a local validation error gives us permission to try again.
+    let bytes = message.formatted();
+    if tokio::time::Instant::now() >= deadline {
+        return Err(ProtocolError::Timeout(SMTP_SEND_TIMEOUT.as_secs()));
+    }
+    let resp = tokio::time::timeout_at(deadline, conn.send(message.envelope(), &bytes))
         .await
         .map_err(|_| ProtocolError::SendUncertain(format!("timed out after {}s", SMTP_SEND_TIMEOUT.as_secs())))?
-        .map_err(|e| {
-            if is_smtp_auth_error(&e) {
-                ProtocolError::Auth(e.to_string())
-            } else if e.is_permanent() {
-                ProtocolError::Rejected(e.to_string())
-            } else if e.is_timeout() || cut_off_mid_session(&e) {
-                ProtocolError::SendUncertain(e.to_string())
-            } else {
-                ProtocolError::Smtp(e.to_string())
-            }
-        })?;
+        .map_err(|e| send_error(e, true))?;
+    finish(conn);
     info!(code = %resp.code(), "message sent");
     Ok(())
 }
@@ -374,8 +452,8 @@ mod tests {
         assert!(check(&server, "me", &creds).await.is_err());
     }
 
-    /// A tiny SMTP server that takes the whole mail and then hangs up without an answer.
-    async fn hanging_up_server() -> u16 {
+    /// A tiny SMTP server that accepts the whole message but never confirms delivery.
+    async fn unconfirmed_server(stall: bool) -> u16 {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -388,6 +466,10 @@ mod tests {
             while let Ok(Some(line)) = lines.next_line().await {
                 let reply: &[u8] = if in_data {
                     if line == "." {
+                        if stall {
+                            tokio::time::pause();
+                            tokio::time::sleep(SMTP_SEND_TIMEOUT + std::time::Duration::from_secs(1)).await;
+                        }
                         return;
                     }
                     continue;
@@ -415,10 +497,26 @@ mod tests {
     /// again by itself sent it twice.
     #[tokio::test]
     async fn a_line_that_breaks_after_the_mail_is_uncertain() {
-        let port = hanging_up_server().await;
+        let port = unconfirmed_server(false).await;
         let server = ServerConfig { host: "127.0.0.1".into(), port, security: Security::Plain };
         let err = send(&server, "me", &Credentials::Password("pw".into()), test_mail()).await.unwrap_err();
         assert!(matches!(err, ProtocolError::SendUncertain(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_deadline_while_waiting_for_delivery_confirmation_still_stops_retries() {
+        let port = unconfirmed_server(true).await;
+        let server = ServerConfig { host: "127.0.0.1".into(), port, security: Security::Plain };
+        let err = send(&server, "me", &Credentials::Password("pw".into()), test_mail()).await.unwrap_err();
+        assert!(matches!(err, ProtocolError::SendUncertain(ref msg) if msg.contains("timed out")), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn requiring_starttls_never_falls_back_to_an_unencrypted_login() {
+        let port = unconfirmed_server(false).await;
+        let server = ServerConfig { host: "127.0.0.1".into(), port, security: Security::StartTls };
+        let err = send(&server, "me", &Credentials::Password("pw".into()), test_mail()).await.unwrap_err();
+        assert!(matches!(err, ProtocolError::Smtp(ref msg) if msg.contains("STARTTLS")), "{err:?}");
     }
 
     #[tokio::test]
@@ -429,6 +527,26 @@ mod tests {
         let server = ServerConfig { host: "127.0.0.1".into(), port, security: Security::Plain };
         let err = send(&server, "me", &Credentials::Password("pw".into()), test_mail()).await.unwrap_err();
         assert!(matches!(err, ProtocolError::Smtp(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_login_that_uses_the_whole_send_deadline_is_retried() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        // Freeze time only once the TCP connection is up, then stall before authentication.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = ServerConfig { host: "127.0.0.1".into(), port, security: Security::Plain };
+        let creds = Credentials::Password("pw".into());
+        let task = tokio::spawn(async move { send(&server, "me", &creds, test_mail()).await });
+        let (mut socket, _) = listener.accept().await.unwrap();
+        socket.write_all(b"220 hi\r\n").await.unwrap();
+        let mut lines = BufReader::new(socket).lines();
+        assert!(lines.next_line().await.unwrap().unwrap().starts_with("EHLO"));
+        tokio::time::pause();
+        tokio::time::advance(SMTP_SEND_TIMEOUT).await;
+        let err = task.await.unwrap().unwrap_err();
+        assert!(matches!(err, ProtocolError::Timeout(180)), "{err:?}");
     }
 
     #[test]
@@ -643,6 +761,16 @@ ATTENDEE;PARTSTAT=ACCEPTED:mailto:me@example.com\r\nEND:VEVENT\r\nEND:VCALENDAR\
         let quoted = parse_recipient("\"Foo <Bar>\" <foo@example.com>").unwrap();
         assert_eq!(quoted.name.as_deref(), Some("Foo <Bar>"));
         assert_eq!(quoted.email.to_string(), "foo@example.com");
+    }
+
+    #[test]
+    fn partially_quoted_display_names_survive_smtp_formatting() {
+        let entry = r#"Team "Support @ HQ" <help@example.org>"#;
+        let recipient = parse_recipient(entry).unwrap();
+        assert_eq!(recipient.name.as_deref(), Some("Team Support @ HQ"));
+        assert_eq!(recipient.email.to_string(), "help@example.org");
+        let escaped = parse_recipient(r#""Shop \"West, HQ\" @ Work" <shop@example.org>"#).unwrap();
+        assert_eq!(escaped.name.as_deref(), Some(r#"Shop "West, HQ" @ Work"#));
     }
 
     /// Test report: Message-IDs ended in @localhost.

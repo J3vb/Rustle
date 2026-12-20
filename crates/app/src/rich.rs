@@ -302,12 +302,24 @@ fn blocks(text: &str, spans: &Spans, lines: &[Range<usize>], depth: usize, out: 
 }
 
 fn items(text: &str, spans: &Spans, lines: &[Range<usize>], out: &mut String) {
+    let mut next = None;
     for r in lines {
         let skip = match start_of(&text[r.clone()]) {
-            Start::Bullet(len) | Start::Number(len, _) => len,
-            _ => 0,
+            Start::Number(len, n) => {
+                if next.is_some_and(|expected| expected != n) {
+                    out.push_str(&format!("<li value=\"{n}\">"));
+                } else {
+                    out.push_str("<li>");
+                }
+                next = Some(n + 1);
+                len
+            }
+            Start::Bullet(len) => {
+                out.push_str("<li>");
+                len
+            }
+            _ => continue,
         };
-        out.push_str("<li>");
         inline(text, spans, r.start + skip..r.end, out);
         out.push_str("</li>");
     }
@@ -489,6 +501,16 @@ mod tests {
              <blockquote style=\"margin:0 0 0 .8ex;border-left:2px solid #ccc;padding-left:1ex\"><div>old</div>\
              <blockquote style=\"margin:0 0 0 .8ex;border-left:2px solid #ccc;padding-left:1ex\"><div>older</div>\
              </blockquote></blockquote>"
+        );
+    }
+
+    #[test]
+    fn html_keeps_the_numbers_the_writer_chose() {
+        let text = "1. first\n5. fifth\n6. sixth\n2. second";
+        let html = to_html(text, &spans(&[(3, 8, Mark::Bold)]));
+        assert_eq!(
+            body(&html),
+            "<ol><li><b>first</b></li><li value=\"5\">fifth</li><li>sixth</li><li value=\"2\">second</li></ol>"
         );
     }
 

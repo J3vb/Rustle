@@ -11,6 +11,13 @@ use tracing::{Instrument, info, info_span, warn};
 use crate::EngineError;
 use crate::backend::MailBackend;
 
+mod attempt;
+mod password;
+pub use attempt::SetupAttempt;
+
+pub const ACCOUNT_REMOVAL_WARNING: &str =
+    "Removal permanently deletes local drafts and all Outbox mail, including scheduled messages.";
+
 pub struct AccountSetup<'a> {
     pub store: &'a Store,
     pub backend: &'a dyn MailBackend,
@@ -61,22 +68,36 @@ fn is_this_computer(host: &str) -> bool {
 impl AccountSetup<'_> {
     /// Sign in, check the login works, then save the account and its secret.
     pub async fn add(&self, cfg: AccountConfig, password: Option<Secret>) -> Result<AccountId, EngineError> {
+        self.add_inner(cfg, password, &SetupAttempt::default()).await
+    }
+
+    pub(crate) async fn add_inner(
+        &self,
+        cfg: AccountConfig,
+        password: Option<Secret>,
+        attempt: &SetupAttempt,
+    ) -> Result<AccountId, EngineError> {
         let span = info_span!("add_account", provider = cfg.provider.as_str(), auth = ?cfg.auth);
         async {
             validate(&cfg, password.as_ref()).map_err(EngineError::Invalid)?;
             let wanted = cfg.email.trim().to_lowercase();
-            if self.store.list_accounts()?.iter().any(|a| a.config.email.to_lowercase() == wanted) {
-                return Err(EngineError::Invalid(format!("{} is already added.", cfg.email.trim())));
+            let duplicate = || EngineError::Invalid(format!("{} is already added.", cfg.email.trim()));
+            if self.store.list_accounts()?.iter().any(|a| a.config.email.trim().to_lowercase() == wanted) {
+                return Err(duplicate());
             }
-            let (creds, kind, secret) = self.obtain(&cfg, password).await?;
+            let (creds, secret) = self.obtain(&cfg, password).await?;
             self.verify(&cfg, &creds).await?;
 
-            let id = self.store.insert_account(&cfg)?;
-            if let Err(e) = self.secrets.set(id, kind, secret.expose()) {
-                warn!(error = %e, "could not save secret; account not added");
-                self.store.delete_account(id)?;
-                return Err(e.into());
-            }
+            attempt.commit()?;
+            // A restored database can assign an id still present in the keyring or token cache.
+            // Replace the credential under the writer lock before publishing any account.
+            let id = self
+                .store
+                .insert_account_once_with(&cfg, |id| {
+                    self.credentials.invalidate(id);
+                    password::stage(self.secrets, id, &cfg, &secret)
+                })?
+                .ok_or_else(duplicate)?;
             info!(account = %id, "account added");
             Ok(id)
         }
@@ -92,32 +113,64 @@ impl AccountSetup<'_> {
         password: Option<Secret>,
         servers: Option<(ServerConfig, ServerConfig)>,
     ) -> Result<(), EngineError> {
-        self.sign_in_inner(account, password, servers, None).await
+        self.sign_in_inner(account, password, servers, false, None, &SetupAttempt::default()).await
     }
 
-    /// Like [`Self::sign_in`], holding `commit_lock` around the final DB + secret commit so a
-    /// concurrent account removal cannot delete the row between `get_account` and `secrets.set`.
-    pub(crate) async fn sign_in_serialized(
+    /// The CLI may have been waiting at the password prompt while the account changed.
+    pub async fn sign_in_existing(&self, account: &Account, password: Option<Secret>) -> Result<(), EngineError> {
+        self.ensure_unchanged(account)?;
+        self.sign_in_checked(account, password, None, false, None, &SetupAttempt::default()).await
+    }
+
+    fn ensure_unchanged(&self, account: &Account) -> Result<(), EngineError> {
+        let current = self.store.get_account(account.id)?.config;
+        let original = &account.config;
+        if current.auth != original.auth || current.imap != original.imap || current.smtp != original.smtp {
+            return Err(EngineError::Invalid("The account changed. Open it again before signing in.".into()));
+        }
+        Ok(())
+    }
+
+    /// Hold the engine's setup lock around the final write only. Removal may happen
+    /// while the browser is open, but never between confirming the row and saving its secret.
+    pub(crate) async fn sign_in_inner(
         &self,
         account: AccountId,
         password: Option<Secret>,
         servers: Option<(ServerConfig, ServerConfig)>,
-        commit_lock: &tokio::sync::Mutex<()>,
-    ) -> Result<(), EngineError> {
-        self.sign_in_inner(account, password, servers, Some(commit_lock)).await
-    }
-
-    async fn sign_in_inner(
-        &self,
-        account: AccountId,
-        password: Option<Secret>,
-        servers: Option<(ServerConfig, ServerConfig)>,
+        use_google: bool,
         commit_lock: Option<&tokio::sync::Mutex<()>>,
+        attempt: &SetupAttempt,
     ) -> Result<(), EngineError> {
+        let existing = self.store.get_account(account)?;
+        self.sign_in_checked(&existing, password, servers, use_google, commit_lock, attempt).await
+    }
+
+    async fn sign_in_checked(
+        &self,
+        existing: &Account,
+        password: Option<Secret>,
+        servers: Option<(ServerConfig, ServerConfig)>,
+        use_google: bool,
+        commit_lock: Option<&tokio::sync::Mutex<()>>,
+        attempt: &SetupAttempt,
+    ) -> Result<(), EngineError> {
+        let account = existing.id;
         let span = info_span!("sign_in", %account, new_servers = servers.is_some());
         async {
-            let mut cfg = self.store.get_account(account)?.config;
-            let (old_imap, old_smtp) = (cfg.imap.clone(), cfg.smtp.clone());
+            let mut cfg = existing.config.clone();
+            if use_google {
+                let gmail = rustle_accounts::preset(Provider::Gmail, &cfg.email, &cfg.display_name);
+                if cfg.provider != Provider::Gmail
+                    || cfg.auth != AuthKind::Password
+                    || cfg.imap != gmail.imap
+                    || cfg.smtp != gmail.smtp
+                    || cfg.username != gmail.username
+                {
+                    return Err(EngineError::Invalid("Use the standard Gmail servers to sign in with Google.".into()));
+                }
+                cfg.auth = AuthKind::OAuth2;
+            }
             if cfg.auth == AuthKind::Password && password.as_ref().is_none_or(|p| p.expose().is_empty()) {
                 return Err(EngineError::Invalid("Enter your password.".into()));
             }
@@ -127,15 +180,10 @@ impl AccountSetup<'_> {
                 }
                 cfg.imap = imap.clone();
                 cfg.smtp = smtp.clone();
-                validate(&cfg, password.as_ref()).map_err(EngineError::Invalid)?;
             }
-            let (creds, kind, secret) = self.obtain(&cfg, password).await?;
+            validate(&cfg, password.as_ref()).map_err(EngineError::Invalid)?;
+            let (creds, secret) = self.obtain(&cfg, password).await?;
             self.verify(&cfg, &creds).await?;
-            if servers.is_some() {
-                // The password goes to the outgoing server at each send: it must take it now.
-                let probe = Account { id: account, config: cfg.clone() };
-                self.backend.check_send(&probe, &creds).await?;
-            }
             let _guard = match commit_lock {
                 Some(lock) => Some(lock.lock().await),
                 None => None,
@@ -144,26 +192,27 @@ impl AccountSetup<'_> {
             // old servers, nor the new servers with the old password.
             // Re-verify the account still exists under `commit_lock` so a concurrent removal
             // never leaves an orphaned secret in the OS credential store.
-            self.store.get_account(account)?;
-            if servers.is_some() {
-                self.store.set_servers(account, &cfg.imap, &cfg.smtp)?;
-            }
-            // First: a token refresh still running then cannot write an older token over this one.
+            self.ensure_unchanged(existing)?;
+            attempt.commit()?;
             self.credentials.invalidate(account);
-            if let Err(e) = self.secrets.set(account, kind, secret.expose()) {
-                if servers.is_some() {
-                    warn!(error = %e, "could not save the password; the old servers stay");
-                    self.store.set_servers(account, &old_imap, &old_smtp)?;
+            let save = || password::stage(self.secrets, account, &cfg, &secret);
+            if use_google {
+                self.store.enable_google_with(account, &existing.config, save)?;
+                if let Err(e) = self.secrets.delete(account, SecretKind::Password) {
+                    warn!(error = %e, "could not remove the old Gmail app password");
                 }
-                return Err(e.into());
+            } else {
+                // A credential-only sign-in also checks the row and advances its revision under the lock.
+                self.store.set_servers_with(account, &existing.config, &cfg.imap, &cfg.smtp, save)?;
             }
-            if servers.is_some() {
+            if servers.is_some() || use_google {
                 // Custom host changed: forget auto-discovered DAV endpoints so they rediscover
                 // against the new host (leaving any manual caldav address untouched).
                 let _ = self.store.forget_dav_endpoint(account, "caldav");
                 let _ = self.store.forget_dav_endpoint(account, "carddav");
                 let _ = self.store.forget_dav_endpoint(account, "contacts_failed");
-                info!("servers changed");
+                let _ = self.store.forget_dav_endpoint(account, "contacts-synced");
+                info!("account connection changed");
             }
             self.credentials.invalidate(account);
             info!("signed in");
@@ -173,13 +222,24 @@ impl AccountSetup<'_> {
         .await
     }
 
-    /// Delete the account, its mail cache and its secrets.
+    /// Delete the account, its mail cache and its secrets after confirmation in the app.
     pub fn remove(&self, account: AccountId) -> Result<(), EngineError> {
-        let _ = self.store.get_account(account)?;
-        // First: a token refresh still running then cannot put a secret back after the delete.
-        self.credentials.invalidate(account);
-        self.secrets.delete_all(account)?;
-        self.store.delete_account(account)?;
+        self.remove_with_confirmation(account, || Ok(()))
+    }
+
+    /// If there is local mail to lose, check for explicit consent before changing anything.
+    /// The callback runs under the writer lock and must not prompt or re-enter the store.
+    pub fn remove_with_confirmation(
+        &self,
+        account: AccountId,
+        confirm_loss: impl FnOnce() -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        let existing = self.store.get_account(account)?;
+        self.store.delete_account_after_check(account, &existing.config, confirm_loss, || {
+            // Stop a pending token refresh before touching the keyring.
+            self.credentials.invalidate(account);
+            password::stage_removal(self.secrets, account)
+        })?;
         self.credentials.invalidate(account);
         info!(%account, "account removed");
         Ok(())
@@ -189,22 +249,18 @@ impl AccountSetup<'_> {
         &self,
         cfg: &AccountConfig,
         password: Option<Secret>,
-    ) -> Result<(Credentials, SecretKind, Secret), EngineError> {
+    ) -> Result<(Credentials, Secret), EngineError> {
         match cfg.auth {
             AuthKind::Password => {
                 let pw = password.ok_or_else(|| EngineError::Invalid("Enter your password.".into()))?;
-                Ok((Credentials::Password(pw.expose().to_string()), SecretKind::Password, pw))
+                Ok((Credentials::Password(pw.expose().to_string()), pw))
             }
             AuthKind::OAuth2 => {
                 let tokens = self.authorizer.sign_in(cfg.provider, cfg.email.trim()).await?;
                 let refresh = tokens.refresh_token.clone().ok_or_else(|| {
                     EngineError::Auth("the provider did not allow offline access; try signing in again".into())
                 })?;
-                Ok((
-                    Credentials::OAuth2 { access_token: tokens.access_token.clone() },
-                    SecretKind::RefreshToken,
-                    Secret::new(refresh),
-                ))
+                Ok((Credentials::OAuth2 { access_token: tokens.access_token.clone() }, Secret::new(refresh)))
             }
         }
     }
@@ -213,7 +269,8 @@ impl AccountSetup<'_> {
         let probe = Account { id: AccountId(0), config: cfg.clone() };
         let session = self.backend.connect(&probe, creds).await?;
         session.logout().await;
-        info!(host = %cfg.imap.host, "login accepted");
+        self.backend.check_send(&probe, creds).await?;
+        info!(host = %cfg.imap.host, "incoming and outgoing login accepted");
         Ok(())
     }
 }

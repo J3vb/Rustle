@@ -3,8 +3,10 @@
 
 use gpui::prelude::*;
 use gpui::{
-    ClickEvent, Context, Entity, Focusable, FontWeight, KeyDownEvent, MouseButton, SharedString, Window, div, px,
+    ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton, SharedString, Window,
+    div, px,
 };
+use rustle_storage::vault::ContactEdits;
 use rustle_storage::{Group, Person, Store, clean_email};
 use tracing::{info, warn};
 
@@ -20,6 +22,8 @@ pub struct ContactForm {
     pub id: Option<i64>,
     name: Entity<TextInput>,
     emails: Entity<TextInput>,
+    original_name: SharedString,
+    original_emails: SharedString,
     pub error: Option<String>,
 }
 
@@ -37,6 +41,7 @@ pub struct OwnContacts {
     pub form: Option<ContactForm>,
     new_group: Entity<TextInput>,
     member: Entity<TextInput>,
+    member_group: Option<i64>,
     pub error: Option<String>,
     pub confirm: Option<Confirm>,
     /// The name box for a new group is open on the left.
@@ -57,13 +62,31 @@ pub fn parse_emails(text: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// A display name can contain quoted words. Delimiters outside quotes
+/// must never swallow a second recipient.
+fn member_name(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let mut quoted = false;
+    let mut chars = raw.chars();
+    let mut name = String::new();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => quoted = !quoted,
+            '\\' if quoted => name.push(chars.next()?),
+            '<' | '>' | '@' | ';' if !quoted => return None,
+            _ => name.push(c),
+        }
+    }
+    (!quoted).then(|| name.trim().to_string())
+}
+
 /// A member typed as `Name <address>` or only an address.
 pub fn parse_member(text: &str) -> Option<(String, String)> {
     let text = text.trim();
     match (text.rfind('<'), text.ends_with('>')) {
         (Some(open), true) => {
+            let name = member_name(&text[..open])?;
             let email = clean_email(&text[open + 1..text.len() - 1])?;
-            let name = text[..open].trim().trim_matches('"').trim().to_string();
             Some((name, email))
         }
         _ => clean_email(text).map(|e| (String::new(), e)),
@@ -71,8 +94,11 @@ pub fn parse_member(text: &str) -> Option<(String, String)> {
 }
 
 /// Everyone in a group, as the To field takes them.
-pub fn group_recipients(group: &Group) -> String {
-    group.members.iter().map(|(name, email)| recipient(name, email)).collect::<Vec<_>>().join(", ")
+fn group_recipients(group: &Group) -> Option<String> {
+    if !group.unconfirmed.is_empty() || group.members.is_empty() {
+        return None;
+    }
+    Some(group.members.iter().map(|(name, email)| recipient(name, email)).collect::<Vec<_>>().join(", "))
 }
 
 fn button(name: String, label: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
@@ -125,15 +151,25 @@ impl OwnContacts {
             form: None,
             new_group,
             member,
+            member_group: None,
             error: None,
             confirm: None,
             naming_group: false,
         };
-        own.reload_groups();
+        own.reload_groups(cx);
         own
     }
 
-    pub fn reload_groups(&mut self) {
+    pub fn select_group(&mut self, ix: Option<usize>, cx: &mut Context<ContactsView>) {
+        self.group_selected = ix;
+        let id = self.group().map(|g| g.id);
+        if id != self.member_group {
+            self.member_group = id;
+            self.member.update(cx, |i, cx| i.set_text("", cx));
+        }
+    }
+
+    pub fn reload_groups(&mut self, cx: &mut Context<ContactsView>) {
         match self.store.groups() {
             Ok(groups) => self.groups = groups,
             Err(e) => {
@@ -141,11 +177,9 @@ impl OwnContacts {
                 self.error = Some(format!("Could not read the groups: {e}"));
             }
         }
-        self.group_selected = match (self.group_selected, self.groups.len()) {
-            (_, 0) => None,
-            (Some(ix), n) => Some(ix.min(n - 1)),
-            (None, _) => Some(0),
-        };
+        let keep = self.member_group.and_then(|id| self.groups.iter().position(|g| g.id == id));
+        let next = keep.or_else(|| self.groups.len().checked_sub(1).map(|n| self.group_selected.unwrap_or(0).min(n)));
+        self.select_group(next, cx);
     }
 
     pub fn group(&self) -> Option<&Group> {
@@ -159,8 +193,110 @@ impl OwnContacts {
 }
 
 impl ContactsView {
+    /// Compare with the values used to fill the form without reading the store during a lock.
+    pub(crate) fn has_unsaved_contact(&self, cx: &gpui::App) -> bool {
+        let Some(form) = &self.own.form else { return false };
+        let changed = |input: &Entity<TextInput>, initial: &str| input.read(cx).text() != initial;
+        changed(&form.name, &form.original_name) || changed(&form.emails, &form.original_emails)
+    }
+
+    pub(crate) fn has_unsaved_group_input(&self, cx: &gpui::App) -> bool {
+        !self.own.new_group.read(cx).text().trim().is_empty()
+            || self.own.group().is_some() && !self.own.member.read(cx).text().trim().is_empty()
+    }
+
+    pub(crate) fn finish_edits_before_exit(&mut self, cx: &mut Context<Self>) -> Option<FocusHandle> {
+        let group_pending = self.has_unsaved_group_input(cx);
+        if self.has_unsaved_contact(cx) || group_pending && self.own.form.is_some() {
+            self.finish_contact_first(cx);
+            return self.own.form.as_ref().map(|form| form.name.focus_handle(cx));
+        }
+        if !group_pending {
+            return None;
+        }
+        self.own.naming_group = !self.own.new_group.read(cx).text().trim().is_empty();
+        let input = if self.own.naming_group {
+            &self.own.new_group
+        } else {
+            self.state.set_show(Show::Groups);
+            &self.own.member
+        };
+        self.own.error = Some("Press Enter to save the group input, or Esc to cancel it before closing.".into());
+        cx.notify();
+        Some(input.focus_handle(cx))
+    }
+
+    /// Drop the form and clear the group inputs and their undo history even if sealing fails.
+    pub(crate) fn take_contact_edits(
+        &mut self,
+        key: Option<&rustle_storage::DbKey>,
+        cx: &mut Context<Self>,
+    ) -> (Option<rustle_storage::vault::LockedContact>, bool) {
+        let dirty = self.has_unsaved_contact(cx);
+        let form = self.own.form.take().filter(|_| dirty).map(|f| {
+            let name = f.name.read(cx).text().to_owned();
+            let addresses = f.emails.read(cx).text().to_owned();
+            (f.id, name, addresses)
+        });
+        let new_group = self.own.new_group.read(cx).text().to_owned();
+        let addr = self.own.member.read(cx).text();
+        let member = self.own.group().filter(|_| !addr.is_empty()).map(|g| (g.id, g.name.clone(), addr.to_owned()));
+        self.own.new_group.update(cx, |input, cx| input.set_text("", cx));
+        self.own.member.update(cx, |input, cx| input.set_text("", cx));
+        if form.is_none() && new_group.is_empty() && member.is_none() {
+            return (None, false);
+        }
+        let edits = ContactEdits { form, new_group, member };
+        let saved = key.and_then(|key| key.lock_contact_edits(&edits).ok());
+        let lost = saved.is_none();
+        (saved, lost)
+    }
+
+    pub(crate) fn restore_contact_edits(&mut self, edits: ContactEdits, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((id, group, address)) = edits.member {
+            self.state.set_show(Show::Groups);
+            if let Some(ix) = self.own.groups.iter().position(|g| g.id == id && g.name == group) {
+                self.own.select_group(Some(ix), cx);
+                self.own.member.update(cx, |input, cx| input.set_text(address, cx));
+                window.focus(&self.own.member.focus_handle(cx), cx);
+            } else {
+                self.own.error = Some(format!("Group {group} changed. Add {address} again to the correct group."));
+            }
+        }
+        if !edits.new_group.is_empty() {
+            self.own.new_group.update(cx, |input, cx| input.set_text(edits.new_group, cx));
+            self.own.naming_group = true;
+            window.focus(&self.own.new_group.focus_handle(cx), cx);
+        }
+        let Some((id, name, addresses)) = edits.form else { return cx.notify() };
+        self.open_form(id, window, cx);
+        if self.own.form.is_none() {
+            // Keep the text accessible even if the original contact is no longer available.
+            self.open_form(None, window, cx);
+        }
+        if let Some(form) = &mut self.own.form {
+            form.name.update(cx, |input, cx| input.set_text(name, cx));
+            form.emails.update(cx, |input, cx| input.set_text(addresses, cx));
+            if form.id != id {
+                form.error = Some("The original contact is unavailable. Save to create a new contact.".into());
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn finish_contact_first(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(form) = &mut self.own.form else { return false };
+        form.error = Some("Save or cancel this contact first.".into());
+        cx.notify();
+        true
+    }
+
     /// Open the form, empty or filled with a contact made in Rustle.
     pub(crate) fn open_form(&mut self, id: Option<i64>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.finish_contact_first(cx) {
+            return;
+        }
+        self.own.naming_group = false;
         let (name, emails) = match id.map(|id| self.own.store.own_contact(id)) {
             None => (String::new(), Vec::new()),
             Some(Ok(Some(found))) => found,
@@ -173,18 +309,27 @@ impl ContactsView {
                 return cx.notify();
             }
         };
+        let original_name = SharedString::from(name);
+        let original_emails = SharedString::from(emails.join(", "));
         let name_input = cx.new(|cx| {
             let mut i = TextInput::new("Name", 1, cx);
-            i.set_text(name, cx);
+            i.set_text(original_name.clone(), cx);
             i
         });
         let emails_input = cx.new(|cx| {
             let mut i = TextInput::new("Addresses, separated by commas", 2, cx);
-            i.set_text(emails.join(", "), cx);
+            i.set_text(original_emails.clone(), cx);
             i
         });
         window.focus(&name_input.focus_handle(cx), cx);
-        self.own.form = Some(ContactForm { id, name: name_input, emails: emails_input, error: None });
+        self.own.form = Some(ContactForm {
+            id,
+            name: name_input,
+            emails: emails_input,
+            original_name,
+            original_emails,
+            error: None,
+        });
         self.own.confirm = None;
         cx.notify();
     }
@@ -211,10 +356,12 @@ impl ContactsView {
         };
         let id = form.id;
         match self.own.store.save_own_contact(id, &name, &emails, chrono::Utc::now().timestamp()) {
-            Ok(_) => {
+            Ok(saved) => {
                 info!(new = id.is_none(), "contact saved from the form");
                 self.state.reload();
-                self.state.select_email(&emails[0]);
+                self.state.select_own(saved);
+                cx.emit(ContactsEvent::BookChanged);
+                self.own.reload_groups(cx);
                 if self.state.query().is_empty() && !self.search.read(cx).text().is_empty() {
                     self.search.update(cx, |s, cx| s.set_text("", cx));
                 }
@@ -235,7 +382,11 @@ impl ContactsView {
         }
         self.own.confirm = None;
         match self.own.store.delete_own_contact(id) {
-            Ok(()) => self.state.reload(),
+            Ok(()) => {
+                self.state.reload();
+                self.own.reload_groups(cx);
+                cx.emit(ContactsEvent::BookChanged);
+            }
             Err(e) => self.own.failed("Deleting the contact", e),
         }
         cx.notify();
@@ -297,8 +448,8 @@ impl ContactsView {
                     ),
             )
             .child(div().pt_2().text_xs().text_color(Theme::muted()).child(
-                "Enter saves, Esc closes. Contacts you make here stay on this PC; they are not sent to Google, \
-                 Outlook or your mail server.",
+                "Enter saves, Esc closes. Contacts stay on this PC. Groups follow address changes. Removing an \
+                 address removes its linked group memberships.",
             ))
     }
 
@@ -337,9 +488,14 @@ impl ContactsView {
         }
         let mut chips = div().flex().flex_wrap().gap_1();
         for (ix, g) in self.own.groups.iter().enumerate() {
-            // In the group under any of their addresses.
-            let inside: Vec<String> =
-                g.members.iter().filter(|(_, e)| p.emails.contains(e)).map(|(_, e)| e.clone()).collect();
+            // A shared address can be linked to a different local card.
+            let contact = p.own;
+            let inside: Vec<String> = g
+                .members
+                .iter()
+                .filter(|(_, e)| p.emails.contains(&e.to_lowercase()) && g.linked.get(e).copied() == contact)
+                .map(|(_, e)| e.clone())
+                .collect();
             let member = !inside.is_empty();
             let (group, name, email) = (g.id, p.name.clone(), email.clone());
             chips = chips.child(
@@ -353,10 +509,10 @@ impl ContactsView {
                         }
                         if member {
                             for e in &inside {
-                                this.toggle_member(group, &name, e, true, cx);
+                                this.toggle_member(group, contact, &name, e, true, cx);
                             }
                         } else {
-                            this.toggle_member(group, &name, &email, false, cx);
+                            this.toggle_member(group, contact, &name, &email, false, cx);
                         }
                     })),
             );
@@ -364,9 +520,19 @@ impl ContactsView {
         col.child(div().text_xs().text_color(Theme::muted()).child("In groups")).child(chips)
     }
 
-    fn toggle_member(&mut self, group: i64, name: &str, email: &str, member: bool, cx: &mut Context<Self>) {
+    fn toggle_member(
+        &mut self,
+        group: i64,
+        contact: Option<i64>,
+        name: &str,
+        email: &str,
+        member: bool,
+        cx: &mut Context<Self>,
+    ) {
         let r = if member {
-            self.own.store.remove_from_group(group, email).map(|()| true)
+            self.own.store.remove_group_member(group, email, contact).map(|()| true)
+        } else if let Some(id) = contact {
+            self.own.store.add_contact_to_group(group, id, email)
         } else {
             self.own.store.add_to_group(group, name, email)
         };
@@ -381,7 +547,7 @@ impl ContactsView {
             Ok(false) => self.own.error = Some("The group is full (500 addresses).".into()),
             Err(e) => self.own.failed("Changing the group", e),
         }
-        self.own.reload_groups();
+        self.own.reload_groups(cx);
         cx.notify();
     }
 
@@ -391,16 +557,14 @@ impl ContactsView {
             return;
         }
         let now = self.own.group_selected.unwrap_or(0) as i64;
-        self.own.group_selected = Some((now + rows).clamp(0, count as i64 - 1) as usize);
+        self.own.select_group(Some((now + rows).clamp(0, count as i64 - 1) as usize), cx);
         self.own.confirm = None;
         cx.notify();
     }
 
     pub(crate) fn write_to_group(&mut self, cx: &mut Context<Self>) {
-        if let Some(g) = self.own.group()
-            && !g.members.is_empty()
-        {
-            cx.emit(ContactsEvent::Write(group_recipients(g)));
+        if let Some(to) = self.own.group().and_then(group_recipients) {
+            cx.emit(ContactsEvent::Write(to, None));
         }
     }
 
@@ -413,11 +577,11 @@ impl ContactsView {
                         info!("group made from the contacts screen");
                         self.own.error = None;
                         self.own.naming_group = false;
-                        self.own.form = None;
                         self.own.new_group.update(cx, |i, cx| i.set_text("", cx));
                         self.state.set_show(Show::Groups);
-                        self.own.reload_groups();
-                        self.own.group_selected = self.own.groups.iter().position(|g| g.id == id);
+                        self.own.reload_groups(cx);
+                        let next = self.own.groups.iter().position(|g| g.id == id);
+                        self.own.select_group(next, cx);
                         self.own.confirm = None;
                         window.focus(&self.own.member.focus_handle(cx), cx);
                     }
@@ -428,6 +592,7 @@ impl ContactsView {
             }
             "escape" => {
                 self.own.naming_group = false;
+                self.own.new_group.update(cx, |i, cx| i.set_text("", cx));
                 self.own.error = None;
                 window.focus(&self.search.focus_handle(cx), cx);
             }
@@ -446,7 +611,7 @@ impl ContactsView {
                     return cx.stop_propagation();
                 }
                 match parse_member(&text) {
-                    None => self.own.error = Some("Type a mail address, or a name and <address>.".into()),
+                    None => self.own.error = Some("Add one address at a time, optionally as Name <address>.".into()),
                     Some((name, email)) => match self.own.store.add_to_group(group, &name, &email) {
                         Ok(true) => {
                             info!("group member added");
@@ -457,9 +622,13 @@ impl ContactsView {
                         Err(e) => self.own.failed("Changing the group", e),
                     },
                 }
-                self.own.reload_groups();
+                self.own.reload_groups(cx);
             }
-            "escape" => window.focus(&self.search.focus_handle(cx), cx),
+            "escape" => {
+                self.own.member.update(cx, |i, cx| i.set_text("", cx));
+                self.own.error = None;
+                window.focus(&self.search.focus_handle(cx), cx);
+            }
             _ => return,
         }
         cx.stop_propagation();
@@ -473,13 +642,16 @@ impl ContactsView {
         }
         self.own.confirm = None;
         match self.own.store.delete_group(id) {
-            Ok(()) => self.own.reload_groups(),
+            Ok(()) => self.own.reload_groups(cx),
             Err(e) => self.own.failed("Deleting the group", e),
         }
         cx.notify();
     }
 
     fn start_new_group(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.finish_contact_first(cx) {
+            return;
+        }
         self.own.naming_group = true;
         self.own.error = None;
         window.focus(&self.own.new_group.focus_handle(cx), cx);
@@ -529,6 +701,42 @@ impl ContactsView {
             })
     }
 
+    fn review_address(&self, group: i64, n: usize, email: &str, cx: &mut Context<Self>) -> gpui::Div {
+        let keep = email.to_string();
+        let keep_button = button(format!("group-keep-{n}"), "Keep fixed address");
+        let keep_button = keep_button.on_click(cx.listener(move |this, ev, _, cx| {
+            if single(ev) {
+                this.confirm_address(group, &keep, None, cx);
+            }
+        }));
+        let mut choices = div().flex().flex_none().flex_wrap().gap_1().px(px(14.)).pb(px(10.)).child(keep_button);
+        for (i, (id, person)) in self.state.local_contacts(email).enumerate() {
+            let address = email.to_string();
+            let label = format!("Follow {} (#{id})", person.label());
+            let follow = button(format!("group-follow-{n}-{i}"), label);
+            choices = choices.child(follow.on_click(cx.listener(move |this, ev, _, cx| {
+                if single(ev) {
+                    this.confirm_address(group, &address, Some(id), cx);
+                }
+            })));
+        }
+        choices
+    }
+
+    fn confirm_address(&mut self, group: i64, email: &str, contact: Option<i64>, cx: &mut Context<Self>) {
+        let result = match contact {
+            Some(id) => self.own.store.add_contact_to_group(group, id, email),
+            None => self.own.store.keep_group_address(group, email).map(|()| true),
+        };
+        match result {
+            Ok(true) => self.own.error = None,
+            Ok(false) => self.own.error = Some("The group changed. Check this address again.".into()),
+            Err(e) => self.own.failed("Confirming the address", e),
+        }
+        self.own.reload_groups(cx);
+        cx.notify();
+    }
+
     /// The middle column when a group is open: who is in it.
     pub(crate) fn render_group_members(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let mut list = div().id("group-members").flex().flex_col().flex_1().min_h_0().overflow_y_scroll();
@@ -548,6 +756,7 @@ impl ContactsView {
         for (n, (name, email)) in g.members.iter().enumerate() {
             let label = if name.is_empty() { email.clone() } else { name.clone() };
             let remove = email.clone();
+            let contact = g.linked.get(email).copied();
             list = list.child(
                 div()
                     .flex()
@@ -588,11 +797,14 @@ impl ContactsView {
                             .child(icon(Icon::WinClose, 12., Theme::muted()))
                             .on_click(cx.listener(move |this, ev, _, cx| {
                                 if single(ev) {
-                                    this.toggle_member(id, "", &remove, true, cx);
+                                    this.toggle_member(id, contact, "", &remove, true, cx);
                                 }
                             })),
                     ),
             );
+            if g.unconfirmed.contains(email) {
+                list = list.child(self.review_address(id, n, email, cx));
+            }
         }
         list
     }
@@ -607,7 +819,8 @@ impl ContactsView {
                 .py(px(26.))
                 .text_sm()
                 .text_color(Theme::muted())
-                .child("No groups yet. New group, on the left, makes one.");
+                .child("No groups yet. New group, on the left, makes one.")
+                .when_some(self.own.error.clone(), |d, e| d.child(div().text_color(Theme::error()).child(e)));
         };
         let (id, empty) = (g.id, g.members.is_empty());
         let sure = self.own.confirm == Some(Confirm::Group(id));
@@ -661,7 +874,7 @@ impl ContactsView {
                 div()
                     .flex()
                     .gap_2()
-                    .when(!empty, |d| {
+                    .when(!empty && g.unconfirmed.is_empty(), |d| {
                         d.child(
                             button("group-write".into(), "Write mail to the group")
                                 .bg(Theme::accent())
@@ -681,6 +894,12 @@ impl ContactsView {
                             })),
                     ),
             )
+            .when(!g.unconfirmed.is_empty(), |d| {
+                d.child(div().text_sm().text_color(Theme::bright()).child(
+                    "Review the old addresses before writing. Keep each address fixed, follow a local contact, \
+                     or remove it and add the correct address.",
+                ))
+            })
             .child(div().pt_2().text_xs().text_color(Theme::muted()).child("Add someone"))
             .child(
                 div()
@@ -722,6 +941,26 @@ mod tests {
     }
 
     #[test]
+    fn a_quoted_group_member_can_include_an_at_sign_or_semicolon() {
+        for name in ["Shop @ Work", "Peeters; Bob", "Sales @ Work; East"] {
+            let text = recipient(name, "shop@example.org");
+            assert_eq!(parse_member(&text), Some((name.to_string(), "shop@example.org".into())));
+        }
+        assert_eq!(parse_member(r#""Shop @ Work" <a@example.org>, "Bob" <b@example.org>"#), None);
+        assert_eq!(parse_member(r#""Shop @ Work" a@example.org; "Bob" <b@example.org>"#), None);
+        assert_eq!(parse_member(r#""Unclosed @ name <b@example.org>"#), None);
+    }
+
+    #[test]
+    fn one_group_member_can_have_a_quoted_nickname() {
+        let member = parse_member(r#"Jan "JJ" Janssens <jan@example.org>"#);
+        assert_eq!(member, Some(("Jan JJ Janssens".into(), "jan@example.org".into())));
+        assert!(parse_member(r#"Jan "JJ Janssens <jan@example.org>"#).is_none());
+        assert!(parse_member(r#"Jan "JJ" a@example.org, Bob <b@example.org>"#).is_none());
+        assert!(parse_member(r#"Jan "JJ" <a@example.org>; Bob <b@example.org>"#).is_none());
+    }
+
+    #[test]
     fn a_member_is_a_name_and_an_address() {
         assert_eq!(
             parse_member("Ann Janssens <Ann@example.org>"),
@@ -733,12 +972,19 @@ mod tests {
         );
         assert_eq!(parse_member(" c@example.org "), Some((String::new(), "c@example.org".into())));
         assert_eq!(parse_member("Ann <nope>"), None);
+        assert_eq!(parse_member("Ann <ann@example.org>, Bob <bob@example.org>"), None);
+        assert_eq!(parse_member("ann@example.org, Bob <bob@example.org>"), None);
         assert_eq!(parse_member("just a name"), None);
-        let g = Group {
+        let mut g = Group {
             id: 1,
             name: "Family".into(),
+            linked: Default::default(),
+            unconfirmed: Vec::new(),
             members: vec![("Peeters, Bob".into(), "bob@example.org".into()), (String::new(), "c@example.org".into())],
         };
-        assert_eq!(group_recipients(&g), "\"Peeters, Bob\" <bob@example.org>, c@example.org");
+        let recipients = "\"Peeters, Bob\" <bob@example.org>, c@example.org";
+        assert_eq!(group_recipients(&g).as_deref(), Some(recipients));
+        g.unconfirmed.push("c@example.org".into());
+        assert_eq!(group_recipients(&g), None, "never silently send to a partial or unreviewed group");
     }
 }

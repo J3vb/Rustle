@@ -24,8 +24,9 @@ fn the_help_tab_shows_what_goes_in_and_saves_a_scrubbed_zip(cx: &mut TestAppCont
     let dir = tempfile::tempdir().unwrap();
     let logs = dir.path().join("logs");
     std::fs::create_dir_all(&logs).unwrap();
+    let log = format!("rustle.{}.jsonl", chrono::Utc::now().date_naive());
     std::fs::write(
-        logs.join("rustle.2026-12-17.jsonl"),
+        logs.join(&log),
         "{\"fields\":{\"message\":\"logged in\",\"username\":\"jan@firma.be\",\"password\":\"hunter2\"}}\n",
     )
     .unwrap();
@@ -57,7 +58,8 @@ fn the_help_tab_shows_what_goes_in_and_saves_a_scrubbed_zip(cx: &mut TestAppCont
     let zip = dir.path().join("for-the-bug.zip");
     let files = zip_texts(&zip);
     let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
-    assert_eq!(names, ["logs/rustle.2026-12-17.jsonl", "activity.txt", "settings.json", "system.txt", "README.txt"]);
+    assert_eq!(names[0], format!("logs/{log}"));
+    assert_eq!(&names[1..], ["activity.txt", "settings.json", "system.txt", "README.txt"]);
     let all: String = files.iter().map(|(_, t)| t.as_str()).collect();
     assert!(!all.contains("hunter2") && !all.contains("jan@") && !all.contains("firma.be"), "{all}");
     assert!(all.contains("[address 1]@[server 1]"), "{all}");
@@ -80,4 +82,21 @@ fn a_bundle_that_cannot_be_saved_says_why(cx: &mut TestAppContext) {
     let status = view.read_with(cx, |v, _| v.state.status.clone());
     assert!(matches!(&status, Status::Error(text) if text.contains("could not be saved")), "{status:?}");
     assert!(cx.debug_bounds("support-bundle-note").is_some());
+}
+
+#[gpui::test]
+fn adding_a_zip_extension_never_overwrites_an_unconfirmed_file(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let zip = dir.path().join("report.zip");
+    std::fs::write(&zip, b"previous").unwrap();
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    open_settings_dialog(&view, cx);
+    pick(cx, "support-bundle-export");
+    let target = dir.path().join("report");
+    cx.simulate_new_path_selection(move |_| Some(target));
+    cx.run_until_parked();
+    assert_eq!(std::fs::read(&zip).unwrap(), b"previous");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    let status = view.read_with(cx, |v, _| v.state.status.clone());
+    assert!(matches!(status, Status::Error(_)));
 }

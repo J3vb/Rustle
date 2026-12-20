@@ -112,6 +112,7 @@ fn the_list_header_marks_all_read_and_empties_trash(cx: &mut TestAppContext) {
     let inbox = folders.iter().find(|f| f.role == Some(FolderRole::Inbox)).unwrap().id;
     let trash = folders.iter().find(|f| f.role == Some(FolderRole::Trash)).unwrap().id;
     store.upsert_messages(trash, &store_headers(3)).unwrap();
+    let expected = Command::EmptyFolder(store.folder(trash).unwrap());
     let (view, rec, cx) = open_with(cx, store);
     assert!(cx.debug_bounds("empty-folder").is_none(), "the Inbox can't be emptied");
 
@@ -128,9 +129,9 @@ fn the_list_header_marks_all_read_and_empties_trash(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let empty = center(cx, "empty-folder");
     cx.simulate_click(empty, Modifiers::none());
-    assert!(!rec.take().contains(&Command::EmptyFolder(trash)), "the first click only asks");
+    assert!(!rec.take().contains(&expected), "the first click only asks");
     cx.simulate_click(empty, Modifiers::none());
-    assert!(rec.take().contains(&Command::EmptyFolder(trash)));
+    assert!(rec.take().contains(&expected));
     view.read_with(cx, |v, _| assert!(v.state.messages.is_empty()));
 }
 

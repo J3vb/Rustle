@@ -17,9 +17,15 @@ impl Engine {
     ) {
         match result {
             Ok((account, edit, landed_in)) => {
+                // Retry only the read if CREATE succeeded but EXAMINE failed.
+                let mut refresh = landed_in;
+                if let FolderEdit::Created { folder, .. } = &edit
+                    && self.cfg.store.folder(*folder).is_ok_and(|f| f.uid_validity.is_none())
+                {
+                    refresh = Some(*folder);
+                }
                 let _ = self.events.send(Event::FolderEdited { account, edit }).await;
-                // Mail of a deleted folder went to Trash: show it there.
-                self.spawn_refresh(account, landed_in.into_iter().collect());
+                self.spawn_refresh(account, refresh.into_iter().collect());
             }
             Err(e) => {
                 warn!(error = %e, "folder change failed");

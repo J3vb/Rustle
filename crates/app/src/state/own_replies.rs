@@ -7,6 +7,23 @@ use tracing::{debug, error};
 use super::MailState;
 
 impl MailState {
+    /// Paging may cut through a conversation. Complete those groups before calculating
+    /// action targets, using only the folders actually represented on screen.
+    pub(super) fn complete_threads(&self, found: &mut Vec<MessageSummary>) {
+        if !self.has_more || !self.grouping() || self.single.is_some() {
+            return;
+        }
+        let mut ids: std::collections::HashSet<_> = found.iter().map(|m| m.id).collect();
+        for folder in self.active_folder_ids() {
+            let threads: Vec<_> = found.iter().filter(|m| m.folder_id == folder).map(|m| m.thread).collect();
+            match self.store.folder_in_threads(folder, &threads) {
+                Ok(mail) => found.extend(mail.into_iter().filter(|m| ids.insert(m.id))),
+                Err(e) => error!(error = %e, "could not load the rest of the conversations"),
+            }
+        }
+        self.sort_rows(found);
+    }
+
     /// In a conversation, the answers the user sent are shown too, from the Sent folder,
     /// like Outlook and Gmail do. Not when the open folder is Sent itself.
     pub(super) fn add_own_replies(&self, found: &mut Vec<MessageSummary>) {
@@ -45,10 +62,11 @@ impl MailState {
 
     /// A sent answer shown in a conversation of another folder: it doesn't live here.
     pub fn lives_elsewhere(&self, m: &MessageSummary) -> bool {
-        if !self.grouping() || self.single.is_some() {
+        // A pending quick filter changes grouping before the previous rows leave the screen.
+        if self.search.is_some() || self.single.is_some() {
             return false;
         }
-        if self.all_inboxes && self.search.is_none() {
+        if self.all_inboxes {
             return self.inboxes().all(|f| f.id != m.folder_id);
         }
         self.selected_folder.is_some_and(|f| f != m.folder_id)
@@ -65,6 +83,39 @@ impl MailState {
 mod tests {
     use super::super::tests::{store_with_conversation, subjects, talk};
     use crate::state::{MailState, ThreadRow};
+
+    #[test]
+    fn a_pending_filter_does_not_add_sent_mail_to_a_folder_action() {
+        let (store, _, sent) = store_with_conversation();
+        store.upsert_messages(sent, &[talk(1, 60, "Re: Plan", "<me@x>", &["<a@x>"])]).unwrap();
+        let mut s = MailState::new(store);
+        s.select_message(0);
+        let lead = s.messages[0].id;
+        assert_eq!(s.selection().len(), 3);
+        s.set_quick_filter_text_pending("plan".into());
+        assert_eq!(s.thread_row(0), ThreadRow::Single);
+        assert_eq!(s.selection(), vec![lead]);
+    }
+
+    #[test]
+    fn sent_replies_are_skipped_by_range_and_unread_navigation_and_stay_snoozed() {
+        let (store, _, sent) = store_with_conversation();
+        store.upsert_messages(sent, &[talk(1, 60, "Re: Plan", "<me@x>", &["<a@x>"])]).unwrap();
+        let reply = store.list_messages(sent, 1, 0).unwrap()[0].id;
+        let mut s = MailState::new(store.clone());
+        for m in s.loaded_mut() {
+            m.flags.seen = m.id != reply;
+        }
+        assert_eq!(s.select_next_unread(), None);
+        s.set_thread_open(0, true);
+        s.select_message(0);
+        assert_eq!(s.extend_selection(1), Some(2));
+        assert_eq!(s.selection_len(), 2);
+        assert_eq!(s.select_next_unread(), None);
+        store.snooze(&[reply], i64::MAX).unwrap();
+        s.reload();
+        assert!(s.loaded().all(|m| m.id != reply));
+    }
 
     /// Feature list: "Own replies shown inside conversations".
     #[test]

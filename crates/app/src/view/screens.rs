@@ -1,12 +1,58 @@
 //! Switching between the mail, calendar and contacts screens, and the account form.
 
+use rustle_engine::setup::SetupAttempt;
+
 use super::*;
 
 impl MailView {
+    pub(super) fn cancel_setup(&mut self) -> bool {
+        if let Some(attempt) = &self.form_attempt
+            && !attempt.is_removal()
+            && !attempt.cancel()
+        {
+            // The final write is already underway. Let its response close the form.
+            return false;
+        }
+        self.form_attempt = None;
+        true
+    }
+
+    fn cancel_sign_in(&mut self) -> bool {
+        !self.form_attempt.as_ref().is_some_and(SetupAttempt::is_removal) && self.cancel_setup()
+    }
+
     pub fn open_form(&mut self, mode: Mode, cx: &mut Context<Self>) {
+        if !self.cancel_setup() {
+            return;
+        }
         let form = cx.new(|cx| AccountForm::new(mode, cx));
-        let events = cx.subscribe(&form, |this: &mut Self, _, ev: &FormEvent, cx| match ev {
-            FormEvent::Send(cmd) => this.engine.send((**cmd).clone()),
+        let events = cx.subscribe(&form, |this: &mut Self, form, ev: &FormEvent, cx| match ev {
+            FormEvent::Send(cmd) => {
+                if !this.cancel_sign_in() {
+                    return;
+                }
+                let attempt = match **cmd {
+                    Command::RemoveAccount(_) => SetupAttempt::for_removal(),
+                    _ => SetupAttempt::default(),
+                };
+                if this.engine.offer_with_attempt((**cmd).clone(), Some(attempt.clone())) {
+                    this.form_attempt = Some(attempt);
+                } else {
+                    form.update(cx, |f, cx| f.set_error("Rustle could not start sign-in. Try again.".into(), cx));
+                }
+            }
+            FormEvent::SwitchSignIn { kind, app_password } => {
+                if this.cancel_sign_in() {
+                    form.update(cx, |f, cx| {
+                        f.busy = false;
+                        f.set_sign_in(*kind, *app_password, cx);
+                    });
+                    if *app_password {
+                        this.pending_focus = Some(form.read(cx).password_focus(cx));
+                        cx.notify();
+                    }
+                }
+            }
             FormEvent::SaveSignature { account, text } => this.save_signature(*account, text, cx),
             FormEvent::SaveAliases { account, aliases } => this.save_aliases(*account, aliases, cx),
             FormEvent::SaveName { account, name } => this.save_account_name(*account, name, cx),
@@ -15,9 +61,7 @@ impl MailView {
                 if result.is_ok() {
                     this.engine.send(Command::SyncAccount(*account));
                 }
-                if let Some(form) = &this.form {
-                    form.update(cx, |f, cx| f.calendar_address_result(result, cx));
-                }
+                form.update(cx, |f, cx| f.calendar_address_result(result, cx));
             }
             FormEvent::Close => this.close_form(cx),
         });
@@ -27,6 +71,9 @@ impl MailView {
     }
 
     pub(super) fn close_form(&mut self, cx: &mut Context<Self>) {
+        if !self.cancel_setup() {
+            return;
+        }
         self.form = None;
         self.pending_focus = Some(self.focus.clone());
         cx.notify();
@@ -78,17 +125,61 @@ impl MailView {
         self.show_screen(Screen::Calendar, cx);
     }
 
+    /// Discard late responses from another form or a previous browser window.
+    pub(super) fn current_event(
+        &mut self,
+        event: rustle_engine::Event,
+        cx: &mut Context<Self>,
+    ) -> Option<rustle_engine::Event> {
+        use rustle_engine::Event;
+        let Event::SetupFinished { attempt, result } = event else { return Some(event) };
+        if self.form_attempt.as_ref() == Some(&attempt) || matches!(*result, Event::AccountRemoved { .. }) {
+            // The account is gone for every window. Run the normal refresh and reader notifications.
+            return Some(*result);
+        }
+        if attempt.is_removal()
+            && let Event::AccountSetupFailed { error, .. } = result.as_ref()
+        {
+            // The user closed the form. Report the failure without touching a newer sign-in.
+            self.state.status = Status::Error(format!("Could not remove the account: {error}"));
+            cx.notify();
+            return None;
+        }
+        if !matches!(*result, Event::AccountSetupFailed { .. }) {
+            self.state.reload();
+            cx.notify();
+        }
+        None
+    }
+
     pub(super) fn form_sees(&mut self, event: &rustle_engine::Event, cx: &mut Context<Self>) {
         use rustle_engine::Event;
         let Some(form) = self.form.as_deref().cloned() else { return };
+        let account = match form.read(cx).mode {
+            Mode::Add => None,
+            Mode::Existing { account, .. } => Some(account),
+        };
         match event {
-            Event::AccountAdded { .. } | Event::SignedIn { .. } | Event::AccountRemoved { .. } => self.close_form(cx),
-            Event::AccountSetupFailed { error, .. } => form.update(cx, |f, cx| f.set_failure(error.clone(), cx)),
+            Event::AccountAdded { .. } if account.is_none() => {
+                self.form_attempt = None;
+                self.close_form(cx);
+            }
+            Event::SignedIn { account: id } | Event::AccountRemoved { account: id } if account == Some(*id) => {
+                self.form_attempt = None;
+                self.close_form(cx);
+            }
+            Event::AccountSetupFailed { account: id, error } if account == *id => {
+                self.form_attempt = None;
+                form.update(cx, |f, cx| f.set_failure(error.clone(), cx));
+            }
             _ => {}
         }
     }
 
     pub(super) fn open_account(&mut self, account: rustle_domain::AccountId, cx: &mut Context<Self>) {
+        if !self.cancel_setup() {
+            return;
+        }
         let Some(t) = self.state.accounts.iter().find(|t| t.account.id == account) else { return };
         let mode = Mode::Existing {
             account,

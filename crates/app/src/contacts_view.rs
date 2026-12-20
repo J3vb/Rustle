@@ -32,8 +32,10 @@ pub fn key_bindings() -> Vec<KeyBinding> {
 
 /// What the main window is asked to do.
 pub enum ContactsEvent {
+    /// A local card was saved or deleted.
+    BookChanged,
     /// Start a new mail to this recipient (`Name <address>`).
-    Write(String),
+    Write(String, Option<AccountId>),
     /// Show the mail that went back and forth with this address.
     ShowMail(String),
 }
@@ -194,7 +196,19 @@ impl ContactsView {
     pub fn reload(&mut self, store: &Store, cx: &mut Context<Self>) {
         self.accounts = Self::read_accounts(store);
         self.state.reload();
-        self.own.reload_groups();
+        self.own.reload_groups(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_write_blocked_by_draft(&mut self, blocked: bool, cx: &mut Context<Self>) {
+        const CLOSE_DRAFT: &str = "Close the open draft in Mail before writing a new message.";
+        if blocked {
+            self.own.error = Some(CLOSE_DRAFT.into());
+        } else if self.own.error.as_deref() == Some(CLOSE_DRAFT) {
+            self.own.error = None;
+        } else {
+            return;
+        }
         cx.notify();
     }
 
@@ -230,7 +244,7 @@ impl ContactsView {
         if let Some(p) = self.state.selected()
             && let Some(email) = p.emails.first()
         {
-            cx.emit(ContactsEvent::Write(recipient(&p.name, email)));
+            cx.emit(ContactsEvent::Write(recipient(&p.name, email), p.book_for(email)));
         }
     }
 
@@ -241,14 +255,16 @@ impl ContactsView {
     }
 
     pub(crate) fn set_show(&mut self, show: Show, window: &mut Window, cx: &mut Context<Self>) {
+        if self.finish_contact_first(cx) {
+            return;
+        }
         self.keep_typing(window, cx);
         self.state.set_show(show);
-        self.own.form = None;
         self.own.confirm = None;
         self.own.error = None;
         self.own.naming_group = false;
         if show == Show::Groups {
-            self.own.reload_groups();
+            self.own.reload_groups(cx);
         }
         self.copied = None;
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
@@ -437,6 +453,7 @@ impl ContactsView {
                     .child(if many { "Addresses" } else { "Address" }),
             );
         for (n, email) in p.emails.iter().enumerate() {
+            let account = p.book_for(email);
             let to = recipient(&p.name, email);
             let (for_copy, for_mail) = (email.clone(), email.clone());
             let copied = self.copied.as_deref() == Some(email.as_str());
@@ -460,10 +477,9 @@ impl ContactsView {
                                 .text_color(Theme::text())
                                 .child(email.clone()),
                         )
-                        .child(
-                            card_button(format!("contact-write-{n}"), Icon::Drafts, "Write mail", n == 0)
-                                .on_click(cx.listener(move |_, _, _, cx| cx.emit(ContactsEvent::Write(to.clone())))),
-                        )
+                        .child(card_button(format!("contact-write-{n}"), Icon::Drafts, "Write mail", n == 0).on_click(
+                            cx.listener(move |_, _, _, cx| cx.emit(ContactsEvent::Write(to.clone(), account))),
+                        ))
                         .child(card_button(format!("contact-mail-{n}"), Icon::Inbox, "Show mail", false).on_click(
                             cx.listener(move |_, _, _, cx| cx.emit(ContactsEvent::ShowMail(for_mail.clone()))),
                         ))
@@ -596,6 +612,8 @@ mod tests {
             name: "Ann".into(),
             emails: vec!["ann@example.net".into()],
             books: books.iter().map(|b| AccountId(*b)).collect(),
+            sources: Vec::new(),
+            email_books: Vec::new(),
             entries,
             score: 0,
             own: None,

@@ -36,21 +36,62 @@ impl MailView {
         }
         let cmds = self.state.open_selected();
         self.send_all(cmds);
-        if let Some(id) = self.state.read_later.take() {
-            cx.spawn(async move |this, cx| {
+        // A key at the end of the list can select the same visible message again.
+        if self.read_timer.as_ref().map(|(id, _)| *id) != self.visible_unread() {
+            self.read_timer = None;
+        }
+        self.tell_main_when_gone(cx);
+        cx.notify();
+    }
+
+    fn visible_unread(&self) -> Option<MessageId> {
+        let id = self.state.read_later?;
+        if self.minimized || (!self.reader && crate::tray::hidden()) {
+            return None;
+        }
+        if self.away.away.locking || self.page_is_covered(id) || self.state.selection_len() != 1 {
+            return None;
+        }
+        matches!(&self.state.body, BodyView::Ready(open, _) if *open == id).then_some(id)
+    }
+
+    /// Dropping the task cancels it. Returning to the same mail starts a fresh interval.
+    pub(super) fn sync_read_timer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = self.visible_unread().filter(|_| !Self::is_minimized(window));
+        if self.read_timer.as_ref().map(|(id, _)| *id) == next {
+            return;
+        }
+        self.read_timer = next.map(|id| {
+            let timer = cx.spawn_in(window, async move |this, cx| {
                 cx.background_executor().timer(READ_DELAY).await;
-                let _ = this.update(cx, |view, cx| {
-                    let cmds = view.state.mark_read_if_still_open(id);
-                    if !cmds.is_empty() {
+                let _ = this.update_in(cx, |view, window, cx| {
+                    // A native minimize may have preceded GPUI's move notification.
+                    if Self::is_minimized(window) {
+                        view.set_minimized(true, cx);
+                    } else if view.visible_unread() == Some(id) {
+                        let cmds = view.state.mark_read_if_still_open(id);
                         view.send_all(cmds);
                         cx.notify();
                     }
                 });
-            })
-            .detach();
+            });
+            (id, timer)
+        });
+    }
+
+    pub(super) fn mail_focus_label(&self) -> String {
+        if self.screen == Screen::Mail
+            && let Some(ix) = self.state.selected_message
+            && let Some(m) = self.state.selected()
+        {
+            let status = match self.state.thread_row(ix) {
+                ThreadRow::Lead { unread, .. } if unread > 0 => "Unread",
+                _ if !m.flags.seen => "Unread",
+                _ => "Read",
+            };
+            return format!("Rustle, selected, {status}, {}", m.subject);
         }
-        self.tell_main_when_gone(cx);
-        cx.notify();
+        "Rustle".into()
     }
 
     pub(super) fn extend_down(&mut self, _: &ExtendDown, _: &mut Window, cx: &mut Context<Self>) {
@@ -174,9 +215,9 @@ impl MailView {
     /// The next page of stored mail, asked for when the end of the list came into view.
     pub(super) fn show_more_messages(&mut self, cx: &mut Context<Self>) {
         self.more_scheduled = false;
-        if self.state.show_more() {
-            cx.notify();
-        }
+        // A refresh can shrink the list or replace it with a load error too.
+        self.state.show_more();
+        cx.notify();
     }
 
     pub(super) fn load_older(&mut self, cx: &mut Context<Self>) {
@@ -299,11 +340,17 @@ impl MailView {
             })
     }
 
-    /// Under the buttons of a closed conversation: this is its newest mail, and the
-    /// buttons act on all of it.
+    /// A closed conversation can include sent replies outside the current list.
+    /// Show both the full conversation size and the number affected by the buttons.
     pub(super) fn render_thread_note(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let row = self.state.selected_message?;
         let ThreadRow::Lead { count, open: false, .. } = self.state.thread_row(row) else { return None };
+        let targets = self.state.selection().len();
+        let note = format!(
+            "This conversation has {count} messages. Delete, Move, Flag and Mark read affect {targets} in this list."
+        );
+        #[cfg(test)]
+        let note = div().child(note.clone()).debug_selector(move || format!("thread-note-{note}"));
         Some(
             div()
                 .debug_selector(|| "thread-note".into())
@@ -313,9 +360,7 @@ impl MailView {
                 .gap_2()
                 .text_xs()
                 .text_color(Theme::muted())
-                .child(format!(
-                    "Newest of {count} messages in this conversation. Delete, Move, Flag and Mark read act on all {count}."
-                ))
+                .child(note)
                 .child(
                     hint_button("thread-show-all", "Show all", "→")
                         .debug_selector(|| "thread-show-all".into())

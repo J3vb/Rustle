@@ -32,7 +32,7 @@ fn new_event_from_the_day_pane(cx: &mut TestAppContext) {
         [Command::SaveEvent(d)] => {
             assert_eq!(d.fields.summary, "Lunch with Tom");
             assert_eq!(d.calendar, home, "first calendar on screen");
-            assert_eq!(d.url, None);
+            assert_eq!(d.target, None);
             assert!(d.change_times);
             assert_eq!(d.fields.reminder, rustle_calendar::ReminderChoice::Off, "none chosen, none asked");
             // The calendar's today is the 12th (see `open_calendar`), so the 15th starts at
@@ -44,9 +44,14 @@ fn new_event_from_the_day_pane(cx: &mut TestAppContext) {
         other => panic!("{other:?}"),
     }
     assert!(cx.debug_bounds("event-busy").is_some());
+    assert!(cx.debug_bounds("event-reminder-30").is_none());
+    assert!(cx.debug_bounds("event-all-day").is_none());
+    assert!(cx.debug_bounds("event-save").is_none());
+    assert!(cx.debug_bounds("event-cancel").is_some());
 
     let account = view.read_with(cx, |v, _| v.state.store().list_accounts().unwrap()[0].id);
-    rec.events.try_send(Event::EventSaved { account, deleted: false }).unwrap();
+    let request = event_form_of(&view, cx).unwrap().read_with(cx, |f, _| f.request.unwrap());
+    rec.events.try_send(Event::EventSaved { account, deleted: false, request }).unwrap();
     cx.run_until_parked();
     assert!(event_form_of(&view, cx).is_none(), "closes once saved");
 
@@ -55,6 +60,29 @@ fn new_event_from_the_day_pane(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("escape");
     assert!(event_form_of(&view, cx).is_none());
     assert!(rec.take().is_empty());
+}
+
+#[gpui::test]
+fn the_result_of_a_closed_form_never_closes_its_replacement(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_calendar(cx);
+    let account = view.read_with(cx, |v, _| v.state.store().list_accounts().unwrap()[0].id);
+    cx.simulate_keystrokes("n");
+    cx.simulate_input("First");
+    let request = save_event_form(&rec, cx).request;
+    cx.simulate_keystrokes("escape n");
+    cx.simulate_input("Second");
+    let second = save_event_form(&rec, cx);
+    assert_ne!(request, second.request);
+    let failed = Event::EventFailed { error: "earlier form".into(), needs_sign_in: false, request };
+    rec.events.try_send(failed).unwrap();
+    rec.events.try_send(Event::EventSaved { account, deleted: false, request }).unwrap();
+    cx.run_until_parked();
+    let form = event_form_of(&view, cx).expect("still editing Second");
+    form.read_with(cx, |f, cx| {
+        assert!(f.error.is_none());
+        assert_eq!(f.values(cx).title, "Second");
+        assert_eq!(f.request, Some(second.request));
+    });
 }
 
 /// Click a choice in the event form's reminder row.
@@ -109,6 +137,14 @@ fn a_new_event_can_get_a_reminder(cx: &mut TestAppContext) {
 fn an_event_shows_its_reminder_and_only_a_changed_one_is_sent(cx: &mut TestAppContext) {
     use rustle_calendar::ReminderChoice;
     let store = crate::reminders::tests::store_with_dentist();
+    crate::reminders::tests::add_event(
+        &store,
+        "late",
+        "Late",
+        "20261217T100000",
+        "20261217T110000",
+        "BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER;RELATED=END:-PT10M\r\nEND:VALARM\r\n",
+    );
     // One with a reminder time that is not in the usual row.
     crate::reminders::tests::add_event(
         &store,
@@ -129,12 +165,13 @@ fn an_event_shows_its_reminder_and_only_a_changed_one_is_sent(cx: &mut TestAppCo
             let day = chrono::NaiveDate::from_ymd_opt(2026, 12, day).unwrap();
             c.state.day(day).iter().find(|e| e.occurrence.summary == title).cloned().expect("event on that day")
         });
-        view.update(cx, |v, cx| v.open_event_form(crate::event_form::Target::Existing(event), cx));
+        view.update(cx, |v, cx| v.open_event_form(crate::event_form::Target::Existing(Box::new(event)), cx));
         cx.run_until_parked();
         view.read_with(cx, |v, _| v.event_form.as_deref().cloned()).expect("form open")
     };
     let saved = |cx: &mut VisualTestContext| {
-        rec.events.try_send(Event::EventSaved { account, deleted: false }).unwrap();
+        let request = event_form_of(&view, cx).unwrap().read_with(cx, |f, _| f.request.unwrap());
+        rec.events.try_send(Event::EventSaved { account, deleted: false, request }).unwrap();
         cx.run_until_parked();
     };
 
@@ -166,10 +203,55 @@ fn an_event_shows_its_reminder_and_only_a_changed_one_is_sent(cx: &mut TestAppCo
     assert_eq!(save_event_form(&rec, cx).fields.reminder, ReminderChoice::Keep);
     saved(cx);
 
+    open(cx, 17, "Late");
+    assert!(cx.debug_bounds("event-reminder-custom").is_some());
+    let draft = save_event_form(&rec, cx);
+    assert_eq!(draft.fields.reminder, ReminderChoice::Keep);
+    assert!(!draft.change_times);
+    saved(cx);
+
+    open(cx, 17, "Late");
+    pick_reminder(cx, "event-reminder-none");
+    assert_eq!(save_event_form(&rec, cx).fields.reminder, ReminderChoice::Off);
+    saved(cx);
+
     // An event without one does not offer the odd choice.
     let form = open(cx, 24, "Holiday");
     assert_eq!(form.read_with(cx, |f, _| f.reminder), None);
     assert!(cx.debug_bounds("event-reminder-10").is_none());
+}
+
+#[gpui::test]
+fn reselecting_one_day_overrides_outlooks_exact_minutes(cx: &mut TestAppContext) {
+    use crate::calendar_state::{CalendarState, tests::store_with_events};
+    use rustle_calendar::DisplayZone;
+    use rustle_protocol::graph::{event_json, event_to_ics};
+
+    let (store, work, _) = store_with_events();
+    let original = serde_json::json!({
+        "id": "appointment", "subject": "Visit",
+        "start": {"dateTime": "2026-03-29T08:00:00"},
+        "end": {"dateTime": "2026-03-29T09:00:00"},
+        "isReminderOn": true, "reminderMinutesBeforeStart": 1440,
+    });
+    let ics = event_to_ics(&original).unwrap();
+    store.upsert_calendar_object(work, "appointment", "e", &ics).unwrap();
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 3, 29).unwrap();
+    let zone = DisplayZone::Zone(chrono_tz::Europe::Brussels);
+    let state = CalendarState::new(store.clone(), day, zone);
+    let event = state.day(day)[0].clone();
+    assert_eq!(event.occurrence.exact_reminder_minutes, Some(1440));
+    let (view, rec, cx) = open_with(cx, store);
+    view.update(cx, |v, cx| {
+        v.calendar.update(cx, |c, _| c.state = state);
+        v.open_event_form(crate::event_form::Target::Existing(Box::new(event)), cx);
+    });
+    cx.run_until_parked();
+    pick_reminder(cx, "event-reminder-15");
+    pick_reminder(cx, "event-reminder-1440");
+    let draft = save_event_form(&rec, cx);
+    let patch = event_json(&draft.fields, draft.change_times);
+    assert_eq!(patch["reminderMinutesBeforeStart"], 1380);
 }
 
 #[gpui::test]
@@ -195,15 +277,20 @@ fn edit_and_delete_an_event(cx: &mut TestAppContext) {
         cx.simulate_click(at, Modifiers::none());
     }
     match &rec.take()[..] {
-        [Command::DeleteEvent { url, .. }] => assert_eq!(url, "https://x/home/2.ics"),
+        [Command::DeleteEvent { target, series: false, .. }] => assert_eq!(target.url, "https://x/home/2.ics"),
         other => panic!("{other:?}"),
     }
 
-    rec.events.try_send(Event::EventFailed { error: "server said 500".into(), needs_sign_in: false }).unwrap();
+    let request = form.read_with(cx, |f, _| f.request.unwrap());
+    let failure = Event::EventFailed { error: "server said 500".into(), needs_sign_in: false, request };
+    rec.events.try_send(failure).unwrap();
     cx.run_until_parked();
     assert!(event_form_of(&view, cx).is_some(), "stays open to retry");
     assert!(cx.debug_bounds("event-error").is_some());
     assert!(cx.debug_bounds("event-busy").is_none());
+    assert!(cx.debug_bounds("event-save").is_some());
+    assert!(cx.debug_bounds("event-all-day").is_some());
+    assert_eq!(form.read_with(cx, |f, cx| f.values(cx).title), "Holiday");
 }
 
 #[gpui::test]
@@ -223,7 +310,9 @@ fn a_repeating_event_keeps_its_times(cx: &mut TestAppContext) {
     }
     match &rec.take()[..] {
         [Command::SaveEvent(d)] => {
-            assert_eq!(d.url.as_deref(), Some("https://x/work/1.ics"));
+            let target = d.target.as_ref().unwrap();
+            assert_eq!(target.url, "https://x/work/1.ics");
+            assert_eq!(target.etag, "e");
             assert!(!d.change_times);
             assert!(
                 d.fields.summary.starts_with("Standup") && d.fields.summary.ends_with("(weekly)"),
@@ -276,7 +365,37 @@ fn calendar_reloads_after_sync_and_shows_sign_in_problems(cx: &mut TestAppContex
     rec.events.try_send(Event::CalendarFailed { account, error: "403".into(), needs_sign_in: true }).unwrap();
     cx.run_until_parked();
     let problems = view.read_with(cx, |v, cx| v.calendar.read(cx).problems.clone());
-    assert_eq!(problems, vec!["me@example.org: sign in again to allow calendar access.".to_string()]);
+    assert_eq!(problems.len(), 1);
+    assert_eq!(problems[&account], "me@example.org: sign in again to allow calendar access.");
+
+    let second = store.insert_account(&preset(Provider::Custom, "other@example.org", "Other")).unwrap();
+    rec.events.try_send(Event::CalendarSynced { account: second, changed: false }).unwrap();
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |v, cx| v.calendar.read(cx).problems.clone()), problems);
+
+    let web = store.add_web_calendar(account, "https://x/dates.ics", "Holidays").unwrap();
+    let ics = "BEGIN:VEVENT\nUID:w\nSUMMARY:Web\nDTSTART;VALUE=DATE:20261216\nEND:VEVENT";
+    store.replace_web_calendar(web, ics, 42).unwrap();
+    rec.events.try_send(Event::WebCalendarAdded { account, name: "Holidays".into(), request: 1 }).unwrap();
+    cx.run_until_parked();
+    assert_eq!(day_titles(&view, cx, 2026, 12, 16), vec!["Web"]);
+    assert_eq!(view.read_with(cx, |v, cx| v.calendar.read(cx).problems.clone()), problems);
+
+    assert!(store.remove_web_calendar(web).unwrap());
+    rec.events.try_send(Event::WebCalendarsChanged { account }).unwrap();
+    cx.run_until_parked();
+    assert!(day_titles(&view, cx, 2026, 12, 16).is_empty());
+    assert_eq!(view.read_with(cx, |v, cx| v.calendar.read(cx).problems.clone()), problems);
+
+    let web = store.add_web_calendar(account, "https://x/dates.ics", "Holidays").unwrap();
+    store.replace_web_calendar(web, ics, 42).unwrap();
+    let failed = Event::CalendarFailed { account, error: "503".into(), needs_sign_in: false };
+    rec.events.try_send(failed).unwrap();
+    cx.run_until_parked();
+    assert_eq!(day_titles(&view, cx, 2026, 12, 16), vec!["Web"]);
+    rec.events.try_send(Event::CalendarSynced { account, changed: false }).unwrap();
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |v, cx| v.calendar.read(cx).problems.is_empty()));
 }
 
 /// A switched-off Google API was reported as "sign in again", which cannot fix it.
@@ -290,9 +409,9 @@ fn a_calendar_or_contacts_error_about_a_switched_off_api_says_what_to_switch_on(
     cx.run_until_parked();
     let problems = view.read_with(cx, |v, cx| v.calendar.read(cx).problems.clone());
     assert_eq!(problems.len(), 1);
-    assert!(problems[0].starts_with("me@gmail.com: An API that Rustle needs is switched off"), "{problems:?}");
-    assert!(problems[0].contains("CalDAV API") && problems[0].contains("APIs & Services"), "{problems:?}");
-    assert!(!problems[0].contains("403"), "no raw error: {problems:?}");
+    assert!(problems[&gmail].starts_with("me@gmail.com: An API that Rustle needs is switched off"), "{problems:?}");
+    assert!(problems[&gmail].contains("CalDAV API") && problems[&gmail].contains("APIs & Services"), "{problems:?}");
+    assert!(!problems[&gmail].contains("403"), "no raw error: {problems:?}");
 
     let error = "login failed: Google contacts said 403: a permission is missing".to_string();
     rec.events.try_send(Event::ContactsFailed { account: gmail, error, needs_sign_in: true }).unwrap();
@@ -305,4 +424,36 @@ fn a_calendar_or_contacts_error_about_a_switched_off_api_says_what_to_switch_on(
         }
         other => panic!("{other:?}"),
     }
+}
+
+#[gpui::test]
+fn the_original_two_day_outlook_option_survives_repeated_changes(cx: &mut TestAppContext) {
+    use crate::calendar_state::{CalendarState, tests::store_with_events};
+    use rustle_calendar::DisplayZone;
+    use rustle_protocol::graph::event_to_ics;
+
+    let (store, work, _) = store_with_events();
+    let original = serde_json::json!({
+        "id": "appointment", "subject": "Visit",
+        "start": {"dateTime": "2026-03-29T08:00:00"},
+        "end": {"dateTime": "2026-03-29T09:00:00"},
+        "isReminderOn": true, "reminderMinutesBeforeStart": 2880,
+    });
+    let ics = event_to_ics(&original).unwrap();
+    store.upsert_calendar_object(work, "appointment", "e", &ics).unwrap();
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 3, 29).unwrap();
+    let state = CalendarState::new(store.clone(), day, DisplayZone::Zone(chrono_tz::Europe::Brussels));
+    let event = state.day(day)[0].clone();
+    assert_eq!(event.occurrence.exact_reminder_minutes, Some(2880));
+    let (view, rec, cx) = open_with(cx, store);
+    view.update(cx, |v, cx| {
+        v.calendar.update(cx, |c, _| c.state = state);
+        v.open_event_form(crate::event_form::Target::Existing(Box::new(event)), cx);
+    });
+    cx.run_until_parked();
+    pick_reminder(cx, "event-reminder-15");
+    pick_reminder(cx, "event-reminder-2880");
+    pick_reminder(cx, "event-reminder-15");
+    assert!(cx.debug_bounds("event-reminder-2880").is_some());
+    assert_eq!(save_event_form(&rec, cx).fields.reminder, rustle_calendar::ReminderChoice::Before(15));
 }

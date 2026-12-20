@@ -1,6 +1,8 @@
 //! The calendar screen: calendars on the left, the month or the week in the
 //! middle, the chosen day's events on the right.
 
+use std::collections::BTreeMap;
+
 use chrono::{Datelike, NaiveDate};
 use gpui::{
     App, Context, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement, KeyBinding,
@@ -8,7 +10,7 @@ use gpui::{
     Window, actions, div, point, prelude::FluentBuilder, px, relative, rgb,
 };
 use rustle_calendar::DisplayZone;
-use rustle_domain::{Calendar, CalendarId};
+use rustle_domain::{AccountId, Calendar, CalendarId};
 use rustle_storage::Store;
 
 use crate::calendar_state::{CalendarMode, CalendarState, DayEvent};
@@ -63,7 +65,7 @@ const FIRST_HOUR_SHOWN: f32 = 7.;
 pub struct CalendarView {
     pub state: CalendarState,
     /// Accounts whose calendar sync failed, with what to tell the user.
-    pub problems: Vec<String>,
+    pub problems: BTreeMap<AccountId, String>,
     /// Show week numbers (a setting).
     pub week_numbers: bool,
     focus: FocusHandle,
@@ -86,7 +88,7 @@ impl CalendarView {
         let tasks = crate::tasks_view::TaskList::new(store.clone(), cx);
         Self {
             state: CalendarState::new(store, today, DisplayZone::Local),
-            problems: Vec::new(),
+            problems: BTreeMap::new(),
             week_numbers: true,
             focus: cx.focus_handle(),
             week_scroll: ScrollHandle::new(),
@@ -217,15 +219,15 @@ impl CalendarView {
     /// Open event number `ix` of `day` (a click on it in the week view).
     pub fn open_event(&mut self, day: NaiveDate, ix: usize, cx: &mut Context<Self>) {
         self.state.select(day);
-        if let Some(ev) = self.state.day(day).get(ix).filter(|e| e.url.is_some()) {
-            cx.emit(OpenEventForm(Target::Existing(ev.clone())));
+        if let Some(ev) = self.state.day(day).get(ix).filter(|e| e.target.is_some()) {
+            cx.emit(OpenEventForm(Target::Existing(Box::new(ev.clone()))));
         }
         cx.notify();
     }
 
     pub fn open_existing(&mut self, ix: usize, cx: &mut Context<Self>) {
-        if let Some(ev) = self.state.day(self.state.selected).get(ix).filter(|e| e.url.is_some()) {
-            cx.emit(OpenEventForm(Target::Existing(ev.clone())));
+        if let Some(ev) = self.state.day(self.state.selected).get(ix).filter(|e| e.target.is_some()) {
+            cx.emit(OpenEventForm(Target::Existing(Box::new(ev.clone()))));
         }
     }
 
@@ -259,6 +261,15 @@ impl CalendarView {
                 "No calendars yet. Accounts on servers with CalDAV show theirs after the next sync. \
                  Gmail and Outlook accounts need to sign in again once to allow calendar access.",
             ));
+        }
+        if self.state.truncated {
+            col = col.child(
+                div()
+                    .debug_selector(|| "calendar-repeat-limit".into())
+                    .text_xs()
+                    .text_color(Theme::warn())
+                    .child("This view reached its limit. Some repeating events may be missing."),
+            );
         }
         for (ix, cal) in self.state.calendars.iter().enumerate() {
             let id = cal.id;
@@ -322,7 +333,7 @@ impl CalendarView {
                 .child("+ Subscribe to a web calendar…")
                 .on_click(cx.listener(|_, _, _, cx| cx.emit(WebCalendarRequest::Subscribe))),
         );
-        for p in &self.problems {
+        for p in self.problems.values() {
             col = col.child(div().pt_2().text_xs().text_color(Theme::warn()).child(p.clone()));
         }
         col.child(self.render_tasks(cx))
@@ -533,7 +544,7 @@ impl CalendarView {
                                 .border_color(color)
                                 .bg(color.opacity(0.28))
                                 .text_xs()
-                                .when(ev.url.is_some(), |d| d.cursor_pointer())
+                                .when(ev.target.is_some(), |d| d.cursor_pointer())
                                 .on_click(cx.listener(move |this, _, _, cx| this.open_event(day, index, cx)))
                                 .child(div().truncate().text_color(Theme::bright()).child(title))
                                 .child(
@@ -761,7 +772,7 @@ impl CalendarView {
                 .gap_2()
                 .p_1()
                 .rounded(px(4.))
-                .when(ev.url.is_some(), |d| d.cursor_pointer().hover(|s| s.bg(Theme::hover())))
+                .when(ev.target.is_some(), |d| d.cursor_pointer().hover(|s| s.bg(Theme::hover())))
                 .on_click(cx.listener(move |this, _, _, cx| this.open_existing(ix, cx)))
                 .child(div().flex_none().w(px(3.)).rounded(px(2.)).bg(self.color_of(ev.calendar)))
                 .child({

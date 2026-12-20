@@ -3,6 +3,18 @@
 use super::*;
 
 impl MailState {
+    fn restart_status(version: &str) -> Status {
+        Status::Ok(format!("Rustle {version} is downloaded. Restart to update."))
+    }
+
+    fn clear_restart_status(&mut self) {
+        if let Update::Ready { version, .. } = &self.update
+            && self.status == Self::restart_status(version)
+        {
+            self.status = Status::Idle;
+        }
+    }
+
     pub fn is_syncing(&self, account: AccountId) -> bool {
         self.syncing.contains(&account)
     }
@@ -37,16 +49,26 @@ impl MailState {
                 self.update_check.checking = false;
                 self.update_check.last = Some(chrono::Local::now());
                 self.update_check.error = None;
-                // A newer check never undoes a download in progress or done.
-                if matches!(self.update, Update::None | Update::Available(_)) {
+                // Keep progress or the restart button only for this exact offer.
+                let same = matches!(
+                    &self.update,
+                    Update::Downloading(v) | Update::Ready { version: v, .. } if v == version
+                );
+                if !same {
+                    self.clear_restart_status();
                     self.update = Update::Available(version.clone());
                 }
             }
             Event::UpdateReady { version, path } => {
-                self.update = Update::Ready { version: version.clone(), path: path.clone() };
-                self.status = Status::Ok(format!("Rustle {version} is downloaded. Restart to update."));
+                if matches!(&self.update, Update::Downloading(v) if v == version) {
+                    self.update = Update::Ready { version: version.clone(), path: path.clone() };
+                    self.status = Self::restart_status(version);
+                }
             }
             Event::UpToDate => {
+                self.clear_restart_status();
+                self.update = Update::None;
+                self.update_check.card_closed = None;
                 self.update_check.checking = false;
                 self.update_check.last = Some(chrono::Local::now());
                 self.update_check.error = None;
@@ -56,15 +78,18 @@ impl MailState {
                 self.update_check.checking = false;
                 self.update_check.error = Some(error.clone());
             }
-            Event::UpdateFailed { error } => {
-                if let Update::Downloading(v) = &self.update {
-                    self.update = Update::Available(v.clone());
+            Event::UpdateFailed { version, error } => {
+                if matches!(&self.update, Update::Downloading(v) if v == version) {
+                    self.update = Update::Available(version.clone());
+                    self.status = Status::Error(format!("Update: {error}"));
                 }
-                self.status = Status::Error(format!("Update: {error}"));
             }
+            Event::ContactsSynced { changed: true, .. } => self.refresh_contact_filter(),
             Event::CalendarSynced { .. }
-            | Event::ContactsSynced { .. }
+            | Event::DraftCopyChanged
+            | Event::ContactsSynced { changed: false, .. }
             | Event::WebCalendarAdded { .. }
+            | Event::WebCalendarsChanged { .. }
             | Event::WebCalendarFailed { .. } => {}
             Event::ContactsFailed { account, error, needs_sign_in } => {
                 let email = self
@@ -76,7 +101,7 @@ impl MailState {
                 self.status = Status::Error(if let Some(advice) = self.permission_advice(*account, error) {
                     format!("{email} contacts: {advice}")
                 } else if *needs_sign_in {
-                    format!("{email}: contacts need you to sign in again (click the account)")
+                    format!("{email}: contacts need you to sign in again (open the gear beside the account)")
                 } else {
                     format!("{email} contacts: {error}")
                 });
@@ -89,7 +114,7 @@ impl MailState {
                     .map(|t| t.account.config.email.clone())
                     .unwrap_or_default();
                 self.status = Status::Error(if *needs_sign_in {
-                    format!("{email}: calendar needs you to sign in again (click the account)")
+                    format!("{email}: calendar needs you to sign in again (open the gear beside the account)")
                 } else {
                     format!("{email} calendar: {error}")
                 });
@@ -127,7 +152,8 @@ impl MailState {
                 self.status = Status::Error(format!("Could not load older mail: {error}"));
             }
             Event::BodyReady { message } => {
-                if self.body == BodyView::Loading(*message) {
+                // A download in another window may succeed after our request failed.
+                if matches!(&self.body, BodyView::Loading(id) | BodyView::Failed(id, _) if id == message) {
                     if !self.show_cached(*message) {
                         self.body = BodyView::Failed(*message, "downloaded message could not be read".into());
                     }
@@ -144,7 +170,17 @@ impl MailState {
                 if let Some(m) = self.loaded_mut().find(|m| m.id == *message) {
                     m.flags = *flags;
                 }
+                if flags.seen && self.read_later == Some(*message) {
+                    self.read_later = None;
+                }
                 self.refresh_counts();
+                if self.search.is_some()
+                    || self.quick.unread
+                    || self.quick.flagged
+                    || matches!(self.list_order.by, rustle_storage::SortBy::Flag | rustle_storage::SortBy::Read)
+                {
+                    self.reload_messages();
+                }
             }
             Event::ActionFailed { error, .. } => {
                 self.status = Status::Error(error.clone());
@@ -158,6 +194,7 @@ impl MailState {
                 // The store has the truth now, also for rows the server refused.
                 self.reload();
             }
+            Event::SetupFinished { result, .. } => self.apply_event(result),
             Event::AccountAdded { .. } => {
                 self.status = Status::Ok("Account added".into());
                 self.reload();
@@ -175,6 +212,11 @@ impl MailState {
             Event::AccountSetupFailed { error, .. } => {
                 self.status = Status::Error(error.clone());
             }
+            Event::DraftCopyFailed => {
+                self.status = Status::Error(
+                    "Saved locally only. Reopen the draft, check attachments and close it to retry.".into(),
+                );
+            }
             Event::EventSaved { deleted, .. } => {
                 self.status = Status::Ok(if *deleted { "Event deleted".into() } else { "Event saved".into() });
             }
@@ -184,20 +226,17 @@ impl MailState {
                     AnswerWritten::Updated => self.status = Status::Ok("Your answer is in your calendar too".into()),
                     AnswerWritten::Added => self.status = Status::Ok("The meeting is in your calendar now".into()),
                     AnswerWritten::NotMatching => {
-                        self.status = Status::Ok(
-                            "Your answer is in the Outbox. Your calendar has another version of this meeting, so it was not changed."
-                                .into(),
-                        )
+                        let note = "Your answer was sent. The calendar version differs and was left unchanged.";
+                        self.status = Status::Ok(note.into());
                     }
                     AnswerWritten::Skipped => {}
                 }
             }
             Event::InviteAnswerNotWritten { error, needs_sign_in } => {
                 self.status = Status::Error(if *needs_sign_in {
-                    "Your answer is in the Outbox, but the calendar server refused the login. Sign in to this account again."
-                        .into()
+                    "Your answer was sent. Sign in again to check your calendar.".into()
                 } else {
-                    format!("Your answer is in the Outbox, but your calendar was not changed: {error}")
+                    format!("Your answer was sent. Check your calendar ({error}).")
                 });
             }
             Event::EventFailed { error, .. } => {
@@ -212,7 +251,9 @@ impl MailState {
                     Status::Ok("Sent".into())
                 };
             }
-            Event::SendQueued { id, .. } => self.status = Status::Ok(self.queued_text(*id)),
+            Event::SendQueued { id, .. } => {
+                self.status = self.scheduled_status(*id).unwrap_or_else(|| self.queued_status(*id, "Sending…"));
+            }
             Event::OutboxChanged => {}
             Event::SendFailed { error, kept, .. } => {
                 use rustle_engine::Kept;
@@ -236,7 +277,27 @@ impl MailState {
                 self.refresh_counts();
             }
             Event::RulesRan { acted, error, .. } => self.rules_ran(*acted, error.as_deref()),
-            Event::Unsubscribed { error, .. } => self.status = unsubscribe::status(error.as_deref()),
+            Event::Unsubscribed { message, error } => {
+                if error.is_none() {
+                    self.clear_unsubscribe_error(*message);
+                }
+                let result = unsubscribe::status(error.as_deref());
+                if self.pending_unsubscribe.remove(message)
+                    && matches!(&self.body, BodyView::Ready(id, _) if id == message)
+                    && !matches!(self.status, Status::Error(_))
+                {
+                    self.unsubscribe_error = match &result {
+                        Status::Error(text) => Some((*message, text.clone())),
+                        _ => None,
+                    };
+                    self.status = result;
+                } else if self.single.is_none()
+                    && let Status::Error(text) = result
+                {
+                    // Only the main window has a problem list. The request's reader may even have closed.
+                    self.notices.note(&text, chrono::Local::now());
+                }
+            }
             Event::ImagesReady { message } => {
                 if matches!(&self.body, BodyView::Ready(id, _) if id == message) {
                     self.load_pictures(false);
@@ -268,11 +329,19 @@ impl MailState {
                     FolderEdit::Renamed { folder, .. } => Some(*folder),
                     _ => None,
                 });
+                if matches!(edit, FolderEdit::Renamed { .. }) {
+                    // The new path now has its predecessor's place in the saved order.
+                    self.reload();
+                }
                 // A new name can be one that is hidden by default (Sync Issues).
                 self.leave_hidden_folder();
             }
             Event::FolderEditFailed { folder, error } => {
-                self.status = Status::Error(format!("Folder not changed: {error}"));
+                self.status = Status::Error(if folder.is_some() {
+                    format!("Folder change failed: {error}")
+                } else {
+                    format!("Folder not changed: {error}")
+                });
                 if let Some(folder) = folder {
                     self.settle_failed_edit(*folder);
                 }
@@ -280,9 +349,9 @@ impl MailState {
             }
         }
         self.note_problem();
-        // A sync that is still running must not hide a problem: the status bar
-        // shows that it is syncing next to the message (`syncing_accounts`).
-        if !self.syncing.is_empty() && !matches!(self.status, Status::Error(_)) {
+        // Only the main window shows sync progress. Readers need their status line
+        // for the result of an action on the open mail, including an unsubscribe.
+        if self.single.is_none() && !self.syncing.is_empty() && !matches!(self.status, Status::Error(_)) {
             self.status = Status::Syncing(self.syncing.len());
         }
     }

@@ -72,6 +72,7 @@ pub struct Picture {
 
 pub struct AccountTree {
     pub account: Account,
+    aliases: Vec<rustle_domain::Address>,
     pub folders: Vec<Folder>,
     pub needs_sign_in: bool,
 }
@@ -151,13 +152,24 @@ pub struct MailState {
     /// The account name of every folder, as the rows of All inboxes show it.
     pub labels: HashMap<FolderId, String>,
     pub messages: Vec<MessageSummary>,
+    pub list_error: Option<String>,
     pub selected_message: Option<usize>,
     pub status: Status,
+    /// The row, optional Send later time and exact text behind this window's Outbox status.
+    outbox_status: Option<(rustle_domain::OutboxId, Option<i64>, Status)>,
+    /// Only the window requesting an unsubscribe may display its result.
+    pub pending_unsubscribe: HashSet<MessageId>,
+    /// A retry can clear this specific failure while preserving a newer problem.
+    unsubscribe_error: Option<(MessageId, String)>,
     pub last_sync: Option<chrono::DateTime<chrono::Local>>,
     pub body: BodyView,
+    /// The mail that reading took out of this window's unread results.
+    auto_read: Option<body::AutoRead>,
     /// While set, the list shows search results from all folders instead of one folder.
     pub search: Option<String>,
     quick: rustle_storage::QuickFilter, // see state/quick.rs
+    /// The filter text changed but the rows still belong to the previous query.
+    quick_pending: bool,
     search_place: search_place::SearchPlace,
     search_order: rustle_storage::SearchOrder,
     list_order: rustle_storage::ListOrder,
@@ -183,7 +195,7 @@ pub struct MailState {
     pub update: Update,
     pub update_check: UpdateCheck,
     /// Deleting from Trash is for good, so the first Delete press only asks.
-    confirm_delete: Option<(Vec<MessageId>, String)>,
+    confirm_delete: Option<(Vec<MessageId>, Vec<MessageId>, String)>,
     /// The rows picked with Ctrl or Shift, when there is more than one.
     /// Empty means: only the open row (`selected_message`) is selected.
     marked: HashSet<MessageId>,
@@ -195,7 +207,7 @@ pub struct MailState {
     /// The row a Shift selection stretches from.
     anchor: Option<MessageId>,
     /// Emptying Trash or Junk is for good, so the first click only asks.
-    confirm_empty: Option<FolderId>,
+    confirm_empty: Option<(Folder, Status)>,
     /// Commands that came out of handling an engine event; the view sends them.
     pending: Vec<Command>,
     syncing: HashSet<AccountId>,
@@ -261,7 +273,7 @@ impl MailState {
     /// False when none of them is on the list.
     pub fn removed_elsewhere(&mut self, ids: &[MessageId]) -> bool {
         let set: HashSet<MessageId> = ids.iter().copied().collect();
-        if !self.loaded().any(|m| set.contains(&m.id)) {
+        if !self.loaded().chain(self.reading()).any(|m| set.contains(&m.id)) {
             return false;
         }
         self.take_out(ids);
@@ -289,12 +301,18 @@ impl MailState {
             all_inboxes: false,
             labels: HashMap::new(),
             messages: Vec::new(),
+            list_error: None,
             selected_message: None,
             status: Status::Idle,
+            outbox_status: None,
+            pending_unsubscribe: HashSet::new(),
+            unsubscribe_error: None,
             last_sync: None,
             body: BodyView::Nothing,
+            auto_read: None,
             search: None,
             quick: Default::default(),
+            quick_pending: false,
             search_place: Default::default(),
             search_order: Default::default(),
             list_order: Default::default(),

@@ -25,7 +25,7 @@ impl MailView {
         let span = span.clone();
         cx.spawn(async move |this, cx| {
             let path = match chosen.await {
-                Ok(Ok(Some(path))) => crate::support_bundle::with_zip_ending(path),
+                Ok(Ok(Some(path))) => path,
                 // The save window was closed without picking a place.
                 Ok(Ok(None)) | Err(_) => return,
                 Ok(Err(e)) => {
@@ -38,7 +38,19 @@ impl MailView {
             }
             let result = crate::scan::on_own_thread(move || {
                 let _span = span.entered();
-                let summary = rustle_telemetry::bundle::write(&parts, &path).map_err(|e| e.to_string())?;
+                let chosen = path;
+                let path = crate::support_bundle::with_zip_ending(chosen.clone());
+                let summary = if path == chosen {
+                    rustle_telemetry::bundle::write(&parts, &path).map_err(|e| e.to_string())?
+                } else {
+                    rustle_telemetry::bundle::write_new(&parts, &path).map_err(|e| {
+                        if e.kind() == std::io::ErrorKind::AlreadyExists {
+                            "That zip already exists. Select it explicitly to replace it.".to_string()
+                        } else {
+                            e.to_string()
+                        }
+                    })?
+                };
                 if let Err(e) = crate::support_bundle::show_in_folder(&path) {
                     tracing::warn!(error = %e, "could not open the folder of the support bundle");
                 }

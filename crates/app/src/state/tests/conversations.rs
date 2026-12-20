@@ -127,7 +127,7 @@ fn what_you_do_to_a_closed_conversation_is_done_to_all_its_mail() {
     s.select_message(0);
     assert!(s.delete_selected().is_empty());
     assert_eq!(s.status, Status::Ok("Delete 3 messages for good?".into()));
-    assert_eq!(s.delete_selected(), vec![Command::Delete(plan.clone())]);
+    assert_eq!(s.delete_selected(), vec![Command::Expunge(plan.clone())]);
     assert_eq!(subjects(&s), [("s2", 20), ("s1", 10)]);
     assert_eq!(s.selected_message, Some(0));
 
@@ -143,7 +143,7 @@ fn what_you_do_to_a_closed_conversation_is_done_to_all_its_mail() {
     s.select_message(1);
     assert_eq!(s.selection(), vec![plan[1]]);
     assert!(s.delete_selected().is_empty());
-    assert_eq!(s.delete_selected(), vec![Command::Delete(vec![plan[1]])]);
+    assert_eq!(s.delete_selected(), vec![Command::Expunge(vec![plan[1]])]);
     assert_eq!(subjects(&s), [("Re: Plan", 50), ("Plan", 30), ("s2", 20), ("s1", 10)]);
     assert!(matches!(s.thread_row(0), ThreadRow::Lead { count: 2, open: true, .. }));
 }
@@ -156,6 +156,9 @@ fn the_newest_mail_of_a_conversation_opens_and_only_that_one_becomes_read() {
     let newest = s.selected().unwrap().id;
     assert_eq!(s.selected().unwrap().date, 50);
     assert_eq!(s.open_selected(), vec![Command::FetchBody(newest)]);
+    assert!(s.mark_read_if_still_open(newest).is_empty());
+    s.store().save_body(newest, b"Subject: Plan\r\n\r\nThe reply").unwrap();
+    s.apply_event(&Event::BodyReady { message: newest });
     assert!(
         matches!(&s.mark_read_if_still_open(newest)[..], [Command::SetFlags { message, .. }] if *message == newest)
     );
@@ -224,7 +227,46 @@ fn search_results_and_the_setting_off_show_one_row_per_mail() {
 }
 
 #[test]
-fn paging_counts_messages_not_rows() {
+fn typing_a_filter_excludes_folded_mail_even_past_the_page_boundary() {
+    let (store, _, _) = store_with_conversation();
+    let mut s = MailState::new(store);
+    s.limit = 1;
+    s.reload_messages();
+    s.select_message(0);
+    let lead = s.messages[0].id;
+    assert_eq!(s.selection().len(), 3, "the other two are past the page boundary");
+
+    s.set_quick_filter_text_pending("plan".into());
+    assert_eq!(s.thread_row(0), ThreadRow::Single);
+    assert_eq!(s.selection(), vec![lead]);
+    assert_eq!(s.drag_ids(0), vec![lead]);
+    assert!(matches!(&s.toggle_flag_at(0)[..], [Command::SetFlags { message, .. }] if *message == lead));
+    assert!(s.delete_selected().is_empty());
+    assert_eq!(s.delete_selected(), vec![Command::Expunge(vec![lead])]);
+    assert!(s.messages.is_empty(), "removing the lead must not bring hidden rows back");
+}
+
+#[test]
+fn clearing_filter_text_waits_for_fresh_rows_before_grouping_again() {
+    let (store, _, _) = store_with_conversation();
+    let mut s = MailState::new(store);
+    s.set_quick_filter(rustle_storage::QuickFilter { text: "plan".into(), ..Default::default() });
+    s.select_message(0);
+    let lead = s.messages[0].id;
+    assert_eq!(s.messages.len(), 3);
+
+    s.set_quick_filter_text_pending(String::new());
+    assert!((0..3).all(|i| s.thread_row(i) == ThreadRow::Single));
+    assert_eq!(s.selection(), vec![lead]);
+
+    // An explicit Clear can arrive before the text query and cancel its timer.
+    s.set_quick_filter(Default::default());
+    assert!(matches!(s.thread_row(0), ThreadRow::Lead { count: 3, open: false, .. }));
+    assert_eq!(s.selection().len(), 3);
+}
+
+#[test]
+fn folded_actions_include_mail_past_the_page_boundary() {
     let (store, inbox, _) = store_with_conversation();
     // A page and a bit more mails in the same conversation, older than everything else.
     let extra = MESSAGE_PAGE + 100;
@@ -232,10 +274,11 @@ fn paging_counts_messages_not_rows() {
         (10..10 + extra).map(|uid| talk(uid, -(uid as i64), "Re: Plan", &format!("<m{uid}@x>"), &["<a@x>"])).collect();
     store.upsert_messages(inbox, &many).unwrap();
     let mut s = MailState::new(store);
-    assert_eq!(s.loaded_len(), MESSAGE_PAGE as usize);
+    s.select_message(0);
+    assert_eq!(s.selection().len(), extra as usize + 3);
     assert_eq!(s.messages.len(), 3);
-    assert_eq!(s.footer(), ListFooter::MoreHere);
-    assert!(s.show_more(), "the conversation grew, though no row was added");
+    s.show_more();
+    assert_eq!(s.selection().len(), extra as usize + 3);
     assert_eq!(s.messages.len(), 3);
     assert_eq!(s.loaded_len(), extra as usize + 5);
     assert!(matches!(s.thread_row(0), ThreadRow::Lead { count, .. } if count == extra as usize + 3));

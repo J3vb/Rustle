@@ -20,7 +20,9 @@ impl MailState {
                 let folders = self.store.list_folders(account.id).unwrap_or_default();
                 let folders = arrange(&account.config.email, folders, &self.order);
                 let needs_sign_in = old_flags.iter().any(|(id, f)| *id == account.id && *f);
-                AccountTree { account, folders, needs_sign_in }
+                // The list renders and sorts many rows. Read aliases once per account.
+                let aliases = self.store.aliases(account.id).unwrap_or_default();
+                AccountTree { account, aliases, folders, needs_sign_in }
             })
             .collect();
         // Stable: accounts without a chosen place keep the order they were added in, after the others.
@@ -52,10 +54,10 @@ impl MailState {
         // One row more than shown tells whether there is more to load.
         let ask = self.limit.saturating_add(1);
         if let Some(only) = self.single {
-            let found = self.store.message_summary(only).unwrap_or_else(|e| {
-                error!(error = %e, "could not load the message");
-                None
-            });
+            let found = match self.store.message_summary(only) {
+                Ok(mail) => mail,
+                Err(e) => return self.list_failed(e),
+            };
             // It may have been moved by a sync: the folder follows, so Reply and Move know where it is.
             if let Some(m) = &found {
                 self.selected_folder = Some(m.folder_id);
@@ -64,26 +66,50 @@ impl MailState {
             return;
         }
         let found = match (&self.search, self.selected_folder) {
-            (Some(q), _) => self.store.search_in(q, &self.search_scope(), self.search_order, ask).unwrap_or_else(|e| {
-                error!(error = %e, "search failed");
-                Vec::new()
-            }),
+            (Some(q), _) => self.store.search_in(q, &self.search_scope(), self.search_order, ask),
             (None, _) if self.all_inboxes => self.load_folders(&self.inbox_ids(), ask),
             (None, Some(f)) => self.load_folders(&[f], ask),
-            (None, None) => Vec::new(),
+            (None, None) => Ok(Vec::new()),
         };
-        self.show_messages(found);
+        match found {
+            Ok(messages) => self.show_messages(messages),
+            Err(e) => self.list_failed(e),
+        }
+    }
+
+    /// Keep a failed list distinct from an empty one, without leaving old rows actionable.
+    pub fn list_failed(&mut self, e: rustle_storage::StoreError) {
+        error!(error = %e, "could not load the mail list");
+        self.clear_body();
+        self.show_messages(Vec::new());
+        self.list_error = Some(match e {
+            rustle_storage::StoreError::InvalidInput(message) => message.into(),
+            _ => "Could not load messages. Try again or check the local mail store.".into(),
+        });
     }
 
     /// Put a freshly read list on screen: at most `limit` messages, one more tells there are more.
     pub(super) fn show_messages(&mut self, mut found: Vec<MessageSummary>) {
+        self.list_error = None;
+        self.quick_pending = false;
+        // A refreshed list may include mail the user never saw when clicking Empty.
+        if let Some((_, warning)) = self.confirm_empty.take()
+            && warning == self.status
+        {
+            self.status = Status::Idle;
+        }
         // Counted before held mail is taken out: the one extra row may be a held one.
         self.has_more = found.len() > self.limit as usize;
         if !self.held.is_empty() {
             found.retain(|m| !self.is_held(m));
         }
+        // A held delete can bring the extra row onto the page in its original order.
+        if self.has_more && self.search.is_none() {
+            self.keep_open_mail(&mut found);
+        }
         let selected_uid = self.selected_message.and_then(|i| self.messages.get(i)).map(|m| m.id);
         found.truncate(self.limit as usize);
+        self.complete_threads(&mut found);
         self.add_own_replies(&mut found);
         if !self.held.is_empty() {
             // Own answers come from other folders: one of them can be held too.
@@ -111,7 +137,9 @@ impl MailState {
             self.marked.retain(|id| present.contains(id));
             self.settle_marks();
         }
-        if self.selected_message.is_none() {
+        if self.selected_message.is_some() {
+            self.remember_pending_read();
+        } else if !self.keep_reading() {
             self.clear_body();
         }
     }
@@ -279,7 +307,7 @@ impl MailState {
     pub fn set_search(&mut self, query: &str) {
         let query = query.trim();
         let next = (!query.is_empty()).then(|| query.to_string());
-        if next == self.search {
+        if next == self.search && self.list_error.is_none() {
             return;
         }
         if self.search.is_none() || next.is_none() {
@@ -332,6 +360,9 @@ impl MailState {
 
     /// What the row under the last message should offer.
     pub fn footer(&self) -> ListFooter {
+        if self.list_error.is_some() {
+            return ListFooter::None;
+        }
         if self.has_more {
             ListFooter::MoreHere
         } else if self.search.is_some() || self.all_inboxes {

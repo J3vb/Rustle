@@ -5,52 +5,15 @@ use crate::ics::unfold;
 use crate::invite::Answer;
 use crate::write::fold;
 
-/// Split at `sep`, but not inside double quotes.
-fn split_outside_quotes(text: &str, sep: char) -> Vec<&str> {
-    let (mut parts, mut start, mut quoted) = (Vec::new(), 0, false);
-    for (i, c) in text.char_indices() {
-        if c == '"' {
-            quoted = !quoted;
-        } else if c == sep && !quoted {
-            parts.push(&text[start..i]);
-            start = i + c.len_utf8();
-        }
-    }
-    parts.push(&text[start..]);
-    parts
-}
-
 /// `ATTENDEE;...:mailto:me@example.org` with the answer as PARTSTAT, when it is one
 /// of `emails`. `RSVP` goes: the question is answered.
 fn answered_line(line: &str, emails: &[String], answer: Answer) -> Option<String> {
-    let mut halves = split_outside_quotes(line, ':');
-    if halves.len() < 2 {
-        return None;
-    }
-    let head = halves.remove(0);
-    let value = halves.join(":");
-    let params = split_outside_quotes(head, ';');
-    if !params[0].trim().eq_ignore_ascii_case("ATTENDEE") {
-        return None;
-    }
-    let who = value.trim();
-    fn strip_mailto(s: &str) -> &str {
-        let s = s.trim();
-        s.get(..7).filter(|p| p.eq_ignore_ascii_case("mailto:")).map_or(s, |_| &s[7..]).trim()
-    }
-    let matches_email = |candidate: &str| {
-        let c = strip_mailto(candidate);
-        emails.iter().any(|e| e.eq_ignore_ascii_case(c))
-    };
-    let param_email = params[1..].iter().any(|p| {
-        let Some((k, v)) = p.split_once('=') else { return false };
-        k.trim().eq_ignore_ascii_case("EMAIL") && matches_email(v.trim().trim_matches('"'))
-    });
-    if !matches_email(who) && !param_email {
+    let (head, value, who) = crate::ics::attendee_line(line)?;
+    if !emails.iter().any(|e| e.trim().eq_ignore_ascii_case(&who.email)) {
         return None;
     }
     let mut out = String::from("ATTENDEE");
-    for p in &params[1..] {
+    for p in crate::ics::split_outside_quotes(head, ';').into_iter().skip(1) {
         let key = p.split('=').next().unwrap_or("").trim();
         if !key.eq_ignore_ascii_case("PARTSTAT") && !key.eq_ignore_ascii_case("RSVP") {
             out.push(';');
@@ -60,7 +23,7 @@ fn answered_line(line: &str, emails: &[String], answer: Answer) -> Option<String
     out.push_str(";PARTSTAT=");
     out.push_str(answer.status().as_ics());
     out.push(':');
-    out.push_str(&value);
+    out.push_str(value);
     Some(out)
 }
 
@@ -269,6 +232,19 @@ mod tests {
     }
 
     #[test]
+    fn changing_our_answer_does_not_change_reply_delivery_on_other_devices() {
+        for setting in ["", ";SCHEDULE-AGENT=SERVER", ";SCHEDULE-AGENT=CLIENT", ";SCHEDULE-AGENT=NONE"] {
+            let organizer = format!("ORGANIZER;CN=\"Ann: a;b\"{setting}:mailto:ann@example.org");
+            let invite = INVITE.replace("ORGANIZER;CN=Ann:mailto:ann@example.org", &organizer);
+            let accepted = invite_to_store(&invite, &me(), Answer::Accept).unwrap();
+            assert!(unfold(&accepted).iter().any(|line| line == &organizer));
+            let changed = with_my_answer(&accepted, &me(), Answer::Maybe).unwrap();
+            assert!(unfold(&changed).iter().any(|line| line == &organizer));
+            assert!(changed.contains("PARTSTAT=TENTATIVE"));
+        }
+    }
+
+    #[test]
     fn an_invitation_becomes_an_event_without_method_or_alarms() {
         let out = invite_to_store(INVITE, &me(), Answer::Maybe).unwrap();
         assert!(!out.contains("METHOD"));
@@ -323,6 +299,16 @@ mod tests {
         // An event without a start that the reader would skip, next to one it reads: refused.
         let no_start = INVITE.replace("DTSTART:20261216T090000Z\r\n", "");
         assert!(invite_to_store(&no_start, &me(), Answer::Accept).is_none());
+    }
+
+    #[test]
+    fn an_alias_in_email_does_not_override_another_guests_mailto() {
+        let other = "ATTENDEE;EMAIL=jo@example.org;PARTSTAT=ACCEPTED:MAILTO:bob@example.org";
+        let ics = INVITE.replace("ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:bob@example.org", other);
+        let out = with_my_answer(&ics, &me(), Answer::Decline).unwrap();
+        assert!(unfold(&out).iter().any(|line| line == other));
+        assert_eq!(out.matches("PARTSTAT=DECLINED").count(), 1);
+        assert!(unfold(&out).iter().any(|line| line.ends_with("PARTSTAT=DECLINED:mailto:Jo@Example.org")));
     }
 
     #[test]

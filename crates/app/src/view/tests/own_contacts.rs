@@ -199,3 +199,112 @@ fn a_new_group_gets_the_addresses_typed_next_even_while_searching(cx: &mut TestA
     assert_eq!(family.members.len(), 1, "the address went into the new group");
     assert!(groups.iter().find(|g| g.name == "Work").unwrap().members.is_empty());
 }
+
+#[gpui::test]
+fn an_open_form_survives_address_book_and_new_buttons(cx: &mut TestAppContext) {
+    let (_view, store, _rec, cx) = open_contacts(cx);
+    click(cx, "contacts-new");
+    cx.simulate_input("Alex");
+    for action in ["contacts-show-mail", "contacts-new", "contacts-new-group"] {
+        click(cx, action);
+        assert!(cx.debug_bounds("contact-form-error").is_some());
+    }
+    click(cx, "contact-form-emails");
+    cx.simulate_input("alex@example.org");
+    cx.simulate_keystrokes("enter");
+    assert!(store.list_people().unwrap().iter().any(|p| p.label() == "Alex" && p.own.is_some()));
+}
+
+#[gpui::test]
+fn an_unsent_member_cannot_move_to_another_group(cx: &mut TestAppContext) {
+    let (view, store, _rec, cx) = open_contacts(cx);
+    store.add_group("Family").unwrap().unwrap();
+    store.add_group("Work").unwrap().unwrap();
+    view.update(cx, |v, cx| v.contacts.update(cx, |c, cx| c.reload(&store, cx)));
+    cx.run_until_parked();
+    click(cx, "contacts-group-0");
+    click(cx, "group-add");
+    cx.simulate_input("family@example.org");
+    click(cx, "contacts-group-1");
+    click(cx, "group-add");
+    cx.simulate_keystrokes("enter");
+    assert!(store.groups().unwrap().iter().all(|g| g.members.is_empty()));
+}
+
+#[gpui::test]
+fn an_unreviewed_group_cannot_start_mail_until_its_address_is_confirmed(cx: &mut TestAppContext) {
+    let (view, store, _rec, cx) = open_contacts(cx);
+    let id = store.save_own_contact(None, "Alex", &["old@example.org".into()], 1).unwrap();
+    let group = store.add_group("Family").unwrap().unwrap();
+    store.add_to_group(group, "", "old@example.org").unwrap();
+    view.update(cx, |v, cx| v.contacts.update(cx, |c, cx| c.reload(&store, cx)));
+    cx.run_until_parked();
+    click(cx, "contacts-group-0");
+    view.update(cx, |v, cx| {
+        v.contacts.update(cx, |c, cx| {
+            // Show the same review state as the storage upgrade test.
+            c.own.groups[0].unconfirmed.push("old@example.org".into());
+            cx.notify();
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("group-write").is_none());
+    assert!(cx.debug_bounds("group-keep-0").is_some());
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(compose_of(&view, cx).is_none());
+    click(cx, "group-follow-0-0");
+    assert!(cx.debug_bounds("group-write").is_some());
+    store.save_own_contact(Some(id), "Alex", &["new@example.org".into()], 2).unwrap();
+    assert_eq!(store.groups().unwrap()[0].members[0].1, "new@example.org");
+}
+
+#[gpui::test]
+fn a_group_button_only_toggles_the_selected_card_when_two_contacts_share_an_address(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let shared = "team@example.org";
+    let ann = store.save_own_contact(None, "Ann", &[shared.into()], 1).unwrap();
+    store.save_own_contact(None, "Bob", &[shared.into(), "bob@example.org".into()], 2).unwrap();
+    let group = store.add_group("Team").unwrap().unwrap();
+    assert!(store.add_contact_to_group(group, ann, shared).unwrap());
+    let (view, _rec, cx) = open_with(cx, store.clone());
+    cx.simulate_keystrokes("ctrl-3");
+    cx.simulate_input("bob@example.org");
+    assert_eq!(selected_contact(&view, cx).as_deref(), Some("Bob"));
+
+    click(cx, "contact-group-0");
+    let groups = store.groups().unwrap();
+    assert_eq!(groups[0].members, [("Bob".into(), "bob@example.org".into()), ("Ann".into(), shared.into())]);
+    click(cx, "contact-group-0");
+    store.save_own_contact(Some(ann), "Ann", &["ann@example.org".into()], 3).unwrap();
+    assert_eq!(store.groups().unwrap()[0].members, [("Ann".into(), "ann@example.org".into())]);
+}
+
+#[gpui::test]
+fn the_contacts_filter_follows_local_additions_and_deletions_before_sync(cx: &mut TestAppContext) {
+    let store = crate::contacts_state::tests::store_with_people();
+    let (view, _rec, cx) = open_with(cx, store);
+    click(cx, "quick-contacts");
+    assert!(view.read_with(cx, |v, _| v.state.messages.is_empty()));
+
+    cx.simulate_keystrokes("ctrl-3");
+    click(cx, "contacts-new");
+    cx.simulate_input("Carl");
+    cx.simulate_keystrokes("tab");
+    cx.simulate_input("carl@example.org");
+    cx.simulate_keystrokes("enter ctrl-1");
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.screen, Screen::Mail);
+        assert!(v.state.quick_filter().contacts);
+        assert_eq!(v.state.messages.len(), 1);
+        assert_eq!(v.state.messages[0].subject, "Subject 3");
+    });
+
+    cx.simulate_keystrokes("ctrl-3");
+    click(cx, "contact-delete");
+    click(cx, "contact-delete");
+    cx.simulate_keystrokes("ctrl-1");
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |v, _| v.state.messages.is_empty()));
+}

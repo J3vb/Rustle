@@ -44,7 +44,9 @@ impl Store {
         let mut conn = self.conn();
         let tx = crate::write_tx(&mut conn)?;
         tx.execute(
-            "INSERT INTO calendars (account_id, url, name, color) VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO calendars (id, account_id, url, name, color)
+             VALUES ((SELECT max(coalesce((SELECT max(id) FROM calendars), 0), last) + 1
+                      FROM id_floors WHERE name = 'calendars'), ?1, ?2, ?3, ?4)
              ON CONFLICT (account_id, url) DO UPDATE SET name = excluded.name, color = excluded.color
              WHERE calendars.source = 'dav'",
             params![account.0, url, name, color],
@@ -112,6 +114,52 @@ impl Store {
 
     pub fn set_calendar_ctag(&self, id: CalendarId, ctag: Option<&str>) -> Result<()> {
         self.conn().execute("UPDATE calendars SET ctag = ?2 WHERE id = ?1", params![id.0, ctag])?;
+        Ok(())
+    }
+
+    /// Whether this calendar has supplied a complete snapshot before.
+    pub fn calendar_has_snapshot(&self, id: CalendarId) -> Result<bool> {
+        Ok(self.conn().query_row("SELECT has_snapshot FROM calendars WHERE id = ?1", [id.0], |r| r.get(0))?)
+    }
+
+    /// Reconcile confirmed absences in one calendar and record the tag atomically.
+    /// Keep a copy of the removed files until an unreadable calendar can be checked for moves.
+    pub fn finish_calendar_snapshot(
+        &self,
+        id: CalendarId,
+        ctag: Option<&str>,
+        gone: &[String],
+        retain: bool,
+    ) -> Result<usize> {
+        let mut conn = self.conn();
+        let tx = crate::write_tx(&mut conn)?;
+        let mut removed = 0;
+        {
+            let mut retain_object = tx.prepare(
+                "INSERT INTO calendar_pending_removals (calendar_id, url, etag, ics)
+                 SELECT calendar_id, url, etag, ics FROM calendar_objects WHERE calendar_id = ?1 AND url = ?2
+                 ON CONFLICT DO NOTHING",
+            )?;
+            let mut delete_object = tx.prepare("DELETE FROM calendar_objects WHERE calendar_id = ?1 AND url = ?2")?;
+            for url in gone {
+                if retain {
+                    retain_object.execute(params![id.0, url])?;
+                }
+                removed += delete_object.execute(params![id.0, url])?;
+            }
+        }
+        tx.execute("UPDATE calendars SET ctag = ?2, has_snapshot = 1 WHERE id = ?1", params![id.0, ctag])?;
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    /// Every calendar was readable, so any moved events are present at their current location.
+    pub fn clear_calendar_pending_removals(&self, account: AccountId) -> Result<()> {
+        self.conn().execute(
+            "DELETE FROM calendar_pending_removals
+             WHERE calendar_id IN (SELECT id FROM calendars WHERE account_id = ?1)",
+            [account.0],
+        )?;
         Ok(())
     }
 
@@ -200,7 +248,9 @@ impl Store {
     pub fn add_web_calendar(&self, account: AccountId, url: &str, name: &str) -> Result<CalendarId> {
         let conn = self.conn();
         conn.execute(
-            "INSERT INTO calendars (account_id, url, name, source) VALUES (?1, ?2, ?3, 'web')",
+            "INSERT INTO calendars (id, account_id, url, name, source)
+             VALUES ((SELECT max(coalesce((SELECT max(id) FROM calendars), 0), last) + 1
+                      FROM id_floors WHERE name = 'calendars'), ?1, ?2, ?3, 'web')",
             params![account.0, url, name],
         )?;
         Ok(CalendarId(conn.last_insert_rowid()))
@@ -326,6 +376,80 @@ mod tests {
         assert!(s.calendar_objects(work).unwrap().is_empty(), "events go with their calendar");
         assert_eq!(s.all_calendars().unwrap().len(), 1);
         let _ = home;
+    }
+
+    #[test]
+    fn upgrading_preserves_snapshot_evidence_for_a_populated_tagless_calendar() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        let tx = conn.transaction().unwrap();
+        for migration in &crate::MIGRATIONS[..63] {
+            tx.execute_batch(migration).unwrap();
+        }
+        tx.pragma_update(None, "user_version", 63).unwrap();
+        tx.execute_batch(
+            "INSERT INTO accounts (id, display_name, email, provider, username, auth, imap_host, imap_port,
+                imap_security, smtp_host, smtp_port, smtp_security)
+             VALUES (1, 'Me', 'me@example.org', 'other', 'me', 'password', 'h', 993, 'tls', 'h', 587, 'starttls');
+             INSERT INTO calendars (id, account_id, url, name, ctag) VALUES
+                (1, 1, 'https://x/other/work/', 'Work', NULL),
+                (2, 1, 'https://x/home/new/', 'Newly discovered', NULL),
+                (3, 1, 'https://x/home/empty/', 'Empty but read', 'c1');",
+        )
+        .unwrap();
+        let ics = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:meeting\r\n\
+                   DTSTART:20261214T090000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        tx.execute(
+            "INSERT INTO calendar_objects (calendar_id, url, etag, ics, uid)
+             VALUES (1, 'https://x/other/work/meeting.ics', 'e1', ?1, 'meeting')",
+            [ics],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+
+        let s = Store::init(conn).unwrap();
+        assert_eq!(s.calendar_ctag(CalendarId(1)).unwrap(), None);
+        assert_eq!(s.calendar_objects(CalendarId(1)).unwrap(), [ics]);
+        assert!(!s.calendar_has_snapshot(CalendarId(2)).unwrap(), "an unseen calendar has no proof");
+        assert!(s.calendar_has_snapshot(CalendarId(3)).unwrap(), "a ctag proves even an empty snapshot");
+        assert!(s.calendar_has_snapshot(CalendarId(1)).unwrap(), "cached DAV files prove the calendar was read");
+    }
+
+    #[test]
+    fn a_partial_snapshot_keeps_a_recoverable_copy_across_url_reuse() {
+        let (s, account) = store_with_account();
+        let id = s.upsert_calendar(account, "https://x/work/", "Work", None).unwrap();
+        let url = "https://x/work/meeting.ics";
+        let gone = [url.to_owned()];
+        assert!(!s.calendar_has_snapshot(id).unwrap());
+        s.upsert_calendar_object(id, url, "e1", "original").unwrap();
+        assert_eq!(s.finish_calendar_snapshot(id, Some("c2"), &gone, true).unwrap(), 1);
+        assert!(s.calendar_has_snapshot(id).unwrap());
+        assert_eq!(s.calendar_ctag(id).unwrap().as_deref(), Some("c2"));
+        assert!(s.calendar_objects(id).unwrap().is_empty());
+
+        let retained = || {
+            s.conn()
+                .query_row(
+                    "SELECT ics FROM calendar_pending_removals WHERE calendar_id = ?1 AND url = ?2 AND etag = 'e1'",
+                    params![id.0, url],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .unwrap()
+        };
+        s.upsert_calendar_object(id, url, "e2", "replacement").unwrap();
+        assert_eq!(retained().as_deref(), Some("original"));
+        assert_eq!(s.calendar_objects(id).unwrap(), ["replacement"]);
+
+        let mut other_config = s.get_account(account).unwrap().config;
+        other_config.email = "other@example.org".into();
+        let other = s.insert_account(&other_config).unwrap();
+        s.clear_calendar_pending_removals(other).unwrap();
+        assert_eq!(retained().as_deref(), Some("original"));
+
+        s.clear_calendar_pending_removals(account).unwrap();
+        assert_eq!(retained(), None);
+        assert_eq!(s.calendar_objects(id).unwrap(), ["replacement"]);
     }
 
     #[test]

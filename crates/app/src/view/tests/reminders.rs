@@ -179,3 +179,17 @@ fn reminders_are_checked_by_the_clock_itself(cx: &mut TestAppContext) {
     assert_eq!(cx.shown_system_notifications().len(), 1);
     assert!(cx.debug_bounds("reminder-0").is_some());
 }
+
+#[gpui::test]
+fn a_snooze_keeps_its_deadline_on_restart(cx: &mut TestAppContext) {
+    let (view, store, cx) = open_with_dentist(cx);
+    at_time(&view, cx, 14, 9, 45);
+    let snooze = center(cx, "reminder-snooze-0");
+    cx.simulate_click(snooze, Modifiers::none());
+    assert_eq!(store.reminder_snoozes().unwrap().len(), 1);
+    let (again, _rec, cx) = open_with(cx, store);
+    at_time(&again, cx, 14, 9, 47);
+    assert!(cx.debug_bounds("reminder-bar").is_none());
+    at_time(&again, cx, 14, 9, 55);
+    assert!(cx.debug_bounds("reminder-0").is_some());
+}

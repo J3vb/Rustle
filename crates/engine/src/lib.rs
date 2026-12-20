@@ -52,6 +52,9 @@ pub enum EngineError {
     /// keeps answering like this is replaced: a session can go stale on the server.
     #[error("server: {0}")]
     NotUnderstood(String),
+    /// The destination already received a copy. Do not retry the move.
+    #[error("{0}")]
+    Copied(String),
     /// Something the user can correct in the form.
     #[error("{0}")]
     Invalid(String),
@@ -67,6 +70,7 @@ impl From<rustle_protocol::ProtocolError> for EngineError {
             e if e.is_auth() => EngineError::Auth(e.to_string()),
             // Trying again will not help: the user has to change the message.
             rustle_protocol::ProtocolError::Rejected(_) => EngineError::Invalid(e.to_string()),
+            rustle_protocol::ProtocolError::Copied(_) => EngineError::Copied(e.to_string()),
             rustle_protocol::ProtocolError::SendUncertain(_) => EngineError::SendUncertain(e.to_string()),
             e if e.connection_lost() || e.half_read() => EngineError::Lost(e.to_string()),
             e if e.not_understood() => EngineError::NotUnderstood(e.to_string()),
@@ -90,6 +94,10 @@ impl EngineError {
         matches!(self, EngineError::Lost(_))
     }
 
+    pub(crate) fn move_may_have_applied(&self) -> bool {
+        self.connection_lost() || matches!(self, EngineError::Copied(_))
+    }
+
     /// The same kind of error, for a second step that ends because of the first.
     pub(crate) fn clone_reason(&self) -> Self {
         match self {
@@ -98,6 +106,7 @@ impl EngineError {
             EngineError::Lost(t) => EngineError::Lost(t.clone()),
             EngineError::NotUnderstood(t) => EngineError::NotUnderstood(t.clone()),
             EngineError::Invalid(t) => EngineError::Invalid(t.clone()),
+            EngineError::Copied(t) => EngineError::Copied(t.clone()),
             EngineError::SendUncertain(t) => EngineError::SendUncertain(t.clone()),
             // These cannot be copied: the same words, as a sign-in problem where that is
             // what it is, so whoever asks for a new sign-in sees every copy.

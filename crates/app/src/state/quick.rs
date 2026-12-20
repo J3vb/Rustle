@@ -4,7 +4,7 @@
 
 use rustle_domain::{FolderId, MessageSummary};
 use rustle_storage::{ListOrder, QuickFilter, SortBy};
-use tracing::{debug, error};
+use tracing::debug;
 
 use super::{MESSAGE_PAGE, MailState};
 
@@ -13,13 +13,25 @@ impl MailState {
         &self.quick
     }
 
+    /// Paging may already have loaded the edited filter while the background query waited.
+    pub fn pending_quick_filter(&self) -> Option<&QuickFilter> {
+        self.quick_pending.then_some(&self.quick)
+    }
+
     pub fn list_order(&self) -> ListOrder {
         self.list_order
     }
 
+    /// The filter itself stays the same when an address book changes.
+    pub fn refresh_contact_filter(&mut self) {
+        if self.quick.contacts && self.search.is_none() {
+            self.reload_messages();
+        }
+    }
+
     /// Show only the folder's mail that passes `filter`.
     pub fn set_quick_filter(&mut self, filter: QuickFilter) {
-        if filter == self.quick {
+        if filter == self.quick && !self.quick_pending {
             return;
         }
         debug!(
@@ -47,16 +59,19 @@ impl MailState {
     /// ensures folder switches, sort clicks, or chip toggles during the debounce preserve the text.
     pub fn set_quick_filter_text_pending(&mut self, text: String) {
         self.quick.text = text;
+        // The old rows now stand for individual messages. Drop hidden action targets
+        // immediately, even when the user clears the text before the query runs.
+        self.quick_pending = true;
+        self.folded.clear();
+        self.opened.clear();
     }
 
     /// Apply matching rows that were queried off the UI thread for `filter`.
-    pub fn show_quick_filtered(&mut self, filter: QuickFilter, mut found: Vec<MessageSummary>) {
+    pub fn show_quick_filtered(&mut self, filter: QuickFilter, found: Vec<MessageSummary>) {
         self.quick = filter;
         self.limit = MESSAGE_PAGE;
         self.opened.clear();
         self.clear_marks();
-        let folders = self.active_folder_ids();
-        self.keep_open_mail(&folders, self.limit.saturating_add(1), &mut found);
         self.show_messages(found);
     }
 
@@ -130,45 +145,51 @@ impl MailState {
 
     /// One page of the open folder, or of every Inbox for "All inboxes", filtered and
     /// in the list's order.
-    pub(super) fn load_folders(&self, folders: &[FolderId], ask: u32) -> Vec<MessageSummary> {
-        let found = match folders {
+    pub(super) fn load_folders(&self, folders: &[FolderId], ask: u32) -> rustle_storage::Result<Vec<MessageSummary>> {
+        match folders {
             [folder] => self.store.list_messages_filtered(*folder, &self.quick, self.list_order, ask, 0),
             _ => self.store.list_messages_in(folders, &self.quick, self.list_order, ask),
-        };
-        let mut found = found.unwrap_or_else(|e| {
-            error!(error = %e, folders = folders.len(), "could not load messages");
-            Vec::new()
-        });
-        self.keep_open_mail(folders, ask, &mut found);
-        found
+        }
     }
 
-    /// Sorted on the flag or the read dot, a mail changes place while it is read: once
-    /// open it is not unread any more. When its new place lies past the loaded page it
-    /// would leave the list and the reading pane would go empty. It stays instead, as
-    /// the last row of the page, until more is loaded.
-    fn keep_open_mail(&self, folders: &[FolderId], ask: u32, found: &mut [MessageSummary]) {
-        let page = ask.saturating_sub(1) as usize;
-        let moves = matches!(self.list_order.by, SortBy::Flag | SortBy::Read) && self.quick.is_empty();
-        let Some(open) = self.selected().map(|m| m.id).filter(|_| moves && page > 0) else { return };
-        // Everything is loaded and it is not there: it left the folder.
-        if found.len() <= page || found.iter().any(|m| m.id == open) {
+    /// New arrivals as well as read and flag changes can push an open message
+    /// past the page. Keep it as the last row while it still matches this view.
+    pub(super) fn keep_open_mail(&self, found: &mut Vec<MessageSummary>) {
+        let page = self.limit as usize;
+        // Sent replies in expanded conversations add screen rows, but do
+        // not count against this folder's page when its limit shrinks.
+        let Some(open) = self.selected() else { return };
+        let index = self.selected_message.unwrap_or_default();
+        if page == 0
+            || (index >= page && self.messages[..index].iter().filter(|m| !self.lives_elsewhere(m)).count() >= page)
+        {
             return;
         }
-        let hidden = self.store.snoozed().is_ok_and(|all| all.iter().any(|(m, _)| m.id == open));
-        if let Ok(Some(mail)) = self.store.message_summary(open)
-            && folders.contains(&mail.folder_id)
-            && !hidden
+        if let Some(index) = found.iter().position(|m| m.id == open.id) {
+            if index >= page {
+                found.swap(page - 1, index);
+            }
+            return;
+        }
+        // A read or flag change may also remove the mail from the filter altogether.
+        if self.active_folder_ids().contains(&open.folder_id)
+            && let Ok(Some(mail)) = self.store.filtered_message(open.folder_id, open.id, &self.quick)
+            && !self.is_held(&mail)
         {
             debug!("the open mail moved past the loaded page: kept as its last row");
-            found[page - 1] = mail;
+            found.truncate(page - 1);
+            found.push(mail);
         }
     }
 
     /// Mail is grouped by conversation in a folder, not in search results, and only in
     /// the plain view: newest first, no filter.
     pub(super) fn grouping(&self) -> bool {
-        self.conversations && self.search.is_none() && self.quick.is_empty() && self.list_order == ListOrder::default()
+        self.conversations
+            && self.search.is_none()
+            && !self.quick_pending
+            && self.quick.is_empty()
+            && self.list_order == ListOrder::default()
     }
 }
 
@@ -178,6 +199,20 @@ mod tests {
     use rustle_storage::{ListOrder, SortBy, Store};
 
     use super::*;
+
+    #[test]
+    fn a_changed_address_book_refreshes_the_contacts_filter() {
+        let store = crate::contacts_state::tests::store_with_people();
+        let account = store.list_accounts().unwrap()[0].id;
+        let mut state = MailState::new(store.clone());
+        state.set_quick_filter(QuickFilter { contacts: true, ..Default::default() });
+        assert!(state.messages.is_empty());
+
+        store.upsert_contact(account, "c3", "e", "Carl", &["carl@example.org".into()]).unwrap();
+        state.apply_event(&rustle_engine::Event::ContactsSynced { account, changed: true });
+        assert_eq!(state.messages.len(), 1);
+        assert_eq!(state.messages[0].subject, "Subject 3");
+    }
 
     /// Rows arranged again in memory (after a move, a conversation opened) must lie
     /// as the store gives them, for every column and both ways.
@@ -204,6 +239,7 @@ mod tests {
                         1 => vec![person("", "zoe@example.be"), person("Al", "al@example.be")],
                         _ => vec![person("Dirk", "d@example.be")],
                     },
+                    cc: Vec::new(),
                     date: 1_000 + (uid as i64 * 5) % 7,
                     flags: Flags { seen: uid % 2 == 0, flagged: uid % 5 == 0, ..Default::default() },
                     size: 10 + uid % 6,
@@ -252,6 +288,7 @@ mod tests {
             subject: format!("Subject {uid}"),
             from: Some(Address { name: None, email: "a@b.example".into() }),
             to: vec![],
+            cc: Vec::new(),
             date: 1_000 + uid as i64,
             flags: Flags { seen, ..Default::default() },
             size: 10,
@@ -315,6 +352,7 @@ mod tests {
                 subject: format!("Subject {uid}"),
                 from: Some(Address { name: None, email: "a@b.example".into() }),
                 to: vec![],
+                cc: Vec::new(),
                 date: 1_000 + uid as i64,
                 flags: Flags::default(),
                 size: 10,

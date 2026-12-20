@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use rustle_domain::{
-    AccountConfig, AccountId, CalendarId, DraftContent, Flags, FolderId, MessageId, NewMail, OutboxId, OutgoingDraft,
-    Secret, ServerConfig,
+    AccountConfig, AccountId, CalendarId, DraftContent, Flags, Folder, FolderId, MessageId, NewMail, OutboxId,
+    OutgoingDraft, Secret, ServerConfig,
 };
 
 use crate::actions::{FlagChange, FolderEdit};
@@ -18,7 +18,7 @@ use crate::sync::SyncReport;
 pub enum Command {
     SyncAll,
     /// Download the newer version that `UpdateAvailable` announced.
-    DownloadUpdate,
+    DownloadUpdate(String),
     /// Look for a newer Rustle now. Answered with `UpdateAvailable`, `UpToDate` or `UpdateCheckFailed`.
     CheckUpdate,
     /// Turn the daily look for a newer Rustle on or off.
@@ -42,7 +42,8 @@ pub enum Command {
     /// Mark every unread message of the folder as read.
     MarkFolderRead(FolderId),
     /// Delete everything in a Trash or Junk folder for good.
-    EmptyFolder(FolderId),
+    /// Folder operations carry the mailbox as shown in the UI, including its UIDVALIDITY.
+    EmptyFolder(Folder),
     /// Make a new folder, inside `parent` or at the top of the account.
     CreateFolder {
         account: AccountId,
@@ -50,11 +51,13 @@ pub enum Command {
         name: String,
     },
     RenameFolder {
-        folder: FolderId,
+        folder: Folder,
         name: String,
     },
-    /// Delete a folder; its mail goes to Trash first when the account has one.
-    DeleteFolder(FolderId),
+    /// Delete a folder after moving its contents to Trash.
+    DeleteFolder(Folder),
+    /// The user explicitly confirmed deleting the folder and its contents for good.
+    ExpungeFolder(Folder),
     /// Sign in, check the login, save the account, then sync it.
     AddAccount {
         config: AccountConfig,
@@ -67,6 +70,8 @@ pub enum Command {
         /// New incoming and outgoing server, for an account with its own servers.
         servers: Option<(ServerConfig, ServerConfig)>,
     },
+    /// Switch an existing Gmail app-password account to browser sign-in.
+    UseGoogle(AccountId),
     RemoveAccount(AccountId),
     /// Check a written message and put it in the outbox; it is sent from there.
     /// `source`: the compose screen as it was, to change the message again later.
@@ -93,8 +98,10 @@ pub enum Command {
         messages: Vec<MessageId>,
         to: FolderId,
     },
-    /// Move to Trash, or delete for good when already in Trash.
+    /// Move to Trash. A missing destination always stops the operation.
     Delete(Vec<MessageId>),
+    /// The user explicitly confirmed deletion for good for this set of messages.
+    Expunge(Vec<MessageId>),
     /// Download the web pictures an open message shows.
     FetchImages {
         message: MessageId,
@@ -112,11 +119,14 @@ pub enum Command {
     SaveEvent(crate::calendar::EventDraft),
     DeleteEvent {
         calendar: CalendarId,
-        url: String,
+        target: crate::calendar::EventTarget,
+        series: bool,
+        request: u64,
     },
-    /// After answering an invitation by mail: put the answer in the account's own calendar.
+    /// Queue the reply and remember the choice before changing the calendar.
     WriteInviteAnswer {
         account: AccountId,
+        draft: Box<OutgoingDraft>,
         /// The calendar text of the invitation (METHOD:REQUEST).
         invite: String,
         answer: rustle_calendar::Answer,
@@ -125,6 +135,7 @@ pub enum Command {
     SubscribeCalendar {
         account: AccountId,
         url: String,
+        request: u64,
     },
     /// Remove a web calendar (only those; server calendars stay).
     RemoveWebCalendar(CalendarId),
@@ -136,7 +147,7 @@ impl Command {
     pub fn summary(&self) -> String {
         match self {
             Command::SyncAll => "SyncAll".into(),
-            Command::DownloadUpdate => "DownloadUpdate".into(),
+            Command::DownloadUpdate(_) => "DownloadUpdate".into(),
             Command::CheckUpdate => "CheckUpdate".into(),
             Command::SetUpdateCheck(on) => format!("SetUpdateCheck {on}"),
             Command::SyncAccount(a) => format!("SyncAccount {a}"),
@@ -146,14 +157,16 @@ impl Command {
             Command::SetFlags { message, change } => format!("SetFlags message={} {change:?}", message.0),
             Command::SetFlagsMany { messages, change } => format!("SetFlagsMany count={} {change:?}", messages.len()),
             Command::MarkFolderRead(f) => format!("MarkFolderRead folder={f}"),
-            Command::EmptyFolder(f) => format!("EmptyFolder folder={f}"),
+            Command::EmptyFolder(f) => format!("EmptyFolder folder={}", f.id),
             Command::CreateFolder { account, parent, .. } => {
                 format!("CreateFolder account={account} inside={}", parent.map_or("-".to_string(), |p| p.to_string()))
             }
-            Command::RenameFolder { folder, .. } => format!("RenameFolder folder={folder}"),
-            Command::DeleteFolder(f) => format!("DeleteFolder folder={f}"),
+            Command::RenameFolder { folder, .. } => format!("RenameFolder folder={}", folder.id),
+            Command::DeleteFolder(f) => format!("DeleteFolder folder={}", f.id),
+            Command::ExpungeFolder(f) => format!("ExpungeFolder folder={}", f.id),
             Command::AddAccount { .. } => "AddAccount".into(),
             Command::SignIn { account, servers, .. } => format!("SignIn {account} new_servers={}", servers.is_some()),
+            Command::UseGoogle(a) => format!("UseGoogle {a}"),
             Command::RemoveAccount(a) => format!("RemoveAccount {a}"),
             Command::SendOutbox => "SendOutbox".into(),
             Command::SaveDraftOnServer { account, draft, .. } => {
@@ -170,10 +183,11 @@ impl Command {
             }
             Command::Move { messages, to } => format!("Move count={} to={to}", messages.len()),
             Command::Delete(messages) => format!("Delete count={}", messages.len()),
+            Command::Expunge(messages) => format!("Expunge count={}", messages.len()),
             Command::FetchImages { message, urls } => format!("FetchImages message={} count={}", message.0, urls.len()),
             Command::RunRules(folder) => format!("RunRules folder={}", folder.0),
             Command::Unsubscribe { message, .. } => format!("Unsubscribe message={}", message.0),
-            Command::SaveEvent(d) => format!("SaveEvent calendar={} new={}", d.calendar.0, d.url.is_none()),
+            Command::SaveEvent(d) => format!("SaveEvent calendar={} new={}", d.calendar.0, d.target.is_none()),
             Command::DeleteEvent { calendar, .. } => format!("DeleteEvent calendar={}", calendar.0),
             Command::WriteInviteAnswer { account, answer, .. } => {
                 format!("WriteInviteAnswer account={} answer={}", account.0, answer.as_str())
@@ -209,6 +223,7 @@ pub enum Event {
         path: std::path::PathBuf,
     },
     UpdateFailed {
+        version: String,
         error: String,
     },
     /// A look for a newer Rustle found none: this is the newest.
@@ -258,6 +273,11 @@ pub enum Event {
         changed: usize,
         error: Option<String>,
     },
+    /// Results for a particular form request. Unscoped engine callers receive the inner event.
+    SetupFinished {
+        attempt: crate::setup::SetupAttempt,
+        result: Box<Event>,
+    },
     AccountAdded {
         account: AccountId,
     },
@@ -272,6 +292,10 @@ pub enum Event {
         account: Option<AccountId>,
         error: String,
     },
+    /// A locally saved draft could not be prepared for upload. Reopen it to retry.
+    DraftCopyFailed,
+    /// Re-read the local-only markers after a durable snapshot or a completed retry.
+    DraftCopyChanged,
     /// The message passed the checks and is in the outbox. It is sent in the background.
     SendQueued {
         account: AccountId,
@@ -342,11 +366,17 @@ pub enum Event {
     /// A web calendar was added (`SubscribeCalendar`).
     WebCalendarAdded {
         account: AccountId,
+        request: u64,
         name: String,
+    },
+    /// A web calendar changed or was removed, independently of server calendar sync.
+    WebCalendarsChanged {
+        account: AccountId,
     },
     /// Adding or removing a web calendar failed. `error` is for the user.
     WebCalendarFailed {
         error: String,
+        request: Option<u64>,
     },
     /// Calendar sync failed. Mail is not affected.
     CalendarFailed {
@@ -378,11 +408,13 @@ pub enum Event {
     /// An event was saved or deleted (on the server and in the store).
     EventSaved {
         account: AccountId,
+        request: u64,
         deleted: bool,
     },
     /// Saving or deleting an event failed; nothing changed. `error` is for the user.
     EventFailed {
         error: String,
+        request: u64,
         needs_sign_in: bool,
     },
 }

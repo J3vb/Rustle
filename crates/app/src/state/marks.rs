@@ -133,7 +133,7 @@ impl MailState {
 
     /// The scam warning is for mail that came in: never for mail of Sent or Drafts.
     pub fn warns_about_scam(&self, id: MessageId) -> bool {
-        self.loaded().find(|m| m.id == id).is_some_and(|m| !self.holds_own_mail(m.folder_id))
+        self.loaded().chain(self.reading()).find(|m| m.id == id).is_some_and(|m| !self.holds_own_mail(m.folder_id))
     }
 
     /// Where Move to Junk on the scam warning sends this one mail: its account's Junk
@@ -171,7 +171,10 @@ impl MailState {
         match role {
             Some(FolderRole::Sent | FolderRole::Drafts) => true,
             Some(FolderRole::Inbox | FolderRole::Junk) => false,
-            _ => m.from.as_ref().is_some_and(|a| a.email.eq_ignore_ascii_case(&tree.account.config.email)),
+            _ => m.from.as_ref().is_some_and(|a| {
+                a.email.eq_ignore_ascii_case(&tree.account.config.email)
+                    || tree.aliases.iter().any(|alias| a.email.eq_ignore_ascii_case(&alias.email))
+            }),
         }
     }
 

@@ -11,14 +11,18 @@ impl MailState {
         self.search.as_ref().map_or(self.selected_folder, |_| None).and_then(|id| self.folder(id))
     }
 
-    /// True when the open folder has unread mail, so "mark all read" makes sense.
+    /// Older mail left on the server may still be unread.
     pub fn can_mark_all_read(&self) -> bool {
-        self.open_folder().is_some_and(|f| f.unread > 0)
+        self.open_folder().is_some_and(|f| f.unread > 0 || self.older_on_server > 0)
     }
 
     /// Mark every message of the open folder as read, also the ones the list has not loaded.
     pub fn mark_all_read(&mut self) -> Vec<Command> {
-        let Some(folder) = self.open_folder().filter(|f| f.unread > 0).map(|f| f.id) else { return Vec::new() };
+        let Some(folder) = self.open_folder() else { return Vec::new() };
+        if folder.unread == 0 && self.older_on_server == 0 {
+            return Vec::new();
+        }
+        let folder = folder.id;
         // Sent answers shown inside conversations live in another folder and stay as they are.
         for m in self.loaded_mut().filter(|m| m.folder_id == folder) {
             m.flags.seen = true;
@@ -42,14 +46,17 @@ impl MailState {
         if !self.can_empty_folder() {
             return Vec::new();
         }
-        let Some((folder, name)) = self.open_folder().map(|f| (f.id, f.display_name())) else { return Vec::new() };
-        if self.confirm_empty != Some(folder) {
-            self.confirm_empty = Some(folder);
-            self.status =
-                Status::Error(format!("This deletes everything in {name} for good. Click Empty again to confirm."));
+        let Some(shown) = self.open_folder().cloned() else { return Vec::new() };
+        let (folder, name) = (shown.id, shown.display_name());
+        let warning =
+            Status::Error(format!("This deletes everything in {name} for good. Click Empty again to confirm."));
+        if self.confirm_empty.as_ref().map(|(f, _)| f) != Some(&shown) || self.status != warning {
+            self.confirm_empty = Some((shown, warning.clone()));
+            self.status = warning;
             return Vec::new();
         }
         self.confirm_empty = None;
+        self.status = Status::Idle;
         self.messages.clear();
         self.folded.clear();
         self.selected_message = None;
@@ -61,7 +68,7 @@ impl MailState {
             f.total = 0;
         }
         info!(%folder, "empty folder requested");
-        vec![Command::EmptyFolder(folder)]
+        vec![Command::EmptyFolder(shown)]
     }
 
     /// Move messages to another folder. Messages already in that folder are skipped.
@@ -101,7 +108,8 @@ impl MailState {
         }
         let target =
             roles.iter().find_map(|role| tree.folders.iter().find(|f| f.role == Some(*role) && f.selectable))?;
-        (target.id != from).then_some(target.id)
+        // Search results can include mail already there. move_messages skips those rows.
+        (!self.selection_all(|m| m.folder_id == target.id)).then_some(target.id)
     }
 
     /// Where "Archive" puts the selection: the Archive folder, or "All Mail" without one.
@@ -168,10 +176,11 @@ impl MailState {
         if !self.selection_all(|m| same_account(m.folder_id) == same_account(current)) {
             return Vec::new();
         }
+        let mixed = !self.selection_all(|m| m.folder_id == current);
         self.accounts
             .iter()
             .find(|t| t.folders.iter().any(|f| f.id == current))
-            .map(|t| t.folders.iter().filter(|f| f.id != current && f.selectable).cloned().collect())
+            .map(|t| t.folders.iter().filter(|f| (mixed || f.id != current) && f.selectable).cloned().collect())
             .unwrap_or_default()
     }
 
@@ -212,6 +221,12 @@ impl MailState {
 
     /// Update the list and the folder's unread count right away, before the server answers.
     pub(super) fn set_seen_locally(&mut self, id: MessageId, seen: bool) {
+        // An explicit read or unread replaces the pending timer. Only an automatic
+        // read reinstates the header after setting the local flag.
+        if self.selected().is_some_and(|m| m.id == id) {
+            self.auto_read = None;
+            self.read_later = None;
+        }
         let Some(m) = self.loaded_mut().find(|m| m.id == id) else { return };
         if m.flags.seen == seen {
             return;

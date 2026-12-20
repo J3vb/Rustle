@@ -199,23 +199,23 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("f5", SyncAll, ctx),
         KeyBinding::new("ctrl-`", ToggleActivity, ctx),
         KeyBinding::new("ctrl-,", OpenSettings, ctx),
-        KeyBinding::new("down", SelectNext, letters),
-        KeyBinding::new("j", SelectNext, letters),
-        KeyBinding::new("up", SelectPrev, letters),
-        KeyBinding::new("k", SelectPrev, letters),
-        KeyBinding::new("right", OpenThread, letters),
-        KeyBinding::new("left", CloseThread, letters),
-        KeyBinding::new("shift-down", ExtendDown, letters),
-        KeyBinding::new("shift-up", ExtendUp, letters),
-        KeyBinding::new("ctrl-a", SelectAll, letters),
-        KeyBinding::new("home", SelectFirst, letters),
-        KeyBinding::new("end", SelectLast, letters),
-        KeyBinding::new("alt-down", NextFolder, ctx),
-        KeyBinding::new("alt-up", PrevFolder, ctx),
-        KeyBinding::new("u", ToggleRead, letters),
-        KeyBinding::new("shift-u", MarkAllRead, letters),
-        KeyBinding::new("f", ToggleFlag, letters),
-        KeyBinding::new("n", NextUnread, letters),
+        KeyBinding::new("down", SelectNext, mail),
+        KeyBinding::new("j", SelectNext, mail),
+        KeyBinding::new("up", SelectPrev, mail),
+        KeyBinding::new("k", SelectPrev, mail),
+        KeyBinding::new("right", OpenThread, mail),
+        KeyBinding::new("left", CloseThread, mail),
+        KeyBinding::new("shift-down", ExtendDown, mail),
+        KeyBinding::new("shift-up", ExtendUp, mail),
+        KeyBinding::new("ctrl-a", SelectAll, mail),
+        KeyBinding::new("home", SelectFirst, mail),
+        KeyBinding::new("end", SelectLast, mail),
+        KeyBinding::new("alt-down", NextFolder, mail_ctrl),
+        KeyBinding::new("alt-up", PrevFolder, mail_ctrl),
+        KeyBinding::new("u", ToggleRead, mail),
+        KeyBinding::new("shift-u", MarkAllRead, mail),
+        KeyBinding::new("f", ToggleFlag, mail),
+        KeyBinding::new("n", NextUnread, mail),
         KeyBinding::new("shift-/", ShowKeys, letters),
         KeyBinding::new("?", ShowKeys, letters),
         KeyBinding::new("f1", ShowKeys, ctx),
@@ -236,7 +236,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("r", Reply, mail),
         KeyBinding::new("ctrl-shift-r", ReplyAll, mail_ctrl),
         KeyBinding::new("ctrl-f", Forward, mail_ctrl),
-        KeyBinding::new("ctrl-z", UndoDelete, letters),
+        KeyBinding::new("ctrl-z", UndoDelete, mail),
         KeyBinding::new("delete", DeleteMessage, mail),
         KeyBinding::new("ctrl-d", DeleteMessage, mail),
         KeyBinding::new("a", ArchiveMessage, mail),
@@ -246,7 +246,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("m", OpenMoveMenu, mail),
         KeyBinding::new("b", OpenSnoozeMenu, mail),
         KeyBinding::new("escape", CloseMenu, letters),
-        KeyBinding::new("ctrl-c", CopyText, letters),
+        KeyBinding::new("ctrl-c", CopyText, mail),
         KeyBinding::new("ctrl-e", FocusSearch, ctx),
         KeyBinding::new("ctrl-shift-k", quick_filter::FocusQuickFilter, mail_ctrl),
         KeyBinding::new("/", FocusSearch, letters),
@@ -294,6 +294,7 @@ pub struct MailView {
     list_scroll: UniformListScrollHandle,
     focus: FocusHandle,
     form: Option<Open<AccountForm>>,
+    form_attempt: Option<rustle_engine::setup::SetupAttempt>,
     compose: Option<Open<ComposeView>>,
     /// Messages written in windows of their own.
     popped: Vec<compose_window::Popped>,
@@ -317,6 +318,7 @@ pub struct MailView {
     more_scheduled: bool,
     /// Messages started and not sent, newest first.
     drafts: Vec<SavedDraft>,
+    local_only_drafts: std::collections::HashSet<DraftId>,
     /// The reading pane shows the list of drafts.
     show_drafts: bool,
     /// The draft whose delete button was clicked once.
@@ -328,6 +330,9 @@ pub struct MailView {
     /// Rustle draws the title bar and the window buttons itself (Windows).
     own_title_bar: bool,
     undo_send: Option<undo_send::UndoSend>,
+    /// Admission to the Outbox belongs to one window, even when Undo is off.
+    reader_send: Option<(AccountId, reader::Submission)>,
+    reader_rejection: Option<Status>,
     confirm_outbox_delete: Option<rustle_domain::OutboxId>,
     /// Text marked with the mouse in the open message.
     text_sel: Option<(MessageId, TextSelection)>,
@@ -342,6 +347,8 @@ pub struct MailView {
     reading_scroll: gpui::ScrollHandle,
     /// The message the reading pane showed last, to start a new one at its top.
     reading_shown: Option<MessageId>,
+    read_timer: Option<(MessageId, gpui::Task<()>)>,
+    minimized: bool,
     /// Decoded pictures of the open message, with their size in pixels.
     pictures: HashMap<String, (Arc<gpui::Image>, (f32, f32))>,
     /// Pictures already checked and found undrawable (SVG, bomb, bad bytes), keyed by bytes Arc.
@@ -410,6 +417,7 @@ pub struct MailView {
     _activation_sub: Option<Subscription>,
     /// The right-click menu that is open.
     menu: Option<ContextMenu>,
+    menu_targets: Vec<MessageId>,
     /// The list of recent problems, opened from the status bar.
     notices_open: bool,
     /// The list of keys (`?`) is shown.
@@ -425,7 +433,7 @@ pub struct MailView {
     /// The Unsubscribe card: for which mail, and how.
     unsubscribe_ask: Option<(MessageId, unsubscribe::Way)>,
     /// Mail whose scam warning the user hid with "Not a scam" (until Rustle restarts).
-    scam_dismissed: std::collections::HashSet<MessageId>,
+    scam_dismissed: Rc<RefCell<std::collections::HashSet<MessageId>>>,
     rules_dialog: Option<Open<crate::rules_dialog::RulesDialog>>,
     /// The database key and where it is kept; `None` in the demo.
     security: Option<Security>,
@@ -455,6 +463,10 @@ pub struct MailView {
     readers: Vec<(MessageId, gpui::WindowHandle<MailView>)>,
     /// Windows that show a mail's source or an opened mail file.
     text_windows: Vec<gpui::WindowHandle<mail_file::TextWindow>>,
+    /// Waiting for an approved picture download or scan before taking the print snapshot.
+    pending_print: Option<MessageId>,
+    before_print: Option<Status>,
+    print_timer: Option<gpui::Task<()>>,
     /// Open print preview windows, closed on quit or lock.
     print_windows: Vec<gpui::WindowHandle<print::PrintView>>,
     /// In a one-mail window: the main window, to tell it when the mail was deleted or moved here.
@@ -518,20 +530,30 @@ impl MailView {
             .subscribe(&calendar, |this: &mut Self, _, ev: &OpenEventForm, cx| this.open_event_form(ev.0.clone(), cx));
         let contacts = cx.new(|cx| ContactsView::new(store.clone(), cx));
         let contacts_sub = cx.subscribe(&contacts, |this: &mut Self, _, ev: &ContactsEvent, cx| match ev {
-            ContactsEvent::Write(to) => {
+            ContactsEvent::BookChanged => {
+                this.state.refresh_contact_filter();
+                cx.notify();
+            }
+            ContactsEvent::Write(to, account) => {
+                let blocked = this.compose.is_some();
+                this.contacts.update(cx, |c, cx| c.set_write_blocked_by_draft(blocked, cx));
+                if blocked {
+                    return;
+                }
                 this.show_screen(Screen::Mail, cx);
-                this.start_compose_to(ComposeKind::New, Some(to.clone()), cx);
+                this.compose_from(ComposeKind::New, Some(to.clone()), *account, cx);
             }
             ContactsEvent::ShowMail(address) => {
                 this.show_screen(Screen::Mail, cx);
-                let address = address.clone();
+                this.state.set_search_place(crate::state::SearchPlace::All);
+                let address = format!("with:{address}");
                 this.search.update(cx, |input, cx| input.set_text(address, cx));
             }
         });
         // Month or week: remembered for the next time.
-        let calendar_mode_sub = cx.subscribe(&calendar, |this: &mut Self, _, ev: &ModeChanged, _| {
+        let calendar_mode_sub = cx.subscribe(&calendar, |this: &mut Self, _, ev: &ModeChanged, cx| {
             this.settings.calendar_mode = ev.0;
-            this.settings_file.save(&this.settings);
+            this.save_settings(cx);
         });
         let web_request_sub = cx.subscribe(&calendar, |this: &mut Self, _, ev, cx| this.web_calendar_request(ev, cx));
         let (state, last_folder, can_save) = match only {
@@ -558,6 +580,7 @@ impl MailView {
             list_scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
             form: None,
+            form_attempt: None,
             compose: None,
             popped: Vec::new(),
             move_menu: false,
@@ -571,12 +594,15 @@ impl MailView {
             show_snoozed: false,
             more_scheduled: false,
             drafts: store.list_drafts().unwrap_or_default(),
+            local_only_drafts: store.local_only_drafts().unwrap_or_default(),
             show_drafts: false,
             confirm_draft_delete: None,
             outbox: store.outbox_list().unwrap_or_default(),
             show_outbox: false,
             own_title_bar: top_bar::OWN_TITLE_BAR,
             undo_send: None,
+            reader_send: None,
+            reader_rejection: None,
             confirm_outbox_delete: None,
             text_sel: None,
             text_dragging: false,
@@ -585,6 +611,8 @@ impl MailView {
             draw_all_lines: std::env::var_os("RUSTLE_DRAW_ALL_LINES").is_some(),
             reading_scroll: gpui::ScrollHandle::new(),
             reading_shown: None,
+            read_timer: None,
+            minimized: false,
             pictures: HashMap::new(),
             undrawable_pictures: HashMap::new(),
             picture_checks: HashMap::new(),
@@ -628,6 +656,7 @@ impl MailView {
             _appearance_sub: None,
             _activation_sub: None,
             menu: None,
+            menu_targets: Vec::new(),
             notices_open: false,
             keys_open: false,
             zoom: zoom::MailZoom::default(),
@@ -653,6 +682,9 @@ impl MailView {
             reader: only.is_some(),
             readers: Vec::new(),
             text_windows: Vec::new(),
+            pending_print: None,
+            before_print: None,
+            print_timer: None,
             print_windows: Vec::new(),
             main: None,
             told_main: false,
@@ -676,18 +708,19 @@ impl MailView {
                     if view.away.away.locking {
                         return;
                     }
+                    let Some(event) = view.current_event(event, cx) else { return };
                     match &event {
+                        rustle_engine::Event::ImagesReady { message } => view.engine.images_ready(*message),
+                        rustle_engine::Event::Unsubscribed { message, .. } => view.engine.unsubscribed(*message),
                         rustle_engine::Event::Relocated { .. } => view.a_delete_ended(&[]),
                         rustle_engine::Event::RelocateFailed { messages, .. } => view.a_delete_ended(messages),
                         _ => {}
                     }
                     let edited = matches!(event, rustle_engine::Event::FolderEdited { .. })
-                        .then(|| (view.state.hidden.clone(), view.state.selected_folder));
+                        .then_some(view.state.selected_folder);
                     view.state.apply_event(&event);
-                    if let Some((hidden, open)) = edited {
-                        if hidden != view.state.hidden {
-                            view.remember_sidebar(cx);
-                        }
+                    if let Some(open) = edited {
+                        view.remember_sidebar(cx);
                         view.top_of_list_if_moved(open);
                     }
                     let cmds = view.state.take_pending();
@@ -696,6 +729,14 @@ impl MailView {
                     if matches!(event, rustle_engine::Event::AccountRemoved { .. }) {
                         view.refresh_drafts(cx);
                         view.refresh_outbox(cx);
+                    }
+                    if matches!(
+                        event,
+                        rustle_engine::Event::AccountRemoved { .. }
+                            | rustle_engine::Event::SyncFinished { .. }
+                            | rustle_engine::Event::FoldersRefreshed { .. }
+                            | rustle_engine::Event::OlderLoaded { .. }
+                    ) {
                         view.refresh_snoozed();
                     }
                     view.calendar_sees(&event, cx);
@@ -784,12 +825,20 @@ impl Focusable for MailView {
 impl Render for MailView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.away.away.locking {
+            self.pending_print = None;
+            self.before_print = None;
+            self.print_timer = None;
             self.clear_web_for_lock();
             return div().size_full().bg(Theme::bg()).into_any_element();
         }
         self.check_pdf_big();
         self.state.settle_delete_question();
         self.body_layouts.borrow_mut().clear();
+        // A refresh or filter can reduce a multi-selection to one without a click.
+        if self.screen == Screen::Mail && self.state.selection_len() == 1 && self.state.body == BodyView::Nothing {
+            let cmds = self.state.open_selected();
+            self.send_all(cmds);
+        }
         // Problems the view itself put on the status line (an attachment that would
         // not save, a link that would not open) go in the notice list too.
         self.state.note_problem();
@@ -798,6 +847,7 @@ impl Render for MailView {
             BodyView::Ready(id, _) | BodyView::Loading(id) | BodyView::Failed(id, _) => Some(*id),
             BodyView::Nothing => None,
         };
+        self.sync_read_timer(window, cx);
         self.sync_reading(shown, cx);
         if shown != self.reading_shown {
             self.reading_shown = shown;
@@ -810,6 +860,7 @@ impl Render for MailView {
         // Pictures first: their checks decide what the web view may show.
         self.sync_page_pictures();
         self.sync_pictures(cx);
+        self.sync_print(cx);
         self.sync_web(window, cx);
         self.sync_pdfs(cx);
         self.sync_office(cx);
@@ -838,7 +889,7 @@ impl Render for MailView {
         let main = Self::tag_actions(div(), cx)
             .id("mail-view")
             .role(gpui::Role::Application)
-            .aria_label("Rustle")
+            .aria_label(self.mail_focus_label())
             .key_context(self.key_context())
             .on_action(cx.listener(Self::answer_delete_yes))
             .on_action(cx.listener(Self::answer_delete_no))

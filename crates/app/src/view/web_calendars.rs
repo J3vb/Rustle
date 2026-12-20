@@ -43,16 +43,21 @@ impl MailView {
 
     pub(super) fn web_calendars_see(&mut self, event: &Event, cx: &mut Context<Self>) {
         match event {
-            Event::WebCalendarAdded { name, .. } => {
+            Event::WebCalendarAdded { name, request, .. } => {
                 self.state.status = Status::Ok(format!("Web calendar \"{name}\" added"));
-                if self.web_form.is_some() {
+                if self.web_form.as_ref().is_some_and(|form| form.read(cx).request == Some(*request)) {
                     self.close_web_form(cx);
                 }
             }
-            Event::WebCalendarFailed { error } => match &self.web_form {
-                Some(form) => form.update(cx, |f, cx| f.set_error(format!("Not added: {error}"), cx)),
-                None => self.state.status = Status::Error(format!("Web calendar: {error}")),
-            },
+            Event::WebCalendarFailed { error, request } => {
+                if let (Some(form), Some(request)) = (&self.web_form, request)
+                    && form.read(cx).request == Some(*request)
+                {
+                    form.update(cx, |f, cx| f.set_error(format!("Not added: {error}"), cx));
+                } else {
+                    self.state.status = Status::Error(format!("Web calendar: {error}"));
+                }
+            }
             _ => {}
         }
     }

@@ -5,7 +5,7 @@ use rusqlite::params;
 
 use crate::{Result, Store};
 
-/// Longest name and text we keep; more is cut off when saving.
+/// Maximum lengths in UTF-8 bytes. Reject overflow before matching an existing name.
 pub const TEMPLATE_NAME_MAX: usize = 80;
 pub const TEMPLATE_BODY_MAX: usize = 64 * 1024;
 
@@ -26,11 +26,14 @@ impl Store {
     }
 
     /// Save a template. A template with the same name (any case) is replaced.
-    /// Returns its id, or `None` when the name or the text is empty.
+    /// Returns its id, or `None` when the name or the text is empty or too long.
     pub fn save_template(&self, name: &str, body: &str) -> Result<Option<i64>> {
-        let name = cut(name.trim(), TEMPLATE_NAME_MAX);
-        let body = cut(body.trim_end(), TEMPLATE_BODY_MAX);
+        let name = name.trim();
+        let body = body.trim_end();
         if name.is_empty() || body.trim().is_empty() {
+            return Ok(None);
+        }
+        if name.len() > TEMPLATE_NAME_MAX || body.len() > TEMPLATE_BODY_MAX {
             return Ok(None);
         }
         let id = self.conn().query_row(
@@ -46,18 +49,6 @@ impl Store {
     pub fn delete_template(&self, id: i64) -> Result<bool> {
         Ok(self.conn().execute("DELETE FROM templates WHERE id = ?1", [id])? > 0)
     }
-}
-
-/// At most `max` bytes, cut at a character boundary.
-fn cut(text: &str, max: usize) -> &str {
-    if text.len() <= max {
-        return text;
-    }
-    let mut end = max;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
 }
 
 #[cfg(test)]
@@ -89,10 +80,12 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         assert_eq!(store.save_template("  ", "text").unwrap(), None);
         assert_eq!(store.save_template("name", " \n ").unwrap(), None);
-        let long = "é".repeat(TEMPLATE_NAME_MAX);
-        store.save_template(&long, &"x".repeat(TEMPLATE_BODY_MAX + 10)).unwrap();
-        let t = &store.list_templates().unwrap()[0];
-        assert!(t.name.len() <= TEMPLATE_NAME_MAX && t.name.chars().all(|c| c == 'é'));
-        assert_eq!(t.body.len(), TEMPLATE_BODY_MAX);
+        let name = "é".repeat(TEMPLATE_NAME_MAX / 2);
+        store.save_template(&name, "Original").unwrap().unwrap();
+        assert_eq!(store.save_template(&format!("{name} other"), "Changed").unwrap(), None);
+        assert_eq!(store.save_template(&name, &"x".repeat(TEMPLATE_BODY_MAX + 1)).unwrap(), None);
+        let saved = store.list_templates().unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].body, "Original");
     }
 }

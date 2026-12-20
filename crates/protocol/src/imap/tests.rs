@@ -26,6 +26,10 @@ fn roles_from_names() {
     assert_eq!(role_from_name("Verzonden items"), Some(FolderRole::Sent));
     assert_eq!(role_from_name("[Gmail]/Spam"), Some(FolderRole::Junk));
     assert_eq!(role_from_name("Projects/2026"), None);
+    assert_eq!(listed_role("Project.Spam", Some("/")), None);
+    assert_eq!(listed_role("Project.Spam", Some(".")), Some(FolderRole::Junk));
+    assert_eq!(listed_role("Project/Trash", None), None);
+    assert_eq!(listed_role("Project/INBOX", Some("/")), None);
 }
 
 /// A fake server on a local port. It sends `greeting` (if any), answers the
@@ -209,6 +213,7 @@ async fn a_no_to_a_fetch_a_folder_list_or_a_delete_is_an_error() {
     assert!(refused(conn.fetch_headers(&[1, 2]).await.unwrap_err()), "not: no headers");
     assert!(refused(conn.fetch_raw(1).await.unwrap_err()), "not: the mail is gone");
     assert!(refused(conn.list_folders().await.unwrap_err()), "not: no folders");
+    conn.caps = Some(ServerCaps { uidplus: true, ..Default::default() });
     assert!(refused(conn.expunge_messages(&[1]).await.unwrap_err()), "not: deleted");
     // The connection is still in step: the next answer is read as its own.
     assert!(refused(conn.fetch_raw(1).await.unwrap_err()));
@@ -365,10 +370,26 @@ async fn recording_server_with(
                 "CAPABILITY" => format!("* CAPABILITY {caps}\r\n{tag} OK done\r\n"),
                 "EXAMINE" => format!("{opened}{tag} OK [READ-ONLY] done\r\n"),
                 "SELECT" => format!("{opened}{tag} OK [READ-WRITE] done\r\n"),
+                "UID" if rest.starts_with("UID COPY ") => format!("{tag} OK [COPYUID 42 7 91] copied\r\n"),
+                "UID" if rest.starts_with("UID MOVE ") && caps == "IMAP4rev1 MOVE" => {
+                    format!("* 2 EXISTS\r\n* 2 EXPUNGE\r\n{tag} NO could not move every message\r\n")
+                }
+                "UID" if rest.starts_with("UID MOVE 7:8 ") => {
+                    format!("* OK [COPYUID 42 8 91] moved\r\n{tag} OK [COPYUID 42 7 95] done\r\n")
+                }
+                "UID" if rest.starts_with("UID MOVE 11:12 ") => {
+                    format!("* OK [COPYUID 42 11:12 96,96] moved\r\n{tag} OK done\r\n")
+                }
+                "UID" if rest.starts_with("UID MOVE ") => {
+                    format!("* OK [COPYUID 42 7:9 91,95:96] moved\r\n{tag} OK done\r\n")
+                }
+                "UID" if rest.starts_with("UID STORE ") && rest.contains("\\Deleted") => {
+                    format!("{tag} NO cannot mark deleted\r\n")
+                }
                 "UID" => {
-                    let head = "Subject: Hello\r\nFrom: Ann <ann@example.org>\r\n\r\n";
+                    let head = "Subject: Hello\r\nFrom: Ann <ann@example.org>\r\nCc: b@example.org\r\n\r\n";
                     format!(
-                        "* 1 FETCH (UID 1 FLAGS (\\Seen Money){extra} RFC822.SIZE 900 BODY[HEADER.FIELDS (DATE FROM TO SUBJECT MESSAGE-ID REFERENCES IN-REPLY-TO CONTENT-TYPE)] {{{}}}\r\n{head})\r\n{tag} OK done\r\n",
+                        "* 1 FETCH (UID 1 FLAGS (\\Seen Money){extra} RFC822.SIZE 900 BODY[HEADER.FIELDS (DATE FROM TO CC SUBJECT MESSAGE-ID REFERENCES IN-REPLY-TO CONTENT-TYPE)] {{{}}}\r\n{head})\r\n{tag} OK done\r\n",
                         head.len()
                     )
                 }
@@ -455,8 +476,10 @@ async fn the_list_asks_only_for_the_header_lines_it_shows() {
     assert_eq!(heads.len(), 1);
     assert_eq!(heads[0].subject, "Hello");
     assert_eq!(heads[0].from.as_ref().unwrap().email, "ann@example.org");
+    assert_eq!(heads[0].cc[0].email, "b@example.org");
     let fetch = seen.lock().unwrap().iter().find(|c| c.starts_with("UID FETCH")).cloned().unwrap();
     assert!(fetch.contains("HEADER.FIELDS ("), "{fetch}");
+    assert!(fetch.contains(" CC "), "{fetch}");
     assert!(!fetch.contains("BODY.PEEK[HEADER]"), "{fetch}");
 }
 
@@ -737,9 +760,78 @@ async fn news_told_during_a_command_ends_the_next_wait_at_once() {
     assert_eq!(conn.fetch_raw(1).await.unwrap(), None);
     let waited = tokio::time::timeout(Duration::from_secs(5), conn.idle(Duration::from_secs(60))).await;
     let (mut conn, end) = waited.expect("no wait").unwrap();
-    assert_eq!(end, IdleEnd::Changed);
+    assert_eq!(end, IdleEnd::Pending);
     assert!(!seen.lock().unwrap().iter().any(|c| c == "IDLE"), "no wait was started");
     // Told once: a fresh look at the folder starts quiet again.
     conn.examine("INBOX").await.unwrap();
     assert!(!conn.news);
+}
+
+#[tokio::test]
+async fn without_uidplus_no_copy_or_deletion_is_started() {
+    // Every UID command here would receive NO. Refuse before even asking.
+    let mut conn = connection_answering_uid_commands_with("{tag} NO unexpected UID command\r\n").await;
+    assert!(matches!(conn.expunge_messages(&[1]).await, Err(ProtocolError::Unsupported(_))));
+    assert!(matches!(conn.move_messages(&[1], "Trash").await, Err(ProtocolError::Unsupported(_))));
+}
+
+#[tokio::test]
+async fn a_refusal_after_uid_copy_reports_the_copy_already_made() {
+    let (server, seen) = recording_server_with("IMAP4rev1 IDLE UIDPLUS", "").await;
+    let creds = Credentials::Password("pw".into());
+    let mut conn =
+        ImapConnection::connect_with_timeout(&server, "me@example.com", &creds, Duration::from_secs(5)).await.unwrap();
+    conn.select("INBOX").await.unwrap();
+    let mut copied = Vec::new();
+    let error = conn.move_with_uids(&[7], "Archive", &mut copied).await.unwrap_err();
+    assert_eq!(copied, [(42, 91)]);
+    assert!(matches!(error, ProtocolError::Copied(_)), "{error:?}");
+    assert_eq!(recorded(&seen, "UID COPY").await, 1);
+    assert_eq!(recorded(&seen, "UID STORE").await, 1);
+    assert_eq!(recorded(&seen, "UID EXPUNGE").await, 0);
+}
+
+#[tokio::test]
+async fn a_tagged_no_after_expunge_leaves_the_source_available_for_reconciliation() {
+    let (server, seen) = recording_server_with("IMAP4rev1 MOVE", "").await;
+    let creds = Credentials::Password("pw".into());
+    let mut conn =
+        ImapConnection::connect_with_timeout(&server, "me@example.com", &creds, Duration::from_secs(5)).await.unwrap();
+    conn.select("Trash").await.unwrap();
+    let mut copied = Vec::new();
+    let err = conn.move_with_uids(&[1, 2], "INBOX", &mut copied).await.unwrap_err();
+    assert!(matches!(err, ProtocolError::Imap(async_imap::error::Error::No(_))));
+    assert!(copied.is_empty());
+    let remaining = conn.fetch_flags(&[1, 2]).await.unwrap();
+    assert_eq!(remaining.iter().map(|(uid, _)| *uid).collect::<Vec<_>>(), [1]);
+    assert_eq!(recorded(&seen, "UID MOVE 1:2 ").await, 1);
+    assert_eq!(recorded(&seen, "UID FETCH 1:2 ").await, 1);
+}
+
+#[tokio::test]
+async fn copyuid_pairs_keep_their_source_across_tagged_and_untagged_responses() {
+    let (server, _) = recording_server_with("IMAP4rev1 MOVE UIDPLUS", "").await;
+    let creds = Credentials::Password("pw".into());
+    let mut conn =
+        ImapConnection::connect_with_timeout(&server, "me@example.com", &creds, Duration::from_secs(5)).await.unwrap();
+    conn.select("Work").await.unwrap();
+    assert_eq!(conn.move_mapped(&[7, 8], "Trash").await.unwrap(), [(8, 42, 91), (7, 42, 95)]);
+    assert!(conn.move_mapped(&[11, 12], "Trash").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn move_reports_untagged_copyuid_only_for_requested_messages() {
+    let (server, seen) = recording_server_with("IMAP4rev1 MOVE UIDPLUS", "").await;
+    let creds = Credentials::Password("pw".into());
+    let mut conn =
+        ImapConnection::connect_with_timeout(&server, "me@example.com", &creds, Duration::from_secs(5)).await.unwrap();
+    conn.select("Archive").await.unwrap();
+    let mut copied = Vec::new();
+    conn.move_with_uids(&[7, 8, 9], "INBOX", &mut copied).await.unwrap();
+    assert_eq!(copied, [(42, 91), (42, 95), (42, 96)]);
+    copied.clear();
+    conn.move_with_uids(&[7, 8, 10], "INBOX", &mut copied).await.unwrap();
+    assert!(copied.is_empty(), "the server included an unrelated UID");
+    assert!(conn.move_with_uids(&[7], "invalid\r\nfolder", &mut copied).await.is_err());
+    assert_eq!(recorded(&seen, "UID MOVE").await, 2);
 }

@@ -1,7 +1,7 @@
 //! An in-memory mail server for tests and the offline demo.
 //! Behaves like IMAP where it matters for sync: UIDs, UIDVALIDITY, flags, expunge.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -36,6 +36,8 @@ struct FakeFolder {
 #[derive(Debug, Default)]
 struct State {
     folders: BTreeMap<String, FakeFolder>,
+    subscriptions: BTreeSet<String>,
+    refuse_lsub: bool,
     reject_login: bool,
     /// Logging in gets no answer, as with the line down.
     unreachable: bool,
@@ -46,6 +48,7 @@ struct State {
     fail_actions: bool,
     /// Flag changes the server still takes before it refuses the rest (`None`: no limit).
     stores_before_failing: Option<usize>,
+    stores_before_lost: Option<usize>,
     /// The next move fails, and a mail with this (subject, sender) lands in INBOX meanwhile.
     pub(super) arrives_on_failed_move: Option<(String, String)>,
     fail_as_not_understood: bool,
@@ -56,17 +59,34 @@ struct State {
     fail_send: bool,
     /// Sending takes this long.
     slow_send: Option<std::time::Duration>,
+    held_send: Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>,
     slow_open: Option<std::time::Duration>,
     /// Moves and deletes wait for a permit here before they act.
     held_moves: Option<Arc<tokio::sync::Semaphore>>,
     /// Runs once, right after the next list of a folder's mail is made.
     after_uid_list: Option<Later>,
+    before_examine: Option<Later>,
+    held_select: Option<CommandGate>,
+    held_capability: Option<CommandGate>,
+    refuse_headers_for: Option<u32>,
     /// A closed connection answers with a plain error, as a broken line can.
     quiet_death: bool,
     half_alive: bool,
     slow_changed_since: Option<std::time::Duration>,
     /// The next folder delete is done, but its connection is lost before the answer.
     lose_delete_answer: bool,
+    disconnect_after_rename: Option<bool>,
+    lose_append_answer: bool,
+    lose_copy_answer: bool,
+    move_applied: Option<tokio::sync::oneshot::Sender<()>>,
+    arrives_after_copy: Option<(String, String)>,
+    refuse_moves_from: Option<String>,
+    refuse_after_first_uid: bool,
+    refuse_delete: bool,
+    refuse_rename: bool,
+    allow_parent_delete: bool,
+    refuse_flags: bool,
+    refuse_idle: bool,
     /// Opening this folder loses the connection, this many times more.
     lose_on: Vec<(String, u32)>,
     open_connections: u32,
@@ -96,6 +116,8 @@ struct State {
     no_idle: bool,
     /// The server cannot expunge just some messages (no UIDPLUS).
     no_uidplus: bool,
+    no_move: bool,
+    renames: usize,
     /// Waits for news started so far, and how many are going on right now.
     idles: u32,
     idling: u32,
@@ -118,7 +140,10 @@ impl State {
 struct FakeContacts {
     /// `None`: no address book server.
     home: Option<String>,
+    homes: Vec<String>,
+    broken_homes: BTreeSet<String>,
     reject: bool,
+    deny_old_home: bool,
     /// source → contact
     cards: BTreeMap<String, RemoteContact>,
     next_etag: u32,
@@ -137,8 +162,11 @@ struct FakeCalendar {
 struct FakeDav {
     /// The calendar home, found from any start URL. `None`: no calendar server.
     home: Option<String>,
+    homes: Vec<String>,
+    broken_homes: BTreeSet<String>,
     reject: bool,
     fail_writes: bool,
+    held_put: Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>,
     writes: u32,
     calendars: BTreeMap<String, FakeCalendar>,
     next_etag: u32,
@@ -151,6 +179,7 @@ struct FakeDav {
 }
 
 type Hook = Box<dyn FnOnce() + Send>;
+type CommandGate = (tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>);
 
 struct Later(Hook);
 
@@ -192,7 +221,29 @@ impl FakeBackend {
 
     /// Give the fake account a calendar server whose home is `home`.
     pub fn serve_contacts(&self, home: &str) {
-        self.state.lock().unwrap().contacts.home = Some(home.into());
+        let mut st = self.state.lock().unwrap();
+        st.contacts.home = Some(home.into());
+        st.contacts.homes.clear();
+    }
+
+    pub fn serve_contact_homes(&self, homes: &[&str]) {
+        let mut st = self.state.lock().unwrap();
+        st.contacts.home = homes.first().map(|home| (*home).into());
+        st.contacts.homes = homes.iter().map(|home| (*home).into()).collect();
+    }
+
+    pub fn break_contact_home(&self, home: &str, broken: bool) {
+        let mut st = self.state.lock().unwrap();
+        if broken {
+            st.contacts.broken_homes.insert(home.into());
+        } else {
+            st.contacts.broken_homes.remove(home);
+        }
+    }
+
+    /// A moved address book denies access to its old home, but discovery still works.
+    pub fn deny_old_contact_home(&self) {
+        self.state.lock().unwrap().contacts.deny_old_home = true;
     }
 
     /// The address book refuses the login (like Gmail signed in before contacts existed).
@@ -224,7 +275,24 @@ impl FakeBackend {
     }
 
     pub fn serve_calendars(&self, home: &str) {
-        self.state.lock().unwrap().dav.home = Some(home.into());
+        let mut st = self.state.lock().unwrap();
+        st.dav.home = Some(home.into());
+        st.dav.homes.clear();
+    }
+
+    pub fn serve_calendar_homes(&self, homes: &[&str]) {
+        let mut st = self.state.lock().unwrap();
+        st.dav.home = homes.first().map(|home| (*home).into());
+        st.dav.homes = homes.iter().map(|home| (*home).into()).collect();
+    }
+
+    pub fn break_calendar_home(&self, home: &str, broken: bool) {
+        let mut st = self.state.lock().unwrap();
+        if broken {
+            st.dav.broken_homes.insert(home.into());
+        } else {
+            st.dav.broken_homes.remove(home);
+        }
     }
 
     /// Run `f` once, the next time the calendar list is asked for.
@@ -232,9 +300,19 @@ impl FakeBackend {
         *self.during_calendar_list.lock().unwrap() = Some(Box::new(f));
     }
 
+    /// Pause a calendar PUT after the server changes the file, before it replies.
+    pub fn hold_next_calendar_put(&self) -> (tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>) {
+        let (wrote, started) = tokio::sync::oneshot::channel();
+        let (release, resume) = tokio::sync::oneshot::channel();
+        self.state.lock().unwrap().dav.held_put = Some((wrote, resume));
+        (started, release)
+    }
+
     /// No calendar server any more: discovery finds nothing.
     pub fn stop_serving_calendars(&self) {
-        self.state.lock().unwrap().dav.home = None;
+        let mut st = self.state.lock().unwrap();
+        st.dav.home = None;
+        st.dav.homes.clear();
     }
 
     /// The calendar server refuses the login (like Google without calendar access).
@@ -340,6 +418,15 @@ impl FakeBackend {
         self.deliver_with_raw(path, subject, from, date, plain_mail(subject, from))
     }
 
+    /// Deliver a message without the fallback Message-ID normally supplied by this fake server.
+    pub fn deliver_without_id(&self, path: &str, subject: &str, from: &str, date: i64) -> u32 {
+        let mut state = self.state.lock().expect("fake server lock");
+        let uid = insert_mail(&mut state, path, subject, from, date, plain_mail(subject, from));
+        let folder = state.folders.get_mut(path).expect("no such fake folder");
+        folder.messages.get_mut(&uid).expect("just delivered").message_id_header = None;
+        uid
+    }
+
     /// Deliver a message with a given full source.
     pub fn deliver_with_raw(&self, path: &str, subject: &str, from: &str, date: i64, raw: Vec<u8>) -> u32 {
         insert_mail(&mut self.state.lock().unwrap(), path, subject, from, date, raw)
@@ -356,6 +443,13 @@ impl FakeBackend {
         if let Some(m) = st.folders.get_mut(path).and_then(|f| f.messages.get_mut(&uid)) {
             m.size = size;
         }
+    }
+
+    /// Change the recipient in the server's header response.
+    pub fn set_recipient(&self, path: &str, uid: u32, to: &str) {
+        let mut st = self.state.lock().unwrap();
+        let folder = st.folders.get_mut(path).expect("no such fake folder");
+        folder.messages.get_mut(&uid).expect("no such mail").to = vec![Address { name: None, email: to.into() }];
     }
 
     pub fn set_flags(&self, path: &str, uid: u32, flags: Flags) {
@@ -384,6 +478,11 @@ impl FakeBackend {
     /// Make body fetches and flag changes fail, to test error handling.
     pub fn fail_actions(&self, fail: bool) {
         self.state.lock().unwrap().fail_actions = fail;
+    }
+
+    /// A pooled session breaks during STORE and its replacement cannot open the folder.
+    pub fn lose_store_then_fail_open(&self, count: usize) {
+        self.state.lock().unwrap().stores_before_lost = Some(count);
     }
 
     /// The server takes `count` more flag change commands, then refuses every later one.
@@ -459,9 +558,43 @@ impl FakeBackend {
         self.state.lock().unwrap().after_uid_list = Some(Later(Box::new(f)));
     }
 
+    /// Signal when the next SMTP request arrives and wait for permission to accept it.
+    pub fn hold_next_send(&self) -> (tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>) {
+        let (arrived, started) = tokio::sync::oneshot::channel();
+        let (accept, resume) = tokio::sync::oneshot::channel();
+        self.state.lock().unwrap().held_send = Some((arrived, resume));
+        (started, accept)
+    }
+
     /// Make sending take a while, like a big attachment on a slow line.
     pub fn slow_send(&self, takes: Option<std::time::Duration>) {
         self.state.lock().unwrap().slow_send = takes;
+    }
+
+    /// Run once between choosing a folder and receiving its UIDVALIDITY.
+    pub fn before_next_examine(&self, f: impl FnOnce() + Send + 'static) {
+        self.state.lock().unwrap().before_examine = Some(Later(Box::new(f)));
+    }
+
+    /// Pause a successful SELECT before returning its result to the client.
+    pub fn hold_next_select(&self) -> (tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>) {
+        let (arrived, started) = tokio::sync::oneshot::channel();
+        let (accept, resume) = tokio::sync::oneshot::channel();
+        self.state.lock().unwrap().held_select = Some((arrived, resume));
+        (started, accept)
+    }
+
+    /// Pause the next CAPABILITY used to prepare a move.
+    pub fn hold_next_move_capability(&self) -> (tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>) {
+        let (arrived, started) = tokio::sync::oneshot::channel();
+        let (accept, resume) = tokio::sync::oneshot::channel();
+        self.state.lock().unwrap().held_capability = Some((arrived, resume));
+        (started, accept)
+    }
+
+    /// Refuse the next header request that contains this UID.
+    pub fn refuse_next_header_fetch_for(&self, uid: u32) {
+        self.state.lock().unwrap().refuse_headers_for = Some(uid);
     }
 
     /// Raw source of a message on the server.
@@ -528,6 +661,78 @@ impl FakeBackend {
     /// The next folder delete gets through, but the connection is lost before the answer.
     pub fn lose_answer_of_next_folder_delete(&self) {
         self.state.lock().unwrap().lose_delete_answer = true;
+    }
+
+    pub fn refuse_next_lsub(&self) {
+        self.state.lock().unwrap().refuse_lsub = true;
+    }
+
+    pub fn subscribe(&self, path: &str) {
+        self.state.lock().unwrap().subscriptions.insert(path.into());
+    }
+
+    pub fn subscribed(&self, path: &str) -> bool {
+        self.state.lock().unwrap().subscriptions.contains(path)
+    }
+
+    pub fn rename_count(&self) -> usize {
+        self.state.lock().unwrap().renames
+    }
+
+    /// Cut the line right before the next EXAMINE after a successful RENAME.
+    pub fn disconnect_after_rename(&self, stay_offline: bool) {
+        self.state.lock().unwrap().disconnect_after_rename = Some(stay_offline);
+    }
+
+    pub fn lose_answer_of_next_append(&self) {
+        self.state.lock().unwrap().lose_append_answer = true;
+    }
+
+    /// Signal that MOVE took effect, then leave the command waiting for its reply.
+    pub fn stall_next_move_reply(&self) -> tokio::sync::oneshot::Receiver<()> {
+        let (send, ready) = tokio::sync::oneshot::channel();
+        self.state.lock().unwrap().move_applied = Some(send);
+        ready
+    }
+
+    pub fn lose_answer_of_next_copy(&self) {
+        self.state.lock().unwrap().lose_copy_answer = true;
+    }
+
+    /// UIDPLUS without MOVE: COPY succeeds but STORE is refused during delivery.
+    pub fn refuse_store_after_copy_as_mail_arrives(&self, subject: &str, from: &str) {
+        self.state.lock().unwrap().arrives_after_copy = Some((subject.into(), from.into()));
+    }
+
+    /// One UID MOVE succeeds for the first UID and ends with a tagged NO.
+    pub fn refuse_move_after_first_uid(&self) {
+        self.state.lock().unwrap().refuse_after_first_uid = true;
+    }
+
+    pub fn refuse_moves_from(&self, path: &str) {
+        self.state.lock().unwrap().refuse_moves_from = Some(path.to_string());
+    }
+
+    pub fn refuse_folder_delete(&self) {
+        self.state.lock().unwrap().refuse_delete = true;
+    }
+
+    /// Simulate a server that allows MOVE and DELETE but denies RENAME.
+    pub fn refuse_folder_rename(&self) {
+        self.state.lock().unwrap().refuse_rename = true;
+    }
+
+    /// DELETE removes only the parent, leaving its children in the namespace.
+    pub fn allow_parent_delete(&self) {
+        self.state.lock().unwrap().allow_parent_delete = true;
+    }
+
+    pub fn refuse_next_flag_fetch(&self) {
+        self.state.lock().unwrap().refuse_flags = true;
+    }
+
+    pub fn refuse_idle(&self) {
+        self.state.lock().unwrap().refuse_idle = true;
     }
 
     /// Make "which flags changed since" take this long.
@@ -648,6 +853,11 @@ impl MailBackend for FakeBackend {
         _creds: &Credentials,
         message: OutgoingMessage,
     ) -> Result<(), EngineError> {
+        let held = self.state.lock().unwrap().held_send.take();
+        if let Some((arrived, resume)) = held {
+            let _ = arrived.send(());
+            let _ = resume.await;
+        }
         let slow = self.state.lock().unwrap().slow_send;
         if let Some(takes) = slow {
             tokio::time::sleep(takes).await;
@@ -730,6 +940,7 @@ fn insert_mail(st: &mut State, path: &str, subject: &str, from: &str, date: i64,
             subject: subject.into(),
             from: Some(Address { name: None, email: from.into() }),
             to: vec![Address { name: None, email: "me@example.com".into() }],
+            cc: parsed.cc,
             date,
             flags: Flags::default(),
             size: 1024,

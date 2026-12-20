@@ -16,6 +16,11 @@ use tracing::{debug, info, instrument, warn};
 use crate::EngineError;
 use crate::backend::MailBackend;
 
+mod download;
+mod invite_target;
+
+pub(crate) use download::CalendarSnapshot;
+
 /// Key for the calendar server in the store's endpoint table.
 pub const CALDAV: &str = "caldav";
 /// Key for a calendar address the user typed (iCloud and other servers on
@@ -28,6 +33,12 @@ pub const RETRY_MISSING_SECS: i64 = 7 * 24 * 60 * 60;
 #[async_trait]
 pub trait DavSession: Send + Sync {
     async fn find_calendar_home(&self, start: &str) -> Result<Option<String>, EngineError>;
+    async fn find_calendar_homes(&self, start: &str, cached: Option<&str>) -> Result<Vec<String>, EngineError> {
+        if let Some(home) = cached {
+            return Ok(vec![home.to_owned()]);
+        }
+        Ok(self.find_calendar_home(start).await?.into_iter().collect())
+    }
     async fn list_calendars(&self, home: &str) -> Result<Vec<RemoteCalendar>, EngineError>;
     async fn list_events(&self, calendar: &str) -> Result<Vec<DavObject>, EngineError>;
     async fn fetch_events(&self, calendar: &str, urls: &[String]) -> Result<Vec<DavObject>, EngineError>;
@@ -68,6 +79,9 @@ pub fn event_url(calendar: &str, uid: &str) -> String {
 impl DavSession for DavClient {
     async fn find_calendar_home(&self, start: &str) -> Result<Option<String>, EngineError> {
         Ok(DavClient::find_calendar_home(self, start).await?)
+    }
+    async fn find_calendar_homes(&self, start: &str, _cached: Option<&str>) -> Result<Vec<String>, EngineError> {
+        Ok(DavClient::find_calendar_homes(self, start).await?)
     }
     async fn list_calendars(&self, home: &str) -> Result<Vec<RemoteCalendar>, EngineError> {
         Ok(DavClient::list_calendars(self, home).await?)
@@ -316,28 +330,30 @@ impl DavSession for GraphSession {
         change_times: bool,
     ) -> Result<DavObject, EngineError> {
         Ok(match existing {
-            Some(old) => self.client.update_event(&old.url, fields, change_times).await?,
+            Some(old) => self.client.update_event(old, fields, change_times).await?,
             None => self.client.create_event(calendar, fields).await?,
         })
     }
-    async fn remove_event(&self, url: &str, _etag: &str) -> Result<(), EngineError> {
-        Ok(self.client.delete_event(url).await?)
+    async fn remove_event(&self, url: &str, etag: &str) -> Result<(), EngineError> {
+        Ok(self.client.delete_event(url, etag).await?)
     }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CalendarReport {
     pub calendars: usize,
+    /// Calendar additions, removals, renames and colour changes count even without events.
+    pub calendars_changed: bool,
     /// Event files downloaded because they were new or changed.
     pub fetched: usize,
     pub removed: usize,
-    /// Calendars that could not be synced this round (logged, tried again next time).
+    /// Failed calendars or incomplete discovery (tried again next round).
     pub failed: usize,
 }
 
 impl CalendarReport {
     pub fn changed(&self) -> bool {
-        self.fetched > 0 || self.removed > 0
+        self.calendars_changed || self.fetched > 0 || self.removed > 0
     }
 }
 
@@ -364,6 +380,25 @@ pub async fn sync_calendars_at(
     account: &Account,
     now: i64,
 ) -> Result<Option<CalendarReport>, EngineError> {
+    Ok(sync_calendar_snapshot_at(store, backend, credentials, account, now).await?.map(|snapshot| snapshot.report))
+}
+
+pub(crate) async fn sync_calendar_snapshot(
+    store: &Store,
+    backend: &dyn MailBackend,
+    credentials: &dyn CredentialSource,
+    account: &Account,
+) -> Result<Option<CalendarSnapshot>, EngineError> {
+    sync_calendar_snapshot_at(store, backend, credentials, account, now_secs()).await
+}
+
+async fn sync_calendar_snapshot_at(
+    store: &Store,
+    backend: &dyn MailBackend,
+    credentials: &dyn CredentialSource,
+    account: &Account,
+    now: i64,
+) -> Result<Option<CalendarSnapshot>, EngineError> {
     // The user saved another calendar address while this round ran: start
     // over from the new one (a few times at most).
     for _ in 0..3 {
@@ -376,7 +411,7 @@ pub async fn sync_calendars_at(
 }
 
 enum Round {
-    Done(Option<CalendarReport>),
+    Done(Option<CalendarSnapshot>),
     AddressChanged,
 }
 
@@ -414,83 +449,84 @@ async fn sync_calendars_round(
     };
     let dav = backend.dav(account, creds, trusted_hosts_with(account, manual.as_deref())).await?;
 
-    let home = match known.and_then(|e| e.url) {
-        Some(url) => url,
-        None => match dav.find_calendar_home(&start).await {
-            _ if address_changed()? => return Ok(Round::AddressChanged),
-            Ok(Some(home)) => {
-                info!("calendar server found");
-                store.set_dav_endpoint(account.id, CALDAV, Some(&home), now)?;
-                // A new address saved between the check above and this write must not keep
-                // the old server: saving forgets what was found after it saved the address,
-                // so looking again after the write catches the rest.
-                if address_changed()? {
-                    store.forget_dav_endpoint(account.id, CALDAV)?;
-                    return Ok(Round::AddressChanged);
-                }
-                home
-            }
-            // Gmail and Outlook always have a calendar: a refusal means the sign-in lacks calendar access.
-            Err(e) if e.is_auth() && oauth => {
-                credentials.invalidate(account.id);
-                return Err(e);
-            }
-            // The user named this server (or OAuth provider always has calendars): report errors, never cache missing for 7 days.
-            Err(e) if manual.is_some() => {
-                if e.is_auth() {
-                    credentials.invalidate(account.id);
-                }
-                return Err(e);
-            }
-            Err(e) if oauth => return Err(e),
-            Ok(None) if manual.is_some() => {
-                return Err(EngineError::Server("no calendars found at the calendar address you typed".into()));
-            }
-            Ok(None) if !takes_calendar_address(account) => {
-                debug!("calendar server discovery returned none; will retry");
-                return Ok(Round::Done(None));
-            }
-            Ok(None) => {
-                debug!("no calendar server");
-                store.set_dav_endpoint(account.id, CALDAV, None, now)?;
-                return Ok(Round::Done(None));
-            }
-            Err(e) if e.is_auth() => {
-                debug!(error = %e, "no calendar server");
-                store.set_dav_endpoint(account.id, CALDAV, None, now)?;
-                return Ok(Round::Done(None));
-            }
-            Err(e) => {
-                debug!(error = %e, "calendar server discovery failed temporarily; will retry");
-                return Ok(Round::Done(None));
-            }
-        },
-    };
-
-    let remote = match dav.list_calendars(&home).await {
-        Ok(r) => r,
-        Err(e) => {
+    let cached = known.as_ref().and_then(|e| e.url.as_deref());
+    let mut complete = true;
+    let homes = match dav.find_calendar_homes(&start, cached).await {
+        _ if address_changed()? => return Ok(Round::AddressChanged),
+        Ok(homes) if !homes.is_empty() => homes,
+        _ if cached.is_some() => {
+            // Discovery can have its own access rules. Only a rejection by the
+            // known endpoint itself should invalidate this session.
+            // A cached home can supply updates, but cannot confirm what was removed elsewhere.
+            complete = false;
+            cached.into_iter().map(str::to_owned).collect()
+        }
+        Ok(_) if manual.is_some() => {
+            return Err(EngineError::Server("no calendars found at the calendar address you typed".into()));
+        }
+        Ok(_) if !takes_calendar_address(account) => return Ok(Round::Done(None)),
+        Err(e) if oauth || manual.is_some() => {
             if e.is_auth() {
                 credentials.invalidate(account.id);
             }
             return Err(e);
         }
+        Err(e) if !e.is_auth() => {
+            debug!(error = %e, "calendar server discovery failed temporarily; will retry");
+            return Ok(Round::Done(None));
+        }
+        _ => {
+            debug!("no calendar server");
+            store.set_dav_endpoint(account.id, CALDAV, None, now)?;
+            return Ok(Round::Done(None));
+        }
     };
-    if address_changed()? {
-        return Ok(Round::AddressChanged);
+    let mut remote = Vec::new();
+    let mut seen = std::collections::HashMap::new();
+    for home in &homes {
+        let listing = dav.list_calendars(home).await.inspect_err(|e| {
+            if e.is_auth() {
+                credentials.invalidate(account.id);
+            }
+        })?;
+        if address_changed()? {
+            return Ok(Round::AddressChanged);
+        }
+        for cal in listing {
+            if let Some(index) = seen.get(&cal.url) {
+                if remote[*index] != cal {
+                    return Err(EngineError::Server("conflicting calendar listings".into()));
+                }
+                continue;
+            }
+            seen.insert(cal.url.clone(), remote.len());
+            remote.push(cal);
+        }
     }
-    let keep: Vec<&str> = remote.iter().map(|c| c.url.as_str()).collect();
-    store.remove_calendars_except(account.id, &keep)?;
-    let mut report = CalendarReport { calendars: remote.len(), ..Default::default() };
+    let first = homes.first().map(String::as_str);
+    if first != cached {
+        store.set_dav_endpoint(account.id, CALDAV, first, now)?;
+        if address_changed()? {
+            store.forget_dav_endpoint(account.id, CALDAV)?;
+            return Ok(Round::AddressChanged);
+        }
+    }
+    let before = store.list_calendars(account.id)?;
+    let mut read = Vec::new();
+    // Discovery must account for the original calendars before a partial round
+    // can publish per-calendar removals. Across multiple homes, preserve visible
+    // copies until each unreadable calendar has supplied an initial snapshot.
+    let mut may_hide = complete && before.iter().filter(|cal| !cal.web).all(|cal| seen.contains_key(&cal.url));
+    let mut report = CalendarReport { calendars: remote.len(), failed: usize::from(!complete), ..Default::default() };
     for cal in &remote {
         if address_changed()? {
             return Ok(Round::AddressChanged);
         }
-        match sync_one_calendar(store, dav.as_ref(), account.id, cal, &address_changed).await {
+        match download::sync_one(store, dav.as_ref(), account.id, cal, &address_changed).await {
             Ok(None) => return Ok(Round::AddressChanged),
-            Ok(Some((fetched, removed))) => {
-                report.fetched += fetched;
-                report.removed += removed;
+            Ok(Some(snapshot)) => {
+                report.fetched += snapshot.fetched;
+                read.push(snapshot);
             }
             // The login is the same for every calendar: stop and ask to sign in again.
             Err(e) if e.is_auth() => {
@@ -500,10 +536,31 @@ async fn sync_calendars_round(
             // One broken calendar must not stop the others; it is tried again next round.
             Err(e) => {
                 report.failed += 1;
+                if may_hide && homes.len() > 1 {
+                    may_hide = match before.iter().find(|old| !old.web && old.url == cal.url) {
+                        Some(old) => store.calendar_has_snapshot(old.id)?,
+                        None => false,
+                    };
+                }
                 warn!(calendar = %folder_label(&cal.name), error = %e, "calendar skipped");
             }
         }
     }
+    if address_changed()? {
+        return Ok(Round::AddressChanged);
+    }
+    // A readable source confirms that its file is gone. An unreadable destination
+    // can still hold a moved event, so retain recoverable copies through partial rounds.
+    let all_read = report.failed == 0;
+    for snapshot in &read {
+        report.removed += snapshot.apply(store, !all_read, all_read || may_hide)?;
+    }
+    if all_read {
+        let keep: Vec<&str> = remote.iter().map(|c| c.url.as_str()).collect();
+        store.remove_calendars_except(account.id, &keep)?;
+        store.clear_calendar_pending_removals(account.id)?;
+    }
+    report.calendars_changed = before != store.list_calendars(account.id)?;
     info!(
         calendars = report.calendars,
         fetched = report.fetched,
@@ -511,7 +568,7 @@ async fn sync_calendars_round(
         failed = report.failed,
         "calendars synced"
     );
-    Ok(Round::Done(Some(report)))
+    Ok(Round::Done(Some(CalendarSnapshot { report, read })))
 }
 
 /// True when an OAuth credential error means the user must sign in again (not a temporary network error).
@@ -523,60 +580,13 @@ pub(crate) fn is_oauth_sign_in_error(e: &rustle_accounts::AccountsError) -> bool
     )
 }
 
-/// Bring one calendar up to date. Returns `Ok(None)` if the manual address changed mid-sync,
-/// or `Ok(Some((downloaded, removed)))`. The ctag is only stored when everything worked.
-#[instrument(skip_all, fields(calendar = %folder_label(&cal.name)))]
-async fn sync_one_calendar(
-    store: &Store,
-    dav: &dyn DavSession,
-    account: AccountId,
-    cal: &RemoteCalendar,
-    address_changed: &(dyn Fn() -> Result<bool, EngineError> + Sync),
-) -> Result<Option<(usize, usize)>, EngineError> {
-    if address_changed()? {
-        return Ok(None);
-    }
-    let id = store.upsert_calendar(account, &cal.url, &cal.name, cal.color.as_deref())?;
-    if cal.ctag.is_some() && store.calendar_ctag(id)? == cal.ctag {
-        return Ok(Some((0, 0)));
-    }
-    let local = store.calendar_etags(id)?;
-    let listed = dav.list_events(&cal.url).await?;
-    if address_changed()? {
-        return Ok(None);
-    }
-    let changed: Vec<String> =
-        listed.iter().filter(|o| local.get(&o.url) != Some(&o.etag)).map(|o| o.url.clone()).collect();
-    let listed_urls: std::collections::HashSet<&str> = listed.iter().map(|o| o.url.as_str()).collect();
-    let gone: Vec<String> = local.keys().filter(|url| !listed_urls.contains(url.as_str())).cloned().collect();
-    let mut fetched = 0;
-    if !changed.is_empty() {
-        let events = dav.fetch_events(&cal.url, &changed).await?;
-        if address_changed()? {
-            return Ok(None);
-        }
-        for obj in events {
-            match &obj.ics {
-                Some(ics) => {
-                    store.upsert_calendar_object(id, &obj.url, &obj.etag, ics)?;
-                    fetched += 1;
-                }
-                None => warn!("server sent an event without content"),
-            }
-        }
-    }
-    if address_changed()? {
-        return Ok(None);
-    }
-    let removed = store.delete_calendar_objects(id, &gone)?;
-    // Only advance ctag when every requested event actually came back with content.
-    if fetched == changed.len() {
-        store.set_calendar_ctag(id, cal.ctag.as_deref())?;
-    } else {
-        store.set_calendar_ctag(id, None)?;
-    }
-    debug!(fetched, wanted = changed.len(), removed = gone.len(), "calendar synced");
-    Ok(Some((fetched, removed)))
+/// The exact file version and component that supplied the displayed fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventTarget {
+    pub url: String,
+    pub etag: String,
+    pub uid: String,
+    pub recurrence_id: Option<rustle_calendar::EventTime>,
 }
 
 /// A new or changed event, as the event form sends it.
@@ -584,7 +594,9 @@ async fn sync_one_calendar(
 pub struct EventDraft {
     pub calendar: CalendarId,
     /// The stored event file being changed. `None`: a new event.
-    pub url: Option<String>,
+    pub target: Option<Box<EventTarget>>,
+    /// Identifies this submission even if the form has since been closed.
+    pub request: u64,
     pub fields: EventFields,
     /// False for repeating events: only the text changes, not the times.
     pub change_times: bool,
@@ -615,15 +627,24 @@ async fn open_calendar(
     Ok((cal, dav))
 }
 
-fn stored(store: &Store, calendar: CalendarId, url: &str) -> Result<DavObject, EngineError> {
+fn stored(store: &Store, calendar: CalendarId, target: &EventTarget) -> Result<(DavObject, bool), EngineError> {
     let (etag, ics) = store
-        .calendar_object(calendar, url)?
+        .calendar_object(calendar, &target.url)?
         .ok_or_else(|| EngineError::Server("that event is gone; it may have been deleted elsewhere".into()))?;
-    Ok(DavObject { url: url.into(), etag, ics: Some(ics) })
+    if etag.trim().is_empty() || etag.trim() == "*" || etag != target.etag {
+        return Err(EngineError::Server("the event changed somewhere else, sync and reopen it".into()));
+    }
+    let events = rustle_calendar::parse(&ics);
+    let matches = events.iter().filter(|e| e.recurrence_id == target.recurrence_id).count();
+    if matches != 1 || target.uid.is_empty() || events.iter().any(|e| e.uid != target.uid) {
+        return Err(EngineError::Server("could not identify a single meeting in this calendar file".into()));
+    }
+    let repeats = events.iter().any(|e| e.rrule.is_some() || e.recurrence_id.is_some() || !e.rdates.is_empty());
+    Ok((DavObject { url: target.url.clone(), etag, ics: Some(ics) }, repeats))
 }
 
 /// Send a new or changed event to the server, then store it. Returns the account.
-#[instrument(skip_all, fields(calendar = draft.calendar.0, new = draft.url.is_none()))]
+#[instrument(skip_all, fields(calendar = draft.calendar.0, new = draft.target.is_none()))]
 pub async fn save_event(
     store: &Store,
     backend: &dyn MailBackend,
@@ -631,8 +652,25 @@ pub async fn save_event(
     draft: &EventDraft,
 ) -> Result<AccountId, EngineError> {
     let (cal, dav) = open_calendar(store, backend, credentials, draft.calendar).await?;
-    let existing = draft.url.as_deref().map(|u| stored(store, cal.id, u)).transpose()?;
-    let saved = match dav.save_event(&cal.url, existing.as_ref(), &draft.fields, draft.change_times).await {
+    let result = if let Some(target) = &draft.target {
+        let (old, repeats) = stored(store, cal.id, target)?;
+        if let Some(recurrence) = &target.recurrence_id {
+            let changed = rustle_calendar::update_exception_ics(
+                old.ics.as_deref().unwrap_or_default(),
+                &target.uid,
+                recurrence,
+                &draft.fields,
+                chrono::Utc::now(),
+            )
+            .ok_or_else(|| EngineError::Server("edit this exception in the original calendar".into()))?;
+            dav.put_ics(&old.url, &changed, Some(&old.etag)).await
+        } else {
+            dav.save_event(&cal.url, Some(&old), &draft.fields, draft.change_times && !repeats).await
+        }
+    } else {
+        dav.save_event(&cal.url, None, &draft.fields, draft.change_times).await
+    };
+    let saved = match result {
         Ok(s) => s,
         Err(e) => {
             if e.is_auth() {
@@ -664,6 +702,15 @@ pub enum AnswerWritten {
     NotMatching,
 }
 
+/// Keep the sender and identity that passed validation even after SMTP delivery.
+pub(crate) struct QueuedReply<'a> {
+    pub id: rustle_domain::OutboxId,
+    pub key: String,
+    pub sender: String,
+    pub recovering: bool,
+    pub partial_snapshot: Option<&'a CalendarSnapshot>,
+}
+
 /// After an invitation answer went out by mail: put the same answer in the user's
 /// own calendar. Only for CalDAV servers other than Google's: Gmail and Outlook
 /// keep invitations in their own calendar and would send a second answer.
@@ -672,7 +719,6 @@ pub enum AnswerWritten {
 /// cannot simply reuse the id of a real meeting); one that is not there is added to
 /// the account's first calendar for an accept or maybe. An answer to one day of a
 /// repeating meeting is left to the mail alone.
-#[instrument(skip_all, fields(account = account.0, answer = answer.as_str()))]
 pub async fn write_invite_answer(
     store: &Store,
     backend: &dyn MailBackend,
@@ -680,6 +726,19 @@ pub async fn write_invite_answer(
     account: AccountId,
     invite: &str,
     answer: Answer,
+) -> Result<AnswerWritten, EngineError> {
+    write_invite_answer_as(store, backend, credentials, account, invite, answer, None).await
+}
+
+#[instrument(skip_all, fields(account = account.0, answer = answer.as_str()))]
+pub(crate) async fn write_invite_answer_as(
+    store: &Store,
+    backend: &dyn MailBackend,
+    credentials: &dyn CredentialSource,
+    account: AccountId,
+    invite: &str,
+    answer: Answer,
+    reply: Option<&QueuedReply<'_>>,
 ) -> Result<AnswerWritten, EngineError> {
     let Some(inv) = rustle_calendar::read_invite(invite).filter(|i| i.method == rustle_calendar::Method::Request)
     else {
@@ -708,25 +767,55 @@ pub async fn write_invite_answer(
     if me.contains(&organizer) {
         return Ok(AnswerWritten::Skipped);
     }
-    let uid = inv.event.uid.clone();
-    if let Some((calendar, url, etag, ics)) = store.event_by_uid(account, &uid)? {
-        // Another mail could reuse the id of a real meeting: only the same organizer's
-        // invitation for the same start, not older than what is stored, may change it.
-        let stored = rustle_calendar::parse(&ics).into_iter().find(|e| e.recurrence_id.is_none());
-        let same = stored.is_some_and(|e| {
-            e.organizer.as_ref().map(|o| o.email.trim().to_lowercase()).as_deref() == Some(organizer.as_str())
-                && e.start == inv.event.start
-                && inv.event.sequence >= e.sequence
-        });
-        if !same {
+    // Two copies can list both addresses. Only the sender chosen for this copy
+    // may change its guest line. Recheck ownership after waiting for a sync.
+    let sender = reply.map(|r| r.sender.as_str());
+    // Login may await a token refresh. Claim only the latest confirmed answer
+    // just before either PUT, even if a replacement is still in the Outbox.
+    let claim = || match reply {
+        Some(r) => {
+            if r.recovering && !store.resume_calendar_decline(r.id)? {
+                return Ok(false);
+            }
+            store.start_calendar_reply(account, &r.key, r.id)
+        }
+        None => Ok(true),
+    };
+    let selected = me.into_iter().find(|email| {
+        sender.is_none_or(|s| email.eq_ignore_ascii_case(s.trim()))
+            && inv.event.attendees.iter().any(|a| a.who.email.eq_ignore_ascii_case(email))
+    });
+    let Some(selected) = selected else { return Ok(AnswerWritten::Skipped) };
+    let me = [selected];
+    let uid = &inv.event.uid;
+    let partial = reply.and_then(|r| r.partial_snapshot);
+    let target = match partial {
+        Some(snapshot) => invite_target::find_confirmed(store, account, snapshot, &inv.event, &organizer, &me[0])?,
+        None => store.event_by_uid(account, uid)?,
+    };
+    if let Some((calendar, url, etag, ics)) = target {
+        let events = rustle_calendar::parse(&ics);
+        if !invite_target::matches_invitation(&events, &inv.event, &organizer) {
             info!("the stored meeting with this id does not fit the invitation; calendar left alone");
             return Ok(AnswerWritten::NotMatching);
+        }
+        if reply.is_some_and(|r| r.recovering)
+            && events
+                .iter()
+                .flat_map(|e| &e.attendees)
+                .filter(|a| a.who.email.eq_ignore_ascii_case(&me[0]))
+                .all(|a| a.status == answer.status())
+        {
+            return Ok(AnswerWritten::Skipped);
         }
         let Some(changed) = rustle_calendar::with_my_answer(&ics, &me, answer) else {
             info!("you are not a guest of this event; calendar left alone");
             return Ok(AnswerWritten::Skipped);
         };
         let (cal, dav) = open_calendar(store, backend, credentials, calendar).await?;
+        if !claim()? {
+            return Ok(AnswerWritten::Skipped);
+        }
         let saved = match dav.put_ics(&url, &changed, Some(&etag)).await {
             Ok(s) => s,
             Err(e) => {
@@ -741,6 +830,9 @@ pub async fn write_invite_answer(
         info!("answer written into the calendar");
         return Ok(AnswerWritten::Updated);
     }
+    if partial.is_some() {
+        return Ok(AnswerWritten::NotMatching);
+    }
     if answer == Answer::Decline {
         debug!("declined and not in the calendar; nothing to add");
         return Ok(AnswerWritten::Skipped);
@@ -754,7 +846,10 @@ pub async fn write_invite_answer(
         return Ok(AnswerWritten::Skipped);
     };
     let (cal, dav) = open_calendar(store, backend, credentials, first.id).await?;
-    let saved = match dav.put_ics(&event_url(&cal.url, &uid), &ics, None).await {
+    if !claim()? {
+        return Ok(AnswerWritten::Skipped);
+    }
+    let saved = match dav.put_ics(&event_url(&cal.url, uid), &ics, None).await {
         Ok(s) => s,
         Err(e) => {
             if e.is_auth() {
@@ -776,21 +871,28 @@ pub async fn delete_event(
     backend: &dyn MailBackend,
     credentials: &dyn CredentialSource,
     calendar: CalendarId,
-    url: &str,
+    target: &EventTarget,
+    series: bool,
 ) -> Result<AccountId, EngineError> {
     let (cal, dav) = open_calendar(store, backend, credentials, calendar).await?;
-    let etag = store.calendar_object(cal.id, url)?.map(|(etag, _)| etag).unwrap_or_default();
-    if let Err(e) = dav.remove_event(url, &etag).await {
+    let (old, repeats) = stored(store, cal.id, target)?;
+    if target.recurrence_id.is_some() || repeats != series {
+        return Err(EngineError::Server("deleting this file would affect the entire series".into()));
+    }
+    if let Err(e) = dav.remove_event(&old.url, &old.etag).await {
         if e.is_auth() {
             credentials.invalidate(cal.account_id);
         }
         return Err(e);
     }
-    store.delete_calendar_objects(cal.id, &[url.to_string()])?;
+    store.delete_calendar_objects(cal.id, &[old.url])?;
     store.set_calendar_ctag(cal.id, None)?;
     info!("event deleted");
     Ok(cal.account_id)
 }
+
+#[cfg(test)]
+mod invite_tests;
 
 #[cfg(test)]
 mod tests {

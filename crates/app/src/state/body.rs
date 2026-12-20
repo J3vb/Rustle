@@ -9,10 +9,61 @@ pub(super) struct OriginalMail {
     pub(super) links: HashMap<String, Vec<String>>,
 }
 
+/// Keep the header separately from the rows. A newly read mail may leave the
+/// unread results, but only in the same folder and with the same filters.
+pub(super) struct AutoRead {
+    mail: MessageSummary,
+    folder: Option<FolderId>,
+    all_inboxes: bool,
+    quick: rustle_storage::QuickFilter,
+    search: Option<String>,
+    place: SearchPlace,
+}
+
 impl MailState {
+    /// What the reading pane displays. Row actions always use the selection instead.
+    pub fn reading(&self) -> Option<&MessageSummary> {
+        if !self.marked.is_empty() {
+            return None;
+        }
+        self.selected().or_else(|| {
+            let mail = &self.auto_read.as_ref()?.mail;
+            (mail.flags.seen && matches!(&self.body, BodyView::Ready(id, _) if *id == mail.id)).then_some(mail)
+        })
+    }
+
+    pub(super) fn keep_reading(&mut self) -> bool {
+        let Some(open) = &self.auto_read else { return false };
+        if !self.marked.is_empty()
+            || self.selected_folder != open.folder
+            || self.all_inboxes != open.all_inboxes
+            || self.quick != open.quick
+            || self.search != open.search
+            || self.search_place != open.place
+            || !matches!(&self.body, BodyView::Ready(id, _) if *id == open.mail.id)
+        {
+            return false;
+        }
+        let Ok(Some(mail)) = self.store.message_summary(open.mail.id) else { return false };
+        let keep = mail.folder_id == open.mail.folder_id
+            && mail.uid == open.mail.uid
+            && mail.flags.seen
+            && !self.is_held(&mail)
+            && self.store.snoozed().is_ok_and(|all| !all.iter().any(|(m, _)| m.id == mail.id));
+        if keep {
+            self.read_later = None;
+            if let Some(open) = &mut self.auto_read {
+                open.mail = mail;
+            }
+        }
+        keep
+    }
+
     /// Drop any open body and its unpacked pictures/HTML so buffers don't stay resident.
     pub(super) fn clear_body(&mut self) {
         self.body = BodyView::Nothing;
+        self.auto_read = None;
+        self.read_later = None;
         self.pictures.clear();
         self.sent_pictures.clear();
         self.original = None;
@@ -24,9 +75,10 @@ impl MailState {
     /// Returns the commands to send to the engine.
     pub fn open_selected(&mut self) -> Vec<Command> {
         let Some(ix) = self.selected_message.filter(|_| self.marked.is_empty()) else {
-            // Nothing or several rows selected: there is no single message to show.
-            self.clear_body();
-            self.read_later = None;
+            // Row shortcuts can get here with no selection after the unread filter drops the row.
+            if !self.keep_reading() {
+                self.clear_body();
+            }
             return Vec::new();
         };
         let (id, seen) = {
@@ -36,6 +88,7 @@ impl MailState {
         let mut cmds = Vec::new();
         let already_shown = matches!(&self.body, BodyView::Ready(b, _) | BodyView::Loading(b) if *b == id);
         if !already_shown {
+            self.auto_read = None;
             self.left_unread = None;
             if self.show_cached(id) {
                 cmds.extend(self.load_pictures(false));
@@ -46,6 +99,7 @@ impl MailState {
             }
         }
         self.read_later = (!seen).then_some(id);
+        self.remember_pending_read();
         cmds
     }
 
@@ -53,8 +107,9 @@ impl MailState {
     pub fn download_update(&mut self) -> Vec<Command> {
         let Update::Available(v) = &self.update else { return Vec::new() };
         info!(version = %v, "update download requested");
-        self.update = Update::Downloading(v.clone());
-        vec![Command::DownloadUpdate]
+        let version = v.clone();
+        self.update = Update::Downloading(version.clone());
+        vec![Command::DownloadUpdate(version)]
     }
 
     /// The user clicked "Check for updates". One look at a time.
@@ -92,6 +147,9 @@ impl MailState {
         let Some(ix) = self.selected_message.filter(|ix| self.messages.get(*ix).is_some_and(|m| m.id == id)) else {
             return Vec::new();
         };
+        if !matches!(&self.body, BodyView::Ready(open, _) if *open == id) || self.selection_len() != 1 {
+            return Vec::new();
+        }
         if self.read_later == Some(id) {
             self.read_later = None;
         }
@@ -99,7 +157,36 @@ impl MailState {
             return Vec::new();
         }
         self.set_seen_locally(id, true);
+        self.remember_auto_read();
         vec![Command::SetFlags { message: id, change: FlagChange { seen: Some(true), ..Default::default() } }]
+    }
+
+    /// A refresh can see another window's read in the store before FlagsUpdated arrives.
+    /// Record the filters while the unread row is still present. Only keep_reading can
+    /// promote this header after the row leaves the list.
+    pub(super) fn remember_pending_read(&mut self) {
+        if let Some(id) = self.read_later
+            && self.left_unread != Some(id)
+            && self.selected().is_some_and(|m| m.id == id && !m.flags.seen)
+        {
+            self.remember_auto_read();
+        }
+    }
+
+    fn remember_auto_read(&mut self) {
+        let Some(mail) = self.selected() else { return };
+        let unread_only = match &self.search {
+            Some(q) => rustle_storage::SearchQuery::parse(q).is_some_and(|query| query.unread == Some(true)),
+            None => self.quick.unread && !self.quick_pending,
+        };
+        self.auto_read = unread_only.then(|| AutoRead {
+            mail: mail.clone(),
+            folder: self.selected_folder,
+            all_inboxes: self.all_inboxes,
+            quick: self.quick.clone(),
+            search: self.search.clone(),
+            place: self.search_place,
+        });
     }
 
     /// Mark these read without opening them (a button on a new-mail notice).
@@ -140,7 +227,7 @@ impl MailState {
     /// can be offered: pictures are waiting and the mail is not in Junk.
     pub fn blocked_pictures_sender(&self) -> Option<String> {
         let BodyView::Ready(id, _) = &self.body else { return None };
-        let m = self.messages.iter().find(|m| m.id == *id)?;
+        let m = self.reading().filter(|m| m.id == *id)?;
         if !self.pictures_blocked || self.in_junk(m) {
             return None;
         }
@@ -197,8 +284,14 @@ impl MailState {
         self.load_pictures(false)
     }
 
+    /// Apply Junk restrictions to the body on screen, even after its row disappears.
+    /// If its header or folder is missing, skip automatic previews.
+    pub(crate) fn reading_in_junk(&self, id: MessageId) -> bool {
+        self.reading().filter(|m| m.id == id).is_none_or(|m| self.in_junk(m))
+    }
+
     pub(crate) fn in_junk(&self, m: &MessageSummary) -> bool {
-        self.folder(m.folder_id).is_some_and(|f| f.role == Some(FolderRole::Junk))
+        self.folder(m.folder_id).is_none_or(|f| f.role == Some(FolderRole::Junk))
     }
 
     /// The header-only guess can be wrong; once the mail is downloaded we know for sure.
@@ -251,15 +344,12 @@ impl MailState {
             self.pictures_unblocked = Some(id);
         }
         let web_allowed = self.pictures_unblocked == Some(id) || {
-            let m = self.messages.iter().find(|m| m.id == id);
-            // A mail not in the list (moved meanwhile): where it is now decides; unknown is junk.
-            let in_junk = match m {
-                Some(m) => self.in_junk(m),
-                None => self
-                    .store
-                    .message_location(id)
-                    .map_or(true, |loc| self.folder(loc.folder).is_none_or(|f| f.role == Some(FolderRole::Junk))),
-            };
+            // The unread filter can drop a mail while it stays open. Check its current
+            // folder and sender together before allowing another web request.
+            let listed = self.messages.iter().find(|m| m.id == id);
+            let stored = if listed.is_none() { self.store.message_summary(id).ok().flatten() } else { None };
+            let m = listed.or(stored.as_ref());
+            let in_junk = m.is_none_or(|mail| self.in_junk(mail));
             let trusted = || {
                 !sender_unconfirmed
                     && m.and_then(|m| m.from.as_ref())

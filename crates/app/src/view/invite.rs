@@ -6,13 +6,15 @@ use std::cell::Cell;
 use gpui::prelude::*;
 use gpui::{Context, FontWeight, div, px};
 use rustle_calendar::{Answer, Method};
-use rustle_domain::{Account, MessageBody, MessageId, MessageSummary};
+use rustle_domain::{Account, Address, MessageBody, MessageId, MessageSummary};
 use rustle_engine::Command;
 
 use super::{MailView, Screen};
 use crate::invite::{InviteCard, answer_draft, answer_word, card, current_answer, sender_differs};
-use crate::state::Status;
+use crate::state::{BodyView, Status};
 use crate::theme::{Theme, scaled};
+
+const ADDING_ANSWER: &str = "Adding your answer to the Outbox…";
 
 /// What the card needs, read once when the mail is opened and again after
 /// an answer or a calendar change (not on every frame).
@@ -21,6 +23,7 @@ pub(super) struct InviteShown {
     pub(super) card: InviteCard,
     /// The answer given before, with the version of the meeting it was for.
     pub(super) answered: Option<(Answer, u32)>,
+    pub(super) pending: bool,
     pub(super) in_calendar: bool,
     /// The mail came from this address, not from the organizer the answer goes to.
     pub(super) other_sender: Option<String>,
@@ -32,6 +35,7 @@ pub(super) struct InviteShown {
 /// is gone instead of waiting for the way back.
 #[derive(Default)]
 pub(super) struct InviteConfirm {
+    submitting: Option<rustle_domain::AccountId>,
     waiting: Cell<Option<(MessageId, Answer)>>,
     drawn_for: Cell<Option<MessageId>>,
     drawn_now: Cell<Option<MessageId>>,
@@ -87,19 +91,56 @@ impl MailView {
         self.state.accounts.iter().find(|t| t.folders.iter().any(|f| f.id == folder)).map(|t| &t.account)
     }
 
+    /// Use the same invited address for the remembered answer and the outgoing mail.
+    fn invited_alias(
+        &self,
+        id: MessageId,
+        account: &Account,
+        invite: &InviteCard,
+    ) -> rustle_storage::Result<Option<Address>> {
+        let invited =
+            |email: &str| invite.event.attendees.iter().any(|a| a.who.email.trim().eq_ignore_ascii_case(email.trim()));
+        // Copies sent to different attendees can carry identical calendar parts.
+        // Prefer our invited To addresses, then Cc from this copy's MIME headers.
+        let to = self.message_summary(id).map(|m| m.to).unwrap_or_default();
+        let cc = match &self.state.body {
+            BodyView::Ready(shown, body) if *shown == id => body.cc.as_slice(),
+            _ => &[],
+        };
+        let primary = invited(&account.config.email);
+        let mut aliases = self.state.store().aliases(account.id)?;
+        aliases.retain(|a| invited(&a.email));
+        for recipients in [to.as_slice(), cc] {
+            let addressed = |email: &str| recipients.iter().any(|a| a.email.trim().eq_ignore_ascii_case(email.trim()));
+            if primary && addressed(&account.config.email) {
+                return Ok(None);
+            }
+            if let Some(alias) = aliases.iter().find(|a| addressed(&a.email)) {
+                return Ok(Some(alias.clone()));
+            }
+        }
+        Ok(if primary { None } else { aliases.into_iter().next() })
+    }
+
     /// The invitation in this mail, if it has one.
     fn read_invite(&self, id: MessageId, body: &MessageBody, cx: &gpui::App) -> Option<InviteShown> {
         let ics = body.invite.as_deref()?;
         let account = self.account_of_message(id);
         let me = account.map(|a| a.config.email.clone()).unwrap_or_default();
         let card = card(ics, &self.calendar.read(cx).state.zone(), &me)?;
-        let (account, store) = (account.map(|a| a.id), self.state.store());
-        let answered = account
-            .and_then(|a| store.invite_answer(a, &card.event.uid).ok().flatten())
-            .and_then(|a| Some((Answer::from_name(&a.answer)?, a.sequence)));
-        let in_calendar = account.is_some_and(|a| store.calendar_has_uid(a, &card.event.uid).unwrap_or(false));
+        let store = self.state.store();
+        let (answered, pending) = account
+            .and_then(|a| {
+                let alias = self.invited_alias(id, a, &card).ok()?;
+                let uid = rustle_calendar::answer_key(&card.event);
+                let key = rustle_storage::InviteAnswer::key_for(&uid, alias.as_ref());
+                let (saved, pending) = store.invite_answer_status(a.id, &key).ok()??;
+                Some((Some((Answer::from_name(&saved.answer)?, saved.sequence)), pending))
+            })
+            .unwrap_or_default();
+        let in_calendar = account.is_some_and(|a| store.calendar_has_uid(a.id, &card.event.uid).unwrap_or(false));
         let other_sender = if card.can_answer { self.other_sender(id, &card) } else { None };
-        Some(InviteShown { card, answered, in_calendar, other_sender })
+        Some(InviteShown { card, answered, pending, in_calendar, other_sender })
     }
 
     fn invite_shown(&self, id: MessageId, body: &MessageBody, cx: &gpui::App) -> Option<InviteShown> {
@@ -113,10 +154,32 @@ impl MailView {
     /// The calendar changed: "in your calendar" may be true now.
     pub(super) fn invite_sees(&mut self, event: &rustle_engine::Event) {
         use rustle_engine::Event;
+        // Only one send at a time can wait for admission to the Outbox across windows.
+        let submitting = self.invite_confirm.submitting;
+        match event {
+            Event::SendQueued { account, id } if submitting == Some(*account) => {
+                self.invite_confirm.submitting = None;
+                if self.reader {
+                    let queued = self.state.queued_status(*id, "Your answer was queued.");
+                    for status in std::iter::once(&mut self.state.status).chain(&mut self.before_print) {
+                        if matches!(status, Status::Ok(s) if s == ADDING_ANSWER) {
+                            *status = queued.clone();
+                        }
+                    }
+                }
+            }
+            Event::SendFailed { account, kept: rustle_engine::Kept::No, .. } if submitting == Some(*account) => {
+                self.invite_confirm.submitting = None;
+            }
+            _ => {}
+        }
         if matches!(
             event,
             Event::CalendarSynced { changed: true, .. }
+                | Event::CalendarFailed { .. }
                 | Event::EventSaved { .. }
+                | Event::SendQueued { .. }
+                | Event::MessageSent { .. }
                 | Event::InviteAnswerWritten { .. }
                 | Event::AccountRemoved { .. }
         ) {
@@ -151,28 +214,31 @@ impl MailView {
     fn answer_invite(&mut self, id: MessageId, invite: &InviteCard, answer: Answer, cx: &mut Context<Self>) {
         let Some(account) = self.account_of_message(id).cloned() else { return };
         let config = &account.config;
-        let Some(draft) = answer_draft(invite, &config.email, &config.display_name, answer, id, chrono::Utc::now())
-        else {
-            return;
+        let alias = match self.invited_alias(id, &account, invite) {
+            Ok(alias) => alias,
+            Err(e) => {
+                self.state.status = Status::Error(format!("Could not check the invited address: {e}"));
+                cx.notify();
+                return;
+            }
         };
-        if !self.may_send_now(cx) {
+        let email = alias.as_ref().map_or(config.email.as_str(), |a| a.email.as_str());
+        let name = alias.as_ref().and_then(|a| a.name.as_deref()).unwrap_or(&config.display_name);
+        let Some(mut draft) = answer_draft(invite, email, name, answer, id, chrono::Utc::now()) else { return };
+        draft.from = alias;
+        let cmd = Command::WriteInviteAnswer {
+            account: account.id,
+            invite: invite.ics.clone(),
+            answer,
+            draft: Box::new(draft),
+        };
+        if !self.offer_direct_send(cmd, cx) {
             return;
         }
-        let organizer = draft.to.first().cloned().unwrap_or_default();
-        tracing::info!(account = account.id.0, answer = answer.as_str(), "invitation answered");
-        self.engine.send(Command::Send { account: account.id, draft, source: None });
-        // The same answer in the user's own calendar (the engine decides what fits the server).
-        self.engine.send(Command::WriteInviteAnswer { account: account.id, invite: invite.ics.clone(), answer });
-        let now = chrono::Utc::now().timestamp();
-        let store = self.state.store();
-        if let Err(e) =
-            store.set_invite_answer(account.id, &invite.event.uid, invite.event.sequence, answer.as_str(), now)
-        {
-            tracing::error!(error = %e, "could not save the answer to the invitation");
-        }
-        self.state.status = Status::Ok(format!("You {}. Your answer goes to {organizer}.", answer_word(answer)));
+        tracing::info!(account = account.id.0, answer = answer.as_str(), "queueing invitation answer");
+        self.invite_confirm.submitting = Some(account.id);
+        self.state.status = Status::Ok(ADDING_ANSWER.into());
         self.invite_confirm.clear();
-        self.invite_shown.take();
         cx.notify();
     }
 
@@ -193,7 +259,8 @@ impl MailView {
     /// The card above the mail text. `None` for a mail without an invitation.
     pub(super) fn render_invite(&self, id: MessageId, body: &MessageBody, cx: &mut Context<Self>) -> Option<gpui::Div> {
         let confirm = self.invite_confirm.for_mail(id);
-        let InviteShown { card: invite, answered, in_calendar, other_sender } = self.invite_shown(id, body, cx)?;
+        let InviteShown { card: invite, answered, pending, in_calendar, other_sender } =
+            self.invite_shown(id, body, cx)?;
 
         let line = |label: &'static str, text: String| {
             div()
@@ -296,6 +363,7 @@ impl MailView {
                 );
             }
             let note = match current {
+                Some(_) if pending => "Your answer is in the Outbox.".into(),
                 Some(answer) => format!("You {}. Press another button to change your answer.", answer_word(answer)),
                 None if changed_since => {
                     "The organizer changed this meeting after your answer. Please answer again.".into()

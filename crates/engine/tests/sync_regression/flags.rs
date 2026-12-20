@@ -281,6 +281,15 @@ async fn an_empty_folder_is_not_asked_which_flags_changed() {
 /// command, and the mails the server had already taken were shown as before here too.
 #[tokio::test]
 async fn a_bulk_change_that_fails_halfway_keeps_what_the_server_took() {
+    check_partial_bulk_change(false).await;
+}
+
+#[tokio::test]
+async fn losing_the_retry_connection_does_not_undo_acknowledged_batches() {
+    check_partial_bulk_change(true).await;
+}
+
+async fn check_partial_bulk_change(lose_connection: bool) {
     let s = setup();
     for n in 0..505 {
         s.server.deliver("INBOX", &format!("M{n}"), "a@example.com", 100 + n);
@@ -290,10 +299,19 @@ async fn a_bulk_change_that_fails_halfway_keeps_what_the_server_took() {
     assert_eq!(msgs.len(), 505);
     let ids: Vec<_> = msgs.iter().map(|m| m.id).collect();
     let pool = s.pool();
-    s.server.fail_stores_after(1);
+    if lose_connection {
+        pool.fetch_body(ids[0]).await.unwrap();
+        s.server.lose_store_then_fail_open(1);
+    } else {
+        s.server.fail_stores_after(1);
+    }
+    let before = s.server.connect_count();
     let read = rustle_engine::FlagChange { seen: Some(true), ..Default::default() };
     let report = pool.set_flags_many(&ids, read).await;
     assert!(report.error.is_some(), "the second command failed");
+    if lose_connection {
+        assert_eq!(s.server.connect_count(), before + 1, "the failed connection was replaced");
+    }
     assert_eq!(report.changed, 500, "the first command went through");
     let mut seen_here = 0;
     for id in &ids {
