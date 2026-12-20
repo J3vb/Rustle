@@ -2,6 +2,11 @@
 //! taken out when the mail server has it, so nothing is lost when the
 //! connection is down or the program is closed.
 
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use rustle_domain::{
     AccountId, DraftAttachment, DraftContent, DraftId, OutboxId, OutboxItem, OutboxState, OutgoingAttachment,
@@ -18,6 +23,51 @@ pub const INTERRUPTED: &str =
     "Rustle was closed while this was being sent. It may have gone out: look in Sent before you send it again.";
 
 const UNDO_PENDING: &str = "The undo timer could not start. Choose Send now or Change.";
+// A release that has committed, with its grace period encoded as a negative
+// next_try_at. It is unclaimable until the actual deadline has been recorded.
+const UNDO_UNTIMED: i64 = i64::MAX;
+
+pub(crate) type UndoDeadlines = Mutex<HashMap<OutboxId, i64>>;
+type OpenUndoDeadlines = Mutex<HashMap<PathBuf, Weak<UndoDeadlines>>>;
+
+pub(crate) fn undo_deadlines(conn: &Connection) -> Arc<UndoDeadlines> {
+    static OPEN: OnceLock<OpenUndoDeadlines> = OnceLock::new();
+    let Some(path) = conn.path().filter(|p| !p.is_empty()).and_then(|p| std::fs::canonicalize(p).ok()) else {
+        return Arc::default();
+    };
+    let mut open = OPEN.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner());
+    open.retain(|_, deadlines| deadlines.strong_count() > 0);
+    if let Some(deadlines) = open.get(&path).and_then(Weak::upgrade) {
+        return deadlines;
+    }
+    let deadlines = Arc::default();
+    open.insert(path, Arc::downgrade(&deadlines));
+    deadlines
+}
+
+fn now_ms() -> i64 {
+    let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    as_millis(elapsed)
+}
+
+fn as_millis(duration: Duration) -> i64 {
+    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+}
+
+fn undo_deadline(deadlines: &mut HashMap<OutboxId, i64>, id: OutboxId, parked_retry: i64) -> i64 {
+    let grace = -(parked_retry + 1);
+    // A restart before the deadline was recorded gives the message a fresh
+    // grace period. A persisted deadline stays fixed across restarts.
+    *deadlines.entry(id).or_insert_with(|| now_ms().saturating_add(grace))
+}
+
+fn project_undo(item: &mut OutboxItem, deadlines: &mut HashMap<OutboxId, i64>) {
+    if item.send_at == UNDO_UNTIMED && item.next_try_at < 0 {
+        item.send_at = undo_deadline(deadlines, item.id, item.next_try_at);
+        item.draft.send_at = Some(item.send_at);
+        item.next_try_at = 0;
+    }
+}
 
 type Row = (i64, i64, String, Option<String>, String, u32, Option<String>, i64, i64, i64);
 
@@ -184,8 +234,11 @@ impl Store {
         source: Option<&DraftContent>,
         attachments: &[OutgoingAttachment],
     ) -> Result<OutboxId> {
-        let started = std::time::Instant::now();
-        let undo = draft.send_at.filter(|_| draft.undo_delay);
+        let started = Instant::now();
+        let undo = draft.send_at.filter(|_| draft.undo_delay).map(|deadline| {
+            let grace = deadline.saturating_sub(now_ms()).max(0);
+            (deadline, grace)
+        });
         let id = self.durable(|conn| {
             let tx = conn.unchecked_transaction()?;
             let id = insert_outbox(&tx, account, draft, source, attachments)?;
@@ -200,8 +253,8 @@ impl Store {
             tx.commit()?;
             Ok(id)
         })?;
-        if let Some(deadline) = undo
-            && let Err(error) = self.start_undo_delay(id, deadline, started)
+        if let Some((deadline, grace)) = undo
+            && let Err(error) = self.start_undo_delay(id, deadline, grace, started)
         {
             // The message is already durable. Keep it stopped for manual retry
             // instead of asking the editor to submit a second copy.
@@ -211,18 +264,47 @@ impl Store {
         Ok(id)
     }
 
-    fn start_undo_delay(&self, id: OutboxId, deadline: i64, started: std::time::Instant) -> Result<()> {
-        let conn = self.conn();
-        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
-        let elapsed = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
-        let until = deadline.saturating_add(elapsed).max(0);
-        tx.execute(
-            "UPDATE outbox SET state = 'waiting', last_error = NULL, send_at = ?2,
-                               draft = json_set(draft, '$.send_at', ?2)
-             WHERE id = ?1 AND state = 'stopped' AND last_error = ?3",
-            params![id.0, until, UNDO_PENDING],
-        )?;
-        tx.commit()?;
+    fn start_undo_delay(&self, id: OutboxId, deadline: i64, grace: i64, started: Instant) -> Result<()> {
+        self.durable(|conn| {
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            let changed = tx.execute(
+                "UPDATE outbox SET state = 'waiting', last_error = NULL, send_at = ?2, next_try_at = ?3
+                 WHERE id = ?1 AND state = 'stopped' AND last_error = ?4",
+                params![id.0, UNDO_UNTIMED, -grace - 1, UNDO_PENDING],
+            )?;
+            let mut deadlines = self.undo_deadlines.lock().unwrap_or_else(|e| e.into_inner());
+            tx.commit()?;
+            if changed != 0 {
+                let until = deadline.saturating_add(as_millis(started.elapsed())).max(0);
+                deadlines.insert(id, until);
+            }
+            Ok(())
+        })
+    }
+
+    /// The send worker records deadlines after the admission reply. Even a slow
+    /// write here cannot hold up showing Undo, and the parked row cannot be claimed.
+    pub fn outbox_persist_undo_delays(&self) -> Result<()> {
+        let deadlines = self.undo_deadlines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if deadlines.is_empty() {
+            return Ok(());
+        }
+        self.durable(|conn| {
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            {
+                let mut set = tx.prepare(
+                    "UPDATE outbox SET send_at = ?2, next_try_at = 0, draft = json_set(draft, '$.send_at', ?2)
+                     WHERE id = ?1 AND state = 'waiting' AND send_at = ?3 AND next_try_at < 0",
+                )?;
+                for (id, until) in &deadlines {
+                    set.execute(params![id.0, until, UNDO_UNTIMED])?;
+                }
+            }
+            tx.commit()?;
+            Ok(())
+        })?;
+        let mut current = self.undo_deadlines.lock().unwrap_or_else(|e| e.into_inner());
+        current.retain(|id, _| !deadlines.contains_key(id));
         Ok(())
     }
 
@@ -250,21 +332,29 @@ impl Store {
 
     fn outbox_items(&self, due: Option<i64>) -> Result<Vec<OutboxItem>> {
         let conn = self.conn();
+        let mut deadlines = self.undo_deadlines.lock().unwrap_or_else(|e| e.into_inner());
         let mut items = Vec::new();
         let mut bad = Vec::new();
         {
             let mut stmt = conn.prepare(&format!(
                 "SELECT {COLUMNS} FROM outbox
-                 WHERE ?1 IS NULL OR (state = 'waiting' AND max(next_try_at, send_at) <= ?1) ORDER BY id"
+                 WHERE ?1 IS NULL OR (state = 'waiting'
+                   AND ((send_at = ?2 AND next_try_at < 0) OR max(next_try_at, send_at) <= ?1)) ORDER BY id"
             ))?;
-            let mut rows = stmt.query([due])?;
+            let mut rows = stmt.query(params![due, UNDO_UNTIMED])?;
             while let Some(row) = rows.next()? {
                 match read_row(row).map_err(StoreError::from).and_then(to_item) {
-                    Ok(item) => items.push(item),
+                    Ok(mut item) => {
+                        project_undo(&mut item, &mut deadlines);
+                        if due.is_none_or(|now| item.send_at.max(item.next_try_at) <= now) {
+                            items.push(item);
+                        }
+                    }
                     Err(_) => bad.push(row.get::<_, i64>(0)?),
                 }
             }
         }
+        drop(deadlines);
         for id in bad {
             tracing::error!(outbox = id, "unreadable message kept for recovery");
             if due.is_some() {
@@ -279,11 +369,14 @@ impl Store {
     }
 
     pub fn outbox_get(&self, id: OutboxId) -> Result<Option<OutboxItem>> {
-        let row = self
-            .conn()
-            .query_row(&format!("SELECT {COLUMNS} FROM outbox WHERE id = ?1"), [id.0], read_row)
-            .optional()?;
-        row.map(to_item).transpose()
+        let conn = self.conn();
+        let mut deadlines = self.undo_deadlines.lock().unwrap_or_else(|e| e.into_inner());
+        let row = conn.query_row(&format!("SELECT {COLUMNS} FROM outbox WHERE id = ?1"), [id.0], read_row).optional()?;
+        let mut item = row.map(to_item).transpose()?;
+        if let Some(item) = &mut item {
+            project_undo(item, &mut deadlines);
+        }
+        Ok(item)
     }
 
     pub fn outbox_count(&self) -> Result<usize> {
@@ -297,11 +390,25 @@ impl Store {
 
     /// When the next waiting message is due, if any.
     pub fn outbox_next_due(&self) -> Result<Option<i64>> {
-        Ok(self.conn().query_row(
-            "SELECT min(max(next_try_at, send_at)) FROM outbox WHERE state = 'waiting'",
-            [],
-            |r| r.get(0),
-        )?)
+        let conn = self.conn();
+        let mut deadlines = self.undo_deadlines.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(
+            "SELECT NULL, min(max(next_try_at, send_at)) FROM outbox
+             WHERE state = 'waiting' AND NOT (send_at = ?1 AND next_try_at < 0)
+             UNION ALL
+             SELECT id, next_try_at FROM outbox WHERE state = 'waiting' AND send_at = ?1 AND next_try_at < 0",
+        )?;
+        let mut rows = stmt.query([UNDO_UNTIMED])?;
+        let mut next: Option<i64> = None;
+        while let Some(row) = rows.next()? {
+            let Some(at) = row.get(1)? else { continue };
+            let at = match row.get::<_, Option<i64>>(0)? {
+                Some(id) => undo_deadline(&mut deadlines, OutboxId(id), at),
+                None => at,
+            };
+            next = Some(next.map_or(at, |earliest| earliest.min(at)));
+        }
+        Ok(next)
     }
 
     /// Mark a waiting message as being sent. False when it is gone or not
@@ -309,8 +416,9 @@ impl Store {
     pub fn outbox_claim(&self, id: OutboxId) -> Result<bool> {
         let changed = self.durable(|conn| {
             Ok(conn.execute(
-                "UPDATE outbox SET state = 'sending', attempts = attempts + 1 WHERE id = ?1 AND state = 'waiting'",
-                [id.0],
+                "UPDATE outbox SET state = 'sending', attempts = attempts + 1
+                 WHERE id = ?1 AND state = 'waiting' AND NOT (send_at = ?2 AND next_try_at < 0)",
+                params![id.0, UNDO_UNTIMED],
             )?)
         })?;
         Ok(changed == 1)
@@ -402,9 +510,11 @@ impl Store {
         let states = if signed_in { "('waiting', 'sign_in')" } else { "('waiting')" };
         Ok(self.conn().execute(
             &format!(
-                "UPDATE outbox SET state = 'waiting', next_try_at = 0 WHERE account_id = ?1 AND state IN {states}"
+                "UPDATE outbox SET state = 'waiting', next_try_at =
+                    CASE WHEN send_at = ?2 AND next_try_at < 0 THEN next_try_at ELSE 0 END
+                 WHERE account_id = ?1 AND state IN {states}"
             ),
-            [account.0],
+            params![account.0, UNDO_UNTIMED],
         )?)
     }
 

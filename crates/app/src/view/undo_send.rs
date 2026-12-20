@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{Context, div, px};
-use rustle_domain::{AccountId, OutboxId};
+use rustle_domain::{AccountId, OutboxId, OutboxState};
 use rustle_engine::{Command, Event};
 
 use super::MailView;
@@ -70,6 +70,13 @@ impl MailView {
                 let Some((_, requested, name)) = undo.pending.take() else { return };
                 // The engine moves the deadline past the attachment checks. Use its persisted time.
                 let queued = self.state.store().outbox_get(*id).ok().flatten();
+                if queued.as_ref().is_some_and(|item| item.state == OutboxState::Stopped) {
+                    if undo.ready.is_empty() {
+                        self.undo_send = None;
+                    }
+                    cx.notify();
+                    return;
+                }
                 let until = queued.map_or(requested, |item| item.send_at);
                 undo.ready.push((*id, name));
                 // The reader handles its own admission with or without an Undo delay.

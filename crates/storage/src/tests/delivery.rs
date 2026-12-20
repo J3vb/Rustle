@@ -594,3 +594,41 @@ fn a_failed_undo_release_keeps_one_stopped_copy_for_manual_retry() {
     assert!(store.outbox_retry_now(id).unwrap());
     assert_eq!(store.outbox_due(0).unwrap()[0].id, id);
 }
+
+#[test]
+fn an_undo_deadline_is_shared_and_survives_reopening_the_outbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("undo.db");
+    let store = Store::open(&path, &test_key()).unwrap();
+    let window = Store::open(&path, &test_key()).unwrap();
+    assert!(!store.same_connection(&window));
+    let account = store.insert_account(&sample_config("undo@example.org")).unwrap();
+    let draft = OutgoingDraft {
+        send_at: Some(chrono::Utc::now().timestamp_millis() + 5_000),
+        undo_delay: true,
+        ..outgoing("Undo")
+    };
+    let id = store.outbox_add(account, &draft, None).unwrap();
+    let deadline = store.outbox_get(id).unwrap().unwrap().send_at;
+    assert_eq!(window.outbox_get(id).unwrap().unwrap().send_at, deadline);
+    assert!(!window.outbox_claim(id).unwrap(), "the parked row cannot be claimed");
+    assert_eq!(store.outbox_hurry(account, true).unwrap(), 1);
+    assert_eq!(window.outbox_next_due().unwrap(), Some(deadline));
+    assert!(window.outbox_due(deadline - 1).unwrap().is_empty());
+    drop(window);
+    drop(store);
+
+    // Reopening between release and recording the deadline must still give
+    // the message time for Undo, rather than make it due at startup.
+    let store = Store::open(&path, &test_key()).unwrap();
+    let reopened = chrono::Utc::now().timestamp_millis();
+    let until = store.outbox_next_due().unwrap().unwrap();
+    assert!(until >= reopened + 4_900);
+    assert!(store.outbox_due(until - 1).unwrap().is_empty());
+    store.outbox_persist_undo_delays().unwrap();
+    drop(store);
+
+    let store = Store::open(&path, &test_key()).unwrap();
+    assert_eq!(store.outbox_next_due().unwrap(), Some(until));
+    assert_eq!(store.outbox_due(until).unwrap()[0].id, id);
+}

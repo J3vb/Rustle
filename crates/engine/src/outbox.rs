@@ -80,7 +80,10 @@ impl Engine {
             Err(e) => error!(error = %e, "could not read the outbox"),
         }
         loop {
-            let due = match store.outbox_due(now_ms()) {
+            let due = match store.outbox_due(now_ms()).and_then(|due| {
+                store.outbox_persist_undo_delays()?;
+                Ok(due)
+            }) {
                 Ok(items) => items,
                 Err(e) => {
                     error!(error = %e, "could not read the outbox");

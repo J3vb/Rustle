@@ -731,6 +731,14 @@ impl MailView {
                     if matches!(event, rustle_engine::Event::AccountRemoved { .. }) {
                         view.refresh_drafts(cx);
                         view.refresh_outbox(cx);
+                    }
+                    if matches!(
+                        event,
+                        rustle_engine::Event::AccountRemoved { .. }
+                            | rustle_engine::Event::SyncFinished { .. }
+                            | rustle_engine::Event::FoldersRefreshed { .. }
+                            | rustle_engine::Event::OlderLoaded { .. }
+                    ) {
                         view.refresh_snoozed();
                     }
                     view.calendar_sees(&event, cx);

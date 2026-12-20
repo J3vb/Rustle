@@ -14,7 +14,12 @@ impl MailState {
     /// An immediate send has no promised time. Only an action on this exact
     /// row can retract the acknowledgement, even if another row has the same text.
     pub(crate) fn queued_status(&mut self, id: OutboxId, text: &str) -> Status {
-        let status = Status::Ok(text.into());
+        let stopped = self.store.outbox_get(id).ok().flatten().is_some_and(|item| item.state == OutboxState::Stopped);
+        let status = if stopped {
+            Status::Error("Not sent. Your message is in the Outbox. Choose Send now or Change.".into())
+        } else {
+            Status::Ok(text.into())
+        };
         self.outbox_status = Some((id, None, status.clone()));
         status
     }

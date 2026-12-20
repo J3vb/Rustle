@@ -90,6 +90,7 @@ pub struct FolderSyncState {
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
+    undo_deadlines: Arc<outbox::UndoDeadlines>,
 }
 
 impl Store {
@@ -148,7 +149,8 @@ impl Store {
         conn.create_scalar_function("rustle_lower", 1, flags, |ctx| {
             Ok(ctx.get::<Option<String>>(0)?.map(|s| s.to_lowercase()))
         })?;
-        Ok(Self { conn: Arc::new(Mutex::new(conn)) })
+        let undo_deadlines = outbox::undo_deadlines(&conn);
+        Ok(Self { conn: Arc::new(Mutex::new(conn)), undo_deadlines })
     }
 
     /// True when both handles use the same database connection (clones do).
