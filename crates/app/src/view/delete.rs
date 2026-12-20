@@ -149,6 +149,17 @@ impl MailView {
         self.answer_delete_question(false, cx);
     }
 
+    pub(super) fn has_blocking_dialog(&self) -> bool {
+        self.folder_dialog.is_some()
+            || self.settings_view.is_some()
+            || self.event_form.is_some()
+            || self.form.is_some()
+            || self.password_dialog.is_some()
+            || self.rules_dialog.is_some()
+            || self.web_form.is_some()
+            || self.pdf_big.is_some()
+    }
+
     /// Which keys work now. While the question before a delete for good or a modal dialog is
     /// on screen, main-window shortcuts do not reach the mail behind it. The keys that write,
     /// delete or move mail need the mail itself on screen (`MailScreen`).
@@ -159,15 +170,7 @@ impl MailView {
             return keys;
         }
         // Blocking dialogs handle their own keys and Esc.
-        let modal = self.folder_dialog.is_some()
-            || self.settings_view.is_some()
-            || self.event_form.is_some()
-            || self.form.is_some()
-            || self.password_dialog.is_some()
-            || self.rules_dialog.is_some()
-            || self.web_form.is_some()
-            || self.pdf_big.is_some();
-        if modal {
+        if self.has_blocking_dialog() {
             return keys;
         }
         // MailView-owned overlays: only Esc (and ?/F1 for the key list) work until dismissed.

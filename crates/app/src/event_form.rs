@@ -225,7 +225,7 @@ impl EventForm {
     /// The usual choices, plus the event's own when it is another one.
     fn reminder_choices(&self) -> Vec<Option<u32>> {
         let mut minutes: Vec<u32> = REMINDER_CHOICES.to_vec();
-        for own in [self.reminder_was.flatten(), self.reminder].into_iter().flatten() {
+        for own in [self.initial.reminder, self.reminder].into_iter().flatten() {
             if !minutes.contains(&own) {
                 minutes.push(own);
             }

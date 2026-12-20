@@ -110,6 +110,51 @@ pub fn safe_page_with_links(html: &str) -> (String, Vec<String>, std::collection
     (format!("<!DOCTYPE html>{page}"), pictures, links)
 }
 
+/// The web view answers an unavailable picture with a transparent pixel, so
+/// the browser cannot be relied on to show alt text. Substitute text nodes
+/// before sanitizing, and only for missing CIDs visible in the reading pane.
+pub(crate) fn show_missing_alts(html: &mut String, missing: &std::collections::HashSet<&str>) {
+    use markup5ever_rcdom::Node;
+
+    let Some(dom) = parse_html(html) else { return };
+    let mut changed = false;
+    let mut todo = vec![dom.document.clone()];
+    while let Some(node) = todo.pop() {
+        for child in node.children.borrow_mut().iter_mut() {
+            let NodeData::Element { name, attrs, .. } = &child.data else { continue };
+            if &*name.local != "img" {
+                todo.push(child.clone());
+                continue;
+            }
+            let alt = {
+                let attrs = attrs.borrow();
+                let attr = |key: &str| attrs.iter().find(|a| &*a.name.local == key).map(|a| a.value.trim());
+                if !attr("src").is_some_and(|src| missing.contains(src))
+                    || is_element_hidden(&attrs)
+                    || is_tiny_picture(&attrs)
+                {
+                    continue;
+                }
+                let Some(alt) = attr("alt").filter(|s| !s.is_empty()) else { continue };
+                alt.to_string()
+            };
+            *child = Node::new(NodeData::Text { contents: std::cell::RefCell::new(alt.into()) });
+            child.parent.set(Some(std::rc::Rc::downgrade(&node)));
+            changed = true;
+        }
+    }
+    if changed {
+        let mut out = Vec::new();
+        let document: SerializableHandle = dom.document.clone().into();
+        let opts = SerializeOpts { scripting_enabled: false, ..Default::default() };
+        if serialize(&mut out, &document, opts).is_ok()
+            && let Ok(result) = String::from_utf8(out)
+        {
+            *html = result;
+        }
+    }
+}
+
 /// Each MIME part is its own document. Resolve its visibility before joining the
 /// bodies, so a selector in one part can never match an element in the next.
 /// Keep one copy unless the sender asked for different content on paper.

@@ -24,6 +24,7 @@ impl MailView {
     /// The Snooze button and the B key: show the return times, or hide them.
     pub(super) fn open_snooze_menu(&mut self, _: &OpenSnoozeMenu, _: &mut Window, cx: &mut Context<Self>) {
         if self.state.selection_len() > 0 {
+            self.menu_targets = self.state.selection();
             self.snooze_menu = !self.snooze_menu;
             self.move_menu = false;
             cx.notify();
@@ -32,7 +33,9 @@ impl MailView {
 
     /// Hide the selected mail until `at` (local time).
     pub fn snooze_until(&mut self, at: NaiveDateTime, cx: &mut Context<Self>) {
-        self.snooze_menu = false;
+        if !std::mem::take(&mut self.snooze_menu) || !self.picker_still_applies(cx) {
+            return;
+        }
         if self.state.snooze_selected(to_unix(at)) > 0 {
             self.refresh_snoozed();
             self.after_selection(self.state.selected_message, cx);

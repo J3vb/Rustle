@@ -253,9 +253,9 @@ impl Engine {
                 let needs_sign_in = e.needs_sign_in();
                 warn!(%account, error = %e, needs_sign_in, "invitation answer not written into the calendar");
                 let _ = self.events.send(Event::InviteAnswerNotWritten { error: e.to_string(), needs_sign_in }).await;
-                // The first PUT may have reached the server. Refresh under the same lock
-                // before the replacement decides whether to add, update or skip the meeting.
-                if superseded && let Some(ev) = self.sync_calendars_locked(account).await {
+                // A failed PUT may already have reached the server. Refresh under the lock
+                // even if SMTP has yet to confirm a replacement, so it sees the saved meeting.
+                if let Some(ev) = self.sync_calendars_locked(account).await {
                     let _ = self.events.send(ev).await;
                 }
             }

@@ -58,6 +58,7 @@ pub(super) enum MenuItem {
 impl MailView {
     pub(super) fn open_move_menu(&mut self, _: &OpenMoveMenu, _: &mut Window, cx: &mut Context<Self>) {
         if self.state.selection_len() > 0 {
+            self.menu_targets = self.state.selection();
             self.move_menu = !self.move_menu;
             self.snooze_menu = false;
             cx.notify();
@@ -67,6 +68,7 @@ impl MailView {
     /// Esc: close the move list; if none is open, go back from several selected rows to one.
     pub(super) fn open_menu(&mut self, at: gpui::Point<gpui::Pixels>, about: MenuAbout, cx: &mut Context<Self>) {
         self.move_menu = false;
+        self.snooze_menu = false;
         self.menu_targets = if about == MenuAbout::Messages { self.state.selection() } else { Vec::new() };
         self.menu = Some(ContextMenu { at, about });
         cx.notify();
@@ -196,8 +198,11 @@ impl MailView {
             MenuItem::ToggleFlag => self.toggle_flag(&ToggleFlag, window, cx),
             MenuItem::Archive => self.archive_message(&ArchiveMessage, window, cx),
             MenuItem::Spam => self.toggle_spam(cx),
-            MenuItem::Snooze => self.snooze_menu = true,
-            MenuItem::Move => self.move_menu = true,
+            MenuItem::Snooze | MenuItem::Move => {
+                self.menu_targets = targets;
+                self.snooze_menu = item == MenuItem::Snooze;
+                self.move_menu = item == MenuItem::Move;
+            }
             MenuItem::Delete => self.delete_message(&DeleteMessage, window, cx),
             MenuItem::OpenWindow => self.pop_out_selected(cx),
             MenuItem::Print => self.print_open_mail(cx),
@@ -342,6 +347,16 @@ impl MailView {
     }
 
     /// The folder list under "Move to…".
+    /// The folder or time picker can outlive a row removed in another window.
+    pub(super) fn picker_still_applies(&mut self, cx: &mut Context<Self>) -> bool {
+        if std::mem::take(&mut self.menu_targets) == self.state.selection() {
+            return true;
+        }
+        self.state.status = Status::Error("The selection changed. Open the menu again.".into());
+        cx.notify();
+        false
+    }
+
     pub(super) fn render_move_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let targets = self.state.move_targets();
         let mut menu = div()

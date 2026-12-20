@@ -223,7 +223,7 @@ pub fn complete_calendar_file(ics: &str) -> bool {
                 "DTSTART" | "DTEND" | "RECURRENCE-ID" => parse_time(value, &params).is_some(),
                 "EXDATE" => value.split(',').all(|entry| parse_time(entry, &params).is_some()),
                 "RDATE" => value.split(',').all(|entry| parse_rdate(entry, &params).is_some()),
-                "RRULE" => crate::recur::valid_until(value),
+                "RRULE" => crate::recur::valid_rule_limits(value),
                 _ => true,
             };
             if !readable {
@@ -470,12 +470,13 @@ pub(crate) fn start_time(line: &str) -> Option<EventTime> {
 }
 
 /// Keep the parameters and distinguish calendar days from exact hours.
-pub(crate) fn start_trigger(line: &str) -> Option<(&str, IcsDuration)> {
+pub(crate) fn relative_trigger(line: &str) -> Option<(&str, IcsDuration, bool)> {
     let (name, params, value) = split_line(line)?;
-    if name != "TRIGGER" || param(&params, "RELATED").is_some_and(|r| r.eq_ignore_ascii_case("END")) {
+    if name != "TRIGGER" {
         return None;
     }
-    Some((line.strip_suffix(value)?, parse_duration_parts(value)?))
+    let from_end = param(&params, "RELATED").is_some_and(|r| r.eq_ignore_ascii_case("END"));
+    Some((line.strip_suffix(value)?, parse_duration_parts(value)?, from_end))
 }
 
 /// The original header and value for rewriting, with the same identity as the reader.

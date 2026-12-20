@@ -69,7 +69,7 @@ pub fn open_mail(raw: &[u8], preview_limit: usize) -> OpenedMail {
     let mut seen_srcs: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut alias_counts: HashMap<String, usize> = HashMap::new();
     let mut inline_total = 0usize;
-    let mut collect_inline = |src: &str| {
+    let mut collect_inline = |src: &str, inline: &mut Vec<_>| {
         let Some(canon) = canonical_cid(src) else { return };
         if !seen_srcs.insert(src.to_string()) {
             return;
@@ -86,16 +86,30 @@ pub fn open_mail(raw: &[u8], preview_limit: usize) -> OpenedMail {
             inline.push((src.to_string(), mime, data));
         }
     };
-    for src in body.lines.iter().filter_map(|l| l.image.as_ref()).map(|i| i.src.as_str()) {
-        collect_inline(src);
+    let mut missing = std::collections::HashSet::new();
+    for image in body.lines.iter().filter_map(|line| line.image.as_ref()) {
+        collect_inline(&image.src, &mut inline);
+        if !image.alt.is_empty() && image.src.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("cid:")) {
+            missing.insert(image.src.as_str());
+        }
     }
-    let original = html.map(|parts| crate::original::safe_parts(&parts));
+    for (src, ..) in &inline {
+        missing.remove(src.as_str());
+    }
+    let original = html.map(|mut parts| {
+        if !missing.is_empty() {
+            for part in &mut parts {
+                crate::original::show_missing_alts(part, &missing);
+            }
+        }
+        crate::original::safe_parts(&parts)
+    });
     if let Some(page) = &original {
         crate::scam::add_page_link_signs(&mut body.scam, &page.links);
     }
     // The page can show pictures of the mail that the text view leaves out.
     for src in original.iter().flat_map(|page| &page.pictures) {
-        collect_inline(src);
+        collect_inline(src, &mut inline);
     }
     // Previews of attached pictures: a few, within a total, and each part found in one pass.
     let parts: Vec<_> = file_parts(&msg).collect();

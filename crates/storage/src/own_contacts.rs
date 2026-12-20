@@ -58,13 +58,13 @@ fn update_memberships(tx: &rusqlite::Transaction<'_>, id: i64, name: &str, kept:
     if n == 0 {
         return Ok(());
     }
-    let mut stmt = tx.prepare("SELECT email FROM own_contact_emails WHERE contact_id = ?1")?;
+    let mut stmt = tx.prepare("SELECT DISTINCT rustle_lower(email) FROM own_contact_emails WHERE contact_id = ?1")?;
     let old = stmt.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
     let added: Vec<_> = kept.iter().filter(|e| !old.contains(e)).collect();
     let removed: Vec<_> = old.iter().filter(|e| !kept.contains(e)).collect();
     for email in &removed {
         let linked: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM contact_group_members WHERE contact_id = ?1 AND email = ?2)",
+            "SELECT EXISTS(SELECT 1 FROM contact_group_members WHERE contact_id = ?1 AND rustle_lower(email) = ?2)",
             params![id, email],
             |r| r.get(0),
         )?;
@@ -72,14 +72,18 @@ fn update_memberships(tx: &rusqlite::Transaction<'_>, id: i64, name: &str, kept:
             continue;
         }
         if added.is_empty() {
-            tx.execute("DELETE FROM contact_group_members WHERE contact_id = ?1 AND email = ?2", params![id, email])?;
+            tx.execute(
+                "DELETE FROM contact_group_members WHERE contact_id = ?1 AND rustle_lower(email) = ?2",
+                params![id, email],
+            )?;
         } else if removed.len() == 1 && added.len() == 1 {
             // A linked contact can catch up with an address already typed into the same group.
             // Never take over a fixed address, another card or a pending review.
             let conflict: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM contact_group_members
                  WHERE email = ?3 AND (contact_id IS NOT NULL OR needs_review != 0 OR fixed_address != 0)
-                   AND group_id IN (SELECT group_id FROM contact_group_members WHERE contact_id = ?1 AND email = ?2))",
+                   AND group_id IN (SELECT group_id FROM contact_group_members
+                                  WHERE contact_id = ?1 AND rustle_lower(email) = ?2))",
                 params![id, email, added[0]],
                 |r| r.get(0),
             )?;
@@ -91,11 +95,12 @@ fn update_memberships(tx: &rusqlite::Transaction<'_>, id: i64, name: &str, kept:
             tx.execute(
                 "DELETE FROM contact_group_members WHERE email = ?3
                    AND contact_id IS NULL AND needs_review = 0 AND fixed_address = 0
-                   AND group_id IN (SELECT group_id FROM contact_group_members WHERE contact_id = ?1 AND email = ?2)",
+                   AND group_id IN (SELECT group_id FROM contact_group_members
+                                  WHERE contact_id = ?1 AND rustle_lower(email) = ?2)",
                 params![id, email, added[0]],
             )?;
             tx.execute(
-                "UPDATE contact_group_members SET email = ?3 WHERE contact_id = ?1 AND email = ?2",
+                "UPDATE contact_group_members SET email = ?3 WHERE contact_id = ?1 AND rustle_lower(email) = ?2",
                 params![id, email, added[0]],
             )?;
         } else {
@@ -266,24 +271,27 @@ impl Store {
     }
 
     fn put_member(&self, group: i64, contact: Option<i64>, name: &str, email: &str) -> Result<bool> {
-        let Some(email) = clean_email(email) else { return Ok(false) };
+        let Some(normalized) = clean_email(email) else { return Ok(false) };
         let mut conn = self.conn();
         let tx = crate::write_tx(&mut conn)?;
         let count: i64 =
             tx.query_row("SELECT COUNT(*) FROM contact_group_members WHERE group_id = ?1", [group], |r| r.get(0))?;
-        let existing: Option<(Option<i64>, bool)> = tx
+        // A legacy spelling may coexist with its lowercase form. Review the
+        // exact row the user chose without changing the other address.
+        let existing: Option<(String, Option<i64>, bool)> = tx
             .query_row(
-                "SELECT contact_id, fixed_address FROM contact_group_members WHERE group_id = ?1 AND email = ?2",
-                params![group, email],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                "SELECT email, contact_id, fixed_address FROM contact_group_members
+                  WHERE group_id = ?1 AND email IN (?2, ?3) ORDER BY email = ?2 DESC LIMIT 1",
+                params![group, email.trim(), normalized],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        if contact.is_some() && matches!(existing, Some((_, true))) {
+        if contact.is_some() && matches!(existing, Some((_, _, true))) {
             return Err(crate::StoreError::InvalidInput(
                 "This address is fixed. Remove it from the group first to follow a contact.",
             ));
         }
-        if let Some((Some(owner), _)) = existing
+        if let Some((_, Some(owner), _)) = existing
             && contact != Some(owner)
         {
             return Err(crate::StoreError::InvalidInput(
@@ -296,12 +304,13 @@ impl Store {
         let name = match contact {
             Some(id) => tx.query_row(
                 "SELECT c.name FROM own_contacts c JOIN own_contact_emails e ON e.contact_id = c.id
-                 WHERE c.id = ?1 AND e.email = ?2",
-                params![id, email],
+                 WHERE c.id = ?1 AND rustle_lower(e.email) = ?2",
+                params![id, normalized],
                 |r| r.get::<_, String>(0),
             )?,
             None => clean_name(name),
         };
+        let email = existing.map_or(normalized, |(stored, _, _)| stored);
         let n = tx.execute(
             "INSERT INTO contact_group_members (group_id, email, name, contact_id)
              SELECT id, ?2, ?3, ?4 FROM contact_groups WHERE id = ?1

@@ -949,4 +949,27 @@ pub const MIGRATIONS: &[&str] = &[
         message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE
     );
     "#,
+    // 62: Keep the delivery headers and outstanding local actions across UIDVALIDITY changes.
+    r#"
+    DROP TRIGGER messages_snooze_again;
+    DROP TRIGGER legacy_snoozes;
+    -- NULL means the client that fetched the header did not ask for Cc.
+    ALTER TABLE messages ADD COLUMN cc_json TEXT;
+    ALTER TABLE snoozed ADD COLUMN origins TEXT NOT NULL DEFAULT '[]';
+    ALTER TABLE snoozed_kept RENAME TO old_snoozes;
+    CREATE TABLE snoozed_kept (
+        folder_id INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+        message_id_header TEXT NOT NULL,
+        headers TEXT NOT NULL,
+        until INTEGER,
+        origins TEXT NOT NULL DEFAULT '[]',
+        wake INTEGER NOT NULL DEFAULT 0,
+        arrival INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (folder_id, message_id_header, headers)
+    ) WITHOUT ROWID;
+    INSERT INTO snoozed_kept (folder_id, message_id_header, headers, until)
+        SELECT folder_id, message_id_header, headers, until FROM old_snoozes;
+    DROP TABLE old_snoozes;
+    UPDATE folders SET sync_mark = NULL WHERE id IN (SELECT folder_id FROM snoozed_kept);
+    "#,
 ];

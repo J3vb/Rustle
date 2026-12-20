@@ -1,5 +1,6 @@
 //! Store a batch of IMAP headers and its high-water mark together.
 
+mod recovery;
 mod returns;
 
 use rusqlite::{OptionalExtension, params};
@@ -94,18 +95,7 @@ impl Store {
         let reset = matches!(old, Some(v) if v as u32 != uid_validity);
         if reset {
             crate::rules::detach_moves(&tx, folder)?;
-            // Only renumbering needs restoration. An ordinary removal (including a
-            // server-side move) ends the snooze no matter which folder syncs first.
-            tx.execute(
-                "INSERT INTO snoozed_kept (folder_id, message_id_header, headers, until)
-                 SELECT m.folder_id, m.message_id_header,
-                        json_array(m.subject, m.from_name, m.from_email, m.to_json, m.date, m.size), max(s.until)
-                 FROM snoozed s JOIN messages m ON m.id = s.message_id
-                 WHERE m.folder_id = ?1 AND m.message_id_header IS NOT NULL
-                 GROUP BY 1, 2, 3
-                 ON CONFLICT (folder_id, message_id_header, headers) DO UPDATE SET until = excluded.until",
-                [folder.0],
-            )?;
+            recovery::preserve(&tx, folder)?;
             let n = tx.execute("DELETE FROM messages WHERE folder_id = ?1", [folder.0])?;
             tx.execute(
                 "UPDATE folders SET uid_validity = ?2, highest_seen_uid = NULL, last_synced = NULL,
@@ -472,8 +462,8 @@ impl Store {
         Ok(())
     }
 
-    /// Only a sync that can return a report may consume the pending arrivals.
-    /// A concurrent watch and a full sync cannot both report the same delivery.
+    /// Without rules the report itself consumes the notice. With rules, keep
+    /// the delivery until a consumer has handled it, even across a restart.
     pub fn take_inbox_arrivals(&self, inboxes: &[FolderId]) -> Result<Vec<rustle_domain::MessageSummary>> {
         let mut mail = Vec::new();
         let pending = "SELECT EXISTS(SELECT 1 FROM pending_inbox_arrivals)";
@@ -483,12 +473,15 @@ impl Store {
         let mut conn = self.conn();
         let tx = write_tx(&mut conn)?;
         {
-            let mut take = tx.prepare(
-                "DELETE FROM pending_inbox_arrivals WHERE message_id IN (
-                     SELECT p.message_id FROM pending_inbox_arrivals p
-                     JOIN messages m ON m.id = p.message_id WHERE m.folder_id = ?1
-                 ) RETURNING message_id",
+            let mut pending = tx.prepare(
+                "SELECT p.message_id FROM pending_inbox_arrivals p
+                 JOIN messages m ON m.id = p.message_id WHERE m.folder_id = ?1 ORDER BY p.message_id",
             )?;
+            let mut has_rules = tx.prepare(
+                "SELECT EXISTS(SELECT 1 FROM rules r JOIN folders f ON r.account_id = f.account_id
+                 WHERE f.id = ?1 AND r.enabled)",
+            )?;
+            let mut finish = tx.prepare("DELETE FROM pending_inbox_arrivals WHERE message_id = ?1")?;
             let mut find = tx.prepare(&format!(
                 "SELECT {} FROM messages WHERE id = ?1 AND (flags & 8) = 0
                  AND folder_id IN (SELECT id FROM folders WHERE role = 'inbox')
@@ -497,11 +490,16 @@ impl Store {
                 crate::SUMMARY_COLUMNS
             ))?;
             for folder in inboxes {
-                let ids = take.query_map([folder.0], |row| row.get::<_, i64>(0))?;
-                for id in ids {
-                    if let Some(summary) = find.query_row([id?], crate::summary_row).optional()? {
+                let rules: bool = has_rules.query_row([folder.0], |r| r.get(0))?;
+                let rows = pending.query_map([folder.0], |row| row.get::<_, i64>(0))?;
+                for id in rows.collect::<rusqlite::Result<Vec<_>>>()? {
+                    if let Some(summary) = find.query_row([id], crate::summary_row).optional()? {
                         mail.push(summary);
+                        if rules {
+                            continue;
+                        }
                     }
+                    finish.execute([id])?;
                 }
             }
         }
@@ -539,15 +537,17 @@ impl Store {
             let mut known = tx.prepare("SELECT 1 FROM messages WHERE folder_id = ?1 AND uid = ?2")?;
             let mut stmt = tx.prepare(
                 // Never the id of a deleted mail (migration 34).
-                "INSERT INTO messages (id, folder_id, uid, subject, from_name, from_email, to_json, date, flags, size, message_id_header, has_attachments)
+                "INSERT INTO messages (id, folder_id, uid, subject, from_name, from_email, to_json, date, flags, size,
+                    message_id_header, has_attachments, cc_json)
                  VALUES ((SELECT max(coalesce((SELECT max(id) FROM messages), 0), last) + 1 FROM id_floors WHERE name = 'messages'),
-                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?13)
                  ON CONFLICT (folder_id, uid) DO UPDATE SET
                     subject = excluded.subject, from_name = excluded.from_name,
                     from_email = excluded.from_email, to_json = excluded.to_json,
-                    date = excluded.date,
+                    cc_json = excluded.cc_json, date = excluded.date,
                     flags = CASE
                         WHEN messages.flags_changed_at > unixepoch() - ?12 THEN messages.flags
+                        WHEN messages.id IN (SELECT message_id FROM pending_wakes) THEN excluded.flags & ~1
                         ELSE excluded.flags END,
                     size = excluded.size,
                     message_id_header = excluded.message_id_header,
@@ -572,6 +572,7 @@ impl Store {
                     m.message_id_header,
                     m.has_attachments,
                     LOCAL_FLAGS_WIN,
+                    serde_json::to_string(&m.cc).unwrap_or_else(|_| "[]".into()),
                 ])?;
                 if is_new {
                     let row = tx.last_insert_rowid();
@@ -605,6 +606,7 @@ impl Store {
                 "UPDATE folders SET highest_seen_uid = max(coalesce(highest_seen_uid, 0), ?2) WHERE id = ?1",
                 params![folder.0, last],
             )?;
+            recovery::restore(&tx, folder, false)?;
         }
         tx.commit()?;
         Ok(added)

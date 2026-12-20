@@ -363,6 +363,7 @@ mod tests {
                     subject: "x".into(),
                     from: None,
                     to: vec![],
+                    cc: Vec::new(),
                     date: 0,
                     flags: Default::default(),
                     size: 1,

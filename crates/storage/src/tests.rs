@@ -185,6 +185,7 @@ fn msg(uid: u32, date: i64, seen: bool) -> MessageHeaders {
         subject: format!("Subject {uid}"),
         from: Some(Address { name: Some("Sender".into()), email: "s@example.com".into() }),
         to: vec![Address { name: None, email: "me@example.com".into() }],
+        cc: Vec::new(),
         date,
         flags: Flags { seen, ..Default::default() },
         size: 1000 + uid,

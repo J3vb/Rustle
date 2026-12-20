@@ -126,38 +126,52 @@ fn raster(bytes: &[u8], budget: &mut Budget) -> Option<ImageType> {
             budget.pixels -= area;
             readable_png(bytes)
         }
-        ImageType::Gif => first_gif_frame(bytes).is_some(),
+        ImageType::Gif => complete_gif(bytes),
         ImageType::Jpeg | ImageType::Webp | ImageType::Bmp | ImageType::Tiff => true,
         _ => false,
     };
     usable.then_some(kind)
 }
 
-/// The logical screen size exists even in a GIF with no image. Skip palettes
-/// and extensions by length so a comma inside them cannot look like a frame.
-fn first_gif_frame(data: &[u8]) -> Option<&[u8]> {
-    let palette = |flags: u8| if flags & 0x80 == 0 { 0 } else { 6usize << (flags & 7) };
-    let mut rest = data.get(13 + palette(*data.get(10)?)..)?;
-    while rest.first() == Some(&0x21) {
-        rest = rest.get(2..)?;
-        loop {
-            let len = usize::from(*rest.first()?);
-            rest = rest.get(1 + len..)?;
-            if len == 0 {
-                break;
-            }
+/// Walk length-prefixed sub-blocks through their zero terminator. A complete
+/// first chunk alone is not enough for the image decoder to show the frame.
+fn after_blocks(mut data: &[u8]) -> Option<&[u8]> {
+    loop {
+        let len = usize::from(*data.first()?);
+        data = data.get(1 + len..)?;
+        if len == 0 {
+            return Some(data);
         }
     }
-    let descriptor = rest.get(..10)?;
-    if descriptor[0] != 0x2c || descriptor[5..7] == [0, 0] || descriptor[7..9] == [0, 0] {
-        return None;
+}
+
+/// A logical screen and a comment can exist without any image. Skip palettes
+/// and extensions by length, and require a trailer after the last block.
+fn complete_gif(data: &[u8]) -> bool {
+    let palette = |flags: u8| if flags & 0x80 == 0 { 0 } else { 6usize << (flags & 7) };
+    let Some(header) = data.get(..13) else { return false };
+    let mut next = data.get(13 + palette(header[10])..);
+    let mut frame = false;
+    while let Some(rest) = next {
+        match rest.first() {
+            Some(0x21) => next = rest.get(2..).and_then(after_blocks),
+            Some(0x2c) => {
+                let Some(descriptor) = rest.get(..10) else { return false };
+                if descriptor[5..7] == [0, 0] || descriptor[7..9] == [0, 0] {
+                    return false;
+                }
+                let Some(image) = rest.get(10 + palette(descriptor[9])..) else { return false };
+                if !matches!(image, [2..=8, 1..=255, ..]) {
+                    return false;
+                }
+                next = after_blocks(&image[1..]);
+                frame = true;
+            }
+            Some(0x3b) => return frame,
+            _ => return false,
+        }
     }
-    let image = rest.get(10 + palette(descriptor[9])..)?;
-    let len = usize::from(*image.get(1)?);
-    if !(2..=8).contains(image.first()?) || len == 0 {
-        return None;
-    }
-    image.get(2..2 + len)
+    false
 }
 
 /// A complete header and trailer can still surround unusable IDAT bytes.

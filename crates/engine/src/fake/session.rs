@@ -307,6 +307,7 @@ impl MailSession for FakeSession {
                 subject: h.subject,
                 from: h.from,
                 to: h.to,
+                cc: h.cc,
                 date: h.date.unwrap_or(0),
                 flags: Flags::from_imap(flags.iter().copied()),
                 size: raw.len() as u32,

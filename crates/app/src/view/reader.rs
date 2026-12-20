@@ -376,9 +376,10 @@ impl MailView {
         cx.notify();
     }
 
-    /// The mail was deleted or moved away (here or anywhere else) and no reply is being written.
+    /// A vanished original must not take its reply's Undo button with it.
+    /// Expiring the last button notifies the view and lets render_reader close it.
     fn reader_is_done(&self) -> bool {
-        self.reader && self.compose.is_none() && self.state.single_is_gone()
+        self.reader && self.compose.is_none() && !self.undo_send_showing() && self.state.single_is_gone()
     }
 
     /// This window deleted or moved its mail: the main window takes the row off its list

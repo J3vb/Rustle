@@ -123,6 +123,7 @@ mod tests {
             subject: subject.into(),
             from: Some(Address { name: None, email: "a@b.example".into() }),
             to: vec![],
+            cc: Vec::new(),
             date: 1_000 + uid as i64,
             flags: Flags::default(),
             size: 10,

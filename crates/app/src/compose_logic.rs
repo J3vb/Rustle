@@ -100,7 +100,7 @@ pub fn parse_aliases(text: &str, own: &str) -> Result<Vec<Address>, String> {
         let email = email_of(&entry);
         let ok = matches!(email.split_once('@'), Some((u, d)) if !u.is_empty() && d.contains('.') && !d.starts_with('.'))
             && !email.chars().any(|c| c.is_whitespace() || matches!(c, '<' | '>' | ',' | ';' | '"'));
-        if !ok {
+        if !ok || !is_address(&entry) {
             return Err(format!("\"{entry}\" is not an email address."));
         }
         if email == own.trim().to_lowercase() || out.iter().any(|a| a.email == email) {
@@ -402,7 +402,24 @@ pub fn to_server_draft(seed: &Seed, typed: &Typed) -> OutgoingDraft {
     // Only what the mail builder takes: one half-typed address ("anna@example.") must
     // not cost the whole copy.
     let ok = |e: &String| is_address(e) && rustle_protocol::smtp::parse_recipient(e).is_ok();
-    let usable = |text: &str| split_recipients(text).into_iter().filter(ok).collect::<Vec<_>>();
+    // A half-typed comment may contain a pasted separator. Only recover
+    // complete later recipients for the server copy. Send still rejects it.
+    let usable = |text: &str| {
+        let mut list = Vec::new();
+        for entry in split_recipients(text) {
+            if ok(&entry) {
+                list.push(entry);
+                continue;
+            }
+            let boundary = recipient_syntax(&entry).filter(|(_, c)| matches!(c, '(' | ')')).last();
+            if let Some((start, '(')) = boundary
+                && let Some((_, rest)) = entry[start..].split_once([',', ';', '\n'])
+            {
+                list.extend(split_recipients(rest).into_iter().filter(ok));
+            }
+        }
+        list
+    };
     draft_with(seed, typed, usable(&typed.to), usable(&typed.cc), usable(&typed.bcc))
 }
 
@@ -433,14 +450,19 @@ pub fn mentions_attachment(subject: &str, body: &str, tail: &str) -> bool {
         None => body,
     };
     let own = own.split_once(FORWARD_LINE).map_or(own, |(before, _)| before);
-    // The editor removes the configured signature. For a manually typed or edited
-    // signature, resume checking at the next paragraph below it.
+    // A manually typed signature can contain several paragraphs. Only an
+    // explicit postscript marks a return to the message, even on the next line.
     let (before, signed) = match own.strip_prefix("-- \n") {
         Some(signed) => ("", signed),
         None => own.split_once("\n-- \n").unwrap_or((own, "")),
     };
-    let postscript = signed.split_once("\n\n").map_or("", |(_, after)| after);
-    let lines = before.lines().chain(postscript.lines());
+    let postscript = signed.lines().skip_while(|line| {
+        let line = line.trim_start().to_ascii_lowercase();
+        !["p.s.", "p.s", "ps", "p.s.:", "ps:"].iter().any(|prefix| {
+            line.strip_prefix(*prefix).is_some_and(|s| s.is_empty() || s.starts_with(char::is_whitespace))
+        })
+    });
+    let lines = before.lines().chain(postscript);
     let text: String = std::iter::once(subject)
         .chain(lines.filter(|l| !l.trim_start().starts_with('>')))
         .collect::<Vec<_>>()
@@ -549,6 +571,9 @@ pub fn worth_suggesting(text: &str, found: Vec<Address>) -> Vec<Address> {
         .filter(|a| !present.contains(&a.email.to_lowercase()) && a.email.to_lowercase() != term.to_lowercase())
         .collect()
 }
+
+#[cfg(test)]
+mod recipient_tests;
 
 #[cfg(test)]
 mod tests {
@@ -829,38 +854,6 @@ mod tests {
         assert_eq!(split_recipients(&format!("{team}; a@example.org")), [team, "a@example.org"]);
         assert!(!is_address("Team (Support @ HQ <help@example.org>"));
         assert!(!is_address("Team (Support) a@example.org <help@example.org>"));
-    }
-
-    #[test]
-    fn an_unclosed_comment_must_not_erase_a_saved_alias_or_a_later_draft_recipient() {
-        let own = "me@example.org";
-        let pasted = "Shop (West <shop@example.org>, Me <me@example.org>";
-        assert!(parse_aliases(pasted, own).is_err());
-        let typed = Typed { to: "Team (Support, other@example.org".into(), ..Default::default() };
-        assert_eq!(to_server_draft(&Seed::default(), &typed).to, ["other@example.org"]);
-        assert!(to_draft(&Seed::default(), &typed).is_err());
-    }
-
-    #[test]
-    fn a_quote_in_a_comment_survives_smtp_recipient_parsing() {
-        let team = r#"Team (24" monitor) <help@example.org>"#;
-        let typed = Typed { to: format!("{team}, other@example.org"), ..Default::default() };
-        let seed = Seed::default();
-        assert_eq!(to_server_draft(&seed, &typed).to, [team, "other@example.org"]);
-        let mail = rustle_protocol::smtp::parse_recipient(team).unwrap();
-        assert_eq!(mail.email.to_string(), "help@example.org");
-        assert_eq!(mail.name.as_deref(), Some(r#"Team (24" monitor)"#));
-    }
-
-    #[test]
-    fn a_company_name_on_a_new_signature_paragraph_is_not_a_postscript() {
-        assert!(!mentions_attachment("", "Groet\n\n-- \nJan\n\nAttached Ltd.", ""));
-    }
-
-    #[test]
-    fn an_explicit_postscript_starts_even_without_a_blank_line() {
-        assert!(mentions_attachment("", "Groet\n\n-- \nJan\nP.S. zie bijlage", ""));
-        assert!(mentions_attachment("", "-- \nCompany\nPS: attached", ""));
     }
 
     #[test]

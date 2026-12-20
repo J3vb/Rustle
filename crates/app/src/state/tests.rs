@@ -12,6 +12,7 @@ fn headers(uid: u32, date: i64) -> MessageHeaders {
         subject: format!("s{uid}"),
         from: Some(Address { name: None, email: "a@b.c".into() }),
         to: vec![],
+        cc: Vec::new(),
         date,
         flags: Flags::default(),
         size: 1,

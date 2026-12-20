@@ -17,6 +17,8 @@ const COLUMNS: &str = "id, account_id, draft, source, state, attempts, last_erro
 pub const INTERRUPTED: &str =
     "Rustle was closed while this was being sent. It may have gone out: look in Sent before you send it again.";
 
+const UNDO_PENDING: &str = "The undo timer could not start. Choose Send now or Change.";
+
 type Row = (i64, i64, String, Option<String>, String, u32, Option<String>, i64, i64, i64);
 
 fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
@@ -85,6 +87,30 @@ fn take(conn: &Connection, id: OutboxId) -> Result<Option<OutboxItem>> {
     .transpose()
 }
 
+/// Undo freezes the bytes but keeps the identity used by the editor for an
+/// explicit re-pick. Match by the same order as prepare_outgoing, since even
+/// the original message may contain several parts with identical filenames.
+fn restore_source_paths(item: &OutboxItem, parts: &mut [DraftAttachment]) {
+    let draft = &item.draft;
+    let placements = match &item.source {
+        Some(editor) if editor.files == draft.files && editor.saved_attachments == draft.saved_attachments => {
+            editor.file_placements.as_slice()
+        }
+        // Without the editor fields, a mixed layout cannot be reconstructed.
+        _ if draft.files.is_empty() || draft.saved_attachments.is_empty() => &[],
+        _ => return,
+    };
+    let saved: Vec<_> = draft.saved_attachments.iter().map(|a| a.source_path.clone()).collect();
+    let files = draft.files.iter().cloned().map(Some).collect();
+    let paths = rustle_domain::merge_attachments(saved, files, placements);
+    // transfer_parts has verified the minimum part count. The remaining
+    // prefix came from the forwarded message and has no path on disk.
+    let originals = parts.len() - paths.len();
+    for (part, path) in parts[originals..].iter_mut().zip(paths) {
+        part.source_path = path.filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy() == part.filename));
+    }
+}
+
 /// Replace every mutable input with a reference to bytes owned by this draft.
 /// A migrated row with no snapshot needs an explicit choice in the editor.
 fn transfer_parts(
@@ -133,6 +159,7 @@ fn transfer_parts(
                 Ok(DraftAttachment { draft: id, position: r.get(0)?, filename: r.get(1)?, source_path: None })
             })?
             .collect::<rusqlite::Result<_>>()?;
+        restore_source_paths(item, &mut content.saved_attachments);
         crate::drafts::write_draft(tx, Some(id), item.account, &content, None)?;
     }
     Ok(id)
@@ -157,14 +184,46 @@ impl Store {
         source: Option<&DraftContent>,
         attachments: &[OutgoingAttachment],
     ) -> Result<OutboxId> {
+        let started = std::time::Instant::now();
+        let undo = draft.send_at.filter(|_| draft.undo_delay);
         let id = self.durable(|conn| {
             let tx = conn.unchecked_transaction()?;
             let id = insert_outbox(&tx, account, draft, source, attachments)?;
+            // A slow commit can outlast the entire grace period. No worker,
+            // including one on another connection, may claim this row yet.
+            if undo.is_some() {
+                tx.execute(
+                    "UPDATE outbox SET state = 'stopped', last_error = ?2 WHERE id = ?1",
+                    params![id.0, UNDO_PENDING],
+                )?;
+            }
             tx.commit()?;
             Ok(id)
         })?;
+        if let Some(deadline) = undo
+            && let Err(error) = self.start_undo_delay(id, deadline, started)
+        {
+            // The message is already durable. Keep it stopped for manual retry
+            // instead of asking the editor to submit a second copy.
+            tracing::error!(outbox = id.0, %error, "could not start undo delay");
+        }
         debug!(outbox = id.0, "message put in the outbox");
         Ok(id)
+    }
+
+    fn start_undo_delay(&self, id: OutboxId, deadline: i64, started: std::time::Instant) -> Result<()> {
+        let conn = self.conn();
+        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
+        let elapsed = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
+        let until = deadline.saturating_add(elapsed).max(0);
+        tx.execute(
+            "UPDATE outbox SET state = 'waiting', last_error = NULL, send_at = ?2,
+                               draft = json_set(draft, '$.send_at', ?2)
+             WHERE id = ?1 AND state = 'stopped' AND last_error = ?3",
+            params![id.0, until, UNDO_PENDING],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Read only the claimed message's bytes. A missing or incomplete snapshot

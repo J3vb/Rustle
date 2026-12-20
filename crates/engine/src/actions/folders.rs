@@ -503,7 +503,9 @@ impl Removal {
         if moved.windows(2).any(|p| p[0].1 == p[1].1) {
             return Ok(());
         }
-        let mut restored = Vec::with_capacity(moved.len());
+        // A returned UID must exceed every original UID, including those
+        // in later batches and outside the cached window.
+        let mut highest = moved.iter().map(|&(uid, _)| uid).max().unwrap_or(0);
         for chunk in moved.chunks(UIDS_PER_COMMAND) {
             self.require_leaf(s, &self.temporary).await?;
             let before = s.examine(&self.temporary).await?;
@@ -516,13 +518,19 @@ impl Removal {
             let Some(pairs) = confirmed_moves(&uids, receipt, before.uid_validity, before.uid_next) else {
                 return Ok(());
             };
-            // Both sequences are now keyed by the very same Trash UIDs.
+            if pairs.iter().any(|&(_, new)| new <= highest) {
+                return Ok(());
+            }
+            // Both sequences are keyed by the same Trash UIDs. Commit each
+            // confirmed command before another one can fail or lose its reply.
+            let mut restored = Vec::with_capacity(chunk.len());
             for (&(old, _), (_, new)) in chunk.iter().zip(pairs) {
                 restored.push((old, new));
+                highest = highest.max(new);
             }
+            store.restore_folder_uids(&self.source, &self.temporary, trash, &restored)?;
+            self.count.fetch_sub(chunk.len(), Ordering::SeqCst);
         }
-        store.restore_folder_uids(&self.source, &self.temporary, trash, &restored)?;
-        self.count.store(0, Ordering::SeqCst);
         Ok(())
     }
 

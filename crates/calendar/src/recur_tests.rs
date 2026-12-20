@@ -563,12 +563,10 @@ fn dense_months_keep_both_ends_and_report_the_limit() {
 
 #[test]
 fn the_agenda_keeps_the_tail_of_a_range_override_after_fall_back() {
-    let events = cal(
-        "BEGIN:VEVENT\nUID:night\nDTSTART;TZID=Europe/Brussels:20261021T003000\n\
+    let events = cal("BEGIN:VEVENT\nUID:night\nDTSTART;TZID=Europe/Brussels:20261021T003000\n\
          DURATION:PT1H\nRRULE:FREQ=DAILY;COUNT=5\nEND:VEVENT\n\
          BEGIN:VEVENT\nUID:night\nRECURRENCE-ID;RANGE=THISANDFUTURE;TZID=Europe/Brussels:20261022T003000\n\
-         DTSTART;TZID=Europe/Brussels:20261022T003000\nDURATION:P1D\nEND:VEVENT",
-    );
+         DTSTART;TZID=Europe/Brussels:20261022T003000\nDURATION:P1D\nEND:VEVENT");
     let (from, to) = month(2026, 10);
     let grid = expand(&events, from, to, &BRUSSELS);
     let last = grid.last().unwrap();

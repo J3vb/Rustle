@@ -59,9 +59,23 @@ fn day_name(day: NaiveDate, today: NaiveDate) -> String {
 }
 
 impl Reminder {
-    /// What the store remembers once this one is dismissed.
+    /// Graph also keeps its local resource aliases for sync and upgrade compatibility.
     pub fn key(&self) -> String {
+        if self.previous_event.is_none()
+            && let Some(key) = self.utc_key(&self.event)
+        {
+            return key;
+        }
         self.key_for(&self.event)
+    }
+
+    // Only anchored occurrences have an absolute identity. Floating appointments and
+    // all-day events must follow the local clock. Keep the start readable by cleanup.
+    fn utc_key(&self, event: &str) -> Option<String> {
+        let (start, _) = self.utc_bounds?;
+        let at = self.at_utc?;
+        let (id, _) = event.rsplit_once('|')?;
+        Some(format!("{id}|{}|{}", start.format("%Y%m%dT%H%M"), at.format("%Y%m%dT%H%M%SZ")))
     }
 
     /// Either identifier can disappear on a later Graph sync.
@@ -71,12 +85,19 @@ impl Reminder {
     }
 
     fn keys(&self) -> impl Iterator<Item = String> + '_ {
-        self.identities().map(move |event| self.key_for(event))
+        self.identities().flat_map(move |event| {
+            let utc = self.utc_key(event);
+            let local = (utc.is_none() || self.previous_event.is_some()).then(|| self.key_for(event));
+            utc.into_iter().chain(local)
+        })
     }
 
-    // 0.3.0 used the resource ID and neither timestamp carried an autumn-hour suffix.
+    // Older versions saved display times. Graph 0.3.0 used the resource ID without
+    // either autumn-hour suffix. Upgrade these keys when the same local time is seen.
     fn legacy_key(&self) -> Option<String> {
-        let old = self.previous_event.as_deref()?;
+        let Some(old) = self.previous_event.as_deref() else {
+            return self.utc_bounds.map(|_| self.key_for(&self.event));
+        };
         let event = old.strip_suffix("#2").unwrap_or(old);
         Some(format!("{event}|{}", self.at.format("%Y%m%dT%H%M")))
     }
@@ -211,7 +232,6 @@ pub fn find_for_plan(store: &Store, zone: &DisplayZone, now: NaiveDateTime, mut 
         warn!(error = %e, "could not read calendars for the reminders");
         Vec::new()
     });
-    let from = now - Duration::days(1);
     let instant = zone.to_utc(now);
     let mut out = Vec::new();
     // Web calendars never remind: their text comes from someone else's web server.
@@ -235,7 +255,7 @@ pub fn find_for_plan(store: &Store, zone: &DisplayZone, now: NaiveDateTime, mut 
         }
         let alarmed = series.iter().filter(|(_, events)| events.iter().any(|e| !e.alarms.is_empty()));
         for (old, occ) in alarmed.flat_map(|((_, old), events)| {
-            let plan = rustle_calendar::expand_for_reminders(events, from, horizon(events, now), zone);
+            let plan = rustle_calendar::expand_for_reminders(events, now, horizon(events, now), zone);
             tidy &= !plan.truncated;
             plan.occurrences.into_iter().map(move |occ| (old, occ))
         }) {

@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 
 use rusqlite::params;
-use rustle_domain::{AccountId, Folder, FolderId, MessageSummary, Rule, RuleAction, RuleField, RuleId};
+use rustle_domain::{
+    AccountId, Folder, FolderId, MessageId, MessageSummary, NewMail, Rule, RuleAction, RuleField, RuleId,
+};
 
 use crate::{Result, SUMMARY_COLUMNS, Store, StoreError, summary_row, write_tx};
 
@@ -13,6 +15,13 @@ pub(crate) fn detach_moves(tx: &rusqlite::Transaction<'_>, folder: FolderId) -> 
     tx.execute(
         "UPDATE rules SET enabled = 0, detached_path = (SELECT path FROM folders WHERE id = ?1),
                 folder_id = NULL WHERE action = 'move' AND folder_id = ?1",
+        [folder.0],
+    )?;
+    // Trash rules name a role. Both a sync and a live destination check
+    // must pause them if that account's Trash mailbox changes generation.
+    tx.execute(
+        "UPDATE rules SET enabled = 0 WHERE action = 'trash'
+         AND account_id = (SELECT account_id FROM folders WHERE id = ?1 AND role = 'trash')",
         [folder.0],
     )?;
     Ok(())
@@ -39,7 +48,79 @@ fn action_from(name: &str, folder: Option<i64>) -> Option<RuleAction> {
     })
 }
 
+/// The watch, full sync and refresh share one engine connection. A temporary
+/// claim excludes other consumers without consuming durable work on cancellation.
+struct ArrivalClaims {
+    store: Store,
+    ids: Vec<MessageId>,
+}
+
+impl ArrivalClaims {
+    fn release(&self) -> Result<()> {
+        let conn = self.store.conn();
+        let mut release = conn.prepare("DELETE FROM temp.running_rules WHERE message_id = ?1")?;
+        for id in &self.ids {
+            release.execute([id.0])?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ArrivalClaims {
+    fn drop(&mut self) {
+        if let Err(e) = self.release() {
+            tracing::warn!(error = %e, "could not release rule claims");
+        }
+    }
+}
+
 impl Store {
+    /// A report can be stale by the time its rules run. Only accept pending
+    /// deliveries, notices without rules, or explicit retries of refused moves.
+    pub fn claim_rule_arrivals(
+        &self,
+        account: AccountId,
+        arrivals: &mut Vec<NewMail>,
+        retries: &[MessageId],
+    ) -> Result<impl Drop + use<>> {
+        let mut conn = self.conn();
+        let tx = write_tx(&mut conn)?;
+        tx.execute_batch("CREATE TEMP TABLE IF NOT EXISTS running_rules (message_id INTEGER PRIMARY KEY)")?;
+        let mut ids = Vec::new();
+        {
+            let mut claim = tx.prepare(
+                "INSERT OR IGNORE INTO temp.running_rules (message_id)
+                 SELECT m.id FROM messages m JOIN folders f ON m.folder_id = f.id
+                 WHERE m.id = ?1 AND f.id = ?2 AND f.account_id = ?3 AND f.role = 'inbox'
+                 AND (?4 OR EXISTS (SELECT 1 FROM pending_inbox_arrivals WHERE message_id = m.id)
+                         OR NOT EXISTS (SELECT 1 FROM rules WHERE account_id = ?3 AND enabled))",
+            )?;
+            for n in std::mem::take(arrivals) {
+                let retry = retries.contains(&n.message);
+                if claim.execute(params![n.message.0, n.folder.0, account.0, retry])? == 1 {
+                    ids.push(n.message);
+                    arrivals.push(n);
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(ArrivalClaims { store: self.clone(), ids })
+    }
+
+    /// Acknowledge only processed deliveries and non-repeatable MOVE commands.
+    pub fn finish_inbox_arrivals(&self, ids: impl IntoIterator<Item = MessageId>) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = write_tx(&mut conn)?;
+        {
+            let mut finish = tx.prepare("DELETE FROM pending_inbox_arrivals WHERE message_id = ?1")?;
+            for id in ids {
+                finish.execute([id.0])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Manual rules walk the visible mail in descending UID order. An offset would
     /// skip rows after an earlier batch moved mail out of this folder.
     pub fn rule_batch(&self, folder: &Folder, through: u32, limit: u32) -> Result<Vec<MessageSummary>> {
@@ -128,14 +209,6 @@ impl Store {
             |r| r.get::<_, bool>(0),
         )? {
             detach_moves(&tx, dest.id)?;
-            // Trash actions store the role, not the folder id. Until the user
-            // reviews a changed Trash mailbox, these rules must pause too.
-            if dest.role == Some(rustle_domain::FolderRole::Trash) {
-                tx.execute(
-                    "UPDATE rules SET enabled = 0 WHERE account_id = ?1 AND action = 'trash'",
-                    [dest.account_id.0],
-                )?;
-            }
         }
         tx.commit()?;
         Ok(())

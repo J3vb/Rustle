@@ -186,6 +186,7 @@ mod tests {
             subject: subject.into(),
             from: None,
             to: Vec::new(),
+            cc: Vec::new(),
             date: uid as i64 * 100,
             flags: Flags::default(),
             size: 100,

@@ -145,3 +145,38 @@ async fn renumbering_restores_a_unique_delivery_without_message_id() {
     assert_eq!(due[0], s.first_inbox_message().id);
     assert!(s.store.has_pending_wake(due[0]).unwrap());
 }
+
+#[tokio::test]
+async fn an_unchanged_folder_keeps_recovering_one_older_page_at_a_time() {
+    let s = setup();
+    let options = SyncOptions { initial_window: 2, ..Default::default() };
+    let oldest = s.server.deliver("INBOX", "Oldest", "a@example.org", 1);
+    s.sync_with(&options).await;
+    s.store.snooze(&[s.first_inbox_message().id], 500).unwrap();
+    for date in 2..=9 {
+        s.server.deliver("INBOX", "Newer", "b@example.org", date);
+    }
+
+    s.server.reset_uid_validity("INBOX");
+    s.server.take_headers_fetched();
+    for count in [4, 2, 2, 1] {
+        assert!(s.sync_with(&options).await.new_mail.is_empty());
+        assert_eq!(s.server.take_headers_fetched(), count);
+    }
+    let due = s.store.take_due_snoozes(500).unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(s.store.message_summary(due[0]).unwrap().unwrap().uid, oldest);
+}
+
+#[tokio::test]
+async fn a_missing_message_id_does_not_allow_guessing_between_copies() {
+    let s = setup();
+    s.server.deliver_without_id("INBOX", "Receipt", "a@example.org", 100);
+    s.sync().await;
+    s.store.snooze(&[s.first_inbox_message().id], 500).unwrap();
+    s.server.deliver_without_id("INBOX", "Receipt", "a@example.org", 100);
+    s.server.reset_uid_validity("INBOX");
+    s.sync().await;
+    assert!(s.store.take_due_snoozes(500).unwrap().is_empty());
+    assert_eq!(s.store.count_messages(s.inbox().id).unwrap(), 2);
+}

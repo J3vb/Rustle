@@ -647,6 +647,7 @@ pub struct MessageHeaders {
     pub subject: String,
     pub from: Option<Address>,
     pub to: Vec<Address>,
+    pub cc: Vec<Address>,
     pub date: i64,
     pub flags: Flags,
     pub size: u32,

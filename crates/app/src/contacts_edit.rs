@@ -5,6 +5,7 @@ use gpui::prelude::*;
 use gpui::{
     ClickEvent, Context, Entity, Focusable, FontWeight, KeyDownEvent, MouseButton, SharedString, Window, div, px,
 };
+use rustle_storage::vault::ContactEdits;
 use rustle_storage::{Group, Person, Store, clean_email};
 use tracing::{info, warn};
 
@@ -198,28 +199,52 @@ impl ContactsView {
         changed(&form.name, &form.original_name) || changed(&form.emails, &form.original_emails)
     }
 
-    /// Drop the form and its input history, including when a backup fails.
+    /// Drop the form and clear the group inputs and their undo history even if sealing fails.
     pub(crate) fn take_contact_edits(
         &mut self,
         key: Option<&rustle_storage::DbKey>,
-        cx: &gpui::App,
+        cx: &mut Context<Self>,
     ) -> (Option<rustle_storage::vault::LockedContact>, bool) {
         let dirty = self.has_unsaved_contact(cx);
-        let Some(form) = self.own.form.take().filter(|_| dirty) else { return (None, false) };
-        let name = form.name.read(cx).text();
-        let addresses = form.emails.read(cx).text();
-        let saved = key.and_then(|key| key.lock_contact(form.id, name, addresses).ok());
+        let form = self.own.form.take().filter(|_| dirty).map(|f| {
+            let name = f.name.read(cx).text().to_owned();
+            let addresses = f.emails.read(cx).text().to_owned();
+            (f.id, name, addresses)
+        });
+        let mut new_group = String::new();
+        if self.own.naming_group {
+            new_group = self.own.new_group.read(cx).text().to_owned();
+        }
+        let addr = self.own.member.read(cx).text();
+        let member = self.own.group().filter(|_| !addr.is_empty()).map(|g| (g.id, g.name.clone(), addr.to_owned()));
+        self.own.new_group.update(cx, |input, cx| input.set_text("", cx));
+        self.own.member.update(cx, |input, cx| input.set_text("", cx));
+        if form.is_none() && new_group.is_empty() && member.is_none() {
+            return (None, false);
+        }
+        let edits = ContactEdits { form, new_group, member };
+        let saved = key.and_then(|key| key.lock_contact_edits(&edits).ok());
         let lost = saved.is_none();
         (saved, lost)
     }
 
-    pub(crate) fn restore_contact_edits(
-        &mut self,
-        edits: (Option<i64>, String, String),
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let (id, name, addresses) = edits;
+    pub(crate) fn restore_contact_edits(&mut self, edits: ContactEdits, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((id, group, address)) = edits.member {
+            self.state.set_show(Show::Groups);
+            if let Some(ix) = self.own.groups.iter().position(|g| g.id == id && g.name == group) {
+                self.own.select_group(Some(ix), cx);
+                self.own.member.update(cx, |input, cx| input.set_text(address, cx));
+                window.focus(&self.own.member.focus_handle(cx), cx);
+            } else {
+                self.own.error = Some(format!("Group {group} changed. Add {address} again to the correct group."));
+            }
+        }
+        if !edits.new_group.is_empty() {
+            self.own.new_group.update(cx, |input, cx| input.set_text(edits.new_group, cx));
+            self.own.naming_group = true;
+            window.focus(&self.own.new_group.focus_handle(cx), cx);
+        }
+        let Some((id, name, addresses)) = edits.form else { return cx.notify() };
         self.open_form(id, window, cx);
         if self.own.form.is_none() {
             // Keep the text accessible even if the original contact is no longer available.
@@ -444,7 +469,7 @@ impl ContactsView {
             let inside: Vec<String> = g
                 .members
                 .iter()
-                .filter(|(_, e)| p.emails.contains(e) && g.linked.get(e).copied() == contact)
+                .filter(|(_, e)| p.emails.contains(&e.to_lowercase()) && g.linked.get(e).copied() == contact)
                 .map(|(_, e)| e.clone())
                 .collect();
             let member = !inside.is_empty();
@@ -765,7 +790,8 @@ impl ContactsView {
                 .py(px(26.))
                 .text_sm()
                 .text_color(Theme::muted())
-                .child("No groups yet. New group, on the left, makes one.");
+                .child("No groups yet. New group, on the left, makes one.")
+                .when_some(self.own.error.clone(), |d, e| d.child(div().text_color(Theme::error()).child(e)));
         };
         let (id, empty) = (g.id, g.members.is_empty());
         let sure = self.own.confirm == Some(Confirm::Group(id));

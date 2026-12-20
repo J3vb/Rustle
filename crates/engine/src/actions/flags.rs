@@ -50,7 +50,8 @@ impl<'a> FlagTarget<'a> {
         let mut uids = Vec::with_capacity(ids.len());
         for id in ids {
             let Some((_, loc)) = current.get(id) else {
-                return Err(EngineError::Invalid("Message disappeared while waiting for the server.".into()));
+                // An expunge does not invalidate the other rows in this mailbox.
+                continue;
             };
             if loc.folder != self.folder || loc.uid_validity != self.validity || loc.folder_path != self.path {
                 return Err(EngineError::Invalid("Message changed folders. Sync and try again.".into()));
@@ -484,6 +485,9 @@ impl SessionPool {
                             let target = FlagTarget::message(&store, server, &loc);
                             target.open(s).await?;
                             let uids = target.current_uids(&[message])?;
+                            if uids.is_empty() {
+                                return Err(EngineError::Invalid("Message disappeared while waiting for STORE.".into()));
+                            }
                             s.store_flags(&uids, &add, &remove).await
                         })
                     })
@@ -580,6 +584,8 @@ impl SessionPool {
 pub struct BulkFlagReport {
     /// Messages whose flags are now different.
     pub changed: usize,
+    /// Cached rows actually changed, for counting rule matches across several actions.
+    pub(crate) changed_ids: Vec<MessageId>,
     /// The first folder that failed, if any. Its messages keep their old flags.
     pub error: Option<EngineError>,
     pub accounts: Vec<AccountId>,
@@ -598,6 +604,7 @@ pub struct StartedBulkFlags {
 /// Which mails a bulk change is for. Looked up when the change is shown, in line.
 pub(super) enum BulkMails {
     These(Vec<MessageId>),
+    Rule(Vec<MessageId>),
     UnreadIn(rustle_domain::FolderId),
 }
 
@@ -607,6 +614,12 @@ impl SessionPool {
     pub async fn set_flags_many(&self, messages: &[MessageId], change: FlagChange) -> BulkFlagReport {
         let started = self.start_flags_many(messages, change);
         self.send_flags_many(started).await
+    }
+
+    /// A cancelled automatic rule will be retried. Until STORE succeeds, the
+    /// cached flag must not make that retry look like a no-op.
+    pub(crate) async fn set_rule_flags(&self, ids: Vec<MessageId>, change: FlagChange) -> BulkFlagReport {
+        self.send_flags_many(self.start_bulk(BulkMails::Rule(ids), change)).await
     }
 
     /// The first half of [`Self::set_flags_many`], without waiting (see [`Self::start_flags`]):
@@ -625,6 +638,7 @@ impl SessionPool {
         &self,
         on_its_way: &mut OnItsWay,
         messages: &[MessageId],
+        optimistic: bool,
         error: &mut Option<EngineError>,
     ) -> Vec<(MessageLocation, Vec<Changed>)> {
         let took = std::time::Instant::now();
@@ -656,7 +670,9 @@ impl SessionPool {
                     continue;
                 }
                 added.push((*id, loc.folder, before));
-                to_write.push((*id, after));
+                if optimistic {
+                    to_write.push((*id, after));
+                }
                 let entry = (*id, differs);
                 match groups.iter_mut().find(|(l, _)| l.folder == loc.folder) {
                     Some((_, list)) => list.push(entry),
@@ -744,8 +760,9 @@ impl SessionPool {
             on_its_way.show_turn().await;
             let mut error = None;
             let mut older = None;
+            let optimistic = !matches!(&mails, BulkMails::Rule(_));
             let messages = match mails {
-                BulkMails::These(ids) => ids,
+                BulkMails::These(ids) | BulkMails::Rule(ids) => ids,
                 // A mail shown read only because a "read" is still on its way is in it
                 // too: should that one fail, this one still makes it read.
                 BulkMails::UnreadIn(folder) => {
@@ -761,7 +778,7 @@ impl SessionPool {
                     })
                 }
             };
-            let groups = self.show_flags_many(&mut on_its_way, &messages, &mut error);
+            let groups = self.show_flags_many(&mut on_its_way, &messages, optimistic, &mut error);
             on_its_way.shown();
             let mut accounts: Vec<AccountId> = groups.iter().map(|(loc, _)| loc.account).collect();
             if let Some((folder, _)) = &older {
@@ -805,7 +822,10 @@ impl SessionPool {
                                     target.open(s).await?;
                                     for chunk in ids[sent_uids.load(SeqCst)..].chunks(UIDS_PER_COMMAND) {
                                         let uids = target.current_uids(chunk)?;
-                                        s.store_flags(&uids, &add, &remove).await?;
+                                        if !uids.is_empty() {
+                                            s.store_flags(&uids, &add, &remove).await?;
+                                        }
+                                        // Advance by input rows, including those expunged while we waited.
                                         sent_uids.fetch_add(chunk.len(), SeqCst);
                                     }
                                     Ok(())
@@ -861,7 +881,6 @@ impl SessionPool {
 
     /// The server took the change for `list` (in `loc`): store it here as it is now.
     fn keep_taken(&self, on_its_way: &OnItsWay, loc: &MessageLocation, list: &[Changed], report: &mut BulkFlagReport) {
-        report.changed += list.iter().filter(|c| c.1).count();
         let ids: Vec<MessageId> = list.iter().map(|c| c.0).collect();
         {
             let mut all = on_its_way.all();
@@ -870,8 +889,12 @@ impl SessionPool {
                 Default::default()
             });
             let mut updates = Vec::with_capacity(list.len());
-            for (id, ..) in list {
+            for (id, changed) in list {
                 if let Some(&now) = current.get(id) {
+                    if *changed {
+                        report.changed += 1;
+                        report.changed_ids.push(*id);
+                    }
                     let mine = OnItsWay::mine_alone_locked(&all, on_its_way.number, *id, on_its_way.change);
                     updates.push((*id, mine.apply(now)));
                 }

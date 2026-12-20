@@ -73,13 +73,30 @@ impl Way {
     }
 }
 
+// Match a DNS name in its Unicode or ASCII form without changing the address
+// configured for sending. Keep the existing case-insensitive local-part rule.
+fn same_delivery_address(alias: &str, recipient: &str) -> bool {
+    let alias = alias.trim().to_lowercase();
+    let recipient = recipient.trim().to_lowercase();
+    if alias == recipient {
+        return true;
+    }
+    let (Some((a, first)), Some((b, second))) = (alias.rsplit_once('@'), recipient.rsplit_once('@')) else {
+        return false;
+    };
+    if a != b || first.contains('%') || second.contains('%') {
+        return false;
+    }
+    matches!(
+        (url::Host::parse(first), url::Host::parse(second)),
+        (Ok(url::Host::Domain(x)), Ok(url::Host::Domain(y))) if x == y
+    )
+}
+
 fn delivery_alias(aliases: &[Address], to: &[Address], cc: &[Address]) -> Option<Address> {
     to.iter()
         .chain(cc)
-        .find_map(|recipient| {
-            let email = recipient.email.trim().to_lowercase();
-            aliases.iter().find(|alias| alias.email.trim().to_lowercase() == email)
-        })
+        .find_map(|r| aliases.iter().find(|a| same_delivery_address(&a.email, &r.email)))
         .cloned()
 }
 
@@ -168,7 +185,10 @@ impl MailView {
                 };
                 let cc = match &self.state.body {
                     crate::state::BodyView::Ready(open, body) if *open == id => body.cc.as_slice(),
-                    _ => &[],
+                    _ => {
+                        self.state.status = Status::Error("Reopen the original mail to unsubscribe.".into());
+                        return;
+                    }
                 };
                 let draft = OutgoingDraft {
                     from: delivery_alias(&aliases, &message.to, cc),

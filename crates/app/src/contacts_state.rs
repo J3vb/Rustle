@@ -90,6 +90,17 @@ impl ContactsState {
             let matches = self.shown.iter().enumerate().filter(|(_, p)| same(p));
             if let Some((ix, _)) = matches.min_by_key(|(_, p)| p.name != old.name) {
                 self.selected = Some(ix);
+            } else if old.own.is_none() && !old.books.is_empty() {
+                // A sync can merge another card into the selected person. Only
+                // follow a unique row retaining all original books and addresses.
+                let mut joined = self.shown.iter().enumerate().filter(|(_, p)| {
+                    p.own.is_none()
+                        && old.books.iter().all(|book| p.books.contains(book))
+                        && old.emails.iter().all(|email| p.emails.contains(email))
+                });
+                if let (Some((ix, _)), None) = (joined.next(), joined.next()) {
+                    self.selected = Some(ix);
+                }
             }
         }
     }
@@ -208,9 +219,10 @@ impl ContactsState {
 
     /// Offer every local card for a shared address, independent of the current list filter.
     pub fn local_contacts(&self, email: &str) -> impl Iterator<Item = (i64, &Person)> {
+        let email = email.to_lowercase();
         self.people.all.iter().filter_map(move |p| {
             let id = p.own?;
-            p.emails.iter().any(|e| e == email).then_some((id, p))
+            p.emails.contains(&email).then_some((id, p))
         })
     }
 
@@ -242,6 +254,7 @@ pub(crate) mod tests {
             subject: format!("Subject {uid}"),
             from: Some(from),
             to: vec![to],
+            cc: Vec::new(),
             date: 1_797_000_000 + uid as i64,
             flags: Default::default(),
             size: 100,

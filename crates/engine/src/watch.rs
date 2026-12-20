@@ -156,19 +156,20 @@ impl Watcher {
             // gets its notice).
             let mut pending = report.take_arrivals();
             let mut rounds = 0;
+            let mut retry = Vec::new();
             while !pending.is_empty() {
                 rounds += 1;
                 let new = std::mem::take(&mut pending);
-                let (keep, done) = if rounds <= RULE_ROUNDS {
-                    crate::rules::on_new_mail(&self.store, &self.rules, account, new.clone()).await
-                } else {
-                    let keep = new
-                        .iter()
-                        .filter(|m| self.store.message_flags(m.message).is_ok_and(|f| !f.seen && !f.deleted))
-                        .cloned()
-                        .collect();
-                    (keep, Default::default())
-                };
+                let (keep, done) = crate::rules::on_arrivals(
+                    &self.store,
+                    &self.rules,
+                    account,
+                    new.clone(),
+                    &retry,
+                    rounds <= RULE_ROUNDS,
+                )
+                .await;
+                retry.clear();
                 let mut fatal_err: Option<EngineError> = None;
                 // On the watch's own connection: no extra login. When rules refreshed another
                 // folder, loop back to re-sync the Inbox before IDLE so mail arriving in the
@@ -208,7 +209,8 @@ impl Watcher {
                 // A failed move keeps its original row now. If a new delivery already
                 // requires another rules pass, include definitively refused moves once more.
                 if !pending.is_empty() && rounds < RULE_ROUNDS {
-                    pending.extend(new.into_iter().filter(|n| done.retry.contains(&n.message)));
+                    retry = done.retry;
+                    pending.extend(new.into_iter().filter(|n| retry.contains(&n.message)));
                 }
                 if done.acted > 0 || !done.refresh.is_empty() {
                     let _ = self.events.send(Event::FoldersRefreshed { account }).await;

@@ -8,7 +8,7 @@ use crate::{Result, Store, write_tx};
 
 /// Make the wake visible and durable in the same transaction that consumes
 /// the timer. A failed STORE will restore this unread state.
-fn wake(tx: &rusqlite::Transaction<'_>, ids: &[MessageId]) -> Result<()> {
+pub(crate) fn wake(tx: &rusqlite::Transaction<'_>, ids: &[MessageId]) -> Result<()> {
     let mut pending = tx.prepare("INSERT OR IGNORE INTO pending_wakes (message_id) VALUES (?1)")?;
     let mut unread =
         tx.prepare("UPDATE messages SET flags = flags & ~1, flags_changed_at = unixepoch() WHERE id = ?1")?;
@@ -65,7 +65,7 @@ impl Store {
         {
             let mut stmt = tx.prepare(
                 "INSERT INTO snoozed (message_id, until) VALUES (?1, ?2)
-                 ON CONFLICT (message_id) DO UPDATE SET until = ?2",
+                 ON CONFLICT (message_id) DO UPDATE SET until = ?2, origins = '[]'",
             )?;
             let mut cancel = tx.prepare("DELETE FROM pending_wakes WHERE message_id = ?1")?;
             for id in ids {
@@ -77,35 +77,18 @@ impl Store {
         Ok(())
     }
 
-    /// End exactly the timer shown by "Back now". A UIDVALIDITY reset can replace the
-    /// row. Only a unique copy with the same delivery headers in this folder can take
-    /// its place. Check and consume it in the same transaction as the unread update.
+    /// A stale button can only follow the same timer through a recorded reset.
+    /// An ordinary deletion or a new timer cannot transfer that right to another copy.
     pub fn unsnooze_row(&self, mail: &MessageSummary, until: i64) -> Result<Option<MessageId>> {
         let mut conn = self.conn();
         let tx = write_tx(&mut conn)?;
-        let from = mail.from.as_ref();
         let id = tx
             .query_row(
-                "DELETE FROM snoozed WHERE until = ?1 AND message_id = coalesce(
-                     (SELECT id FROM messages WHERE id = ?2 AND folder_id = ?3),
-                     (SELECT min(id) FROM messages
-                      WHERE folder_id = ?3 AND message_id_header = ?4 AND trim(message_id_header) != ''
-                        AND subject = ?5 AND from_name IS ?6 AND from_email IS ?7 AND to_json = ?8
-                        AND date = ?9 AND size = ?10 AND NOT EXISTS (SELECT 1 FROM messages WHERE id = ?2)
-                      GROUP BY folder_id HAVING count(*) = 1)
-                 ) RETURNING message_id",
-                params![
-                    until,
-                    mail.id.0,
-                    mail.folder_id.0,
-                    mail.message_id_header,
-                    mail.subject,
-                    from.and_then(|a| a.name.as_deref()),
-                    from.map(|a| a.email.as_str()),
-                    serde_json::to_string(&mail.to).ok(),
-                    mail.date,
-                    mail.size,
-                ],
+                "DELETE FROM snoozed WHERE until = ?1
+                 AND (message_id = ?2 OR EXISTS (SELECT 1 FROM json_each(origins) WHERE value = ?2))
+                 AND EXISTS (SELECT 1 FROM messages WHERE id = snoozed.message_id AND folder_id = ?3)
+                 RETURNING message_id",
+                params![until, mail.id.0, mail.folder_id.0],
                 |r| r.get(0).map(MessageId),
             )
             .optional()?;
@@ -151,15 +134,6 @@ impl Store {
             wake(&tx, &due)?;
         }
         tx.execute("DELETE FROM snoozed WHERE until <= ?1", [now])?;
-        // A reset clears last_synced. Until the folder is rebuilt, even an
-        // overdue timer may still find its mail in the next batch of headers.
-        tx.execute(
-            "DELETE FROM snoozed_kept WHERE until <= ?1 AND EXISTS (
-                 SELECT 1 FROM folders f WHERE f.id = snoozed_kept.folder_id
-                     AND f.last_synced IS NOT NULL AND f.older_on_server = 0
-             )",
-            [now],
-        )?;
         tx.commit()?;
         Ok(due)
     }
@@ -196,6 +170,7 @@ mod tests {
                 subject: format!("Mail {uid}"),
                 from: Some(Address { name: None, email: "a@example.com".into() }),
                 to: Vec::new(),
+                cc: Vec::new(),
                 date: i64::from(uid) * 100,
                 flags: Flags::default(),
                 size: 10,
@@ -253,6 +228,7 @@ mod tests {
             subject: format!("Mail {n}"),
             from: Some(Address { name: None, email: "a@example.com".into() }),
             to: Vec::new(),
+            cc: Vec::new(),
             date: i64::from(n) * 100,
             flags: Flags::default(),
             size: 10,
@@ -409,6 +385,32 @@ mod tests {
         store.snooze(&[rows[0].1], 200).unwrap();
         assert_eq!(store.unsnooze_row(&old, 200).unwrap(), None);
         assert!(!store.has_pending_wake(rows[0].1).unwrap());
+    }
+
+    #[test]
+    fn pre_cc_timers_wait_for_a_complete_and_unambiguous_refetch() {
+        let (store, inbox, _) = store_with_three();
+        // These are the six fields kept by migration 60. There was no Cc in the cache.
+        store
+            .conn()
+            .execute(
+                "INSERT INTO snoozed_kept (folder_id, message_id_header, headers, until)
+                 SELECT folder_id, message_id_header,
+                        json_array(subject, from_name, from_email, to_json, date, size), 500
+                 FROM messages WHERE folder_id = ?1 AND uid IN (1, 2)",
+                [inbox.0],
+            )
+            .unwrap();
+        store.delete_uids(inbox, &[1, 2]).unwrap();
+        let unique = store.upsert_messages(inbox, &[mail(11, 1), mail(12, 2)]).unwrap()[0].1;
+        store.set_older_on_server(inbox, 1).unwrap();
+        store.mark_folder_synced(inbox).unwrap();
+        assert!(store.snoozed().unwrap().is_empty());
+        let mut copy = mail(10, 2);
+        copy.cc.push(Address { name: None, email: "copy@example.org".into() });
+        store.upsert_messages(inbox, &[copy]).unwrap();
+        store.set_older_on_server(inbox, 0).unwrap();
+        assert_eq!(store.take_due_snoozes(500).unwrap(), [unique]);
     }
 
     #[test]

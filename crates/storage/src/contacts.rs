@@ -353,7 +353,7 @@ fn all_people(conn: &rusqlite::Connection, cards: Vec<Card>) -> Result<Vec<Perso
             AND rustle_lower(email) NOT IN (
                 SELECT rustle_lower(j.value ->> 'email') FROM accounts a,
                        json_each(CASE WHEN json_valid(a.aliases) THEN a.aliases ELSE '[]' END) j
-                 WHERE j.value ->> 'email' IS NOT NULL)
+                 WHERE CASE j.type WHEN 'object' THEN json_type(j.value, '$.email') END = 'text')
           GROUP BY rustle_lower(email)",
     )?;
     let known = stmt
@@ -515,7 +515,7 @@ impl Store {
                 AND email NOT IN (
                     SELECT rustle_lower(j.value ->> 'email') FROM accounts a,
                            json_each(CASE WHEN json_valid(a.aliases) THEN a.aliases ELSE '[]' END) j
-                     WHERE j.value ->> 'email' IS NOT NULL)
+                     WHERE CASE j.type WHEN 'object' THEN json_type(j.value, '$.email') END = 'text')
               GROUP BY email
               ORDER BY score DESC, email LIMIT ?2",
         )?;
@@ -612,6 +612,7 @@ mod tests {
             subject: "Lunch".into(),
             from: Some(Address { name: Some("Alice".into()), email: "a@example.org".into() }),
             to: vec![Address { name: Some("Bob".into()), email: "b@example.org".into() }],
+            cc: Vec::new(),
             date,
             flags: Flags::default(),
             size: 12,
@@ -659,6 +660,7 @@ mod tests {
             subject: "a".into(),
             from: Some(Address { name: None, email: "a@x.be".into() }),
             to: Vec::new(),
+            cc: Vec::new(),
             date: 1,
             flags: Flags::default(),
             size: 0,
@@ -683,6 +685,7 @@ mod tests {
             subject: "Lunch".into(),
             from: Some(Address { name: Some("Élodie".into()), email: "friend@example.org".into() }),
             to: vec![alias.clone()],
+            cc: Vec::new(),
             date: 1,
             flags: Flags::default(),
             size: 12,

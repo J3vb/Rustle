@@ -150,7 +150,7 @@ async fn run(pool: &SessionPool, inbox: &Folder, active: &ActiveRules, mail: &[M
             }
         }
         if !read.is_empty() {
-            let r = pool.set_flags_many(&read, FlagChange { seen: Some(true), ..Default::default() }).await;
+            let r = pool.set_rule_flags(read, FlagChange { seen: Some(true), ..Default::default() }).await;
             match r.error {
                 Some(e) => {
                     warn!(%account, error = %e, "a rule could not mark mail read");
@@ -158,13 +158,13 @@ async fn run(pool: &SessionPool, inbox: &Folder, active: &ActiveRules, mail: &[M
                     failed = true;
                 }
                 None => {
-                    succeeded.extend(read.iter().copied());
-                    report.read.extend(read);
+                    succeeded.extend(r.changed_ids.iter().copied());
+                    report.read.extend(r.changed_ids);
                 }
             }
         }
         if !flag.is_empty() {
-            let r = pool.set_flags_many(&flag, FlagChange { flagged: Some(true), ..Default::default() }).await;
+            let r = pool.set_rule_flags(flag, FlagChange { flagged: Some(true), ..Default::default() }).await;
             match r.error {
                 Some(e) => {
                     warn!(%account, error = %e, "a rule could not flag mail");
@@ -172,7 +172,7 @@ async fn run(pool: &SessionPool, inbox: &Folder, active: &ActiveRules, mail: &[M
                     failed = true;
                 }
                 None => {
-                    succeeded.extend(flag.iter().copied());
+                    succeeded.extend(r.changed_ids);
                 }
             }
         }
@@ -228,11 +228,34 @@ pub async fn on_new_mail(
     account: AccountId,
     new: Vec<NewMail>,
 ) -> (Vec<NewMail>, RulesReport) {
+    on_arrivals(store, pool, account, new, &[], true).await
+}
+
+/// A watch can include a definite refusal in its next round. Once the round
+/// limit is reached, still claim and acknowledge the remaining notices once.
+pub(crate) async fn on_arrivals(
+    store: &Store,
+    pool: &SessionPool,
+    account: AccountId,
+    mut new: Vec<NewMail>,
+    retries: &[MessageId],
+    apply_rules: bool,
+) -> (Vec<NewMail>, RulesReport) {
+    if new.is_empty() {
+        return (new, RulesReport::default());
+    }
+    let _claimed = match store.claim_rule_arrivals(account, &mut new, retries) {
+        Ok(claimed) => claimed,
+        Err(e) => {
+            warn!(%account, error = %e, "could not claim mail for rules");
+            return (Vec::new(), RulesReport { error: Some(e.to_string()), ..Default::default() });
+        }
+    };
     // A sync can merge arrivals from several folders. Keep each selection
     // with its Inbox so both automatic and manual rules claim the same way.
     let automatic = active_rules(store, account).and_then(|active| {
         let mut batches = BTreeMap::<FolderId, Vec<MessageSummary>>::new();
-        if !active.rules.is_empty() {
+        if apply_rules && !active.rules.is_empty() {
             let ambiguous = store.ambiguous_returns(account)?;
             for n in &new {
                 if !ambiguous.contains(&n.message)
@@ -260,7 +283,12 @@ pub async fn on_new_mail(
         Err(e) => {
             warn!(%account, error = %e, "could not read the mail rules");
             report.error = Some(e.to_string());
+            return (Vec::new(), report);
         }
+    }
+    if let Err(e) = store.finish_inbox_arrivals(new.iter().map(|n| n.message)) {
+        warn!(%account, error = %e, "could not acknowledge rule deliveries");
+        report.error.get_or_insert_with(|| e.to_string());
     }
     // A row skipped by the claim can already be gone or moving elsewhere.
     let keep = new

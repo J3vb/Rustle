@@ -26,7 +26,12 @@ impl SessionPool {
     ) -> Result<RuleMove, EngineError> {
         self.wait_for_flags(from.account_id).await;
         folders::check_source(&self.store, from)?;
-        let dest = self.store.folder(to)?;
+        let dest = match self.store.folder(to) {
+            Ok(dest) => dest,
+            // LIST removed the destination during the wait. No MOVE was sent.
+            Err(e @ rustle_storage::StoreError::NotFound(_)) => return Ok(RuleMove::Unavailable(e.into())),
+            Err(e) => return Err(e.into()),
+        };
         if dest.account_id != from.account_id {
             return Err(EngineError::Invalid("messages can only move within one account".into()));
         }
@@ -72,6 +77,9 @@ impl MoveGroup {
             return Err(e);
         }
         self.open_source(s, store, Some(dest)).await?;
+        // A cancelled MOVE can already have copied the mail. Never replay it
+        // from the durable queue if the reply is lost during shutdown.
+        store.finish_inbox_arrivals(self.messages.iter().map(|&(_, id)| id))?;
         s.move_messages(uids, &dest.path).await
     }
 }

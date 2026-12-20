@@ -150,8 +150,8 @@ fn saved_day(value: &str, trigger: &str) -> Option<(DisplayZone, i64)> {
 fn retime_alarm(block: &mut Vec<String>, fields: &EventFields, zone: Option<DisplayZone>, rustle: bool) {
     let saved = block.iter().find_map(|l| l.strip_prefix(DAY_ALARM)).map(str::to_owned);
     block.retain(|l| !l.starts_with(DAY_ALARM));
-    let found = block.iter().enumerate().find_map(|(i, line)| crate::ics::start_trigger(line).map(|t| (i, t)));
-    let Some((index, (prefix, offset))) = found else { return };
+    let found = block.iter().enumerate().find_map(|(i, line)| crate::ics::relative_trigger(line).map(|t| (i, t)));
+    let Some((index, (prefix, offset, from_end))) = found else { return };
     let value = &block[index][prefix.len()..];
     let day = match saved.as_deref() {
         Some(marker) => saved_day(marker, value),
@@ -160,9 +160,10 @@ fn retime_alarm(block: &mut Vec<String>, fields: &EventFields, zone: Option<Disp
     };
     if let Some((tz, days)) = day {
         match fields.when {
-            When::Timed { start, .. } => {
-                let Some(at) = tz.shift_days(start, days) else { return };
-                let Ok(minutes) = u32::try_from((start - at).num_minutes()) else { return };
+            When::Timed { start, end } => {
+                let base = if from_end { end } else { start };
+                let Some(at) = tz.shift_days(base, days) else { return };
+                let Ok(minutes) = u32::try_from((base - at).num_minutes()) else { return };
                 let elapsed = trigger(minutes);
                 block[index] = format!("{prefix}{elapsed}");
                 block.insert(block.len() - 1, day_marker(tz, days, &elapsed));
@@ -174,6 +175,7 @@ fn retime_alarm(block: &mut Vec<String>, fields: &EventFields, zone: Option<Disp
     // Only Rustle's older files encoded a local day as its elapsed minutes.
     // An imported PT23H or PT25H can look exactly like a day in the form.
     if rustle
+        && !from_end
         && zone.is_none()
         && let ReminderChoice::MoveDay { previous, minutes } = fields.reminder
         && saved.is_none()

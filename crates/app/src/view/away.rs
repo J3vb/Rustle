@@ -342,7 +342,7 @@ impl MailView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(edits) = self.security.as_ref().and_then(|s| s.key.unlock_contact(contact).ok()) else {
+        let Some(edits) = self.security.as_ref().and_then(|s| s.key.unlock_contact_edits(contact).ok()) else {
             self.state.status = crate::state::Status::Error("Could not recover unsaved contact changes.".into());
             return cx.notify();
         };

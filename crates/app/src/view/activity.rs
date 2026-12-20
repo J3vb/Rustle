@@ -78,6 +78,11 @@ impl MailView {
         }
         self.notice_mail.remove(tag);
         let Some(mail) = self.noticed.remove(tag) else { return };
+        // Do not change the underlying screen or steal focus from an open form.
+        if self.has_blocking_dialog() {
+            self.open_reader(mail.message, true, cx);
+            return;
+        }
         let pending_focus = self.pending_focus.take();
         self.show_screen(Screen::Mail, cx);
         self.show_drafts = false;

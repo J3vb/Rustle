@@ -152,13 +152,11 @@ impl MailState {
         }
     }
 
-    /// Sorted on the flag or the read dot, a mail changes place while it is read: once
-    /// open it is not unread any more. When its new place lies past the loaded page it
-    /// would leave the list and the reading pane would go empty. It stays instead, as
-    /// the last row of the page, until more is loaded.
+    /// New arrivals as well as read and flag changes can push an open message
+    /// past the page. Keep it as the last row while it still matches this view.
     pub(super) fn keep_open_mail(&self, found: &mut Vec<MessageSummary>) {
         let page = self.limit as usize;
-        if page == 0 || !matches!(self.list_order.by, SortBy::Flag | SortBy::Read) {
+        if page == 0 {
             return;
         }
         let Some(open) = self.selected() else { return };
@@ -236,6 +234,7 @@ mod tests {
                         1 => vec![person("", "zoe@example.be"), person("Al", "al@example.be")],
                         _ => vec![person("Dirk", "d@example.be")],
                     },
+                    cc: Vec::new(),
                     date: 1_000 + (uid as i64 * 5) % 7,
                     flags: Flags { seen: uid % 2 == 0, flagged: uid % 5 == 0, ..Default::default() },
                     size: 10 + uid % 6,
@@ -284,6 +283,7 @@ mod tests {
             subject: format!("Subject {uid}"),
             from: Some(Address { name: None, email: "a@b.example".into() }),
             to: vec![],
+            cc: Vec::new(),
             date: 1_000 + uid as i64,
             flags: Flags { seen, ..Default::default() },
             size: 10,
@@ -347,6 +347,7 @@ mod tests {
                 subject: format!("Subject {uid}"),
                 from: Some(Address { name: None, email: "a@b.example".into() }),
                 to: vec![],
+                cc: Vec::new(),
                 date: 1_000 + uid as i64,
                 flags: Flags::default(),
                 size: 10,

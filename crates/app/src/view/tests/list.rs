@@ -80,6 +80,7 @@ fn the_end_of_the_list_shows_more_and_offers_older_mail(cx: &mut TestAppContext)
             subject: format!("Old {uid}"),
             from: None,
             to: vec![],
+            cc: Vec::new(),
             date: uid as i64,
             flags: Flags::default(),
             size: 1,

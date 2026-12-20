@@ -42,6 +42,7 @@ enum Flag {
     Positioned,
     Relative,
     Top,
+    Bottom,
     Floated,
     Strike,
     AtomicInline,
@@ -57,6 +58,7 @@ enum Flag {
 const PROPERTIES: usize = Flag::TinyMaxHeight as usize + 1;
 #[derive(Clone, Copy)]
 enum Value {
+    Auto,
     Test(bool),
     Pixels(Option<f64>),
     Em(f64),
@@ -75,6 +77,7 @@ impl Value {
             Self::Pixels(n) => n,
             Self::Em(n) => Some(n * font.em),
             Self::Rem(n) => Some(n * font.rem),
+            Self::Auto => Some(0.0),
             Self::Test(_) => None,
         }
     }
@@ -85,8 +88,66 @@ type Specificity = (usize, usize, usize);
 type Priority = (bool, bool, Specificity, usize);
 type Element = HashSet<String>;
 
-/// Consecutive elements joined by '>'. Each element must match all its names.
-type Chain = Vec<Vec<String>>;
+/// Consecutive elements joined by '>'. Each element must satisfy its own compound selector.
+type Chain = Vec<Compound>;
+
+#[derive(Default)]
+struct Compound {
+    required: Vec<String>,
+    excluded: Vec<String>,
+}
+
+impl Compound {
+    fn matches(&self, keys: &Element) -> bool {
+        self.required.iter().all(|k| keys.contains(k)) && self.excluded.iter().all(|k| !keys.contains(k))
+    }
+
+    fn parse(mut part: &str, specificity: &mut Specificity) -> Option<Self> {
+        let mut selector = Self::default();
+        while !part.is_empty() {
+            // A simple :not() has the specificity of its argument, even on an ancestor.
+            let (token, names) = if part.get(..5).is_some_and(|s| s.eq_ignore_ascii_case(":not(")) {
+                let (name, rest) = part[5..].split_once(')')?;
+                part = rest;
+                (name, &mut selector.excluded)
+            } else {
+                let from = usize::from(part.starts_with(['.', '#', ':']));
+                let end = part[from..].find(['.', '#', ':']).map_or(part.len(), |i| from + i);
+                let (name, rest) = part.split_at(end);
+                part = rest;
+                (name, &mut selector.required)
+            };
+            let prefix = token.starts_with(['.', '#', ':']);
+            let name = &token[usize::from(prefix)..];
+            if token == "*" {
+                names.push(token.to_string());
+            } else if token.starts_with(':') {
+                let pseudo = token.to_ascii_lowercase();
+                let structural = [FIRST_CHILD, LAST_CHILD, ONLY_CHILD, FIRST_OF_TYPE, LAST_OF_TYPE, ONLY_OF_TYPE];
+                if !structural.contains(&pseudo.as_str()) {
+                    return None;
+                }
+                specificity.1 += 1;
+                names.push(pseudo);
+            } else if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            {
+                return None;
+            } else if prefix {
+                if token.starts_with('#') {
+                    specificity.0 += 1;
+                } else {
+                    specificity.1 += 1;
+                }
+                names.push(token.to_string());
+            } else {
+                specificity.2 += 1;
+                names.push(token.to_ascii_lowercase());
+            }
+        }
+        Some(selector)
+    }
+}
 
 #[derive(Clone, Copy, Default)]
 struct Visibility {
@@ -100,24 +161,31 @@ struct Visibility {
     tiny: bool,
 }
 
-/// Remaining space for normal-flow blocks in a zero-height box's bottom padding.
+/// The clip and the normal-flow cursor inside a zero-height box's bottom padding.
 #[derive(Clone, Copy)]
 struct Clip {
-    remaining: f64,
+    end: f64,
+    cursor: f64,
+    uncertain: bool,
     margin: f64,
     top_aligned_items: bool,
 }
 
 impl Clip {
-    fn past(&mut self, top: f64, height: f64, bottom: f64, offset: Option<f64>) -> bool {
-        // Adjacent positive margins collapse. Unknown heights contribute no
-        // advance, so a partially visible line never disappears on a guess.
+    fn outside(&self, start: f64, height: f64) -> bool {
+        start >= self.end || !self.uncertain && height > 0.0 && start + height <= 0.0
+    }
+
+    fn past(&mut self, top: f64, height: f64, bottom: f64, offset: Option<f64>, definite: bool) -> bool {
+        // An unknown height, including one with only a minimum, can move
+        // this box's bottom or a later box down into the visible area.
+        self.uncertain |= !definite;
         let gap = self.margin.max(top);
         // Relative positioning moves the painted box, leaving the space
         // occupied by the block in normal flow unchanged for its siblings.
-        let past = offset.is_some_and(|dy| gap + dy >= self.remaining);
+        let past = offset.is_some_and(|dy| self.outside(self.cursor + gap + dy, height));
         if height > 0.0 {
-            self.remaining -= gap + height;
+            self.cursor += gap + height;
             self.margin = bottom;
         } else {
             self.margin = gap.max(bottom);
@@ -133,7 +201,7 @@ pub(super) struct Resolved {
 }
 
 struct Rule {
-    target: Vec<String>,
+    target: Compound,
     parents: Chain,
     ancestors: Vec<Chain>,
     specificity: Specificity,
@@ -143,7 +211,7 @@ struct Rule {
 
 impl Rule {
     fn matches(&self, keys: &Element, ancestors: &[Element]) -> bool {
-        if !self.target.iter().all(|key| keys.contains(key)) || self.parents.len() > ancestors.len() {
+        if !self.target.matches(keys) || self.parents.len() > ancestors.len() {
             return false;
         }
         let (mut above, parents) = ancestors.split_at(ancestors.len() - self.parents.len());
@@ -162,8 +230,8 @@ impl Rule {
     }
 }
 
-fn matches_chain(chain: &[Vec<String>], nodes: &[Element]) -> bool {
-    chain.iter().zip(nodes).all(|(names, node)| names.iter().all(|key| node.contains(key)))
+fn matches_chain(chain: &[Compound], nodes: &[Element]) -> bool {
+    chain.iter().zip(nodes).all(|(selector, node)| selector.matches(node))
 }
 
 #[derive(Default)]
@@ -336,7 +404,7 @@ impl PrintRules {
         let mut parents = Chain::new();
         let mut child = false;
         let mut specificity = (0, 0, 0);
-        for mut part in selector.replace('>', " > ").split_ascii_whitespace() {
+        for part in selector.replace('>', " > ").split_ascii_whitespace() {
             if part == ">" {
                 if child || parents.is_empty() {
                     return;
@@ -348,47 +416,14 @@ impl PrintRules {
                 ancestors.push(std::mem::take(&mut parents));
             }
             child = false;
-            let mut names = Vec::new();
-            while !part.is_empty() {
-                let prefix = part.starts_with(['.', '#', ':']);
-                let from = usize::from(prefix);
-                let end = part[from..].find(['.', '#', ':']).map_or(part.len(), |i| from + i);
-                let token = &part[..end];
-                let name = &token[from..];
-                if token == "*" {
-                    names.push(token.to_string());
-                } else if token.starts_with(':') {
-                    let pseudo = token.to_ascii_lowercase();
-                    let structural = [FIRST_CHILD, LAST_CHILD, ONLY_CHILD, FIRST_OF_TYPE, LAST_OF_TYPE, ONLY_OF_TYPE];
-                    if !structural.contains(&pseudo.as_str()) {
-                        return;
-                    }
-                    specificity.1 += 1;
-                    names.push(pseudo);
-                } else if !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-                    || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-                {
-                    return;
-                } else if prefix {
-                    if token.starts_with('#') {
-                        specificity.0 += 1;
-                    } else {
-                        specificity.1 += 1;
-                    }
-                    names.push(token.to_string());
-                } else {
-                    specificity.2 += 1;
-                    names.push(token.to_ascii_lowercase());
-                }
-                part = &part[end..];
-            }
-            parents.push(names);
+            let Some(compound) = Compound::parse(part, &mut specificity) else { return };
+            parents.push(compound);
         }
         if child {
             return;
         }
         let Some(target) = parents.pop() else { return };
-        let Some(key) = target.last().cloned() else { return };
+        let key = target.required.last().cloned().unwrap_or_else(|| "*".to_string());
         let rule = Rule { target, parents, ancestors, specificity, order: self.order, declarations };
         self.rules.entry(key).or_default().push(rule);
     }
@@ -451,7 +486,16 @@ impl PrintRules {
         // positioned elements and flex/grid items do not stack this way.
         let block = sized && !item && !yes(AtomicInline) && !yes(Positioned) && !yes(Floated);
         let replaced = matches!(tag, "img" | "input" | "button" | "canvas" | "svg" | "video" | "select" | "textarea");
-        let offset = if yes(Relative) { pixels(Top) } else { Some(0.0) };
+        // For relative positioning top wins, unless it is auto. Bottom shifts the box upwards.
+        let offset = match value(Top) {
+            _ if !yes(Relative) => Some(0.0),
+            None | Some(Value::Auto) => pixels(Bottom).map(|px| -px),
+            Some(v) => v.resolve(font),
+        };
+        let height = pixels(Height).unwrap_or_default();
+        let limit = value(HeightLimit).map_or(height, |v| v.resolve(font).unwrap_or_default());
+        let used = height.min(limit).max(pixels(MinHeight).unwrap_or_default());
+        let known_height = height > 0.0 && pixels(MinHeight).is_some();
         // Top-aligned items in a flex row share an origin. Only this item's
         // margin counts, never the height or margin of the previous item.
         if item
@@ -459,16 +503,15 @@ impl PrintRules {
             && !yes(AlignSelfElsewhere)
             && let Some(clip) = parent.clip
             && clip.top_aligned_items
-            && pixels(TopMargin).zip(offset).is_some_and(|(top, dy)| top + dy >= clip.remaining)
+            && pixels(TopMargin)
+                .zip(offset)
+                .is_some_and(|(top, dy)| clip.outside(top + dy, if known_height { used } else { 0.0 }))
         {
             return None;
         }
         if let Some(clip) = parent.clip.as_mut().filter(|_| block && !replaced) {
-            let height = pixels(Height).unwrap_or_default();
-            let limit = value(HeightLimit).map_or(height, |v| v.resolve(font).unwrap_or_default());
-            let used = height.min(limit).max(pixels(MinHeight).unwrap_or_default());
             if let Some((top, bottom)) = pixels(TopMargin).zip(pixels(BottomMargin)) {
-                if clip.past(top, used, bottom, offset) {
+                if clip.past(top, used, bottom, offset, known_height) {
                     return None;
                 }
             } else {
@@ -480,7 +523,7 @@ impl PrintRules {
             return None;
         }
         let top_aligned_items = yes(Flex) && yes(AlignStart) && !yes(Column) && !yes(WrapReverse);
-        let clip = clip_height.map(|remaining| Clip { remaining, margin: 0.0, top_aligned_items });
+        let clip = clip_height.map(|end| Clip { end, cursor: 0.0, uncertain: false, margin: 0.0, top_aligned_items });
         let definite = yes(FixedHeight) || parent.definite_height && yes(RelativeHeight);
         let visible = chosen(Hidden).map_or(parent.visible, |hide| !hide);
         let blockify_children = yes(Flex) || yes(Grid) || yes(Contents) && parent.blockify_children;
@@ -496,8 +539,9 @@ impl PrintRules {
             false
         };
         // Decorations propagate through ordinary inline descendants but stop
-        // at atomic inline boxes and floats. Flex/grid items ignore float.
-        let boundary = parent.strike_active && !item && (yes(AtomicInline) || yes(Floated) && !yes(Contents));
+        // at atomic inline boxes and out-of-flow descendants. Flex/grid items ignore float.
+        let detached = yes(Positioned) || !item && (yes(AtomicInline) || yes(Floated));
+        let boundary = parent.strike_active && !yes(Contents) && detached;
         let strike_active = yes(Strike) || matches!(tag, "s" | "del" | "strike") || parent.strike_active && !boundary;
         let formatting = if yes(Strike) {
             Some("text-decoration:line-through")
@@ -578,6 +622,7 @@ fn applies_to(attrs: &[Attribute], medium: &str) -> bool {
 }
 
 /// Keep punctuation inside quoted text, attribute selectors and functions out of the rule parser.
+/// Preserve a simple :not() argument only when it cannot contain any rule delimiters.
 fn mask_values(css: &str) -> String {
     let css = super::normalize_css_for_scan(css);
     let mut result = String::with_capacity(css.len());
@@ -595,6 +640,14 @@ fn mask_values(css: &str) -> String {
         } else if matches!(c, '"' | '\'') {
             quote = Some(c);
             result.push('?');
+        } else if c == '('
+            && depth == 0
+            && result.get(result.len().saturating_sub(4)..).is_some_and(|s| s.eq_ignore_ascii_case(":not"))
+            && let Some(arg) = simple_argument(chars.as_str())
+        {
+            result.push('(');
+            result.push_str(arg);
+            chars = chars.as_str()[arg.len()..].chars();
         } else if matches!(c, '(' | '[') {
             depth += 1;
             result.push('?');
@@ -607,6 +660,11 @@ fn mask_values(css: &str) -> String {
         }
     }
     result
+}
+
+fn simple_argument(tail: &str) -> Option<&str> {
+    let end = tail.find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '.' | '#' | ':' | '_' | '-' | '*'))?;
+    tail.get(..=end).filter(|arg| arg.ends_with(')'))
 }
 
 fn length(value: &str) -> Option<f64> {
@@ -647,16 +705,17 @@ fn dimension(value: &str) -> Value {
 }
 
 /// Relative offsets may be negative even though box sizes cannot.
-fn relative_top(value: &str) -> Value {
-    if value == "auto" {
-        return Value::Pixels(Some(0.0));
+fn relative_offset(value: &str) -> Value {
+    if matches!(value, "auto" | "initial" | "unset" | "revert") {
+        return Value::Auto;
+    }
     }
     let Some(amount) = value.strip_prefix('-') else { return dimension(value) };
     match dimension(amount) {
         Value::Em(n) => Value::Em(-n),
         Value::Rem(n) => Value::Rem(-n),
         Value::Pixels(n) => Value::Pixels(n.map(|px| -px)),
-        Value::Test(_) => Value::Pixels(None),
+        Value::Auto | Value::Test(_) => Value::Pixels(None),
     }
 }
 
@@ -668,6 +727,21 @@ fn atomic_inline(value: &str) -> bool {
         (Some("inline"), Some(other), None) | (Some(other), Some("inline"), None) => inner(other),
         _ => matches!(value, "inline-block" | "inline-flex" | "inline-grid" | "inline-table"),
     }
+}
+
+/// Skip optional style, variant and weight tokens. A slash starts the line height.
+fn shorthand_size(value: &str) -> Option<&str> {
+    if matches!(value, "inherit" | "unset" | "initial" | "revert") {
+        return Some(value);
+    }
+    let mut words = value.split_ascii_whitespace().peekable();
+    while let Some(word) = words.next() {
+        let size = word.split_once('/').map_or(word, |(size, _)| size);
+        if length(size).is_some() || percentage(size).is_some() || size == "medium" {
+            return words.peek().is_some().then_some(size);
+        }
+    }
+    None
 }
 
 fn declarations(css: &str) -> Declarations {
@@ -705,7 +779,8 @@ fn declarations(css: &str) -> Declarations {
                 set(Positioned, matches!(value, "absolute" | "fixed"));
                 set(Relative, value == "relative");
             }
-            "top" | "inset-block-start" => assign(&mut values[Top as usize], relative_top(value)),
+            "top" | "inset-block-start" => assign(&mut values[Top as usize], relative_offset(value)),
+            "bottom" | "inset-block-end" => assign(&mut values[Bottom as usize], relative_offset(value)),
             "flex-direction" => set(Column, value.starts_with("column")),
             "flex-wrap" => set(WrapReverse, value == "wrap-reverse"),
             "flex-flow" => {
@@ -715,7 +790,13 @@ fn declarations(css: &str) -> Declarations {
             "align-items" => set(AlignStart, matches!(value, "flex-start" | "start" | "self-start")),
             "align-self" => set(AlignSelfElsewhere, !matches!(value, "auto" | "flex-start" | "start" | "self-start")),
             "float" => set(Floated, matches!(value, "left" | "right" | "inline-start" | "inline-end")),
-            "font-size" => {
+            "font" | "font-size" => {
+                let value = if name.trim_ascii().eq_ignore_ascii_case("font") {
+                    let Some(size) = shorthand_size(value) else { continue };
+                    size
+                } else {
+                    value
+                };
                 let size = match value {
                     "initial" | "medium" | "revert" => Value::Pixels(Some(16.0)),
                     "inherit" | "unset" => Value::Em(1.0),

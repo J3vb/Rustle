@@ -85,6 +85,7 @@ fn sent_headers() -> MessageHeaders {
         subject: "Mine".into(),
         from: Some(Address { name: None, email: "me@telenet.be".into() }),
         to: vec![Address { name: None, email: "anna@example.be".into() }],
+        cc: Vec::new(),
         date: 1_797_000_000,
         flags: Flags::default(),
         size: 100,

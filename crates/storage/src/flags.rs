@@ -137,6 +137,7 @@ impl Store {
             const COPIES: &str = "id != ?1 AND message_id_header IS NOT NULL
                 AND folder_id != (SELECT folder_id FROM messages WHERE id = ?1)
                 AND message_id_header = (SELECT message_id_header FROM messages WHERE id = ?1)
+                AND cc_json = (SELECT cc_json FROM messages WHERE id = ?1)
                 AND (subject, from_name, from_email, to_json, date, size) IS
                     (SELECT subject, from_name, from_email, to_json, date, size FROM messages WHERE id = ?1)
                 AND folder_id IN (SELECT id FROM folders WHERE account_id =

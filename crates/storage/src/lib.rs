@@ -417,8 +417,7 @@ impl Store {
 
     /// Remember how many messages on the server are older than the oldest one stored here.
     pub fn set_older_on_server(&self, folder: FolderId, count: u32) -> Result<()> {
-        self.conn().execute("UPDATE folders SET older_on_server = ?2 WHERE id = ?1", params![folder.0, count])?;
-        Ok(())
+        self.sync_progress(folder, Some(count))
     }
 
     /// Older messages on the server that are not downloaded yet, as of the last sync.
@@ -455,8 +454,7 @@ impl Store {
     }
 
     pub fn mark_folder_synced(&self, folder: FolderId) -> Result<()> {
-        self.conn().execute("UPDATE folders SET last_synced = unixepoch() WHERE id = ?1", [folder.0])?;
-        Ok(())
+        self.sync_progress(folder, None)
     }
 
     // ---- messages ----
@@ -850,6 +848,7 @@ pub(crate) const COPY_FLAGS_SQL: &str = "UPDATE messages SET flags = (SELECT fla
        AND folder_id != (SELECT folder_id FROM messages WHERE id = ?1)
        AND message_id_header IS NOT NULL
        AND message_id_header = (SELECT message_id_header FROM messages WHERE id = ?1)
+       AND cc_json = (SELECT cc_json FROM messages WHERE id = ?1)
        AND flags != (SELECT flags FROM messages WHERE id = ?1)
        AND folder_id IN (SELECT id FROM folders WHERE account_id =
            (SELECT f.account_id FROM messages m JOIN folders f ON f.id = m.folder_id WHERE m.id = ?1))";

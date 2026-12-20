@@ -205,8 +205,9 @@ async fn main() -> Result<()> {
             // Read oauth_clients.toml only when a selected account needs a token.
             let creds = StoredCredentials::new(secrets, oauth);
             let mut failed = 0usize;
+            let opts = SyncOptions { report_arrivals: false, ..Default::default() };
             for acc in list {
-                let r = sync_account(&store, &ImapBackend, &creds, &acc, &SyncOptions::default()).await;
+                let r = sync_account(&store, &ImapBackend, &creds, &acc, &opts).await;
                 failed += usize::from(!complete_sync(&r));
                 match r {
                     Ok(r) => writeln!(

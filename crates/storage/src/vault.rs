@@ -99,6 +99,15 @@ impl fmt::Debug for LockedDraft {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LockedContact(LockedDraft);
 
+/// Uncommitted text from Contacts. A member belongs to a particular group,
+/// even if another group sorts before it after unlocking.
+#[derive(Default, Serialize, Deserialize)]
+pub struct ContactEdits {
+    pub form: Option<(Option<i64>, String, String)>,
+    pub new_group: String,
+    pub member: Option<(i64, String, String)>,
+}
+
 impl DbKey {
     fn draft_key(&self) -> Result<LessSafeKey, VaultError> {
         use aws_lc_rs::hmac;
@@ -121,10 +130,19 @@ impl DbKey {
     }
 
     pub fn lock_contact(&self, id: Option<i64>, name: &str, addresses: &str) -> Result<LockedContact, VaultError> {
-        self.seal_edits(b"rustle-contact", &(id, name, addresses)).map(LockedContact)
+        let form = Some((id, name.to_owned(), addresses.to_owned()));
+        self.lock_contact_edits(&ContactEdits { form, ..Default::default() })
     }
 
     pub fn unlock_contact(&self, contact: &LockedContact) -> Result<(Option<i64>, String, String), VaultError> {
+        self.unlock_contact_edits(contact)?.form.ok_or(VaultError::Crypto)
+    }
+
+    pub fn lock_contact_edits(&self, edits: &ContactEdits) -> Result<LockedContact, VaultError> {
+        self.seal_edits(b"rustle-contact", edits).map(LockedContact)
+    }
+
+    pub fn unlock_contact_edits(&self, contact: &LockedContact) -> Result<ContactEdits, VaultError> {
         self.open_edits(b"rustle-contact", &contact.0)
     }
 

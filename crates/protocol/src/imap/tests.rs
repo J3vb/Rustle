@@ -387,9 +387,9 @@ async fn recording_server_with(
                     format!("{tag} NO cannot mark deleted\r\n")
                 }
                 "UID" => {
-                    let head = "Subject: Hello\r\nFrom: Ann <ann@example.org>\r\n\r\n";
+                    let head = "Subject: Hello\r\nFrom: Ann <ann@example.org>\r\nCc: b@example.org\r\n\r\n";
                     format!(
-                        "* 1 FETCH (UID 1 FLAGS (\\Seen Money){extra} RFC822.SIZE 900 BODY[HEADER.FIELDS (DATE FROM TO SUBJECT MESSAGE-ID REFERENCES IN-REPLY-TO CONTENT-TYPE)] {{{}}}\r\n{head})\r\n{tag} OK done\r\n",
+                        "* 1 FETCH (UID 1 FLAGS (\\Seen Money){extra} RFC822.SIZE 900 BODY[HEADER.FIELDS (DATE FROM TO CC SUBJECT MESSAGE-ID REFERENCES IN-REPLY-TO CONTENT-TYPE)] {{{}}}\r\n{head})\r\n{tag} OK done\r\n",
                         head.len()
                     )
                 }
@@ -476,8 +476,10 @@ async fn the_list_asks_only_for_the_header_lines_it_shows() {
     assert_eq!(heads.len(), 1);
     assert_eq!(heads[0].subject, "Hello");
     assert_eq!(heads[0].from.as_ref().unwrap().email, "ann@example.org");
+    assert_eq!(heads[0].cc[0].email, "b@example.org");
     let fetch = seen.lock().unwrap().iter().find(|c| c.starts_with("UID FETCH")).cloned().unwrap();
     assert!(fetch.contains("HEADER.FIELDS ("), "{fetch}");
+    assert!(fetch.contains(" CC "), "{fetch}");
     assert!(!fetch.contains("BODY.PEEK[HEADER]"), "{fetch}");
 }
 

@@ -535,6 +535,13 @@ impl MailView {
                 cx.notify();
             }
             ContactsEvent::Write(to, account) => {
+                if this.compose.is_some() {
+                    this.contacts.update(cx, |c, cx| {
+                        c.own.error = Some("Close the open draft in Mail before writing a new message.".into());
+                        cx.notify();
+                    });
+                    return;
+                }
                 this.show_screen(Screen::Mail, cx);
                 this.compose_from(ComposeKind::New, Some(to.clone()), *account, cx);
             }

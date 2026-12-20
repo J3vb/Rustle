@@ -136,7 +136,7 @@ struct OpenFolder {
 /// The header lines the message list needs. Asking for these alone instead of the
 /// whole header (often 5-20 KB of Received and DKIM lines) makes a sync much smaller.
 pub const LIST_HEADER_FIELDS: &str =
-    "BODY.PEEK[HEADER.FIELDS (DATE FROM TO SUBJECT MESSAGE-ID REFERENCES IN-REPLY-TO CONTENT-TYPE)]";
+    "BODY.PEEK[HEADER.FIELDS (DATE FROM TO CC SUBJECT MESSAGE-ID REFERENCES IN-REPLY-TO CONTENT-TYPE)]";
 
 /// How a wait for news ([`ImapConnection::idle`]) ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -894,6 +894,7 @@ impl HeaderPart {
             subject: parsed.subject,
             from: parsed.from,
             to: parsed.to,
+            cc: parsed.cc,
             date: parsed.date.or(self.arrived).unwrap_or(0),
             flags: {
                 let mut flags = self.flags.unwrap_or_default();

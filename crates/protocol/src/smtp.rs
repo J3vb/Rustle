@@ -50,11 +50,20 @@ pub fn parse_recipient(entry: &str) -> Result<Mailbox, ProtocolError> {
     // delimiters while keeping escaped punctuation in the displayed name.
     let mut display = String::with_capacity(name.len());
     let mut quoted = false;
+    let mut depth = 0usize;
     let mut chars = name.chars();
     while let Some(c) = chars.next() {
         match c {
-            '"' => quoted = !quoted,
-            '\\' if quoted => display.push(chars.next().unwrap_or(c)),
+            '"' if depth == 0 => quoted = !quoted,
+            '\\' if quoted || depth > 0 => display.push(chars.next().unwrap_or(c)),
+            '(' if !quoted => {
+                depth += 1;
+                display.push(c);
+            }
+            ')' if depth > 0 => {
+                depth -= 1;
+                display.push(c);
+            }
             _ => display.push(c),
         }
     }
@@ -70,15 +79,18 @@ fn split_angle_recipient(entry: &str) -> Option<(&str, &str)> {
         return None;
     }
     let (mut in_quotes, mut escaped, mut last_lt) = (false, false, None);
+    let mut depth = 0usize;
     for (i, byte) in entry[..b].bytes().enumerate() {
         if escaped {
             escaped = false;
             continue;
         }
         match byte {
-            b'\\' if in_quotes => escaped = true,
-            b'"' => in_quotes = !in_quotes,
-            b'<' if !in_quotes => last_lt = Some(i),
+            b'\\' if in_quotes || depth > 0 => escaped = true,
+            b'(' if !in_quotes => depth += 1,
+            b')' if depth > 0 => depth -= 1,
+            b'"' if depth == 0 => in_quotes = !in_quotes,
+            b'<' if !in_quotes && depth == 0 => last_lt = Some(i),
             _ => {}
         }
     }

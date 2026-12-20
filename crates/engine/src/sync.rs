@@ -58,6 +58,8 @@ pub struct SyncOptions {
     pub initial_window: usize,
     /// Skip folders the server reports as unchanged. Off: every sync looks at every message.
     pub skip_unchanged: bool,
+    /// Full syncs that only show counts leave deliveries for the app's rules and notices.
+    pub report_arrivals: bool,
     /// For this many seconds a flag changed here wins over the flags a sync reads
     /// from the server (the change may still be on its way there).
     pub local_flags_seconds: i64,
@@ -73,6 +75,7 @@ impl Default for SyncOptions {
         Self {
             initial_window: 2000,
             skip_unchanged: true,
+            report_arrivals: true,
             local_flags_seconds: rustle_storage::LOCAL_FLAGS_WIN,
             leaving: Default::default(),
             folder_locks: Default::default(),
@@ -134,7 +137,8 @@ impl SyncReport {
         }
     }
 
-    /// Claim only after the last operation that can discard this report.
+    /// Get arrivals only after the last operation that can discard this report.
+    /// Accounts with rules keep their queue entries until rule processing completes.
     pub(crate) fn collect_arrivals(&mut self, store: &Store, inboxes: &[FolderId]) -> Result<(), EngineError> {
         for m in store.take_inbox_arrivals(inboxes)? {
             let arrival = NewMail {
@@ -510,7 +514,9 @@ async fn sync_folders(
             }
         }
     }
-    report.collect_arrivals(store, &inboxes)?;
+    if opts.report_arrivals {
+        report.collect_arrivals(store, &inboxes)?;
+    }
     Ok((report, session_healthy))
 }
 
@@ -703,9 +709,9 @@ async fn sync_folder_locked(
 
     // Everything on the server below the oldest message we keep is "older mail"
     // the user can ask for.
-    let floor = local_uids.first().copied().into_iter().chain(missing.first().copied()).min();
+    let floor = local_uids.first().copied().into_iter().chain(missing.first().copied()).min().unwrap_or(0);
     // Mail on its way out is not older mail to offer: "Load older" would bring it back.
-    let older = floor.map_or(0, |f| server_uids.iter().filter(|u| **u < f && !leaving_now.contains(u)).count());
+    let mut older = server_uids.iter().filter(|u| **u < floor && !leaving_now.contains(u)).count();
 
     // Finish network reads before committing new mail. A failing flag request must leave
     // these headers missing, so the next successful sync still runs rules and notifications.
@@ -724,11 +730,29 @@ async fn sync_folder_locked(
         report.new_messages = headers.len();
     }
 
+    // Continue a rebuild one bounded page per sync, including after a restart.
+    // Keep the window contiguous so "Load older" cannot skip a gap. These
+    // older headers must never be reported as fresh Inbox arrivals.
+    if older > 0 && store.has_pending_folder_actions(folder)? {
+        let mut page: Vec<_> = server_uids
+            .iter()
+            .copied()
+            .rev()
+            .filter(|uid| *uid < floor && !leaving_now.contains(uid))
+            .take(opts.initial_window.clamp(1, 500))
+            .collect();
+        page.reverse();
+        let headers = session.fetch_headers(&page).await?;
+        store.save_sync_headers(&expected, status.uid_validity, &headers)?;
+        report.new_messages += headers.len();
+        older = older.saturating_sub(headers.len());
+    }
     store.set_older_on_server(folder, older as u32)?;
 
     // Written atomically last: when a flag changed here was kept over the server's (or changed
     // concurrently right before this commit), or mail was leaving, clear the mark so the next sync looks again.
-    let look_again = left_out > 0 || !leaving.left_out().is_empty();
+    let recovering = older > 0 && store.has_pending_folder_actions(folder)?;
+    let look_again = recovering || left_out > 0 || !leaving.left_out().is_empty();
     let candidate = if look_again { None } else { mark.as_deref() };
     set_mark_unless_leaving(store, &leaving, folder, candidate, None, Some(keep_after))?;
     store.mark_folder_synced(folder)?;

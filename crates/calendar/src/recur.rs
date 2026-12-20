@@ -234,6 +234,15 @@ fn event_length(ev: &VEvent, start: &EventTime, start_f: DateTime<RTz>, end: &Ev
     in_frame(end, frame).signed_duration_since(start_f).max(Duration::zero())
 }
 
+/// Nominal days in a named zone can last longer than the first occurrence.
+fn repeat_lookback(ev: &VEvent, frame: Frame, length: Duration) -> Duration {
+    if matches!(frame, Frame::Real(_)) && ev.duration.is_some_and(|d| d.nominal_days != 0) {
+        length + Duration::days(1)
+    } else {
+        length
+    }
+}
+
 /// End time for one concrete occurrence `s`, applying nominal days in wall-clock time before
 /// exact seconds in UTC per RFC 5545 §3.3.6 so repeating events spanning DST stay exact.
 fn end_for_occurrence(ev: &VEvent, s: DateTime<RTz>, fallback_len: Duration, frame: Frame) -> Option<DateTime<RTz>> {
@@ -504,7 +513,8 @@ impl<'a> Overrides<'a> {
         let push_rule = |windows: &mut Vec<_>, rule: &FutureRule<'_>| {
             if !rule.ev.cancelled {
                 let (min_s, max_s) = rule.shift_bounds();
-                let len = rule.length.unwrap_or(master_len);
+                let own = rule.own_frame.unwrap_or(frame);
+                let len = rule.length.map_or(master_len, |d| repeat_lookback(rule.ev, own, d));
                 if let Some(w) = make_repeat_window(from, to, min_s, max_s, len, frame, zone) {
                     windows.push(w);
                 }
@@ -544,7 +554,7 @@ pub struct Expansion {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Selection {
     Grid,
-    Earliest,
+    Earliest(NaiveDateTime),
     Agenda,
 }
 
@@ -557,7 +567,7 @@ impl Selection {
                 let count = span.num_minutes() + 1;
                 count.clamp(BASE_WINDOW_LIMIT as i64, MAX_WINDOW_LIMIT as i64) as usize
             }
-            Self::Grid | Self::Earliest => window_limit(span),
+            Self::Grid | Self::Earliest(_) => window_limit(span),
         }
     }
 }
@@ -576,11 +586,53 @@ pub fn expand_day(events: &[VEvent], day: chrono::NaiveDate, zone: &DisplayZone)
 /// A rolling plan needs consecutive upcoming reminders even when the full horizon cannot fit.
 pub fn expand_for_reminders(
     events: &[VEvent],
-    from: NaiveDateTime,
+    plan_at: NaiveDateTime,
     to: NaiveDateTime,
     zone: &DisplayZone,
 ) -> Expansion {
-    expand_selected(events, from, to, zone, Selection::Earliest)
+    let from = plan_at.checked_sub_signed(Duration::days(1)).unwrap_or(NaiveDateTime::MIN);
+    expand_selected(events, from, to, zone, Selection::Earliest(plan_at))
+}
+
+/// A dense series can fill its quota before reaching a start whose alarm is due now.
+/// Reserve a short run of starts around each lead time in the same recurrence scan.
+/// Allow for clock changes between the alarm and the meeting and the next planning tick.
+fn alarm_windows(
+    windows: &mut Vec<(DateTime<RTz>, DateTime<RTz>)>,
+    ev: &VEvent,
+    length: Duration,
+    frame: Frame,
+    zone: &DisplayZone,
+    now: NaiveDateTime,
+) {
+    let Some(&(first, last)) = windows.first() else { return };
+    let clock = match frame {
+        Frame::Clock => now,
+        Frame::Real(_) => zone.to_utc(now).map_or(now, |t| t.naive_utc()),
+    };
+    let current = window_in_frame(clock, frame);
+    let margin = Duration::hours(6);
+    for alarm in &ev.alarms {
+        let (offset, from_end) = match alarm {
+            Alarm::FromStart(d) => (*d, false),
+            Alarm::FromEnd(d) => (*d, true),
+            Alarm::CalendarDays { offset, from_end } => {
+                let Some(d) = offset.as_chrono_duration() else { continue };
+                (d, *from_end)
+            }
+            Alarm::At(_) => continue,
+        };
+        let lead = if from_end { -offset - length } else { -offset };
+        if lead <= Duration::zero() {
+            continue;
+        }
+        let Some(target) = current.checked_add_signed(lead) else { continue };
+        let after = target.checked_sub_signed(margin).unwrap_or(first).max(first);
+        let before = target.checked_add_signed(margin).unwrap_or(last).min(last);
+        if after <= before {
+            windows.push((after, before));
+        }
+    }
 }
 
 fn expand_selected(
@@ -613,12 +665,11 @@ fn expand_selected(
 
         let starts: Vec<DateTime<RTz>> = match (&ev.rrule, &ev.recurrence_id) {
             (Some(rule), None) => {
-                // A nominal day in a named zone can last longer than the first occurrence.
-                let mut lookback = length;
-                if matches!(frame, Frame::Real(_)) && ev.duration.is_some_and(|d| d.nominal_days != 0) {
-                    lookback += Duration::days(1);
+                let lookback = repeat_lookback(ev, frame, length);
+                let mut windows = overrides.repeat_windows(ev.uid.as_str(), frame, lookback, from, to, zone);
+                if let Selection::Earliest(now) = selection {
+                    alarm_windows(&mut windows, ev, length, frame, zone, now);
                 }
-                let windows = overrides.repeat_windows(ev.uid.as_str(), frame, lookback, from, to, zone);
                 match repeat(ev, rule, start_f, frame, &windows, &periods, selection) {
                     Ok((dates, limited)) => {
                         truncated |= limited;
@@ -749,8 +800,7 @@ fn repeat(
                 until = Some(parse_until(v, frame).ok_or_else(|| "invalid UNTIL".to_string())?);
             }
             Some((k, v)) if k.eq_ignore_ascii_case("INTERVAL") => {
-                let n: u32 = v.trim().parse().map_err(|_| "invalid INTERVAL".to_string())?;
-                if n == 0 || n > MAX_INTERVAL {
+                if !valid_interval(v) {
                     return Err("INTERVAL out of range".to_string());
                 }
                 kept.push(part);
@@ -860,11 +910,20 @@ fn reserve(
     admitted
 }
 
-/// Validate the date with the same parser as expansion, before replacing a cached calendar.
-pub(crate) fn valid_until(rule: &str) -> bool {
+fn valid_interval(value: &str) -> bool {
+    matches!(value.trim().parse::<u32>(), Ok(1..=MAX_INTERVAL))
+}
+
+/// Check recurrence limits before replacing a cached calendar, just as on expansion.
+pub(crate) fn valid_rule_limits(rule: &str) -> bool {
     rule.split(';').all(|part| {
         let (key, value) = part.split_once('=').unwrap_or((part, ""));
-        !key.trim().eq_ignore_ascii_case("UNTIL") || parse_until(value, Frame::Clock).is_some()
+        let key = key.trim();
+        if key.eq_ignore_ascii_case("UNTIL") {
+            parse_until(value, Frame::Clock).is_some()
+        } else {
+            !key.eq_ignore_ascii_case("INTERVAL") || valid_interval(value)
+        }
     })
 }
 

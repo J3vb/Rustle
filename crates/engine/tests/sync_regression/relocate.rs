@@ -129,6 +129,7 @@ async fn delete_removes_messages_across_multiple_accounts() {
                 subject: "Second".into(),
                 from: None,
                 to: Vec::new(),
+                cc: Vec::new(),
                 date: 2,
                 flags: Flags::default(),
                 size: 10,
