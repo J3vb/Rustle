@@ -558,8 +558,6 @@ async fn sync_folder_locked(
     if renumbered {
         info!("UIDVALIDITY changed; refetching folder");
     }
-    // Read after `set_sync_validity`: a UIDVALIDITY reset clears `last_synced` so a retried
-    // rebuild never mistakes up to 2,000 old unread messages for brand-new mail.
     let synced_before = store.folder_was_synced(folder)?;
 
     let (clips_done, threads_done) = (store.attachments_checked(folder)?, store.threads_checked(folder)?);
@@ -692,8 +690,10 @@ async fn sync_folder_locked(
     // a previously synced Inbox whose entire new batch still needs rules.
     let previous = store.highest_seen_uid(folder)?;
     let known_empty = local_uids.is_empty() && store.older_on_server(folder)? == 0;
-    let newest_before = if synced_before && !renumbered && expected.role == Some(rustle_domain::FolderRole::Inbox) {
-        previous.unwrap_or(if known_empty { 0 } else { u32::MAX })
+    // A committed first page establishes the boundary for this generation
+    // even if the subsequent recovery page failed before marking the folder synced.
+    let newest_before = if !renumbered && expected.role == Some(rustle_domain::FolderRole::Inbox) {
+        previous.unwrap_or(if synced_before && known_empty { 0 } else { u32::MAX })
     } else {
         u32::MAX
     };

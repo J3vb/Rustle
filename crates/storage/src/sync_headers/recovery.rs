@@ -7,6 +7,8 @@ use rustle_domain::{FolderId, MessageId};
 use crate::{Result, Store, snooze, write_tx};
 
 const PENDING: &str = "SELECT EXISTS(SELECT 1 FROM snoozed_kept WHERE folder_id = ?1)";
+// Existing recovery records use 0 for no delivery and 1 for an ordinary delivery.
+const AMBIGUOUS_ARRIVAL: u8 = 2;
 
 /// Run under the same writer lock as the deletion. Do not guess which delivery
 /// survived when the old folder already contained indistinguishable copies.
@@ -19,11 +21,13 @@ pub(super) fn preserve(tx: &Transaction<'_>, folder: FolderId) -> Result<()> {
                      THEN json_array(m.subject, m.from_name, m.from_email, m.to_json, m.date, m.size)
                      ELSE json_array(m.subject, m.from_name, m.from_email, m.to_json, m.date, m.size, m.cc_json) END,
                 s.until, json_insert(coalesce(s.origins, '[]'), '$[#]', m.id),
-                w.message_id IS NOT NULL, a.message_id IS NOT NULL
+                w.message_id IS NOT NULL,
+                CASE WHEN a.message_id IS NULL THEN 0 WHEN ar.message_id IS NULL THEN 1 ELSE ?2 END
          FROM messages m
          LEFT JOIN snoozed s ON s.message_id = m.id
          LEFT JOIN pending_wakes w ON w.message_id = m.id AND (m.flags & 1) = 0
          LEFT JOIN pending_inbox_arrivals a ON a.message_id = m.id
+         LEFT JOIN ambiguous_returns ar ON ar.message_id = m.id
          WHERE m.folder_id = ?1 AND coalesce(s.message_id, w.message_id, a.message_id) IS NOT NULL
            AND NOT EXISTS (
                SELECT 1 FROM messages d WHERE d.folder_id = m.folder_id AND d.id != m.id
@@ -32,7 +36,7 @@ pub(super) fn preserve(tx: &Transaction<'_>, folder: FolderId) -> Result<()> {
                      (m.subject, m.from_name, m.from_email, m.to_json, m.date, m.size)
                  AND (d.cc_json IS NULL OR m.cc_json IS NULL OR d.cc_json = m.cc_json)
            )",
-        [folder.0],
+        params![folder.0, AMBIGUOUS_ARRIVAL],
     )?;
     Ok(())
 }
@@ -44,7 +48,7 @@ struct Match {
     until: Option<i64>,
     origins: String,
     wake: bool,
-    arrival: bool,
+    arrival: u8,
 }
 
 /// Inspect the entire committed batch before matching. Old timers missing Cc
@@ -88,7 +92,10 @@ pub(super) fn restore(tx: &Transaction<'_>, folder: FolderId, complete: bool) ->
         if m.wake {
             wakes.push(m.id);
         }
-        if m.arrival {
+        if m.arrival == AMBIGUOUS_ARRIVAL {
+            tx.execute("INSERT OR IGNORE INTO ambiguous_returns (message_id) VALUES (?1)", [m.id.0])?;
+        }
+        if m.arrival != 0 {
             tx.execute("INSERT OR IGNORE INTO pending_inbox_arrivals (message_id) VALUES (?1)", [m.id.0])?;
         }
         tx.execute(

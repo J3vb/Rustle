@@ -201,40 +201,9 @@ async fn main() -> Result<()> {
             accounts(cmd, &setup, prompt).await?;
         }
         Cmd::Sync { account } => {
-            let list = select_accounts(&store, account)?;
             // Read oauth_clients.toml only when a selected account needs a token.
             let creds = StoredCredentials::new(secrets, oauth);
-            let mut failed = 0usize;
-            let opts = SyncOptions { report_arrivals: false, ..Default::default() };
-            for acc in list {
-                let r = sync_account(&store, &ImapBackend, &creds, &acc, &opts).await;
-                failed += usize::from(!complete_sync(&r));
-                match r {
-                    Ok(r) => writeln!(
-                        std::io::stdout(),
-                        "{}: {} folders, {} new, {} flag changes, {} removed, {} folder errors in {:.1}s",
-                        clean_terminal_text(&acc.config.email),
-                        r.folders,
-                        r.new_messages,
-                        r.flag_changes,
-                        r.removed_messages,
-                        r.folder_errors.len(),
-                        r.duration.as_secs_f32()
-                    )?,
-                    Err(e) => {
-                        // The server's words can hold terminal escape codes.
-                        writeln!(
-                            std::io::stdout(),
-                            "{}: FAILED: {}",
-                            clean_terminal_text(&acc.config.email),
-                            clean_terminal_text(&e.to_string())
-                        )?
-                    }
-                }
-            }
-            if failed > 0 {
-                bail!("{failed} account(s) failed to sync");
-            }
+            sync_selected_accounts(&store, &ImapBackend, &creds, account, &mut std::io::stdout()).await?;
         }
         Cmd::Folders { account } => {
             for acc in select_accounts(&store, account)? {
@@ -274,6 +243,48 @@ async fn main() -> Result<()> {
             rustle_protocol::smtp::send(&acc.config.smtp, &acc.config.username, &creds, msg).await?;
             println!("sent");
         }
+    }
+    Ok(())
+}
+
+async fn sync_selected_accounts(
+    store: &Store,
+    backend: &dyn MailBackend,
+    creds: &dyn CredentialSource,
+    account: Option<i64>,
+    output: &mut impl Write,
+) -> Result<()> {
+    let list = select_accounts(store, account)?;
+    let mut failed = 0usize;
+    let opts = SyncOptions { report_arrivals: false, ..Default::default() };
+    for acc in list {
+        let r = sync_account(store, backend, creds, &acc, &opts).await;
+        failed += usize::from(!complete_sync(&r));
+        match r {
+            Ok(r) => writeln!(
+                output,
+                "{}: {} folders, {} new, {} flag changes, {} removed, {} folder errors in {:.1}s",
+                clean_terminal_text(&acc.config.email),
+                r.folders,
+                r.new_messages,
+                r.flag_changes,
+                r.removed_messages,
+                r.folder_errors.len(),
+                r.duration.as_secs_f32()
+            )?,
+            Err(e) => {
+                // The server's words can hold terminal escape codes.
+                writeln!(
+                    output,
+                    "{}: FAILED: {}",
+                    clean_terminal_text(&acc.config.email),
+                    clean_terminal_text(&e.to_string())
+                )?
+            }
+        }
+    }
+    if failed > 0 {
+        bail!("{failed} account(s) failed to sync");
     }
     Ok(())
 }
@@ -569,6 +580,32 @@ mod tests {
         store.insert_account(&cfg).unwrap();
         cfg.email = " Me@Example.org ".into();
         assert!(can_add(&store, &cfg).is_err());
+    }
+
+    #[tokio::test]
+    async fn sync_command_counts_new_messages_and_leaves_the_app_notices_queued() {
+        let cli = AccountCli::new();
+        cli.run(&["add", "--email", "me@telenet.be"], Some("pw")).await.unwrap();
+        let account = cli.store.list_accounts().unwrap().remove(0);
+        let id = account.id.0.to_string();
+        let creds = StoredCredentials::new(cli.secrets.clone(), OAuthClients::default());
+        let parsed = Cli::try_parse_from(["rustle-cli", "sync", "--account", &id]).unwrap();
+        let Cmd::Sync { account: selected } = parsed.command else { panic!("expected sync") };
+        cli.server.add_folder("INBOX", Some(rustle_domain::FolderRole::Inbox));
+        let mut output = Vec::new();
+        sync_selected_accounts(&cli.store, &cli.server, &creds, selected, &mut output).await.unwrap();
+
+        cli.server.deliver("INBOX", "Delivery", "a@example.org", 1);
+        output.clear();
+        sync_selected_accounts(&cli.store, &cli.server, &creds, selected, &mut output).await.unwrap();
+        assert!(String::from_utf8(output).unwrap().contains("1 new"));
+
+        let app = sync_account(&cli.store, &cli.server, &creds, &account, &SyncOptions::default()).await.unwrap();
+        assert_eq!(app.new_messages, 0);
+        assert_eq!(app.new_mail.len(), 1);
+        assert_eq!(app.new_mail[0].subject, "Delivery");
+        let later = sync_account(&cli.store, &cli.server, &creds, &account, &SyncOptions::default()).await.unwrap();
+        assert!(later.new_mail.is_empty());
     }
 
     #[test]

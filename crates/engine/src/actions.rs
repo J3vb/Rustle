@@ -910,6 +910,11 @@ impl MoveGroup {
         let loc = &self.source;
         let status = s.open_write(&loc.folder_path).await?;
         check_validity(loc, status.uid_validity)?;
+        self.check_open_source(store, dest)
+    }
+
+    fn check_open_source(&self, store: &Store, dest: Option<&rustle_domain::Folder>) -> Result<(), EngineError> {
+        let loc = &self.source;
         for (pending, _) in store.pending_folder_renames(loc.account)? {
             if pending == loc.folder || dest.is_some_and(|d| d.id == pending) {
                 return Err(EngineError::Invalid(folders::RECOVERY_DEFERRED.into()));

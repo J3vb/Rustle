@@ -76,11 +76,29 @@ impl MoveGroup {
             unavailable.store(true, Ordering::Relaxed);
             return Err(e);
         }
-        self.open_source(s, store, Some(dest)).await?;
-        // A cancelled MOVE can already have copied the mail. Never replay it
-        // from the durable queue if the reply is lost during shutdown.
+        self.open_source(s, store, None).await?;
+        // Load the connection's capabilities before taking the arrivals off
+        // the queue. The next await that can yield starts the MOVE or COPY.
+        let capability = match s.can_move_messages().await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(EngineError::Invalid("Moving mail safely requires MOVE or UIDPLUS.".into())),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = capability.and_then(|()| Self::check_move_destination(store, dest)) {
+            unavailable.store(true, Ordering::Relaxed);
+            return Err(error);
+        }
+        self.check_open_source(store, None)?;
+        // Once dispatch can begin, a lost reply must not cause another copy.
         store.finish_inbox_arrivals(self.messages.iter().map(|&(_, id)| id))?;
         s.move_messages(uids, &dest.path).await
+    }
+
+    fn check_move_destination(store: &Store, dest: &Folder) -> Result<(), EngineError> {
+        if store.pending_folder_renames(dest.account_id)?.iter().any(|(id, _)| *id == dest.id) {
+            return Err(EngineError::Invalid(folders::RECOVERY_DEFERRED.into()));
+        }
+        folders::check_source(store, dest)
     }
 }
 
