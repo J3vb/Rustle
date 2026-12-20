@@ -271,6 +271,67 @@ impl Store {
         Ok(())
     }
 
+    /// A refused DELETE was rolled back with two complete COPYUID receipts.
+    /// Keep each cached row and its local actions. Never infer an identity from
+    /// Message-ID, message order, or the UIDs assigned to nearby deliveries.
+    pub fn restore_folder_uids(
+        &self,
+        source: &Folder,
+        temporary: &str,
+        trash: &Folder,
+        restored: &[(u32, u32)],
+    ) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = write_tx(&mut conn)?;
+        check_folder(&tx, source, source.uid_validity)?;
+        check_folder(&tx, trash, trash.uid_validity)?;
+        if source.account_id != trash.account_id
+            || source.id == trash.id
+            || source.uid_validity.unwrap_or(0) == 0
+            || trash.uid_validity.unwrap_or(0) == 0
+            || !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pending_folder_renames p JOIN folders f ON f.id = p.folder_id
+                 JOIN folders t ON t.id = ?3 AND t.role = 'trash' AND t.selectable
+                 WHERE p.folder_id = ?1 AND p.temporary = ?2 AND NOT p.retry_later
+                   AND f.role IS NULL AND f.selectable)",
+                params![source.id.0, temporary, trash.id.0],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Err(StoreError::InvalidInput("Folder recovery changed. Sync and try again."));
+        }
+        let highest: u32 = tx.query_row(
+            "SELECT max(coalesce(highest_seen_uid, 0), coalesce((SELECT max(uid) FROM messages
+             WHERE folder_id = ?1), 0)) FROM folders WHERE id = ?1",
+            [source.id.0],
+            |r| r.get(0),
+        )?;
+        let floor = restored.iter().map(|&(old, _)| old).max().unwrap_or(0).max(highest);
+        let mut originals = std::collections::HashSet::new();
+        let mut returned = std::collections::HashSet::new();
+        let mut newest = highest;
+        {
+            let mut update = tx.prepare("UPDATE messages SET uid = ?3 WHERE folder_id = ?1 AND uid = ?2")?;
+            for &(old, new) in restored {
+                if old == 0 || new <= floor || !originals.insert(old) || !returned.insert(new) {
+                    return Err(StoreError::InvalidInput("Inconsistent COPYUID while restoring the folder."));
+                }
+                // Messages outside the local window have no cached row to update.
+                if update.execute(params![source.id.0, old, new])? != 0 {
+                    newest = newest.max(new);
+                }
+            }
+        }
+        if newest > highest {
+            tx.execute(
+                "UPDATE folders SET highest_seen_uid = ?2, sync_mark = NULL WHERE id = ?1",
+                params![source.id.0, newest],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// If another mailbox now owns the original name, follow the verified
     /// mailbox locally. Changing its path also clears the marker via trigger.
     pub fn finish_folder_rename(&self, id: FolderId, temporary: &str, keep_temporary: bool) -> Result<()> {

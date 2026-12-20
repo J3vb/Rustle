@@ -18,16 +18,39 @@ impl ImapConnection {
     }
 
     /// Keep confirmed (UIDVALIDITY, UID) pairs even if removing the original later fails.
-    #[instrument(skip_all, fields(host = %self.host, count = uids.len(), dest = %folder_label(dest)))]
     pub async fn move_with_uids(
         &mut self,
         uids: &[u32],
         dest: &str,
         copied: &mut Vec<(u32, u32)>,
     ) -> Result<(), ProtocolError> {
-        if uids.is_empty() {
-            return Ok(());
+        let mut mapped = Vec::new();
+        let result = self.collect_moves(uids, dest, &mut mapped).await;
+        copied.extend(mapped.into_iter().map(|(_, validity, uid)| (validity, uid)));
+        result.map(|_| ())
+    }
+
+    /// Keep both sides of each COPYUID in wire order. A failed operation or an
+    /// ambiguous receipt cannot be used to carry local state to another UID.
+    pub async fn move_mapped(&mut self, uids: &[u32], dest: &str) -> Result<Vec<(u32, u32, u32)>, ProtocolError> {
+        let mut mapped = Vec::new();
+        if !self.collect_moves(uids, dest, &mut mapped).await? {
+            mapped.clear();
         }
+        Ok(mapped)
+    }
+
+    #[instrument(skip_all, fields(host = %self.host, count = uids.len(), dest = %folder_label(dest)))]
+    async fn collect_moves(
+        &mut self,
+        uids: &[u32],
+        dest: &str,
+        mapped: &mut Vec<(u32, u32, u32)>,
+    ) -> Result<bool, ProtocolError> {
+        if uids.is_empty() {
+            return Ok(true);
+        }
+        let mut unambiguous = true;
         if !self.can_move_messages().await? {
             return Err(ProtocolError::Unsupported("moving mail safely requires MOVE or UIDPLUS"));
         }
@@ -42,9 +65,7 @@ impl ImapConnection {
             let set = uidset::format(chunk);
             let command = format!("UID {verb} {set} \"{quoted}\"");
             self.ask(&command, |line| {
-                if let Some((validity, assigned)) = assigned_uids(line, chunk) {
-                    copied.extend(assigned.into_iter().map(|uid| (validity, uid)));
-                }
+                unambiguous &= record_uids(line, chunk, mapped);
             })
             .await?;
             if !has_move && let Err(e) = self.expunge_messages(chunk).await {
@@ -56,26 +77,28 @@ impl ImapConnection {
             }
         }
         debug!(has_move, "messages moved");
-        Ok(())
+        Ok(unambiguous)
     }
 }
 
 /// A MOVE can send COPYUID in an untagged OK. Never trust an unrelated or oversized UID set.
-fn assigned_uids(line: &Response<'_>, asked: &[u32]) -> Option<(u32, Vec<u32>)> {
+fn record_uids(line: &Response<'_>, asked: &[u32], mapped: &mut Vec<(u32, u32, u32)>) -> bool {
     let outcome = match line {
         Response::Done { status: Status::Ok, outcome, .. } | Response::Data { status: Status::Ok, outcome } => outcome,
-        _ => return None,
+        _ => return true,
     };
-    let ResponseCode::CopyUid(validity, source, dest) = outcome.code.as_ref()? else { return None };
-    let source = expand(source, asked.len())?;
-    if *validity == 0 || !source.iter().all(|u| asked.contains(u)) {
-        return None;
+    let Some(ResponseCode::CopyUid(validity, source, dest)) = outcome.code.as_ref() else { return true };
+    let mut ordered = true;
+    let Some(source) = expand(source, asked.len(), &mut ordered) else { return false };
+    let Some(dest) = expand(dest, source.len(), &mut ordered) else { return false };
+    if *validity == 0 || dest.len() != source.len() || !source.iter().all(|u| asked.contains(u)) {
+        return false;
     }
-    let dest = expand(dest, source.len())?;
-    (dest.len() == source.len()).then_some((*validity, dest))
+    mapped.extend(source.into_iter().zip(dest).map(|(from, to)| (from, *validity, to)));
+    ordered
 }
 
-fn expand(set: &[UidSetMember], limit: usize) -> Option<Vec<u32>> {
+fn expand(set: &[UidSetMember], limit: usize, ordered: &mut bool) -> Option<Vec<u32>> {
     let mut out = Vec::new();
     for member in set {
         let (a, b) = match member {
@@ -85,6 +108,9 @@ fn expand(set: &[UidSetMember], limit: usize) -> Option<Vec<u32>> {
         if a == 0 || b == 0 || a.abs_diff(b) as usize >= limit - out.len() {
             return None;
         }
+        // Unordered sets still identify individual Inbox deliveries. Never
+        // use the sorted result for pairing UIDs when either set was reordered.
+        *ordered &= a <= b && out.last().is_none_or(|&last| last < a);
         out.extend(a.min(b)..=a.max(b));
     }
     out.sort_unstable();

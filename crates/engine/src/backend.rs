@@ -83,6 +83,11 @@ pub trait MailSession: Send {
     ) -> Result<(), EngineError> {
         self.move_messages(uids, dest).await
     }
+    /// (source UID, destination UIDVALIDITY, destination UID) from successful COPYUID responses.
+    async fn move_mapped(&mut self, uids: &[u32], dest: &str) -> Result<Vec<(u32, u32, u32)>, EngineError> {
+        self.move_messages(uids, dest).await?;
+        Ok(Vec::new())
+    }
     /// Delete messages in the selected folder for good.
     async fn expunge_messages(&mut self, uids: &[u32]) -> Result<(), EngineError>;
     /// Can the server tell us about changes by itself (IMAP IDLE)?
@@ -251,6 +256,9 @@ impl MailSession for ImapConnection {
         copied: &mut Vec<(u32, u32)>,
     ) -> Result<(), EngineError> {
         Ok(ImapConnection::move_with_uids(self, uids, dest, copied).await?)
+    }
+    async fn move_mapped(&mut self, uids: &[u32], dest: &str) -> Result<Vec<(u32, u32, u32)>, EngineError> {
+        Ok(ImapConnection::move_mapped(self, uids, dest).await?)
     }
     async fn expunge_messages(&mut self, uids: &[u32]) -> Result<(), EngineError> {
         Ok(ImapConnection::expunge_messages(self, uids).await?)

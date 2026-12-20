@@ -18,6 +18,8 @@ mod account_setup;
 mod flag_queue;
 #[path = "sync_regression/flags.rs"]
 mod flags;
+#[path = "sync_regression/folder_returns.rs"]
+mod folder_returns;
 #[path = "sync_regression/folders.rs"]
 mod folders;
 #[path = "sync_regression/pool.rs"]

@@ -374,6 +374,12 @@ async fn recording_server_with(
                 "UID" if rest.starts_with("UID MOVE ") && caps == "IMAP4rev1 MOVE" => {
                     format!("* 2 EXISTS\r\n* 2 EXPUNGE\r\n{tag} NO could not move every message\r\n")
                 }
+                "UID" if rest.starts_with("UID MOVE 7:8 ") => {
+                    format!("* OK [COPYUID 42 8 91] moved\r\n{tag} OK [COPYUID 42 7 95] done\r\n")
+                }
+                "UID" if rest.starts_with("UID MOVE 11:12 ") => {
+                    format!("* OK [COPYUID 42 11:12 96,96] moved\r\n{tag} OK done\r\n")
+                }
                 "UID" if rest.starts_with("UID MOVE ") => {
                     format!("* OK [COPYUID 42 7:9 91,95:96] moved\r\n{tag} OK done\r\n")
                 }
@@ -798,6 +804,17 @@ async fn a_tagged_no_after_expunge_leaves_the_source_available_for_reconciliatio
     assert_eq!(remaining.iter().map(|(uid, _)| *uid).collect::<Vec<_>>(), [1]);
     assert_eq!(recorded(&seen, "UID MOVE 1:2 ").await, 1);
     assert_eq!(recorded(&seen, "UID FETCH 1:2 ").await, 1);
+}
+
+#[tokio::test]
+async fn copyuid_pairs_keep_their_source_across_tagged_and_untagged_responses() {
+    let (server, _) = recording_server_with("IMAP4rev1 MOVE UIDPLUS", "").await;
+    let creds = Credentials::Password("pw".into());
+    let mut conn =
+        ImapConnection::connect_with_timeout(&server, "me@example.com", &creds, Duration::from_secs(5)).await.unwrap();
+    conn.select("Work").await.unwrap();
+    assert_eq!(conn.move_mapped(&[7, 8], "Trash").await.unwrap(), [(8, 42, 91), (7, 42, 95)]);
+    assert!(conn.move_mapped(&[11, 12], "Trash").await.unwrap().is_empty());
 }
 
 #[tokio::test]

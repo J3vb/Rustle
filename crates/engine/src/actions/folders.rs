@@ -323,7 +323,11 @@ impl SessionPool {
             let mut outcome = self
                 .run_alone(f.account_id, |s| {
                     let (job, store) = (job.clone(), self.store.clone());
+                    let leaving = self.leaving.clone();
                     Box::pin(async move {
+                        // A sync using the pre-move UID list must finish before
+                        // the rollback can give the same rows their new UIDs.
+                        let _returns = leaving.returns.lock(job.source.id).await;
                         check_source(&store, &job.source)?;
                         job.remove(s, &store).await
                     })
@@ -387,6 +391,31 @@ struct Removal {
     asked: AtomicBool,
 }
 
+/// A command can produce several untagged COPYUID replies in any order.
+fn confirmed_moves(
+    asked: &[u32],
+    mut receipt: Vec<(u32, u32, u32)>,
+    validity: u32,
+    next: Option<u32>,
+) -> Option<Vec<(u32, u32)>> {
+    if validity == 0 || receipt.len() != asked.len() || asked.windows(2).any(|p| p[0] >= p[1]) {
+        return None;
+    }
+    receipt.sort_unstable_by_key(|&(from, _, _)| from);
+    let mut pairs = Vec::with_capacity(asked.len());
+    let mut targets = std::collections::HashSet::new();
+    for (&uid, (from, generation, to)) in asked.iter().zip(receipt) {
+        if from == 0 || from != uid || generation != validity || to == 0 || to < next.unwrap_or(1) {
+            return None;
+        }
+        if !targets.insert(to) {
+            return None;
+        }
+        pairs.push((from, to));
+    }
+    Some(pairs)
+}
+
 impl Removal {
     fn new(source: &rustle_domain::Folder, inbox: String, trash: Option<rustle_domain::Folder>) -> Self {
         let elapsed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
@@ -432,17 +461,14 @@ impl Removal {
             same_mailbox(self.source.uid_validity, s.select(&self.temporary).await?.uid_validity)?;
             let mut moved = Vec::new();
             for chunk in uids.chunks(UIDS_PER_COMMAND) {
-                let mut copied = Vec::new();
                 self.moving.store(true, Ordering::SeqCst);
                 // COPYUID may precede a failed STORE or a lost MOVE reply. Only
                 // keep the receipt after the entire command succeeded.
-                s.move_with_uids(chunk, &trash.path, &mut copied).await?;
+                let copied = s.move_mapped(chunk, &trash.path).await?;
                 self.moving.store(false, Ordering::SeqCst);
                 self.count.fetch_add(chunk.len(), Ordering::SeqCst);
-                if copied.len() == chunk.len()
-                    && copied.iter().all(|&(v, uid)| v == before.uid_validity && uid >= before.uid_next.unwrap_or(1))
-                {
-                    moved.extend(copied.into_iter().map(|(_, uid)| uid));
+                if let Some(pairs) = confirmed_moves(chunk, copied, before.uid_validity, before.uid_next) {
+                    moved.extend(pairs);
                 }
             }
             if !s.all_uids().await?.is_empty() {
@@ -471,24 +497,31 @@ impl Removal {
         s: &mut dyn MailSession,
         store: &Store,
         trash: &Folder,
-        moved: &mut [u32],
+        moved: &mut [(u32, u32)],
     ) -> Result<(), EngineError> {
-        moved.sort_unstable();
-        if moved.first() == Some(&0) || moved.windows(2).any(|p| p[0] == p[1]) {
+        moved.sort_unstable_by_key(|&(_, uid)| uid);
+        if moved.windows(2).any(|p| p[0].1 == p[1].1) {
             return Ok(());
         }
+        let mut restored = Vec::with_capacity(moved.len());
         for chunk in moved.chunks(UIDS_PER_COMMAND) {
             self.require_leaf(s, &self.temporary).await?;
-            same_mailbox(self.source.uid_validity, s.examine(&self.temporary).await?.uid_validity)?;
+            let before = s.examine(&self.temporary).await?;
+            same_mailbox(self.source.uid_validity, before.uid_validity)?;
             same_mailbox(trash.uid_validity, s.select(&trash.path).await?.uid_validity)?;
             check_source(store, &self.source)?;
             check_source(store, trash)?;
-            let mut returned = Vec::new();
-            s.move_with_uids(chunk, &self.temporary, &mut returned).await?;
-            if returned.len() != chunk.len() || returned.iter().any(|&(v, _)| Some(v) != self.source.uid_validity) {
+            let uids: Vec<_> = chunk.iter().map(|&(_, uid)| uid).collect();
+            let receipt = s.move_mapped(&uids, &self.temporary).await?;
+            let Some(pairs) = confirmed_moves(&uids, receipt, before.uid_validity, before.uid_next) else {
                 return Ok(());
+            };
+            // Both sequences are now keyed by the very same Trash UIDs.
+            for (&(old, _), (_, new)) in chunk.iter().zip(pairs) {
+                restored.push((old, new));
             }
         }
+        store.restore_folder_uids(&self.source, &self.temporary, trash, &restored)?;
         self.count.store(0, Ordering::SeqCst);
         Ok(())
     }
@@ -722,4 +755,21 @@ pub(crate) async fn recover_folder_renames(
         }
     }
     Ok(leaving.folder_edits_seen(account.id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::confirmed_moves;
+
+    #[test]
+    fn only_a_complete_copyuid_bijection_can_carry_local_actions() {
+        let verify = |pairs| confirmed_moves(&[1, 2], pairs, 7, Some(11));
+        assert_eq!(verify(vec![(2, 7, 11), (1, 7, 13)]), Some(vec![(1, 13), (2, 11)]));
+        assert!(verify(vec![(1, 7, 11)]).is_none());
+        assert!(verify(vec![(1, 7, 11), (1, 7, 12)]).is_none());
+        assert!(verify(vec![(1, 7, 11), (2, 7, 11)]).is_none());
+        assert!(verify(vec![(1, 7, 11), (3, 7, 12)]).is_none());
+        assert!(verify(vec![(1, 7, 11), (2, 8, 12)]).is_none());
+        assert!(verify(vec![(1, 7, 10), (2, 7, 11)]).is_none());
+    }
 }

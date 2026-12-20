@@ -346,6 +346,17 @@ impl MailSession for FakeSession {
         Ok(())
     }
 
+    async fn move_mapped(&mut self, uids: &[u32], dest: &str) -> Result<Vec<(u32, u32, u32)>, EngineError> {
+        let mut copied = Vec::new();
+        self.move_with_uids(uids, dest, &mut copied).await?;
+        // apply_move assigns UIDs in request order. Simulate a server reporting
+        // the individual COPYUID pairs in reverse order.
+        if copied.len() != uids.len() {
+            return Ok(Vec::new());
+        }
+        Ok(uids.iter().zip(copied).rev().map(|(&from, (v, to))| (from, v, to)).collect())
+    }
+
     async fn expunge_messages(&mut self, uids: &[u32]) -> Result<(), EngineError> {
         self.wait_if_held().await;
         let path = self.selected.clone().ok_or_else(|| EngineError::Server("no folder selected".into()))?;
