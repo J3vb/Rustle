@@ -438,7 +438,7 @@ async fn a_recreated_rule_destination_is_paused_even_without_a_pending_rename() 
         assert_eq!(s.store.detached_move_paths(account).unwrap()[&saved], "Work");
         // An open editor must not overwrite the pause, even if the cached
         // destination still has the old generation after an Inbox-only sync.
-        assert!(s.store.save_rule_as_shown(&shown, generation, false).is_err());
+        assert!(s.store.save_rule_as_shown(&shown, Some((work, generation)), Some(&shown)).is_err());
         let manual = rustle_engine::rules::on_folder(&s.store, &pool, inbox).await.unwrap();
         assert!(manual.moved.is_empty());
         assert_eq!(s.server.uids("INBOX"), [uid]);

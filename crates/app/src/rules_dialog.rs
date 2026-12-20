@@ -35,7 +35,7 @@ pub struct Draft {
     pub field: RuleField,
     pub action: Option<RuleAction>,
     pub enabled: bool,
-    was_detached: bool,
+    original: Option<Rule>,
 }
 
 /// One line in plain words: `If the sender has "shop.example": move to News`.
@@ -64,6 +64,7 @@ pub struct RulesDialog {
     /// Folders a rule can move mail to (not Inbox, Trash, Drafts or Sent).
     targets: Vec<(FolderId, String, Option<u32>)>,
     inbox: Option<FolderId>,
+    trash: Option<(FolderId, Option<u32>)>,
     draft: Option<Draft>,
     text: Entity<TextInput>,
     problem: Option<String>,
@@ -101,6 +102,10 @@ impl RulesDialog {
         let text = cx.new(|cx| TextInput::new("Text to look for, like shop.example", 1, cx));
         let targets = rule_targets(folders);
         let inbox = folders.iter().find(|f| f.role == Some(FolderRole::Inbox)).map(|f| f.id);
+        let trash = folders
+            .iter()
+            .find(|f| f.role == Some(FolderRole::Trash) && f.selectable)
+            .map(|f| (f.id, f.uid_validity));
         let mut dialog = Self {
             store,
             account,
@@ -109,6 +114,7 @@ impl RulesDialog {
             previous_paths: HashMap::new(),
             targets,
             inbox,
+            trash,
             draft: None,
             text,
             problem: None,
@@ -116,7 +122,7 @@ impl RulesDialog {
         };
         dialog.reload();
         if let Some((field, value)) = start {
-            dialog.draft = Some(Draft { id: None, field, action: None, enabled: true, was_detached: false });
+            dialog.draft = Some(Draft { id: None, field, action: None, enabled: true, original: None });
             dialog.text.update(cx, |t, cx| t.set_text(value, cx));
         }
         dialog
@@ -147,7 +153,7 @@ impl RulesDialog {
     }
 
     fn start_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.draft = Some(Draft { id: None, field: RuleField::From, action: None, enabled: true, was_detached: false });
+        self.draft = Some(Draft { id: None, field: RuleField::From, action: None, enabled: true, original: None });
         self.problem = None;
         self.text.update(cx, |t, cx| t.set_text("", cx));
         window.focus(&self.text.read(cx).focus_handle(cx), cx);
@@ -157,7 +163,8 @@ impl RulesDialog {
     fn edit(&mut self, rule: &Rule, window: &mut Window, cx: &mut Context<Self>) {
         let was_detached = rule.action == RuleAction::DetachedMove;
         let action = (!was_detached).then_some(rule.action);
-        self.draft = Some(Draft { id: rule.id, field: rule.field, action, enabled: rule.enabled, was_detached });
+        self.draft =
+            Some(Draft { id: rule.id, field: rule.field, action, enabled: rule.enabled, original: Some(rule.clone()) });
         self.problem = None;
         let text = rule.contains.clone();
         self.text.update(cx, |t, cx| t.set_text(text, cx));
@@ -165,15 +172,16 @@ impl RulesDialog {
         cx.notify();
     }
 
-    fn persist(&self, rule: &Rule, was_detached: bool) -> rustle_storage::Result<RuleId> {
-        let validity = match rule.action {
+    fn persist(&self, rule: &Rule, original: Option<&Rule>) -> rustle_storage::Result<RuleId> {
+        let destination = match rule.action {
             RuleAction::Move(id) => {
                 let missing = rustle_storage::StoreError::InvalidInput("Reopen Mail rules and choose a destination.");
-                self.targets.iter().find(|t| t.0 == id).ok_or(missing)?.2
+                Some((id, self.targets.iter().find(|t| t.0 == id).ok_or(missing)?.2))
             }
+            RuleAction::Trash => self.trash,
             _ => None,
         };
-        self.store.save_rule_as_shown(rule, validity, was_detached)
+        self.store.save_rule_as_shown(rule, destination, original)
     }
 
     fn save(&mut self, _: &SaveRule, window: &mut Window, cx: &mut Context<Self>) {
@@ -199,7 +207,7 @@ impl RulesDialog {
             action: draft.action.unwrap_or(RuleAction::Flag),
             enabled: draft.enabled,
         };
-        match self.persist(&rule, draft.was_detached) {
+        match self.persist(&rule, draft.original.as_ref()) {
             Ok(_) => {
                 tracing::info!(field = rule.field.name(), new = rule.id.is_none(), "mail rule saved");
                 self.draft = None;
@@ -214,12 +222,15 @@ impl RulesDialog {
 
     fn toggle(&mut self, rule: &Rule, cx: &mut Context<Self>) {
         let flipped = Rule { enabled: !rule.enabled, ..rule.clone() };
-        match self.persist(&flipped, rule.action == RuleAction::DetachedMove) {
+        match self.persist(&flipped, Some(rule)) {
             Ok(_) => {
                 if let Some(d) = &mut self.draft
                     && d.id == rule.id
                 {
                     d.enabled = flipped.enabled;
+                    if let Some(original) = &mut d.original {
+                        original.enabled = flipped.enabled;
+                    }
                 }
             }
             Err(e) => self.problem = Some(format!("Could not change the rule: {e}")),

@@ -219,17 +219,6 @@ impl OnItsWay {
         self.queue.turn.notify_waiters();
     }
 
-    /// The part of `change` that no other change on its way for this mail sets too. That
-    /// other one is newer or still coming: what is stored for its flags is left alone.
-    fn mine_alone_locked(all: &FlagChanges, number: u64, message: MessageId, mut change: FlagChange) -> FlagChange {
-        for other in all.per_mail.get(&message).map(Vec::as_slice).unwrap_or_default() {
-            if other.number != number {
-                change = change.without(&other.change);
-            }
-        }
-        change
-    }
-
     /// An older change for this mail that sets one of these flags is still on its way. What
     /// is shown is that one's: should it fail, this one must still be sent (and stay).
     fn same_flag_on_its_way_locked(all: &FlagChanges, number: u64, message: MessageId, change: FlagChange) -> bool {
@@ -254,27 +243,26 @@ impl OnItsWay {
         Ok(ids)
     }
 
-    /// The server said no: what the mail's flags are now, given what is stored (`now`).
-    /// A flag goes back to what it was before this change. But when a newer change for
-    /// the same flag is still on its way, what is stored is that one's and stays; the
-    /// newer one then goes back to *our* "before" should it fail too (its own "before"
-    /// was our change, which the server never had).
-    fn take_back_locked(
+    /// Settle the flags from one STORE under the queue lock. A later click
+    /// keeps its displayed flags and inherits the server's value for rollback.
+    fn settle_locked(
         all: &mut FlagChanges,
         number: u64,
         change: FlagChange,
         message: MessageId,
         mut now: Flags,
+        confirmed: bool,
     ) -> Flags {
         let Some(list) = all.per_mail.get_mut(&message) else { return now };
         let Some(before) = list.iter().find(|c| c.number == number).map(|c| c.before) else { return now };
+        let settled = if confirmed { change.apply(before) } else { before };
         macro_rules! flag {
             ($name:ident) => {
                 if change.$name.is_some() {
                     let newer = list.iter_mut().find(|c| c.number > number && c.change.$name.is_some());
                     match newer {
-                        Some(newer) => newer.before.$name = before.$name,
-                        None => now.$name = before.$name,
+                        Some(newer) => newer.before.$name = settled.$name,
+                        None => now.$name = settled.$name,
                     }
                 }
             };
@@ -283,11 +271,11 @@ impl OnItsWay {
         flag!(flagged);
         flag!(answered);
         if let Some((ix, _)) = change.tag {
-            let (ix, was) = (ix as usize, before.has_tag(ix as usize));
+            let (ix, set) = (ix as usize, settled.has_tag(ix as usize));
             let same_tag = |c: &InFlight| c.change.tag.is_some_and(|(t, _)| t as usize == ix);
             match list.iter_mut().find(|c| c.number > number && same_tag(c)) {
-                Some(newer) => newer.before = newer.before.with_tag(ix, was),
-                None => now = now.with_tag(ix, was),
+                Some(newer) => newer.before = newer.before.with_tag(ix, set),
+                None => now = now.with_tag(ix, set),
             }
         }
         now
@@ -510,7 +498,7 @@ impl SessionPool {
                     let mut all = on_its_way.all();
                     let after = match self.store.message_flags(message) {
                         Ok(now) => {
-                            let now = OnItsWay::mine_alone_locked(&all, on_its_way.number, message, change).apply(now);
+                            let now = OnItsWay::settle_locked(&mut all, on_its_way.number, change, message, now, true);
                             self.store.set_message_flags(message, now)?;
                             now
                         }
@@ -533,7 +521,7 @@ impl SessionPool {
                 {
                     let mut all = on_its_way.all();
                     if let Ok(now) = self.store.message_flags(message) {
-                        let back = OnItsWay::take_back_locked(&mut all, on_its_way.number, change, message, now);
+                        let back = OnItsWay::settle_locked(&mut all, on_its_way.number, change, message, now, false);
                         self.store.set_message_flags(message, back)?;
                     }
                     OnItsWay::remove_in_flight_locked(&mut all, on_its_way.number, &[message]);
@@ -897,8 +885,8 @@ impl SessionPool {
                         report.changed += 1;
                         report.changed_ids.push(*id);
                     }
-                    let mine = OnItsWay::mine_alone_locked(&all, on_its_way.number, *id, on_its_way.change);
-                    updates.push((*id, mine.apply(now)));
+                    let flags = OnItsWay::settle_locked(&mut all, on_its_way.number, on_its_way.change, *id, now, true);
+                    updates.push((*id, flags));
                 }
             }
             if let Err(e) = self.store.set_messages_flags(&updates) {
@@ -936,8 +924,8 @@ impl SessionPool {
         let mut rollbacks = Vec::with_capacity(list.len());
         for (id, ..) in list {
             if let Some(&now) = current.get(id) {
-                rollbacks
-                    .push((*id, OnItsWay::take_back_locked(&mut all, on_its_way.number, on_its_way.change, *id, now)));
+                let flags = OnItsWay::settle_locked(&mut all, on_its_way.number, on_its_way.change, *id, now, false);
+                rollbacks.push((*id, flags));
             }
         }
         if let Err(e) = self.store.set_messages_flags(&rollbacks) {

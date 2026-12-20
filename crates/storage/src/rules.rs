@@ -253,28 +253,48 @@ impl Store {
         Self::write_rule(&self.conn(), rule)
     }
 
-    /// The rule editor may stay open during a sync. Check both the displayed
-    /// generation and whether the user started from a detached rule under the
-    /// same writer lock as the update. An Inbox-only sync can detach a rule
-    /// before the destination folder itself has been refreshed.
-    pub fn save_rule_as_shown(&self, rule: &Rule, validity: Option<u32>, was_detached: bool) -> Result<RuleId> {
+    /// Compare the folder shown in the editor and the rule state it opened
+    /// under the same writer lock that saves the change.
+    pub fn save_rule_as_shown(
+        &self,
+        rule: &Rule,
+        destination: Option<(FolderId, Option<u32>)>,
+        original: Option<&Rule>,
+    ) -> Result<RuleId> {
         let mut conn = self.conn();
         let tx = write_tx(&mut conn)?;
-        if let RuleAction::Move(folder) = rule.action
-            && !tx.query_row(
+        let current_destination = match (rule.action, destination) {
+            (RuleAction::Move(id), Some((folder, validity))) if id == folder => tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM folders WHERE id = ?1 AND account_id = ?2
                  AND selectable AND uid_validity IS ?3)",
                 params![folder.0, rule.account.0, validity],
                 |r| r.get::<_, bool>(0),
-            )?
-        {
+            )?,
+            (RuleAction::Move(_), _) => false,
+            (RuleAction::Trash, Some((folder, validity))) => tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM folders WHERE id = ?1 AND account_id = ?2
+                 AND role = 'trash' AND selectable AND uid_validity IS ?3)",
+                params![folder.0, rule.account.0, validity],
+                |r| r.get::<_, bool>(0),
+            )?,
+            (RuleAction::Trash, None) => tx.query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM folders WHERE account_id = ?1 AND role = 'trash' AND selectable)",
+                [rule.account.0],
+                |r| r.get::<_, bool>(0),
+            )?,
+            _ => true,
+        };
+        if !current_destination {
             return Err(StoreError::InvalidInput("Destination changed. Reopen Mail rules and choose a folder."));
         }
+        let was_detached = original.is_some_and(|r| r.action == RuleAction::DetachedMove);
+        let was_trash_enabled = original.filter(|r| r.action == RuleAction::Trash).map(|r| r.enabled);
         if let Some(id) = rule.id
             && !tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM rules WHERE id = ?1 AND account_id = ?2
-                 AND (action = 'move' AND folder_id IS NULL) = ?3)",
-                params![id.0, rule.account.0, was_detached],
+                 AND (action = 'move' AND folder_id IS NULL) = ?3
+                 AND (?4 IS NULL OR (action = 'trash' AND enabled = ?4)))",
+                params![id.0, rule.account.0, was_detached, was_trash_enabled],
                 |r| r.get::<_, bool>(0),
             )?
         {
@@ -392,19 +412,20 @@ mod tests {
             action: RuleAction::Move(work),
             enabled: true,
         };
-        let id = store.save_rule_as_shown(&rule, Some(7), false).unwrap();
+        let id = store.save_rule_as_shown(&rule, Some((work, Some(7))), None).unwrap();
         rule.id = Some(id);
+        let original = rule.clone();
         rule.contains = "new plan".into();
         store.pause_moves_to(&store.folder(work).unwrap()).unwrap();
-        assert!(store.save_rule_as_shown(&rule, Some(7), false).is_err());
+        assert!(store.save_rule_as_shown(&rule, Some((work, Some(7))), Some(&original)).is_err());
         store.set_uid_validity(work, 8).unwrap();
-        assert!(store.save_rule_as_shown(&rule, Some(7), true).is_err());
         let paused = &store.rules(account).unwrap()[0];
+        assert!(store.save_rule_as_shown(&rule, Some((work, Some(7))), Some(paused)).is_err());
         assert!(!paused.enabled);
         assert_eq!(paused.action, RuleAction::DetachedMove);
         assert_eq!(paused.contains, "plan");
         assert_eq!(store.detached_move_paths(account).unwrap()[&id], "Work");
-        assert_eq!(store.save_rule_as_shown(&rule, Some(8), true).unwrap(), id);
+        assert_eq!(store.save_rule_as_shown(&rule, Some((work, Some(8))), Some(paused)).unwrap(), id);
         assert_eq!(store.rules(account).unwrap(), [rule]);
     }
 
@@ -422,12 +443,15 @@ mod tests {
             action: RuleAction::Trash,
             enabled: true,
         };
-        let id = store.save_rule_as_shown(&rule, Some(7), false).unwrap();
+        let id = store.save_rule_as_shown(&rule, Some((trash, Some(7))), None).unwrap();
         rule.id = Some(id);
+        store.pause_moves_to(&store.folder(trash).unwrap()).unwrap();
+        assert!(store.save_rule_as_shown(&rule, Some((trash, Some(7))), Some(&rule)).is_err());
         store.set_uid_validity(trash, 8).unwrap();
-        assert!(store.save_rule_as_shown(&rule, Some(7), false).is_err());
-        assert!(!store.rules(account).unwrap()[0].enabled);
-        assert_eq!(store.save_rule_as_shown(&rule, Some(8), false).unwrap(), id);
+        assert!(store.save_rule_as_shown(&rule, Some((trash, Some(7))), Some(&rule)).is_err());
+        let paused = &store.rules(account).unwrap()[0];
+        assert!(!paused.enabled);
+        assert_eq!(store.save_rule_as_shown(&rule, Some((trash, Some(8))), Some(paused)).unwrap(), id);
         assert_eq!(store.rules(account).unwrap(), [rule]);
     }
 
