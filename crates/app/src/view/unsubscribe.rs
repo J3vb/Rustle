@@ -94,10 +94,7 @@ fn same_delivery_address(alias: &str, recipient: &str) -> bool {
 }
 
 fn delivery_alias(aliases: &[Address], to: &[Address], cc: &[Address]) -> Option<Address> {
-    to.iter()
-        .chain(cc)
-        .find_map(|r| aliases.iter().find(|a| same_delivery_address(&a.email, &r.email)))
-        .cloned()
+    to.iter().chain(cc).find_map(|r| aliases.iter().find(|a| same_delivery_address(&a.email, &r.email))).cloned()
 }
 
 impl MailView {

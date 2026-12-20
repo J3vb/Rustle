@@ -486,7 +486,9 @@ impl SessionPool {
                             target.open(s).await?;
                             let uids = target.current_uids(&[message])?;
                             if uids.is_empty() {
-                                return Err(EngineError::Invalid("Message disappeared while waiting for STORE.".into()));
+                                return Err(EngineError::Invalid(
+                                    "Message disappeared while waiting for STORE.".into(),
+                                ));
                             }
                             s.store_flags(&uids, &add, &remove).await
                         })

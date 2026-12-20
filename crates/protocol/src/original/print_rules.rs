@@ -709,7 +709,6 @@ fn relative_offset(value: &str) -> Value {
     if matches!(value, "auto" | "initial" | "unset" | "revert") {
         return Value::Auto;
     }
-    }
     let Some(amount) = value.strip_prefix('-') else { return dimension(value) };
     match dimension(amount) {
         Value::Em(n) => Value::Em(-n),
