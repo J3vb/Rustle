@@ -10,6 +10,29 @@ const PENDING: &str = "SELECT EXISTS(SELECT 1 FROM snoozed_kept WHERE folder_id 
 // Existing recovery records use 0 for no delivery and 1 for an ordinary delivery.
 const AMBIGUOUS_ARRIVAL: u8 = 2;
 
+const SAME_DELIVERY: &str = "m.folder_id = k.folder_id
+    AND coalesce(m.message_id_header, '') = k.message_id_header
+    AND (k.headers = json_array(m.subject, m.from_name, m.from_email, m.to_json, m.date, m.size, m.cc_json)
+         OR k.headers = json_array(m.subject, m.from_name, m.from_email, m.to_json, m.date, m.size)
+         OR k.headers = '')";
+
+/// An explicit new timer supersedes any timer or wake waiting for this delivery.
+pub(crate) fn supersede_snooze(tx: &Transaction<'_>, id: MessageId) -> Result<()> {
+    tx.execute(
+        &format!(
+            "UPDATE snoozed_kept AS k SET until = NULL, origins = '[]', wake = 0
+             WHERE EXISTS (SELECT 1 FROM messages m WHERE m.id = ?1 AND {SAME_DELIVERY})"
+        ),
+        [id.0],
+    )?;
+    tx.execute(
+        "DELETE FROM snoozed_kept WHERE folder_id = (SELECT folder_id FROM messages WHERE id = ?1)
+         AND until IS NULL AND wake = 0 AND arrival = 0",
+        [id.0],
+    )?;
+    Ok(())
+}
+
 /// Run under the same writer lock as the deletion. Do not guess which delivery
 /// survived when the old folder already contained indistinguishable copies.
 pub(super) fn preserve(tx: &Transaction<'_>, folder: FolderId) -> Result<()> {
@@ -43,42 +66,31 @@ pub(super) fn preserve(tx: &Transaction<'_>, folder: FolderId) -> Result<()> {
 
 struct Match {
     id: MessageId,
-    header: String,
-    fields: String,
     until: Option<i64>,
     origins: String,
     wake: bool,
     arrival: u8,
 }
 
-/// Inspect the entire committed batch before matching. Old timers missing Cc
-/// or all delivery fields, and messages without a Message-ID, need a complete
-/// refetch to establish uniqueness.
-pub(super) fn restore(tx: &Transaction<'_>, folder: FolderId, complete: bool) -> Result<()> {
+/// A later page can contain another delivery with exactly the same headers.
+/// Wait for the complete folder before using any match.
+fn restore(tx: &Transaction<'_>, folder: FolderId) -> Result<()> {
     if !tx.query_row(PENDING, [folder.0], |r| r.get::<_, bool>(0))? {
         return Ok(());
     }
-    let mut find = tx.prepare(
-        "SELECT min(m.id), k.message_id_header, k.headers, k.until, k.origins, k.wake, k.arrival
-         FROM messages m JOIN snoozed_kept k
-           ON k.folder_id = m.folder_id AND k.message_id_header = coalesce(m.message_id_header, '')
-         JOIN folders f ON f.id = m.folder_id
-         WHERE m.folder_id = ?1 AND f.role IS NOT 'trash' AND f.role IS NOT 'junk'
-           AND (?2 OR trim(k.message_id_header) != '')
-           AND (k.headers = json_array(m.subject, m.from_name, m.from_email, m.to_json, m.date, m.size, m.cc_json)
-                OR (?2 AND (k.headers = '' OR
-                    k.headers = json_array(m.subject, m.from_name, m.from_email, m.to_json, m.date, m.size))))
-         GROUP BY k.message_id_header, k.headers HAVING count(*) = 1",
-    )?;
-    let rows = find.query_map(params![folder.0, complete], |r| {
+    let mut find = tx.prepare(&format!(
+        "SELECT min(m.id), k.until, k.origins, k.wake, k.arrival
+         FROM snoozed_kept k JOIN messages m ON {SAME_DELIVERY}
+         WHERE k.folder_id = ?1
+         GROUP BY k.message_id_header, k.headers HAVING count(*) = 1"
+    ))?;
+    let rows = find.query_map([folder.0], |r| {
         Ok(Match {
             id: MessageId(r.get(0)?),
-            header: r.get(1)?,
-            fields: r.get(2)?,
-            until: r.get(3)?,
-            origins: r.get(4)?,
-            wake: r.get(5)?,
-            arrival: r.get(6)?,
+            until: r.get(1)?,
+            origins: r.get(2)?,
+            wake: r.get(3)?,
+            arrival: r.get(4)?,
         })
     })?;
     let mut wakes = Vec::new();
@@ -98,18 +110,11 @@ pub(super) fn restore(tx: &Transaction<'_>, folder: FolderId, complete: bool) ->
         if m.arrival != 0 {
             tx.execute("INSERT OR IGNORE INTO pending_inbox_arrivals (message_id) VALUES (?1)", [m.id.0])?;
         }
-        tx.execute(
-            "DELETE FROM snoozed_kept WHERE folder_id = ?1 AND message_id_header = ?2 AND headers = ?3",
-            params![folder.0, m.header, m.fields],
-        )?;
     }
     if !wakes.is_empty() {
         snooze::wake(tx, &wakes)?;
     }
-    if complete {
-        // No later delivery in this generation can be the missing original.
-        tx.execute("DELETE FROM snoozed_kept WHERE folder_id = ?1", [folder.0])?;
-    }
+    tx.execute("DELETE FROM snoozed_kept WHERE folder_id = ?1", [folder.0])?;
     Ok(())
 }
 
@@ -132,7 +137,7 @@ impl Store {
         let done = "SELECT EXISTS(SELECT 1 FROM folders WHERE id = ?1
                     AND last_synced IS NOT NULL AND older_on_server = 0)";
         if tx.query_row(done, [folder.0], |r| r.get::<_, bool>(0))? {
-            restore(&tx, folder, true)?;
+            restore(&tx, folder)?;
         }
         tx.commit()?;
         Ok(())

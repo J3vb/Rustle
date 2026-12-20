@@ -69,6 +69,7 @@ impl Store {
             )?;
             let mut cancel = tx.prepare("DELETE FROM pending_wakes WHERE message_id = ?1")?;
             for id in ids {
+                crate::sync_headers::supersede_snooze(&tx, *id)?;
                 cancel.execute([id.0])?;
                 stmt.execute(params![id.0, until])?;
             }
@@ -251,7 +252,13 @@ mod tests {
         let copy = store.upsert_folder(acc, "Copy", Some("/"), None).unwrap();
         store.upsert_messages(copy, &[mail(1, 3)]).unwrap();
         assert_eq!(subjects(&store, copy), vec!["Mail 3"]);
-        store.upsert_messages(inbox, &[mail(11, 1), mail(12, 2), mail(13, 3)]).unwrap();
+        store.upsert_messages(inbox, &[mail(12, 2), mail(13, 3)]).unwrap();
+        store.set_older_on_server(inbox, 1).unwrap();
+        store.mark_folder_synced(inbox).unwrap();
+        assert!(store.snoozed().unwrap().is_empty());
+        assert_eq!(subjects(&store, inbox), vec!["Mail 3", "Mail 2"]);
+        store.upsert_messages(inbox, &[mail(11, 1)]).unwrap();
+        store.set_older_on_server(inbox, 0).unwrap();
         let back: Vec<_> = store.snoozed().unwrap().into_iter().map(|(m, t)| (m.subject, t)).collect();
         assert_eq!(back, vec![("Mail 3".to_string(), until)]);
         assert_eq!(subjects(&store, inbox), vec!["Mail 2", "Mail 1"]);
@@ -359,6 +366,7 @@ mod tests {
         assert!(store.take_due_snoozes(101).unwrap().is_empty());
         assert!(store.message_flags(other).unwrap().seen);
         let restored = delivery(14, "one@example.org");
+        store.mark_folder_synced(inbox).unwrap();
         assert_eq!(store.take_due_snoozes(102).unwrap(), [restored]);
         assert!(store.has_pending_wake(restored).unwrap());
         assert!(!store.message_flags(restored).unwrap().seen);

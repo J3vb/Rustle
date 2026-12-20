@@ -3,6 +3,8 @@
 mod recovery;
 mod returns;
 
+pub(crate) use recovery::supersede_snooze;
+
 use rusqlite::{OptionalExtension, params};
 use rustle_domain::{Account, AccountId, Folder, FolderId, FolderRole, MessageHeaders, MessageId};
 
@@ -610,7 +612,6 @@ impl Store {
                 "UPDATE folders SET highest_seen_uid = max(coalesce(highest_seen_uid, 0), ?2) WHERE id = ?1",
                 params![folder.0, last],
             )?;
-            recovery::restore(&tx, folder, false)?;
         }
         tx.commit()?;
         Ok(added)

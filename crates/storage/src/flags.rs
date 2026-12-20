@@ -157,6 +157,9 @@ impl Store {
                 if (set | clear) & 1 != 0 {
                     finish.execute([id.0])?;
                 }
+                if set & 1 != 0 {
+                    changed += settle_legacy_label_wakes(&tx, *id)?;
+                }
             }
         }
         tx.commit()?;
@@ -283,6 +286,40 @@ impl Store {
     }
 }
 
+fn settle_legacy_label_wakes(tx: &rusqlite::Transaction<'_>, id: MessageId) -> Result<usize> {
+    // Pre-Cc caches can only identify a Gmail copy by the fields they have.
+    // Settle a pending wake on a confirmed read if those fields pick one
+    // delivery per folder. Leave known Cc differences and ambiguous copies alone.
+    let mut read = tx.prepare_cached(
+        "UPDATE messages SET flags = flags | 1, flags_changed_at = unixepoch()
+         WHERE id IN (
+             SELECT copy.id FROM pending_wakes w
+             JOIN messages copy ON copy.id = w.message_id
+             JOIN folders cf ON cf.id = copy.folder_id
+             JOIN messages src ON src.id = ?1
+             JOIN folders sf ON sf.id = src.folder_id
+             WHERE cf.account_id = sf.account_id AND cf.id != sf.id
+               AND trim(src.message_id_header) != '' AND copy.message_id_header = src.message_id_header
+               AND (copy.cc_json IS NULL OR src.cc_json IS NULL)
+               AND (copy.subject, copy.from_name, copy.from_email, copy.to_json, copy.date, copy.size) IS
+                   (src.subject, src.from_name, src.from_email, src.to_json, src.date, src.size)
+               AND NOT EXISTS (
+                   SELECT 1 FROM messages d
+                   WHERE d.folder_id IN (src.folder_id, copy.folder_id) AND d.id NOT IN (src.id, copy.id)
+                     AND d.message_id_header = src.message_id_header
+                     AND (d.subject, d.from_name, d.from_email, d.to_json, d.date, d.size) IS
+                         (src.subject, src.from_name, src.from_email, src.to_json, src.date, src.size)
+               )
+         ) RETURNING id",
+    )?;
+    let ids = read.query_map([id.0], |r| r.get::<_, i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut finish = tx.prepare_cached("DELETE FROM pending_wakes WHERE message_id = ?1")?;
+    for id in &ids {
+        finish.execute([id])?;
+    }
+    Ok(ids.len())
+}
+
 #[cfg(test)]
 mod tests {
     use rustle_domain::{Address, FolderRole, MessageHeaders};
@@ -314,6 +351,7 @@ mod tests {
             let all_id = store.upsert_messages(all, std::slice::from_ref(&header)).unwrap()[0].1;
             // The state left by migration 62 for headers already cached before Cc was stored.
             store.conn().execute("UPDATE messages SET cc_json = NULL", []).unwrap();
+            let duplicate = MessageHeaders { uid: 2, ..header.clone() };
             let second = MessageHeaders { uid: 2, message_id_header: Some("<second@example.org>".into()), ..header };
             let second_id = store.upsert_messages(all, &[second]).unwrap()[0].1;
             store.snooze(&[inbox_id], 500).unwrap();
@@ -327,6 +365,13 @@ mod tests {
 
             assert!(store.message_flags(inbox_id).unwrap().seen);
             assert!(store.pending_wakes(account).unwrap().is_empty());
+
+            store.upsert_messages(inbox, &[duplicate]).unwrap();
+            store.snooze(&[inbox_id], 600).unwrap();
+            assert_eq!(store.take_due_snoozes(600).unwrap(), [inbox_id]);
+            store.apply_label_flags(&ids, 1, 0).unwrap();
+            assert!(store.has_pending_wake(inbox_id).unwrap(), "two matching Inbox deliveries are ambiguous");
+            assert!(!store.message_flags(inbox_id).unwrap().seen);
         }
     }
 }

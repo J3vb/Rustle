@@ -290,7 +290,9 @@ async fn a_timer_survives_renumbering_in_trash_and_junk() {
 
         s.server.reset_uid_validity(path);
         s.sync().await;
-        let (row, until) = s.store.snoozed().unwrap().remove(0);
+        let mut restored = s.store.snoozed().unwrap();
+        assert_eq!(restored.len(), 1, "expected exactly one restored timer in {path}");
+        let (row, until) = restored.remove(0);
         assert_ne!(row.id, old);
         assert_eq!((row.folder_id, row.uid, until), (folder, uid, 500));
         assert_eq!(s.store.take_due_snoozes(500).unwrap(), [row.id]);
