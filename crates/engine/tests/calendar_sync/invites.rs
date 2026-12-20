@@ -441,3 +441,94 @@ async fn a_decline_delivered_after_a_lost_accept_acknowledgement_updates_the_mee
     assert!(file.contains("PARTSTAT=DECLINED"));
     assert_eq!(s.store.event_by_uid(account, "late").unwrap().unwrap().3, file);
 }
+
+#[tokio::test]
+async fn a_decline_recovers_when_refresh_after_a_lost_accept_acknowledgement_also_fails() {
+    use rustle_calendar::Answer;
+    use rustle_engine::calendar::{AnswerWritten, event_url};
+
+    for retry in ["delivery", "sync", "restart"] {
+        let s = setup();
+        let account = s.account.id;
+        let unrelated_url = format!("{WORK}unrelated.ics");
+        let unrelated = ics("unrelated", "Do not touch");
+        s.server.serve_calendars(HOME);
+        s.server.add_calendar(WORK, "Work");
+        s.server.put_event(WORK, &unrelated_url, &unrelated);
+        s.sync_at(1000).await.unwrap();
+        let (written, confirm) = s.server.hold_next_calendar_put();
+        let handle = calendar_engine(&s);
+        let first = queue(&s, &handle, "late", Answer::Accept).await;
+        assert!(s.store.outbox_retry_now(first).unwrap());
+        handle.send(Command::SendOutbox);
+        tokio::time::timeout(Duration::from_secs(5), written).await.unwrap().unwrap();
+        assert!(matches!(next_event(&handle).await, Event::OutboxChanged));
+        assert!(matches!(next_event(&handle).await, Event::MessageSent { .. }));
+        let url = event_url(WORK, "late");
+        assert!(s.server.event_file(WORK, &url).unwrap().contains("PARTSTAT=ACCEPTED"));
+
+        let (arrived, deliver) = s.server.hold_next_send();
+        let second = queue(&s, &handle, "late", Answer::Decline).await;
+        assert!(s.store.outbox_retry_now(second).unwrap());
+        handle.send(Command::SendOutbox);
+        tokio::time::timeout(Duration::from_secs(5), arrived).await.unwrap().unwrap();
+        s.server.break_calendar_home(HOME, true);
+        drop(confirm);
+        assert!(matches!(calendar_result(&handle).await, Event::InviteAnswerNotWritten { .. }));
+        assert!(matches!(calendar_result(&handle).await, Event::CalendarFailed { .. }));
+        assert!(s.store.event_by_uid(account, "late").unwrap().is_none());
+
+        if retry == "delivery" {
+            s.server.break_calendar_home(HOME, false);
+        }
+        deliver.send(()).unwrap();
+        let result = calendar_result(&handle).await;
+        let handle = if retry == "delivery" {
+            assert_eq!(result, Event::InviteAnswerWritten { account, written: AnswerWritten::Updated });
+            handle
+        } else {
+            assert!(matches!(result, Event::InviteAnswerNotWritten { .. }));
+            assert_eq!(s.store.delivered_calendar_replies().unwrap(), [second]);
+            let (choice, queued) = s.store.invite_answer_status(account, "late").unwrap().unwrap();
+            assert_eq!((choice.answer.as_str(), queued), ("declined", false));
+            s.server.break_calendar_home(HOME, false);
+            let recovered = if retry == "restart" {
+                handle.shutdown();
+                calendar_engine(&s)
+            } else {
+                handle.send(Command::SyncAccount(account));
+                handle
+            };
+            while !matches!(next_event(&recovered).await, Event::InviteAnswerWritten { .. }) {}
+            recovered
+        };
+
+        // A normal decline without any server event is complete and never creates one.
+        handle.shutdown();
+        let handle = calendar_engine(&s);
+        let absent = queue(&s, &handle, "absent", Answer::Decline).await;
+        assert!(s.store.outbox_retry_now(absent).unwrap());
+        handle.send(Command::SendOutbox);
+        loop {
+            match next_event(&handle).await {
+                Event::InviteAnswerWritten { written, .. } => {
+                    assert_eq!(written, AnswerWritten::Skipped);
+                    break;
+                }
+                Event::InviteAnswerNotWritten { error, .. } => panic!("{error}"),
+                _ => {}
+            }
+        }
+        handle.shutdown();
+        assert_eq!(s.server.sent().len(), 3);
+        assert_eq!(s.server.calendar_writes(), 2);
+        let (choice, queued) = s.store.invite_answer_status(account, "late").unwrap().unwrap();
+        assert_eq!((choice.answer.as_str(), queued), ("declined", false));
+        let file = s.server.event_file(WORK, &url).unwrap();
+        assert!(file.contains("PARTSTAT=DECLINED"));
+        assert_eq!(s.store.event_by_uid(account, "late").unwrap().unwrap().3, file);
+        assert_eq!(s.server.event_file(WORK, &unrelated_url), Some(unrelated));
+        assert!(s.server.event_file(WORK, &event_url(WORK, "absent")).is_none());
+        assert!(s.store.delivered_calendar_replies().unwrap().is_empty());
+    }
+}
