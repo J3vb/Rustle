@@ -314,17 +314,26 @@ fn restore_parts(
 }
 
 impl Store {
-    /// A failed replacement can leave the original message available but
-    /// lose access to a disk file. Check paths outside the writer transaction
-    /// and only for drafts with a retained backup, never for a live upload.
+    /// Check paths outside the writer transaction. After partial recovery a
+    /// live upload can be newer than the editor's optional copies, even when
+    /// the user edited a file in place without selecting it again.
     fn unavailable_files(&self, id: DraftId) -> Result<Option<(DraftContent, HashSet<usize>)>> {
         let row = self
             .conn()
             .query_row(
-                "SELECT id, account_id, updated_at, data FROM drafts
-                 WHERE id = ?1 AND local_only = 1 AND (
-                    EXISTS (SELECT 1 FROM draft_forward_copies WHERE draft_id = ?1) OR
-                    EXISTS (SELECT 1 FROM server_draft_jobs WHERE retired_for = ?1 AND raw IS NOT NULL)
+                "SELECT id, account_id, updated_at, data FROM drafts d
+                 WHERE id = ?1 AND (
+                    (local_only = 1 AND (
+                        EXISTS (SELECT 1 FROM draft_forward_copies WHERE draft_id = ?1) OR
+                        EXISTS (SELECT 1 FROM server_draft_jobs WHERE retired_for = ?1 AND raw IS NOT NULL)
+                    )) OR CASE WHEN json_valid(d.data) THEN
+                        json_extract(d.data, '$.attachments_from') IS NULL AND EXISTS (
+                            SELECT 1 FROM queued_server_drafts j
+                             WHERE j.account_id = coalesce(json_extract(d.data, '$.server_account'), d.account_id)
+                               AND j.token = json_extract(d.data, '$.server_token')
+                               AND j.raw IS NOT NULL AND j.forward_layout IS NOT NULL
+                        )
+                    ELSE 0 END
                  )",
                 [id.0],
                 super::read_row,
@@ -386,7 +395,7 @@ impl Store {
                 )
                 .optional()?;
             if source.is_none() {
-                // A failed replacement of a detached forward must refresh the
+                // A newer snapshot of a detached forward may refresh the
                 // explicit choices, not append a second copy of the original.
                 if let Some((raw, Some(json))) = copy
                     && let Ok(layout) = serde_json::from_str::<Layout>(&json)
