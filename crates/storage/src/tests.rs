@@ -63,10 +63,7 @@ fn another_key_cannot_open_the_database() {
 fn make_plain_database(path: &Path) {
     let conn = rusqlite::Connection::open(path).unwrap();
     conn.pragma_update(None, "journal_mode", "WAL").unwrap();
-    conn.pragma_update(None, "foreign_keys", "ON").unwrap();
-    let mut conn = conn;
-    migrate(&mut conn).unwrap();
-    let store = Store { conn: Arc::new(Mutex::new(conn)) };
+    let store = Store::init(conn).unwrap();
     store_with_marker(&store);
     store.save_draft_for_test();
 }

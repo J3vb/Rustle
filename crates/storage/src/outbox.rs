@@ -371,7 +371,8 @@ impl Store {
     pub fn outbox_get(&self, id: OutboxId) -> Result<Option<OutboxItem>> {
         let conn = self.conn();
         let mut deadlines = self.undo_deadlines.lock().unwrap_or_else(|e| e.into_inner());
-        let row = conn.query_row(&format!("SELECT {COLUMNS} FROM outbox WHERE id = ?1"), [id.0], read_row).optional()?;
+        let row =
+            conn.query_row(&format!("SELECT {COLUMNS} FROM outbox WHERE id = ?1"), [id.0], read_row).optional()?;
         let mut item = row.map(to_item).transpose()?;
         if let Some(item) = &mut item {
             project_undo(item, &mut deadlines);

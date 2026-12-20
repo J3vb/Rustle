@@ -314,7 +314,9 @@ impl Engine {
                         return Ok(AnswerWritten::Skipped);
                     }
                     _ => {
-                        return Err(EngineError::Server("Could not check the calendar. Will retry the decline.".into()));
+                        return Err(EngineError::Server(
+                            "Could not check the calendar. Will retry the decline.".into(),
+                        ));
                     }
                 }
             }

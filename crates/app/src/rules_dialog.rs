@@ -102,10 +102,8 @@ impl RulesDialog {
         let text = cx.new(|cx| TextInput::new("Text to look for, like shop.example", 1, cx));
         let targets = rule_targets(folders);
         let inbox = folders.iter().find(|f| f.role == Some(FolderRole::Inbox)).map(|f| f.id);
-        let trash = folders
-            .iter()
-            .find(|f| f.role == Some(FolderRole::Trash) && f.selectable)
-            .map(|f| (f.id, f.uid_validity));
+        let trash =
+            folders.iter().find(|f| f.role == Some(FolderRole::Trash) && f.selectable).map(|f| (f.id, f.uid_validity));
         let mut dialog = Self {
             store,
             account,

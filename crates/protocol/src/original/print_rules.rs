@@ -176,8 +176,7 @@ struct Clip {
 
 impl Clip {
     fn outside(&self, start: f64, height: f64) -> bool {
-        start >= self.end
-            || !self.uncertain && height > 0.0 && self.start.is_some_and(|edge| start + height <= edge)
+        start >= self.end || !self.uncertain && height > 0.0 && self.start.is_some_and(|edge| start + height <= edge)
     }
 
     fn past(&mut self, top: f64, height: f64, bottom: f64, offset: Option<f64>, definite: bool) -> bool {
@@ -504,11 +503,8 @@ impl PrintRules {
         let used = height.min(limit).max(minimum.unwrap_or_default());
         let padding = top_padding.zip(bottom_padding).map(|(top, bottom)| top + bottom);
         // Height normally measures the content box, while the cursor and clip use the outer box.
-        let outer_height = if yes(BorderBox) {
-            used.max(padding.unwrap_or_default())
-        } else {
-            used + padding.unwrap_or_default()
-        };
+        let outer_height =
+            if yes(BorderBox) { used.max(padding.unwrap_or_default()) } else { used + padding.unwrap_or_default() };
         let known_height = height > 0.0 && minimum.is_some() && padding.is_some();
         // Top-aligned items in a flex row share an origin. Only this item's
         // margin counts, never the height or margin of the previous item.
