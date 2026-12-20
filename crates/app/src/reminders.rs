@@ -235,7 +235,9 @@ pub fn find_for_plan(store: &Store, zone: &DisplayZone, now: NaiveDateTime, mut 
         }
         let alarmed = series.iter().filter(|(_, events)| events.iter().any(|e| !e.alarms.is_empty()));
         for (old, occ) in alarmed.flat_map(|((_, old), events)| {
-            rustle_calendar::expand(events, from, horizon(events, now), zone).into_iter().map(move |occ| (old, occ))
+            let plan = rustle_calendar::expand_for_reminders(events, from, horizon(events, now), zone);
+            tidy &= !plan.truncated;
+            plan.occurrences.into_iter().map(move |occ| (old, occ))
         }) {
             let second = occ.utc_bounds.is_some_and(|(start, _)| Some(start) != zone.to_utc(occ.start));
             let pass = if second { "#2" } else { "" };

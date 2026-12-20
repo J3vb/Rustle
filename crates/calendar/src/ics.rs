@@ -198,7 +198,7 @@ impl VEvent {
 }
 
 fn is_event_date(name: &str) -> bool {
-    matches!(name.to_ascii_uppercase().as_str(), "DTSTART" | "DTEND" | "RECURRENCE-ID" | "EXDATE" | "RDATE")
+    matches!(name.to_ascii_uppercase().as_str(), "DTSTART" | "DTEND" | "RECURRENCE-ID" | "EXDATE" | "RDATE" | "RRULE")
 }
 
 /// Check a downloaded resource before replacing the cached copy. A complete
@@ -223,6 +223,7 @@ pub fn complete_calendar_file(ics: &str) -> bool {
                 "DTSTART" | "DTEND" | "RECURRENCE-ID" => parse_time(value, &params).is_some(),
                 "EXDATE" => value.split(',').all(|entry| parse_time(entry, &params).is_some()),
                 "RDATE" => value.split(',').all(|entry| parse_rdate(entry, &params).is_some()),
+                "RRULE" => crate::recur::valid_until(value),
                 _ => true,
             };
             if !readable {
@@ -284,7 +285,12 @@ fn parse_event_lines(lines: Vec<String>, allow_undated: bool) -> Vec<VEvent> {
     let mut nested = 0usize;
     let mut alarm: Option<AlarmDraft> = None;
     for line in lines {
-        let Some((name, params, value)) = split_line(&line) else { continue };
+        let Some((name, params, value)) = split_line(&line) else {
+            if nested == 0 && line.split(';').next().is_some_and(|n| n.trim().eq_ignore_ascii_case("RECURRENCE-ID")) {
+                current = None;
+            }
+            continue;
+        };
         match (name.as_str(), value.trim()) {
             ("BEGIN", kind) if current.is_none() && kind.eq_ignore_ascii_case("VCALENDAR") => {
                 rustle = false;
@@ -366,7 +372,12 @@ fn parse_event_lines(lines: Vec<String>, allow_undated: bool) -> Vec<VEvent> {
                     "DTEND" => ev.end = parse_time(value, &params),
                     "DURATION" => duration = parse_duration_parts(value),
                     "RECURRENCE-ID" => {
-                        ev.recurrence_id = parse_time(value, &params);
+                        // An unreadable instance must never acquire the identity of the entire series.
+                        let Some(id) = parse_time(value, &params).filter(|_| ev.recurrence_id.is_none()) else {
+                            current = None;
+                            continue;
+                        };
+                        ev.recurrence_id = Some(id);
                         ev.recurrence_this_and_future =
                             param(&params, "RANGE").is_some_and(|r| r.eq_ignore_ascii_case("THISANDFUTURE"));
                     }

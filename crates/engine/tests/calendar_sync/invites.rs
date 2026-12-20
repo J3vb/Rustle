@@ -360,14 +360,15 @@ async fn a_second_delivered_reply_does_not_hide_a_lost_calendar_acknowledgement(
     let file = s.server.event_file(WORK, &event_url(WORK, "held")).unwrap();
     assert!(file.contains("PARTSTAT=ACCEPTED"));
     drop(confirm);
-    let first = calendar_result(&handle).await;
-    let events = handle.events.clone();
-    handle.shutdown();
-    let mut results = vec![first];
-    while let Ok(event) = events.try_recv() {
-        results.push(event);
+    let mut results = vec![calendar_result(&handle).await];
+    while !results.iter().any(|e| matches!(e, Event::InviteAnswerWritten { .. })) {
+        results.push(next_event(&handle).await);
     }
+    handle.shutdown();
     assert!(results.iter().any(|e| matches!(e, Event::InviteAnswerNotWritten { .. })), "{results:?}");
+    let file = s.server.event_file(WORK, &event_url(WORK, "held")).unwrap();
+    assert!(file.contains("PARTSTAT=DECLINED"));
+    assert_eq!(s.store.event_by_uid(s.account.id, "held").unwrap().unwrap().3, file);
     assert_eq!(s.store.invite_answer(s.account.id, "held").unwrap().unwrap().answer, "declined");
     assert!(s.store.delivered_calendar_replies().unwrap().is_empty());
 }

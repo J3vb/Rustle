@@ -71,6 +71,10 @@ impl Engine {
     pub(super) async fn sync_calendars(&self, account: AccountId) -> Option<Event> {
         let lock = self.calendar_lock(account);
         let _guard = lock.lock().await;
+        self.sync_calendars_locked(account).await
+    }
+
+    async fn sync_calendars_locked(&self, account: AccountId) -> Option<Event> {
         let acc = self.cfg.store.get_account(account).ok()?;
         match crate::calendar::sync_calendars(
             &self.cfg.store,
@@ -204,11 +208,11 @@ impl Engine {
             }
         };
         let account = job.account;
+        let lock = self.calendar_lock(account);
+        let guard = lock.lock().await;
         let result = if job.started {
             Err(EngineError::Invalid("Rustle closed during the calendar update. Check your calendar.".into()))
         } else if let Some(answer) = rustle_calendar::Answer::from_name(&job.answer) {
-            let lock = self.calendar_lock(account);
-            let _guard = lock.lock().await;
             let reply = QueuedReply { id, key: job.key, sender: job.sender };
             crate::calendar::write_invite_answer_as(
                 &cfg.store,
@@ -223,13 +227,17 @@ impl Engine {
         } else {
             Err(EngineError::Invalid("Unknown invitation answer".into()))
         };
-        match cfg.store.finish_calendar_reply(id) {
-            Ok(false) => return,
-            Ok(true) => {}
-            Err(e) => warn!(error = %e, "could not retire calendar reply"),
-        }
+        let superseded = match cfg.store.finish_calendar_reply(id) {
+            Ok(done) => !done,
+            Err(e) => {
+                warn!(error = %e, "could not retire calendar reply");
+                false
+            }
+        };
         match result {
+            Ok(_) if superseded => {}
             Ok(written) => {
+                drop(guard);
                 let _ = self.events.send(Event::InviteAnswerWritten { account, written }).await;
                 // Closing: the answer is saved; reading the calendar again waits for the next start.
                 if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
@@ -245,6 +253,11 @@ impl Engine {
                 let needs_sign_in = e.needs_sign_in();
                 warn!(%account, error = %e, needs_sign_in, "invitation answer not written into the calendar");
                 let _ = self.events.send(Event::InviteAnswerNotWritten { error: e.to_string(), needs_sign_in }).await;
+                // The first PUT may have reached the server. Refresh under the same lock
+                // before the replacement decides whether to add, update or skip the meeting.
+                if superseded && let Some(ev) = self.sync_calendars_locked(account).await {
+                    let _ = self.events.send(ev).await;
+                }
             }
         }
     }

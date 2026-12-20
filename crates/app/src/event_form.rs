@@ -189,6 +189,7 @@ impl EventForm {
             reminder_was: self.reminder_was,
             exact_reminder: self.initial.exact_reminder,
             original_utc: self.initial.original_utc,
+            original_floating: self.initial.original_floating,
         }
     }
 
@@ -208,8 +209,10 @@ impl EventForm {
     }
 
     pub fn set_reminder(&mut self, reminder: Option<u32>, cx: &mut Context<Self>) {
-        if self.custom_reminder {
-            // An explicit choice replaces a trigger the minute picker cannot represent.
+        // A day chip chooses a wall-clock day even if Outlook's original exact
+        // minute count happens to have the same label. Untouched intervals stay exact.
+        let exact_day = self.initial.exact_reminder && reminder.is_some_and(|m| m > 0 && m.is_multiple_of(1440));
+        if self.custom_reminder || (exact_day && self.reminder_was == Some(reminder)) {
             self.reminder_was = None;
             self.custom_reminder = false;
         }

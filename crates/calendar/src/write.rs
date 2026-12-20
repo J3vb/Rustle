@@ -21,6 +21,8 @@ pub enum ReminderChoice {
     /// Leave it as it is. A new event gets what its calendar gives it.
     #[default]
     Keep,
+    /// Keep a floating event's alarms when a move converts its times to UTC.
+    KeepFloating(DisplayZone),
     /// No reminder.
     Off,
     /// This many minutes before the start.
@@ -105,7 +107,7 @@ fn alarm_lines(f: &EventFields, floating: bool) -> Vec<String> {
         // A floating DTSTART has no offset change. Preserve the nominal day until a move writes UTC.
         ReminderChoice::BeforeDays { days, .. } if floating => format!("-P{days}D"),
         ReminderChoice::Before(minutes) | ReminderChoice::BeforeDays { minutes, .. } => trigger(minutes),
-        ReminderChoice::Keep | ReminderChoice::Off | ReminderChoice::MoveDay { .. } => return Vec::new(),
+        _ => return Vec::new(),
     };
     let mut lines = vec![
         "BEGIN:VALARM".to_string(),
@@ -199,7 +201,10 @@ fn keep_alarm(
     if silent {
         return block;
     }
-    if !matches!(fields.reminder, ReminderChoice::Keep | ReminderChoice::MoveDay { .. }) {
+    if !matches!(
+        fields.reminder,
+        ReminderChoice::Keep | ReminderChoice::KeepFloating(_) | ReminderChoice::MoveDay { .. }
+    ) {
         return Vec::new();
     }
     if change_times {
@@ -320,6 +325,10 @@ pub fn update_event_ics(existing: &str, fields: &EventFields, change_times: bool
     let start = lines[b + 1..e].iter().take_while(|l| name_of(l) != "BEGIN").find_map(|l| crate::ics::start_time(l));
     let floating = !change_times && matches!(start, Some(crate::EventTime::Floating(_)));
     let zone = match start {
+        Some(crate::EventTime::Floating(_)) => match fields.reminder {
+            ReminderChoice::KeepFloating(zone) => Some(zone),
+            _ => None,
+        },
         Some(crate::EventTime::Zoned { tzid, .. }) if change_times && matches!(fields.when, When::Timed { .. }) => {
             crate::recur::known_zone(&tzid).map(DisplayZone::Zone)
         }

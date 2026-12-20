@@ -25,6 +25,8 @@ pub struct FormValues {
     pub exact_reminder: bool,
     /// Preserve seconds on untouched endpoints and the UTC offset within a repeated hour.
     pub original_utc: Option<(DateTime<Utc>, DateTime<Utc>)>,
+    /// Moving a floating appointment writes UTC and needs the clock its day alarms were using.
+    pub original_floating: Option<(NaiveDateTime, NaiveDateTime)>,
 }
 
 /// The choices the form offers, in minutes before the start.
@@ -131,6 +133,7 @@ impl FormValues {
             reminder_was: Some(reminder),
             exact_reminder: o.exact_reminder_minutes.is_some(),
             original_utc: o.utc_bounds,
+            original_floating: (o.utc_bounds.is_none() && !o.all_day).then_some((o.start, o.end)),
         }
     }
 
@@ -206,6 +209,13 @@ impl FormValues {
                 return ReminderChoice::BeforeDays { days: shown / 1440, minutes, zone: *zone };
             }
             return ReminderChoice::Before(minutes);
+        }
+        // A shorter alarm can hide another day alarm. Let the writer check each saved trigger.
+        if let Some(original) = self.original_floating
+            && let When::Timed { start, end } = when
+            && (zone.show(start), zone.show(end)) != original
+        {
+            return ReminderChoice::KeepFloating(*zone);
         }
         // Keep custom alarms intact. Only retime the displayed day reminder
         // if the move changed the number of minutes between local dates.

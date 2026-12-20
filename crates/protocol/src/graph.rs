@@ -368,7 +368,7 @@ pub fn event_json(f: &EventFields, times: bool) -> Value {
         json["isAllDay"] = Value::Bool(all_day);
     }
     match f.reminder {
-        ReminderChoice::Keep => {}
+        ReminderChoice::Keep | ReminderChoice::KeepFloating(_) => {}
         ReminderChoice::Off => json["isReminderOn"] = Value::Bool(false),
         ReminderChoice::Before(minutes)
         | ReminderChoice::BeforeDays { minutes, .. }
