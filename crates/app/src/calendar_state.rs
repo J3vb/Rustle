@@ -550,12 +550,17 @@ pub(crate) mod tests {
         assert!(!holiday.repeats);
     }
 
-    #[test]
-    fn the_agenda_counts_dense_utc_repeats_from_local_midnight() {
+    fn store_with_dense_utc_repeats() -> Store {
         let (store, work, _) = store_with_events();
         let file = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:dense\r\nDTSTART:20261213T000000Z\r\n\
                     RRULE:FREQ=MINUTELY;COUNT=2880\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
         store.upsert_calendar_object(work, "https://x/work/dense.ics", "e", file).unwrap();
+        store
+    }
+
+    #[test]
+    fn the_agenda_counts_dense_utc_repeats_from_local_midnight() {
+        let store = store_with_dense_utc_repeats();
         let day = d(2026, 12, 14);
         let state = CalendarState::new(store, day, BRUSSELS);
         let grid = state.day(day).iter().filter(|e| e.occurrence.uid == "dense").count();
@@ -565,6 +570,21 @@ pub(crate) mod tests {
         let midnight = day.and_time(NaiveTime::MIN);
         assert_eq!(times.next(), Some(midnight));
         assert_eq!(times.next(), Some(midnight + Duration::minutes(1)));
+    }
+
+    #[test]
+    fn the_agenda_counts_every_minute_of_today_even_outside_the_visible_month() {
+        let store = store_with_dense_utc_repeats();
+        let day = d(2026, 12, 14);
+        let midnight = day.and_time(NaiveTime::MIN);
+        for selected in [d(2027, 2, 1), day] {
+            let mut state = CalendarState::new(store.clone(), day, BRUSSELS);
+            state.select(selected);
+            let agenda = state.agenda(day);
+            let times = agenda.iter().filter(|(_, o)| o.uid == "dense").map(|(_, o)| o.start);
+            assert_eq!(times.clone().count(), 1440, "selected {selected}");
+            assert!(times.eq((0..1440).map(|minute| midnight + Duration::minutes(minute))));
+        }
     }
 
     #[test]

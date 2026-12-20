@@ -567,3 +567,48 @@ async fn every_delivery_after_an_empty_sync_runs_rules_even_beyond_the_initial_w
     assert_eq!(s.store.older_on_server(s.inbox().id).unwrap(), 0);
     assert!(s.sync_with(&opts).await.new_mail.is_empty());
 }
+
+#[tokio::test]
+async fn a_failed_second_destination_check_keeps_rules_and_notice_for_the_unsent_mail() {
+    for changed in [true, false] {
+        let s = setup();
+        s.server.add_folder("Work", None);
+        s.sync().await;
+        let work = folder_id(&s, "Work");
+        rule(&s, RuleField::Subject, "Offer", RuleAction::Move(work));
+        rule(&s, RuleField::Subject, "Offer", RuleAction::Flag);
+        for date in 1..=500 {
+            s.server.deliver("INBOX", "Offer", "shop@example.org", date);
+        }
+        let last = s.server.deliver("INBOX", "Offer 501", "shop@example.org", 501);
+        let arrivals = s.sync().await.new_mail;
+        assert_eq!(arrivals.len(), 501);
+
+        // Hold the first MOVE after both folders were checked. Only the next
+        // destination check sees the failure, after the first 500 have moved.
+        let pool = s.pool();
+        let gate = s.server.hold_moves();
+        let rules = rustle_engine::rules::on_new_mail(&s.store, &pool, s.account.id, arrivals);
+        tokio::pin!(rules);
+        assert!(futures::poll!(&mut rules).is_pending());
+        let server = s.server.clone();
+        s.server.before_next_examine(move || {
+            assert_eq!(server.uids("Work").len(), 500);
+            if changed {
+                server.reset_uid_validity("Work");
+            } else {
+                server.fail_folder(Some("Work"));
+            }
+        });
+        gate.add_permits(2);
+        let (notices, report) = rules.await;
+        assert_eq!(s.server.uids("Work").len(), 500);
+        assert_eq!(s.server.uids("INBOX"), [last]);
+        assert!(s.server.flags("INBOX", last).unwrap().flagged);
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].subject, "Offer 501");
+        assert_eq!(report.moved.len(), 500);
+        assert!(report.failed.is_empty() && report.retry.is_empty());
+        assert!(s.sync().await.new_mail.is_empty());
+    }
+}
