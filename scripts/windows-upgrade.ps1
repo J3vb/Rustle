@@ -1,9 +1,9 @@
 #Requires -Version 7.0
-# Run each version on its own disposable Windows runner. The old CLIs scope
+# Run each version on its own disposable Windows runner. The 0.1 and 0.2 CLIs scope
 # files to RUSTLE_HOME but use one shared Windows Credential Manager slot.
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('0.1.0', '0.2.0')]
+    [ValidateSet('0.1.0', '0.2.0', '0.3.0')]
     [string] $Version
 )
 
@@ -19,6 +19,7 @@ if (-not $IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or
 $commits = @{
     '0.1.0' = 'cedf1182813d7df5be71e7933915ab3959bd9b59'
     '0.2.0' = 'fcafb4a5c721c904ef22e773b7258804fe01cfc9'
+    '0.3.0' = '3f6785a13fa124e94c1cb9e2703d2320124c806a'
 }
 $root = Split-Path -Parent $PSScriptRoot
 $historical = Join-Path $root 'historical'
@@ -49,7 +50,7 @@ function Get-RustleSnapshot([string] $Executable) {
         throw 'Expected one demo account.'
     }
 
-    # Both tagged FakeBackend fixtures have the same five folders and 68 messages.
+    # The tagged FakeBackend fixtures have the same five folders and 68 messages.
     $expected = @{ INBOX = 62; Sent = 5; 'Projects/Rustle' = 1; Drafts = 0; Trash = 0 }
     $folders = @(Invoke-RustleCli $Executable @('folders'))
     if ($folders.Count -ne (1 + $expected.Count)) { throw 'Unexpected folder count.' }
@@ -80,8 +81,27 @@ if (Get-RustleCredentialNames) { throw 'Refusing to use a runner with existing R
 $directory = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP "upgrade-$([guid]::NewGuid())")
 try {
     $env:RUSTLE_HOME = $directory.FullName
-    # Only the historical CLI persists its offline demo. No IMAP, SMTP or OAuth.
-    $null = Invoke-RustleCli $old @('demo')
+    # The 0.3.0 demo is memory-only. Seed a file using that release's own
+    # storage, keyring and fake engine, without modifying its tracked sources.
+    $scopedProfile = $Version -eq '0.3.0'
+    if ($scopedProfile) {
+        $examples = Join-Path $historical 'crates/cli/examples'
+        $null = New-Item -ItemType Directory -Force -Path $examples
+        $example = Join-Path $examples 'upgrade-profile.rs'
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'upgrade-profile.rs') -Destination $example
+        Push-Location $historical
+        try {
+            cargo build --locked -p rustle-cli --example upgrade-profile
+            if ($LASTEXITCODE -ne 0) { throw 'Could not build the 0.3.0 profile fixture.' }
+            $seed = Join-Path $historical 'target/debug/examples/upgrade-profile.exe'
+            $null = Invoke-RustleCli $seed @()
+        } finally {
+            Pop-Location
+            Remove-Item -LiteralPath $example
+        }
+    } else {
+        $null = Invoke-RustleCli $old @('demo')
+    }
     $database = Join-Path $directory.FullName 'rustle.db'
     [byte[]] $header = Get-Content -LiteralPath $database -AsByteStream -TotalCount 16
     if ($header.Length -ne 16 -or [Text.Encoding]::ASCII.GetString($header).StartsWith('SQLite format 3')) {
@@ -93,7 +113,12 @@ try {
     $shared = 'database-key\.rustle(?![-\w])'
     $scoped = 'database-key\.rustle-[0-9a-f]{16}\b'
     $targets = Get-RustleCredentialNames
-    if ($targets -notmatch $shared -or $targets -match $scoped) {
+    if ($scopedProfile) {
+        if ($targets -match $shared -or $targets -notmatch $scoped) {
+            throw 'Expected a profile-specific 0.3.0 database key.'
+        }
+        $originalTargets = $targets
+    } elseif ($targets -notmatch $shared -or $targets -match $scoped) {
         throw 'Expected only the historical shared database key.'
     }
 
@@ -102,7 +127,9 @@ try {
             throw "Account, folders or message headers changed during $phase from $Version."
         }
         $targets = Get-RustleCredentialNames
-        if ($targets -notmatch $shared -or $targets -notmatch $scoped) {
+        if ($scopedProfile) {
+            if ($targets -cne $originalTargets) { throw "The 0.3.0 profile key changed during $phase." }
+        } elseif ($targets -notmatch $shared -or $targets -notmatch $scoped) {
             throw "Expected both the original and the migrated database key after $phase."
         }
         Write-Host "Rustle $Version $phase passed with the original account, five folders and 68 messages."
@@ -110,5 +137,5 @@ try {
 } finally {
     Remove-Item Env:RUSTLE_HOME
     Remove-Item -LiteralPath $directory.FullName -Recurse -Force
-    # The disposable runner takes its two test keyring entries with it.
+    # The disposable runner takes its test keyring entries with it.
 }
