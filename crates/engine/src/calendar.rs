@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use rustle_accounts::CredentialSource;
-use rustle_calendar::{Answer, EventFields, complete_calendar_file, new_event_ics, update_event_ics};
+use rustle_calendar::{Answer, EventFields, new_event_ics, update_event_ics};
 use rustle_domain::{Account, AccountId, AuthKind, CalendarId, Provider, folder_label};
 use rustle_protocol::caldav::{DavClient, DavObject, RemoteCalendar};
 use rustle_protocol::graph::{GRAPH_BASE, GraphClient};
@@ -15,6 +15,8 @@ use tracing::{debug, info, instrument, warn};
 
 use crate::EngineError;
 use crate::backend::MailBackend;
+
+mod download;
 
 /// Key for the calendar server in the store's endpoint table.
 pub const CALDAV: &str = "caldav";
@@ -342,7 +344,7 @@ pub struct CalendarReport {
     /// Event files downloaded because they were new or changed.
     pub fetched: usize,
     pub removed: usize,
-    /// Calendars that could not be synced this round (logged, tried again next time).
+    /// Failed calendars or incomplete discovery (tried again next round).
     pub failed: usize,
 }
 
@@ -426,15 +428,24 @@ async fn sync_calendars_round(
     let dav = backend.dav(account, creds, trusted_hosts_with(account, manual.as_deref())).await?;
 
     let cached = known.as_ref().and_then(|e| e.url.as_deref());
+    let mut complete = true;
     let homes = match dav.find_calendar_homes(&start, cached).await {
         _ if address_changed()? => return Ok(Round::AddressChanged),
         Ok(homes) if !homes.is_empty() => homes,
-        Ok(_) if cached.is_some() => return Err(EngineError::Server("calendar discovery incomplete".into())),
+        Err(e) if cached.is_some() && e.is_auth() => {
+            credentials.invalidate(account.id);
+            return Err(e);
+        }
+        _ if cached.is_some() => {
+            // A cached home can supply updates, but cannot confirm what was removed elsewhere.
+            complete = false;
+            cached.into_iter().map(str::to_owned).collect()
+        }
         Ok(_) if manual.is_some() => {
             return Err(EngineError::Server("no calendars found at the calendar address you typed".into()));
         }
         Ok(_) if !takes_calendar_address(account) => return Ok(Round::Done(None)),
-        Err(e) if cached.is_some() || oauth || manual.is_some() => {
+        Err(e) if oauth || manual.is_some() => {
             if e.is_auth() {
                 credentials.invalidate(account.id);
             }
@@ -481,17 +492,15 @@ async fn sync_calendars_round(
         }
     }
     let before = store.list_calendars(account.id)?;
-    let mut report = CalendarReport { calendars: remote.len(), ..Default::default() };
+    let mut pending = Vec::new();
+    let mut report = CalendarReport { calendars: remote.len(), failed: usize::from(!complete), ..Default::default() };
     for cal in &remote {
         if address_changed()? {
             return Ok(Round::AddressChanged);
         }
-        match sync_one_calendar(store, dav.as_ref(), account.id, cal, &address_changed).await {
+        match download::sync_one(store, dav.as_ref(), account.id, cal, &mut pending, &address_changed).await {
             Ok(None) => return Ok(Round::AddressChanged),
-            Ok(Some((fetched, removed))) => {
-                report.fetched += fetched;
-                report.removed += removed;
-            }
+            Ok(Some(fetched)) => report.fetched += fetched,
             // The login is the same for every calendar: stop and ask to sign in again.
             Err(e) if e.is_auth() => {
                 credentials.invalidate(account.id);
@@ -504,11 +513,15 @@ async fn sync_calendars_round(
             }
         }
     }
-    // A moved calendar must be readable before we remove the copy at its old URL.
+    // An event may move between two calendars even when both URLs still exist.
+    // Keep both the old data and its last good ctag until the destination is readable.
     if address_changed()? {
         return Ok(Round::AddressChanged);
     }
     if report.failed == 0 {
+        for change in pending {
+            report.removed += change.apply(store)?;
+        }
         let keep: Vec<&str> = remote.iter().map(|c| c.url.as_str()).collect();
         store.remove_calendars_except(account.id, &keep)?;
     }
@@ -530,68 +543,6 @@ pub(crate) fn is_oauth_sign_in_error(e: &rustle_accounts::AccountsError) -> bool
         rustle_accounts::AccountsError::MissingSecret { .. }
             | rustle_accounts::AccountsError::OAuth(rustle_accounts::oauth::OAuthError::Expired(_))
     )
-}
-
-/// Bring one calendar up to date. Returns `Ok(None)` if the manual address changed mid-sync,
-/// or `Ok(Some((downloaded, removed)))`. The ctag is only stored when everything worked.
-#[instrument(skip_all, fields(calendar = %folder_label(&cal.name)))]
-async fn sync_one_calendar(
-    store: &Store,
-    dav: &dyn DavSession,
-    account: AccountId,
-    cal: &RemoteCalendar,
-    address_changed: &(dyn Fn() -> Result<bool, EngineError> + Sync),
-) -> Result<Option<(usize, usize)>, EngineError> {
-    if address_changed()? {
-        return Ok(None);
-    }
-    let id = store.upsert_calendar(account, &cal.url, &cal.name, cal.color.as_deref())?;
-    if cal.ctag.is_some() && store.calendar_ctag(id)? == cal.ctag {
-        return Ok(Some((0, 0)));
-    }
-    let local = store.calendar_etags(id)?;
-    let listed = dav.list_events(&cal.url).await?;
-    if address_changed()? {
-        return Ok(None);
-    }
-    let changed: Vec<String> =
-        listed.iter().filter(|o| local.get(&o.url) != Some(&o.etag)).map(|o| o.url.clone()).collect();
-    let listed_urls: std::collections::HashSet<&str> = listed.iter().map(|o| o.url.as_str()).collect();
-    if listed_urls.len() != listed.len() || listed.iter().any(|o| o.url.is_empty() || o.etag.trim().is_empty()) {
-        return Err(EngineError::Server("invalid calendar listing".into()));
-    }
-    let gone: Vec<String> = local.keys().filter(|url| !listed_urls.contains(url.as_str())).cloned().collect();
-    let mut fetched = 0;
-    if !changed.is_empty() {
-        let events = dav.fetch_events(&cal.url, &changed).await?;
-        if address_changed()? {
-            return Ok(None);
-        }
-        // A missing, extra or duplicate resource makes the snapshot unsafe for removal.
-        let mut wanted: std::collections::HashSet<_> = changed.iter().map(String::as_str).collect();
-        if events.len() != changed.len()
-            || events.iter().any(|o| {
-                !wanted.remove(o.url.as_str())
-                    || o.etag.trim().is_empty()
-                    || !o.ics.as_deref().is_some_and(complete_calendar_file)
-            })
-        {
-            return Err(EngineError::Server("incomplete calendar download".into()));
-        }
-        for obj in events {
-            if let Some(ics) = &obj.ics {
-                store.upsert_calendar_object(id, &obj.url, &obj.etag, ics)?;
-                fetched += 1;
-            }
-        }
-    }
-    if address_changed()? {
-        return Ok(None);
-    }
-    let removed = store.delete_calendar_objects(id, &gone)?;
-    store.set_calendar_ctag(id, cal.ctag.as_deref())?;
-    debug!(fetched, wanted = changed.len(), removed = gone.len(), "calendar synced");
-    Ok(Some((fetched, removed)))
 }
 
 /// The exact file version and component that supplied the displayed fields.
