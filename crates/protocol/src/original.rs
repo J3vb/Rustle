@@ -111,8 +111,8 @@ pub fn safe_page_with_links(html: &str) -> (String, Vec<String>, std::collection
 }
 
 /// The web view answers an unavailable picture with a transparent pixel, so
-/// the browser cannot be relied on to show alt text. Substitute text nodes
-/// before sanitizing, and only for missing CIDs visible in the reading pane.
+/// the browser cannot be relied on to show alt text. Keep the image as a
+/// hidden sibling so selectors still see the same element order and types.
 pub(crate) fn show_missing_alts(html: &mut String, missing: &std::collections::HashSet<&str>) {
     use markup5ever_rcdom::Node;
 
@@ -120,27 +120,27 @@ pub(crate) fn show_missing_alts(html: &mut String, missing: &std::collections::H
     let mut changed = false;
     let mut todo = vec![dom.document.clone()];
     while let Some(node) = todo.pop() {
-        for child in node.children.borrow_mut().iter_mut() {
-            let NodeData::Element { name, attrs, .. } = &child.data else { continue };
-            if &*name.local != "img" {
-                todo.push(child.clone());
-                continue;
-            }
-            let alt = {
-                let attrs = attrs.borrow();
-                let attr = |key: &str| attrs.iter().find(|a| &*a.name.local == key).map(|a| a.value.trim());
-                if !attr("src").is_some_and(|src| missing.contains(src))
-                    || is_element_hidden(&attrs)
-                    || is_tiny_picture(&attrs)
-                {
-                    continue;
+        let mut children = node.children.borrow_mut();
+        let original = std::mem::take(&mut *children);
+        children.reserve(original.len());
+        for child in original {
+            let alt = match &child.data {
+                NodeData::Element { name, attrs, .. } if &*name.local == "img" => {
+                    missing_alt(&mut attrs.borrow_mut(), missing)
                 }
-                let Some(alt) = attr("alt").filter(|s| !s.is_empty()) else { continue };
-                alt.to_string()
+                NodeData::Element { .. } => {
+                    todo.push(child.clone());
+                    None
+                }
+                _ => None,
             };
-            *child = Node::new(NodeData::Text { contents: std::cell::RefCell::new(alt.into()) });
-            child.parent.set(Some(std::rc::Rc::downgrade(&node)));
-            changed = true;
+            children.push(child);
+            if let Some(alt) = alt {
+                let text = Node::new(NodeData::Text { contents: std::cell::RefCell::new(alt.into()) });
+                text.parent.set(Some(std::rc::Rc::downgrade(&node)));
+                children.push(text);
+                changed = true;
+            }
         }
     }
     if changed {
@@ -153,6 +153,20 @@ pub(crate) fn show_missing_alts(html: &mut String, missing: &std::collections::H
             *html = result;
         }
     }
+}
+
+fn missing_alt(attrs: &mut Vec<html5ever::Attribute>, missing: &std::collections::HashSet<&str>) -> Option<String> {
+    let attr = |key: &str| attrs.iter().find(|a| &*a.name.local == key).map(|a| a.value.trim());
+    if !attr("src").is_some_and(|src| missing.contains(src)) || is_element_hidden(attrs) || is_tiny_picture(attrs) {
+        return None;
+    }
+    let alt = attr("alt").filter(|s| !s.is_empty())?.to_string();
+    attrs.retain(|a| !matches!(&*a.name.local, "src" | "srcset" | "alt" | "style"));
+    attrs.push(html5ever::Attribute {
+        name: html5ever::QualName::new(None, Default::default(), "style".into()),
+        value: "display:none!important".into(),
+    });
+    Some(alt)
 }
 
 /// Each MIME part is its own document. Resolve its visibility before joining the

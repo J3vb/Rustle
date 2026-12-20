@@ -34,7 +34,9 @@ enum Flag {
     AlignStart,
     AlignSelfElsewhere,
     Contents,
+    TopPadding,
     BottomPadding,
+    BorderBox,
     TopMargin,
     BottomMargin,
     Height,
@@ -161,9 +163,10 @@ struct Visibility {
     tiny: bool,
 }
 
-/// The clip and the normal-flow cursor inside a zero-height box's bottom padding.
+/// The clip and the normal-flow cursor of a zero-height box with vertical padding.
 #[derive(Clone, Copy)]
 struct Clip {
+    start: Option<f64>,
     end: f64,
     cursor: f64,
     uncertain: bool,
@@ -173,7 +176,8 @@ struct Clip {
 
 impl Clip {
     fn outside(&self, start: f64, height: f64) -> bool {
-        start >= self.end || !self.uncertain && height > 0.0 && start + height <= 0.0
+        start >= self.end
+            || !self.uncertain && height > 0.0 && self.start.is_some_and(|edge| start + height <= edge)
     }
 
     fn past(&mut self, top: f64, height: f64, bottom: f64, offset: Option<f64>, definite: bool) -> bool {
@@ -479,9 +483,11 @@ impl PrintRules {
         // zero percentage may still leave the whole paragraph visible.
         let zero_percent = parent.definite_height && (yes(ZeroMaximumPercent) || yes(ZeroHeightPercent));
         let zero = yes(ZeroMaximum) || yes(ZeroHeight) || zero_percent;
-        // Overflow clips at the padding edge. A line can still fit below the content box.
+        // Overflow clips at the padding edge on both sides of the content box.
         let clipped = sized && zero && yes(Clips) && !yes(HasMinimum);
-        let clip_height = if clipped { pixels(BottomPadding) } else { None };
+        let top_padding = pixels(TopPadding);
+        let bottom_padding = pixels(BottomPadding);
+        let clip_height = if clipped { bottom_padding } else { None };
         // A transparent block still takes up space. Inline boxes, floats,
         // positioned elements and flex/grid items do not stack this way.
         let block = sized && !item && !yes(AtomicInline) && !yes(Positioned) && !yes(Floated);
@@ -494,8 +500,16 @@ impl PrintRules {
         };
         let height = pixels(Height).unwrap_or_default();
         let limit = value(HeightLimit).map_or(height, |v| v.resolve(font).unwrap_or_default());
-        let used = height.min(limit).max(pixels(MinHeight).unwrap_or_default());
-        let known_height = height > 0.0 && pixels(MinHeight).is_some();
+        let minimum = pixels(MinHeight);
+        let used = height.min(limit).max(minimum.unwrap_or_default());
+        let padding = top_padding.zip(bottom_padding).map(|(top, bottom)| top + bottom);
+        // Height normally measures the content box, while the cursor and clip use the outer box.
+        let outer_height = if yes(BorderBox) {
+            used.max(padding.unwrap_or_default())
+        } else {
+            used + padding.unwrap_or_default()
+        };
+        let known_height = height > 0.0 && minimum.is_some() && padding.is_some();
         // Top-aligned items in a flex row share an origin. Only this item's
         // margin counts, never the height or margin of the previous item.
         if item
@@ -505,13 +519,13 @@ impl PrintRules {
             && clip.top_aligned_items
             && pixels(TopMargin)
                 .zip(offset)
-                .is_some_and(|(top, dy)| clip.outside(top + dy, if known_height { used } else { 0.0 }))
+                .is_some_and(|(top, dy)| clip.outside(top + dy, if known_height { outer_height } else { 0.0 }))
         {
             return None;
         }
         if let Some(clip) = parent.clip.as_mut().filter(|_| block && !replaced) {
             if let Some((top, bottom)) = pixels(TopMargin).zip(pixels(BottomMargin)) {
-                if clip.past(top, used, bottom, offset, known_height) {
+                if clip.past(top, outer_height, bottom, offset, known_height) {
                     return None;
                 }
             } else {
@@ -519,11 +533,18 @@ impl PrintRules {
                 parent.clip = None;
             }
         }
-        if yes(Transparent) || clip_height == Some(0.0) {
+        if yes(Transparent) || clip_height == Some(0.0) && top_padding == Some(0.0) {
             return None;
         }
         let top_aligned_items = yes(Flex) && yes(AlignStart) && !yes(Column) && !yes(WrapReverse);
-        let clip = clip_height.map(|end| Clip { end, cursor: 0.0, uncertain: false, margin: 0.0, top_aligned_items });
+        let clip = clip_height.map(|end| Clip {
+            start: top_padding.map(|padding| -padding),
+            end,
+            cursor: 0.0,
+            uncertain: false,
+            margin: 0.0,
+            top_aligned_items,
+        });
         let definite = yes(FixedHeight) || parent.definite_height && yes(RelativeHeight);
         let visible = chosen(Hidden).map_or(parent.visible, |hide| !hide);
         let blockify_children = yes(Flex) || yes(Grid) || yes(Contents) && parent.blockify_children;
@@ -646,8 +667,9 @@ fn mask_values(css: &str) -> String {
             && let Some(arg) = simple_argument(chars.as_str())
         {
             result.push('(');
-            result.push_str(arg);
-            chars = chars.as_str()[arg.len()..].chars();
+            result.push_str(arg.trim_ascii());
+            result.push(')');
+            chars = chars.as_str()[arg.len() + 1..].chars();
         } else if matches!(c, '(' | '[') {
             depth += 1;
             result.push('?');
@@ -663,15 +685,19 @@ fn mask_values(css: &str) -> String {
 }
 
 fn simple_argument(tail: &str) -> Option<&str> {
-    let end = tail.find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '.' | '#' | ':' | '_' | '-' | '*'))?;
-    tail.get(..=end).filter(|arg| arg.ends_with(')'))
+    let (arg, _) = tail.split_once(')')?;
+    arg.trim_ascii()
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'#' | b':' | b'_' | b'-' | b'*'))
+        .then_some(arg)
 }
 
 fn length(value: &str) -> Option<f64> {
     let number = value.trim_end_matches(|c: char| c.is_ascii_alphabetic());
     let unit = &value[number.len()..];
     let n = number.parse::<f64>().ok().filter(|n| n.is_finite() && *n >= 0.0)?;
-    let known = matches!(unit, "px" | "pt" | "em" | "rem" | "ex" | "ch" | "cm" | "mm" | "in" | "pc" | "vw" | "vh");
+    let known =
+        matches!(unit, "px" | "pt" | "em" | "rem" | "ex" | "ch" | "cm" | "mm" | "q" | "in" | "pc" | "vw" | "vh");
     (known || unit.is_empty() && n == 0.0).then_some(n)
 }
 
@@ -689,7 +715,19 @@ fn pixels(value: &str) -> Option<f64> {
         return Some(0.0);
     }
     let n = length(value)?;
-    if value.ends_with("pt") { Some(n / 0.75) } else { value.ends_with("px").then_some(n) }
+    let unit = &value[value.trim_end_matches(|c: char| c.is_ascii_alphabetic()).len()..];
+    // CSS absolute lengths are defined relative to 96 CSS pixels per inch.
+    let scale = match unit {
+        "px" => 1.0,
+        "pt" => 1.0 / 0.75,
+        "pc" => 16.0,
+        "in" => 96.0,
+        "cm" => 96.0 / 2.54,
+        "mm" => 96.0 / 25.4,
+        "q" => 96.0 / 101.6,
+        _ => return None,
+    };
+    Some(n * scale)
 }
 
 fn dimension(value: &str) -> Value {
@@ -760,7 +798,8 @@ fn declarations(css: &str) -> Declarations {
             }
         };
         let mut set = |key: Flag, flag| assign(&mut values[key as usize], Value::Test(flag));
-        match name.trim_ascii().to_ascii_lowercase().as_str() {
+        let name = name.trim_ascii().to_ascii_lowercase();
+        match name.as_str() {
             "display" => {
                 let mut words = value.split_ascii_whitespace();
                 let flex = words.clone().any(|w| matches!(w, "flex" | "inline-flex"));
@@ -780,6 +819,16 @@ fn declarations(css: &str) -> Declarations {
             }
             "top" | "inset-block-start" => assign(&mut values[Top as usize], relative_offset(value)),
             "bottom" | "inset-block-end" => assign(&mut values[Bottom as usize], relative_offset(value)),
+            "inset" | "inset-block" => {
+                let mut sides = value.split_ascii_whitespace();
+                let Some(top) = sides.next() else { continue };
+                let block = name == "inset-block";
+                let bottom = sides.nth(usize::from(!block)).unwrap_or(top);
+                if sides.nth(usize::from(!block)).is_none() {
+                    assign(&mut values[Top as usize], relative_offset(top));
+                    assign(&mut values[Bottom as usize], relative_offset(bottom));
+                }
+            }
             "flex-direction" => set(Column, value.starts_with("column")),
             "flex-wrap" => set(WrapReverse, value == "wrap-reverse"),
             "flex-flow" => {
@@ -790,7 +839,7 @@ fn declarations(css: &str) -> Declarations {
             "align-self" => set(AlignSelfElsewhere, !matches!(value, "auto" | "flex-start" | "start" | "self-start")),
             "float" => set(Floated, matches!(value, "left" | "right" | "inline-start" | "inline-end")),
             "font" | "font-size" => {
-                let value = if name.trim_ascii().eq_ignore_ascii_case("font") {
+                let value = if name == "font" {
                     let Some(size) = shorthand_size(value) else { continue };
                     size
                 } else {
@@ -807,20 +856,20 @@ fn declarations(css: &str) -> Declarations {
                 let n = value.strip_suffix('%').unwrap_or(value).parse::<f32>();
                 set(Transparent, n.is_ok_and(|v| v.is_finite() && v <= 0.0));
             }
-            "padding" | "padding-block" | "padding-bottom" | "padding-block-end" => {
+            "box-sizing" => set(BorderBox, value == "border-box"),
+            "padding" | "padding-block" => {
                 let mut sides = value.split_ascii_whitespace();
-                let Some(first) = sides.next() else { continue };
-                let bottom = if name.trim_ascii().eq_ignore_ascii_case("padding") {
-                    sides.nth(1).unwrap_or(first)
-                } else {
-                    sides.next().unwrap_or(first)
-                };
+                let Some(top) = sides.next() else { continue };
+                let bottom = sides.nth(usize::from(name == "padding")).unwrap_or(top);
+                assign(&mut values[TopPadding as usize], dimension(top));
                 assign(&mut values[BottomPadding as usize], dimension(bottom));
             }
+            "padding-top" | "padding-block-start" => assign(&mut values[TopPadding as usize], dimension(value)),
+            "padding-bottom" | "padding-block-end" => assign(&mut values[BottomPadding as usize], dimension(value)),
             "margin" | "margin-block" => {
                 let mut sides = value.split_ascii_whitespace();
                 let Some(top) = sides.next() else { continue };
-                let block = name.trim_ascii().eq_ignore_ascii_case("margin-block");
+                let block = name == "margin-block";
                 let bottom = sides.nth(usize::from(!block)).unwrap_or(top);
                 assign(&mut values[TopMargin as usize], dimension(top));
                 assign(&mut values[BottomMargin as usize], dimension(bottom));
