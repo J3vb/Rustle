@@ -1,3 +1,5 @@
+//! Match a mailed invitation reply to a meeting in a calendar read during this sync.
+
 use rustle_calendar::{VEvent, parse};
 use rustle_domain::{AccountId, CalendarId};
 use rustle_storage::Store;
