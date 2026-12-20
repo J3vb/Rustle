@@ -46,6 +46,7 @@ async fn closed_pool_refuses_checkout() {
 #[derive(Clone, Copy)]
 enum RemovalCase {
     RefusedMove,
+    RefusedRestore { subscribed: bool },
     ReusedName,
     FailedList,
     Gone,
@@ -64,6 +65,10 @@ async fn remove_work(case: RemovalCase) -> Vec<String> {
         write.write_all(b"* OK ready\r\n").await.unwrap();
         let mut work = "Work".to_string();
         let mut changes = Vec::new();
+        let mut subscriptions = std::collections::BTreeSet::new();
+        if !matches!(case, RemovalCase::RefusedRestore { subscribed: false }) {
+            subscriptions.insert(work.clone());
+        }
         let mut moved = false;
         let mut deleted = false;
         while let Some(line) = lines.next_line().await.unwrap() {
@@ -73,6 +78,13 @@ async fn remove_work(case: RemovalCase) -> Vec<String> {
             let reply = match verb {
                 "LOGIN" | "NOOP" => format!("{tag} OK done\r\n"),
                 "CAPABILITY" => format!("* CAPABILITY IMAP4rev1 MOVE\r\n{tag} OK done\r\n"),
+                "LSUB" => {
+                    let mut reply = String::new();
+                    for name in &subscriptions {
+                        reply.push_str(&format!("* LSUB () \"/\" \"{name}\"\r\n"));
+                    }
+                    format!("{reply}{tag} OK done\r\n")
+                }
                 "LIST" if deleted => {
                     changes.push(verb.to_string());
                     match case {
@@ -94,7 +106,7 @@ async fn remove_work(case: RemovalCase) -> Vec<String> {
                 "UID" if command == "UID SEARCH ALL" => format!("* SEARCH 1\r\n{tag} OK done\r\n"),
                 "UID" if command.starts_with("UID MOVE ") => {
                     changes.push(command.to_string());
-                    if matches!(case, RemovalCase::RefusedMove) {
+                    if matches!(case, RemovalCase::RefusedMove | RemovalCase::RefusedRestore { .. }) {
                         format!("{tag} NO move refused\r\n")
                     } else {
                         moved = true;
@@ -103,9 +115,14 @@ async fn remove_work(case: RemovalCase) -> Vec<String> {
                 }
                 "RENAME" => {
                     assert_eq!(words.next().unwrap().trim_matches('"'), work);
-                    work = words.next().unwrap().trim_matches('"').to_string();
                     changes.push(verb.to_string());
-                    format!("{tag} OK done\r\n")
+                    let to = words.next().unwrap().trim_matches('"');
+                    if to == "Work" && matches!(case, RemovalCase::RefusedRestore { .. }) {
+                        format!("{tag} NO restore refused\r\n")
+                    } else {
+                        work = to.to_string();
+                        format!("{tag} OK done\r\n")
+                    }
                 }
                 "DELETE" => {
                     // Another session can create and subscribe to Work just
@@ -117,6 +134,11 @@ async fn remove_work(case: RemovalCase) -> Vec<String> {
                 }
                 "SUBSCRIBE" | "UNSUBSCRIBE" => {
                     let name = words.next().unwrap().trim_matches('"');
+                    if verb == "SUBSCRIBE" {
+                        subscriptions.insert(name.to_string());
+                    } else {
+                        subscriptions.remove(name);
+                    }
                     let name = if name == work { "temporary" } else { name };
                     changes.push(format!("{verb} {name}"));
                     format!("{tag} OK done\r\n")
@@ -145,6 +167,16 @@ async fn remove_work(case: RemovalCase) -> Vec<String> {
     if matches!(case, RemovalCase::RefusedMove) {
         let error = result.unwrap_err();
         assert!(error.to_string().contains("restored"), "{error}");
+    } else if let RemovalCase::RefusedRestore { subscribed } = case {
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("temporary"), "{error}");
+        let kept = store.folder(work).unwrap().path;
+        assert!(kept.starts_with("Work-Rustle-"));
+        let check = pool.run_once(account, |s| {
+            let path = kept.clone();
+            Box::pin(async move { Ok((s.is_subscribed(&path).await?, s.is_subscribed("Work").await?)) })
+        });
+        assert_eq!(tokio::time::timeout(timeout, check).await.unwrap().unwrap(), (subscribed, false));
     } else {
         result.unwrap();
         assert!(store.folder(work).is_err());
@@ -162,6 +194,18 @@ async fn remove_work(case: RemovalCase) -> Vec<String> {
 async fn a_refused_move_restores_the_folder_without_touching_subscriptions() {
     let changes = remove_work(RemovalCase::RefusedMove).await;
     assert_eq!(changes, ["RENAME", "UID MOVE 1 \"Trash\"", "RENAME"]);
+}
+
+#[tokio::test]
+async fn a_failed_move_and_restore_keep_the_subscription_with_the_verified_mailbox() {
+    for subscribed in [true, false] {
+        let changes = remove_work(RemovalCase::RefusedRestore { subscribed }).await;
+        let mut expected = vec!["RENAME", "UID MOVE 1 \"Trash\"", "RENAME"];
+        if subscribed {
+            expected.extend(["SUBSCRIBE temporary", "UNSUBSCRIBE Work"]);
+        }
+        assert_eq!(changes, expected);
+    }
 }
 
 #[tokio::test]

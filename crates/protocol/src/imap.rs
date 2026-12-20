@@ -417,6 +417,28 @@ impl ImapConnection {
         Ok(())
     }
 
+    /// Check exact names locally so wildcards in a server-provided name are literal.
+    pub async fn is_subscribed(&mut self, path: &str) -> Result<bool, ProtocolError> {
+        use async_imap::imap_proto::{MailboxDatum, Response};
+        let utf8 = self.utf8_enabled;
+        let mut found = false;
+        self.ask("LSUB \"\" *", |line| {
+            // imap-proto decodes both LIST and LSUB as List.
+            if let Response::MailboxData(MailboxDatum::List(data)) = line {
+                found |= canonical_mailbox(&data.name, utf8) == path;
+            }
+        })
+        .await?;
+        Ok(found)
+    }
+
+    pub async fn subscribe_folder(&mut self, path: &str) -> Result<(), ProtocolError> {
+        let wire = self.wire_mailbox(path).await.into_owned();
+        self.reset_budget();
+        self.session.subscribe(&wire).await?;
+        Ok(())
+    }
+
     /// Best effort after a confirmed deletion or a user-requested rename.
     pub async fn unsubscribe_folder(&mut self, path: &str) {
         let wire = self.wire_mailbox(path).await.into_owned();
@@ -428,9 +450,7 @@ impl ImapConnection {
     pub async fn rename_folder(&mut self, from: &str, to: &str) -> Result<(), ProtocolError> {
         self.rename_only(from, to).await?;
         self.unsubscribe_folder(from).await;
-        let wire_to = self.wire_mailbox(to).await.into_owned();
-        self.reset_budget();
-        if let Err(e) = self.session.subscribe(&wire_to).await {
+        if let Err(e) = self.subscribe_folder(to).await {
             debug!(error = %e, "could not subscribe to the renamed folder");
         }
         debug!("folder renamed");

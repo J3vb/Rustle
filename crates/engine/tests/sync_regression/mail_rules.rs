@@ -397,3 +397,95 @@ async fn automatic_rules_claim_only_available_arrivals_and_recheck_notices() {
         assert!(s.sync().await.new_mail.is_empty());
     }
 }
+
+#[tokio::test]
+async fn a_recreated_rule_destination_is_paused_even_without_a_pending_rename() {
+    for inbox_only in [false, true] {
+        let s = setup();
+        s.server.add_folder("Work", None);
+        s.server.deliver("Work", "before", "a@example.org", 1);
+        s.sync().await;
+        let account = s.account.id;
+        let work = folder_id(&s, "Work");
+        rule(&s, RuleField::Subject, "plan", RuleAction::Move(work));
+        let saved = s.store.rules(account).unwrap()[0].id.unwrap();
+
+        // Another client replaces the mailbox between syncs, reusing its name.
+        s.server.remove_folder("Work");
+        s.server.add_folder("Work", None);
+        s.server.reset_uid_validity("Work");
+        s.server.deliver("Work", "replacement", "b@example.org", 2);
+        let uid = s.server.deliver("INBOX", "plan", "a@example.org", 3);
+        let pool = s.pool();
+        let inbox = s.inbox().id;
+        let report = if inbox_only {
+            pool.refresh_folders(account, &[inbox], &SyncOptions::default()).await.unwrap()
+        } else {
+            s.sync().await
+        };
+        assert_eq!(report.new_mail.len(), 1);
+        assert!(s.store.pending_folder_renames(account).unwrap().is_empty());
+        let (notices, rules) = rustle_engine::rules::on_new_mail(&s.store, &pool, account, report.new_mail).await;
+        assert!(rules.moved.is_empty());
+        if !inbox_only {
+            assert_eq!(notices.len(), 1);
+        }
+        let paused = &s.store.rules(account).unwrap()[0];
+        assert_eq!(paused.id, Some(saved));
+        assert_eq!(paused.action, RuleAction::DetachedMove);
+        assert!(!paused.enabled);
+        assert_eq!(s.store.detached_move_paths(account).unwrap()[&saved], "Work");
+        let manual = rustle_engine::rules::on_folder(&s.store, &pool, inbox).await.unwrap();
+        assert!(manual.moved.is_empty());
+        assert_eq!(s.server.uids("INBOX"), [uid]);
+        assert_eq!(s.server.uids("Work"), [1]);
+    }
+}
+
+#[tokio::test]
+async fn a_rule_waits_for_the_first_known_destination_generation() {
+    let s = setup();
+    s.server.add_folder("Work", None);
+    s.server.fail_folder(Some("Work"));
+    s.server.deliver("INBOX", "plan", "a@example.org", 1);
+    s.sync().await;
+    let work = folder_id(&s, "Work");
+    assert_eq!(s.store.folder(work).unwrap().uid_validity, None);
+    rule(&s, RuleField::Subject, "plan", RuleAction::Move(work));
+    let pool = s.pool();
+    let inbox = s.inbox().id;
+    let before = rustle_engine::rules::on_folder(&s.store, &pool, inbox).await.unwrap();
+    assert!(before.moved.is_empty());
+    assert_eq!(before.error, None);
+    s.server.fail_folder(None);
+    s.sync().await;
+    assert_eq!(s.store.rules(s.account.id).unwrap()[0].action, RuleAction::Move(work));
+    let after = rustle_engine::rules::on_folder(&s.store, &pool, inbox).await.unwrap();
+    assert_eq!(after.moved.len(), 1);
+    assert_eq!(s.server.uids("Work"), [1]);
+}
+
+#[tokio::test]
+async fn a_rule_waiting_for_flags_cannot_follow_a_replaced_destination() {
+    let s = setup();
+    s.server.add_folder("Work", None);
+    let uid = s.server.deliver("INBOX", "plan", "a@example.org", 1);
+    s.sync().await;
+    let work = folder_id(&s, "Work");
+    rule(&s, RuleField::Subject, "plan", RuleAction::Move(work));
+    let pool = s.pool();
+    let id = s.first_inbox_message().id;
+    let flag = pool.start_flags(id, rustle_engine::FlagChange { flagged: Some(true), ..Default::default() });
+    let rules = rustle_engine::rules::on_folder(&s.store, &pool, s.inbox().id);
+    let replace = async {
+        s.server.remove_folder("Work");
+        s.server.add_folder("Work", None);
+        s.server.reset_uid_validity("Work");
+        s.sync().await;
+        pool.send_flags(flag).await.unwrap();
+    };
+    let (result, ()) = tokio::join!(biased; rules, replace);
+    assert!(result.unwrap().moved.is_empty());
+    assert_eq!(s.server.uids("INBOX"), [uid]);
+    assert!(s.server.uids("Work").is_empty());
+}

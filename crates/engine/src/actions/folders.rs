@@ -1,7 +1,7 @@
 //! Folder creation, renaming, deletion, and emptying on [`SessionPool`].
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use rustle_domain::{AccountId, Folder, FolderId, FolderRole, folder_label};
 use rustle_storage::Store;
@@ -336,7 +336,10 @@ impl SessionPool {
                 let recovered = self
                     .run_alone(f.account_id, |s| {
                         let (job, store) = (job.clone(), self.store.clone());
-                        Box::pin(async move { recover_rename(s, &store, &job.source, &job.temporary).await })
+                        Box::pin(async move {
+                            let subscribed = job.subscribed.get().copied();
+                            recover_rename(s, &store, &job.source, &job.temporary, subscribed).await
+                        })
                     })
                     .await;
                 match recovered {
@@ -382,6 +385,7 @@ struct Removal {
     trash: Option<rustle_domain::Folder>,
     inbox: String,
     temporary: String,
+    subscribed: OnceLock<bool>,
     count: AtomicUsize,
     moving: AtomicBool,
     renaming: AtomicBool,
@@ -398,6 +402,7 @@ impl Removal {
             trash,
             inbox,
             temporary,
+            subscribed: OnceLock::new(),
             count: AtomicUsize::new(0),
             moving: AtomicBool::new(false),
             renaming: AtomicBool::new(false),
@@ -428,23 +433,70 @@ impl Removal {
         if let Some(trash) = &self.trash {
             // RENAME can carry a new child with it. Check before moving any mail.
             self.require_leaf(s, &self.temporary).await?;
-            same_mailbox(trash.uid_validity, s.examine(&trash.path).await?.uid_validity)?;
+            let before = s.examine(&trash.path).await?;
+            same_mailbox(trash.uid_validity, before.uid_validity)?;
             same_mailbox(self.source.uid_validity, s.select(&self.temporary).await?.uid_validity)?;
+            let mut moved = Vec::new();
             for chunk in uids.chunks(UIDS_PER_COMMAND) {
+                let mut copied = Vec::new();
                 self.moving.store(true, Ordering::SeqCst);
-                s.move_messages(chunk, &trash.path).await?;
+                // COPYUID may precede a failed STORE or a lost MOVE reply. Only
+                // keep the receipt after the entire command succeeded.
+                s.move_with_uids(chunk, &trash.path, &mut copied).await?;
                 self.moving.store(false, Ordering::SeqCst);
                 self.count.fetch_add(chunk.len(), Ordering::SeqCst);
+                if copied.len() == chunk.len()
+                    && copied.iter().all(|&(v, uid)| v == before.uid_validity && uid >= before.uid_next.unwrap_or(1))
+                {
+                    moved.extend(copied.into_iter().map(|(_, uid)| uid));
+                }
             }
             if !s.all_uids().await?.is_empty() {
                 return Err(EngineError::Invalid("New mail arrived. The folder was kept.".into()));
             }
-            self.delete_temporary(s, &[]).await
+            let result = self.delete_temporary(s, &[]).await;
+            if self.asked.load(Ordering::SeqCst)
+                && matches!(result, Err(EngineError::Server(_) | EngineError::NotUnderstood(_)))
+                && !moved.is_empty()
+                && moved.len() == uids.len()
+            {
+                self.restore_messages(s, store, trash, &mut moved).await?;
+            }
+            result
         } else {
             // Only reached after explicit confirmation of permanent deletion.
             self.count.store(uids.len(), Ordering::SeqCst);
             self.delete_temporary(s, &uids).await
         }
+    }
+
+    /// A definite DELETE refusal leaves the temporary mailbox in place. Undo
+    /// only this job's moves. Never infer ownership from a range of Trash UIDs.
+    async fn restore_messages(
+        &self,
+        s: &mut dyn MailSession,
+        store: &Store,
+        trash: &Folder,
+        moved: &mut [u32],
+    ) -> Result<(), EngineError> {
+        moved.sort_unstable();
+        if moved.first() == Some(&0) || moved.windows(2).any(|p| p[0] == p[1]) {
+            return Ok(());
+        }
+        for chunk in moved.chunks(UIDS_PER_COMMAND) {
+            self.require_leaf(s, &self.temporary).await?;
+            same_mailbox(self.source.uid_validity, s.examine(&self.temporary).await?.uid_validity)?;
+            same_mailbox(trash.uid_validity, s.select(&trash.path).await?.uid_validity)?;
+            check_source(store, &self.source)?;
+            check_source(store, trash)?;
+            let mut returned = Vec::new();
+            s.move_with_uids(chunk, &self.temporary, &mut returned).await?;
+            if returned.len() != chunk.len() || returned.iter().any(|&(v, _)| Some(v) != self.source.uid_validity) {
+                return Ok(());
+            }
+        }
+        self.count.store(0, Ordering::SeqCst);
+        Ok(())
     }
 
     /// A remote child, even a non-selectable container, may have appeared
@@ -467,6 +519,14 @@ impl Removal {
     /// IMAP has no conditional DELETE. Take the old name out of service and
     /// recheck the mailbox and its contents before deleting the temporary path.
     async fn rename_for_removal(&self, s: &mut dyn MailSession, store: &Store) -> Result<(), EngineError> {
+        // Some servers stop listing the subscription once the original name is gone.
+        match s.is_subscribed(&self.source.path).await {
+            Ok(subscribed) => {
+                let _ = self.subscribed.set(subscribed);
+            }
+            Err(e) if e.connection_lost() || e.is_auth() => return Err(e),
+            Err(_) => warn!(folder = %self.source.id, "could not check folder subscription"),
+        }
         same_mailbox(self.source.uid_validity, s.examine(&self.source.path).await?.uid_validity)?;
         s.examine(&self.inbox).await?;
         self.require_leaf(s, &self.source.path).await?;
@@ -558,6 +618,7 @@ async fn recover_rename(
     store: &Store,
     source: &Folder,
     temporary: &str,
+    subscribed: Option<bool>,
 ) -> Result<Recovery, EngineError> {
     check_source(store, source)?;
     let folders = s.list_folders().await?;
@@ -602,8 +663,41 @@ async fn recover_rename(
             }
         }
     }
+    if keep {
+        // The temporary path is now permanent. Recheck it after a failed
+        // RENAME, and never unsubscribe a client that reused the old name.
+        if identify_mailbox(s, source, candidate).await? != MailboxMatch::Original {
+            return defer();
+        }
+        if let Err(e) = follow_subscription(s, &source.path, temporary, subscribed).await {
+            if e.connection_lost() || e.is_auth() {
+                return Err(e);
+            }
+            warn!(folder = %source.id, "could not restore the folder subscription");
+        }
+    }
     store.finish_folder_rename(source.id, temporary, keep)?;
     Ok(if keep { Recovery::Kept } else { Recovery::Restored })
+}
+
+async fn follow_subscription(
+    s: &mut dyn MailSession,
+    original: &str,
+    temporary: &str,
+    subscribed: Option<bool>,
+) -> Result<(), EngineError> {
+    let subscribed = match subscribed {
+        Some(known) => known,
+        // Resuming a pending rename after a restart.
+        None => s.is_subscribed(original).await?,
+    };
+    if subscribed {
+        s.subscribe_folder(temporary).await?;
+        if !s.list_folders().await?.iter().any(|f| f.path == original) {
+            s.unsubscribe_folder(original).await;
+        }
+    }
+    Ok(())
 }
 
 /// Run before LIST can drop the old folder and cascade into its mail and rules.
@@ -628,7 +722,7 @@ pub(crate) async fn recover_folder_renames(
         if source.account_id != account.id || store.get_account(account.id)?.config.imap != account.config.imap {
             return Err(EngineError::Invalid("Incoming server changed during recovery.".into()));
         }
-        if matches!(recover_rename(s, store, &source, &temporary).await?, Recovery::Deferred) {
+        if matches!(recover_rename(s, store, &source, &temporary, None).await?, Recovery::Deferred) {
             deferred.push((source.path, temporary));
         }
     }

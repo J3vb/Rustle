@@ -2,11 +2,11 @@
 
 use super::*;
 
-fn graph_url(id: &str) -> String {
+pub(crate) fn graph_url(id: &str) -> String {
     format!("https://graph.microsoft.com/v1.0/me/events/{id}")
 }
 
-fn save_graph(store: &Store, cal: CalendarId, id: &str, uid: &str, minutes: u32) {
+pub(crate) fn save_graph(store: &Store, cal: CalendarId, id: &str, uid: &str, minutes: u32) {
     let event = serde_json::json!({
         "id": id, "iCalUId": uid, "subject": "Dentist", "isReminderOn": true,
         "reminderMinutesBeforeStart": minutes,

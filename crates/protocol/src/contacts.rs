@@ -29,9 +29,8 @@ fn unfold(text: &str) -> impl Iterator<Item = Cow<'_, str>> {
 /// card. Check logical lines so a folded note cannot introduce a boundary.
 pub(crate) fn single_vcard(text: &str) -> bool {
     let boundary = |line: &str, marker: &str| {
-        line.split_once(':').is_some_and(|(key, value)| {
-            key.eq_ignore_ascii_case(marker) && value.trim().eq_ignore_ascii_case("VCARD")
-        })
+        line.split_once(':')
+            .is_some_and(|(key, value)| key.eq_ignore_ascii_case(marker) && value.trim().eq_ignore_ascii_case("VCARD"))
     };
     let mut lines = unfold(text.trim());
     if !lines.next().is_some_and(|line| boundary(&line, "BEGIN")) {

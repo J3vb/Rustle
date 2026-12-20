@@ -8,7 +8,13 @@ struct Budget {
     pixels: usize,
 }
 
-pub(super) fn picture(parts: &[String]) -> Option<ImageType> {
+pub(super) enum Picture {
+    Verified,
+    ScreenOnly,
+    Unverified,
+}
+
+pub(super) fn picture(parts: &[String]) -> Option<Picture> {
     // All parts share a budget, even if the same data URL occurs repeatedly.
     let mut budget = Budget { encoded: 32 * 1024 * 1024, pixels: 25_000_000 };
     let mut candidate = None;
@@ -27,12 +33,23 @@ pub(super) fn picture(parts: &[String]) -> Option<ImageType> {
         let Some(src) = attrs.iter().find(|a| &*a.name.local == "src") else { continue };
         if let Some(kind) = embedded_raster(src.value.trim(), &mut budget) {
             if matches!(kind, ImageType::Png) {
-                return Some(kind);
+                // Check the same bytes under print rules, without decoding them twice.
+                let visible = on_paper(parts, src.value.trim());
+                return Some(if visible { Picture::Verified } else { Picture::ScreenOnly });
             }
-            candidate = Some(kind);
+            candidate = Some(Picture::Unverified);
         }
     }
     candidate
+}
+
+fn on_paper(parts: &[String], src: &str) -> bool {
+    parts.iter().filter_map(|html| super::parse_html(html)).any(|dom| {
+        super::print_rules::prune(&dom).images.iter().any(|img| {
+            let NodeData::Element { attrs, .. } = &img.data else { return false };
+            attrs.borrow().iter().any(|a| &*a.name.local == "src" && a.value.trim() == src)
+        })
+    })
 }
 
 pub(super) fn is_data_url(src: &str) -> bool {

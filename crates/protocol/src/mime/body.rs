@@ -9,6 +9,7 @@ pub(super) fn read(msg: &Message<'_>) -> (MessageBody, Option<Vec<String>>) {
     let mut page = Vec::new();
     let mut has_html = false;
     let mut embedded = false;
+    let mut cids = std::collections::HashSet::new();
     if msg.html_body().any(|p| matches!(p.kind(), PartKind::Html)) {
         for part in msg.html_body() {
             match part.kind() {
@@ -19,7 +20,18 @@ pub(super) fn read(msg: &Message<'_>) -> (MessageBody, Option<Vec<String>>) {
                     }
                     let (rendered, has_picture) = html_lines(&html);
                     embedded |= has_picture;
-                    has_html |= rendered.iter().any(|l| !l.is_blank());
+                    // A CID alone is only a reference. Check the actual MIME bytes
+                    // below if this is all that would displace a plain alternative.
+                    has_html |= rendered.iter().any(|line| {
+                        if let Some(image) = &line.image
+                            && image.src.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("cid:"))
+                        {
+                            cids.extend(super::canonical_cid(&image.src));
+                            false
+                        } else {
+                            !line.is_blank()
+                        }
+                    });
                     lines.extend(rendered);
                     page.push(html.into_owned());
                 }
@@ -40,7 +52,13 @@ pub(super) fn read(msg: &Message<'_>) -> (MessageBody, Option<Vec<String>>) {
             plain.extend(plain_lines(&part.text().unwrap_or_default()));
         }
         if !plain.is_empty() {
-            lines = plain;
+            has_html = cids.iter().any(|cid| {
+                super::inline_image_in_capped(msg, cid, super::MAX_INLINE_IMAGE_BYTES)
+                    .is_some_and(|(_, bytes)| !bytes.is_empty())
+            });
+            if !has_html {
+                lines = plain;
+            }
         } else if !page.is_empty() {
             // Some pages have only images visible under the sender's own styles.
             has_html = true;
@@ -173,6 +191,34 @@ mod tests {
     }
 
     #[test]
+    fn only_a_resolved_cid_can_replace_the_plain_alternative() {
+        let missing = alternative("<img src='cid:missing'>");
+        let opened = open_mail(missing.as_bytes(), 0);
+        assert_eq!(parse_body(missing.as_bytes()), opened.body);
+        assert!(opened.original.is_none() && opened.inline.is_empty() && !opened.body.from_html);
+        let print = crate::original::print_page("Test", &[], None, &opened.body.text);
+        assert!(print.contains("Read this"), "{print}");
+
+        let png = PNG.split_once(',').unwrap().1;
+        let raw = format!(
+            "Content-Type: multipart/alternative; boundary=X\r\n\r\n\
+             --X\r\nContent-Type: text/plain\r\n\r\nRead this\r\n\
+             --X\r\nContent-Type: multipart/related; boundary=R\r\n\r\n\
+             --R\r\nContent-Type: text/html\r\n\r\n<img src='cid:ticket%40example'>\r\n\
+             --R\r\nContent-Type: image/png\r\nContent-ID: <ticket@example>\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n{png}\r\n--R--\r\n--X--\r\n"
+        );
+        let opened = open_mail(raw.as_bytes(), 0);
+        assert_eq!(parse_body(raw.as_bytes()), opened.body);
+        let page = opened.original.unwrap();
+        assert_eq!(page.pictures, ["cid:ticket%40example"]);
+        assert_eq!(opened.inline.len(), 1);
+        assert!(opened.inline[0].2.starts_with(b"\x89PNG"));
+        let print = crate::original::print_page("Test", &[], Some(&page.html), &opened.body.text);
+        assert!(print.contains(&crate::original::picture_address(&page.pictures[0])), "{print}");
+    }
+
+    #[test]
     fn png_with_invalid_compressed_data_keeps_the_text_alternative() {
         // A 40x20 PNG with valid chunk checksums but a broken zlib stream in IDAT.
         let broken = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACgAAAAUCAYAAAD/Rn+7AAAAMElEQVQA\
@@ -234,6 +280,22 @@ mod tests {
     }
 
     #[test]
+    fn a_screen_ticket_hidden_on_paper_prints_the_escaped_plain_alternative() {
+        let html = format!(
+            "<style>img{{width:200px}}@media print{{img{{display:none}} pre{{display:none}}}}</style>\
+             <div><img width=1 src='{PNG}'></div>"
+        );
+        let raw = alternative(&html).replace("Read this", "Read <b>this</b>");
+        let opened = open_mail(raw.as_bytes(), 0);
+        let page = opened.original.unwrap();
+        assert!(page.html.contains(PNG));
+        assert!(page.html.contains(r#"<section class="rustle-paper"><pre>Read &lt;b&gt;this&lt;/b&gt;</pre>"#));
+        let print = crate::original::print_page("Test", &[], Some(&page.html), &opened.body.text);
+        assert!(print.contains("Read &lt;b&gt;this&lt;/b&gt;"), "{print}");
+        assert!(!print.contains(PNG) && !print.contains("<b>this</b>"), "{print}");
+    }
+
+    #[test]
     fn embedded_ticket_respects_minimum_dimensions() {
         for size in ["width:1px;min-width:200px", "max-width:1px;min-width:200px", "height:1px;min-height:20px"] {
             let html = format!("<style>.ticket{{{size}}}</style><img class=ticket src='{PNG}'>");
@@ -243,6 +305,27 @@ mod tests {
         }
         let hidden = format!("<img style='width:1px;min-width:200px;min-width:0' src='{PNG}'>");
         assert!(open_mail(alternative(&hidden).as_bytes(), 0).original.is_none());
+    }
+
+    #[test]
+    fn ticket_minimums_follow_the_element_and_root_font_sizes() {
+        for size in [
+            "width:1px;min-width:12em",
+            "width:1px;min-width:12rem",
+            "height:1px;min-height:.25em",
+            "width:1px;font-size:200%;min-width:.125em",
+            "max-width:1px;font-size:1px;min-width:.25rem",
+        ] {
+            let html = format!("<div style='font-size:16px'><img style='{size}' src='{PNG}'></div>");
+            let opened = open_mail(alternative(&html).as_bytes(), 0);
+            let page = opened.original.unwrap();
+            let print = crate::original::print_page("Test", &[], Some(&page.html), &opened.body.text);
+            assert!(page.html.contains(PNG) && print.contains(PNG), "{size}");
+        }
+        for size in ["font-size:12px;min-width:.25em", "min-width:12em;min-width:.1rem"] {
+            let html = format!("<img style='width:1px;{size}' src='{PNG}'>");
+            assert!(open_mail(alternative(&html).as_bytes(), 0).original.is_none(), "{size}");
+        }
     }
 
     #[test]

@@ -228,7 +228,17 @@ fn search_results_keep_their_order_when_a_row_leaves() {
 fn a_notice_follows_mail_that_moved() {
     let (store, _, inbox, sent) = store_with_mail();
     store.upsert_messages(sent, &[headers(7, 5)]).unwrap();
+    let other = store.insert_account(&preset(Provider::Custom, "work@example.org", "Work")).unwrap();
+    store.upsert_folder(other, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
     let mut s = MailState::new(store.clone());
+    s.select_all_inboxes();
+    let gone = s.messages[0].clone();
+    store.delete_uids(inbox, &[gone.uid]).unwrap();
+    s.reload();
+    assert!(!s.show_message(inbox, gone.id));
+    assert!(s.all_inboxes);
+    assert_eq!(s.status, Status::Ok("That mail was moved or deleted".into()));
+
     let moved = store.list_messages(sent, 1, 0).unwrap().remove(0);
     assert!(s.show_message(inbox, moved.id), "the notice still names the Inbox");
     assert_eq!(s.selected_folder, Some(sent));

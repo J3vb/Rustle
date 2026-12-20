@@ -379,6 +379,9 @@ pub trait WebPane {
     }
     /// 1.0 is the page's own size.
     fn set_zoom(&mut self, factor: f64);
+    /// Report whether the current document and its images are ready for printing.
+    /// The callback can be asynchronous. A false result can be polled again.
+    fn check_print_ready(&self, ready: async_channel::Sender<bool>) -> Result<(), String>;
     /// Open the print window for the page that is shown (the page's own scripts stay off).
     fn print(&mut self) -> Result<(), String>;
     /// Show `tip` just under the mouse, or take it away (`None`). It also goes away by

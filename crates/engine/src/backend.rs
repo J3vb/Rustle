@@ -92,6 +92,12 @@ pub trait MailSession: Send {
     async fn rename_only(&mut self, from: &str, to: &str) -> Result<(), EngineError> {
         self.rename_folder(from, to).await
     }
+    async fn is_subscribed(&mut self, _path: &str) -> Result<bool, EngineError> {
+        Ok(false)
+    }
+    async fn subscribe_folder(&mut self, _path: &str) -> Result<(), EngineError> {
+        Ok(())
+    }
     async fn unsubscribe_folder(&mut self, _path: &str) {}
     /// Delete a folder for good, with the mail still in it. It must not be the selected one.
     async fn delete_folder(&mut self, path: &str) -> Result<(), EngineError>;
@@ -257,6 +263,12 @@ impl MailSession for ImapConnection {
     }
     async fn rename_only(&mut self, from: &str, to: &str) -> Result<(), EngineError> {
         Ok(ImapConnection::rename_only(self, from, to).await?)
+    }
+    async fn is_subscribed(&mut self, path: &str) -> Result<bool, EngineError> {
+        Ok(ImapConnection::is_subscribed(self, path).await?)
+    }
+    async fn subscribe_folder(&mut self, path: &str) -> Result<(), EngineError> {
+        Ok(ImapConnection::subscribe_folder(self, path).await?)
     }
     async fn unsubscribe_folder(&mut self, path: &str) {
         ImapConnection::unsubscribe_folder(self, path).await;

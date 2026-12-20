@@ -17,17 +17,17 @@ use crate::mime::OriginalPage;
 mod embedded;
 mod print_rules;
 
-/// Keep an image-only ticket. If its pixels could not be verified, keep the
-/// readable alternative too, isolated from the ticket's styles in its own part.
+/// Keep an image-only ticket. If it cannot be verified on paper, isolate the
+/// escaped alternative in its own part so sender styles cannot hide it.
 pub(crate) fn keep_embedded_picture(parts: &mut Vec<String>, text: &str) -> bool {
-    match embedded::picture(parts) {
-        Some(imagesize::ImageType::Png) => true,
-        Some(_) => {
-            parts.push(format!("<pre>{}</pre>", escape(text)));
-            true
-        }
-        None => false,
-    }
+    let style = match embedded::picture(parts) {
+        Some(embedded::Picture::Verified) => return true,
+        Some(embedded::Picture::ScreenOnly) => "<style media=screen>pre{display:none}</style>",
+        Some(embedded::Picture::Unverified) => "",
+        None => return false,
+    };
+    parts.push(format!("{style}<pre>{}</pre>", escape(text)));
+    true
 }
 
 /// Sent with the page. Even if something slipped through the cleaning: no scripts, no

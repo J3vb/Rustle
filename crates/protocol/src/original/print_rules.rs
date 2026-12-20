@@ -9,6 +9,7 @@ const FIRST_CHILD: &str = ":first-child";
 const LAST_CHILD: &str = ":last-child";
 const ONLY_CHILD: &str = ":only-child";
 const FIRST_OF_TYPE: &str = ":first-of-type";
+const LAST_OF_TYPE: &str = ":last-of-type";
 
 // Multiple tests on one property (e.g. zero length vs. zero percent) share its cascade.
 #[derive(Clone, Copy)]
@@ -29,10 +30,16 @@ enum Flag {
     Contents,
     BottomPadding,
     TopMargin,
+    BottomMargin,
+    Height,
+    HeightLimit,
+    Positioned,
+    Floated,
     Strike,
     AtomicInline,
-    LargeMinWidth,
-    LargeMinHeight,
+    FontSize,
+    MinWidth,
+    MinHeight,
     TinyWidth,
     TinyHeight,
     TinyMaxWidth,
@@ -44,6 +51,25 @@ const PROPERTIES: usize = Flag::TinyMaxHeight as usize + 1;
 enum Value {
     Test(bool),
     Pixels(Option<f64>),
+    Em(f64),
+    Rem(f64),
+}
+
+#[derive(Clone, Copy, Default)]
+struct Font {
+    em: f64,
+    rem: f64,
+}
+
+impl Value {
+    fn resolve(self, font: Font) -> Option<f64> {
+        match self {
+            Self::Pixels(n) => n,
+            Self::Em(n) => Some(n * font.em),
+            Self::Rem(n) => Some(n * font.rem),
+            Self::Test(_) => None,
+        }
+    }
 }
 
 type Declarations = [Option<(bool, Value)>; PROPERTIES];
@@ -59,10 +85,34 @@ struct Visibility {
     visible: bool,
     definite_height: bool,
     blockify_children: bool,
-    clip_height: Option<f64>,
+    clip: Option<Clip>,
+    font: Font,
     strike_active: bool,
     formatting: Option<&'static str>,
     tiny: bool,
+}
+
+/// Remaining space for normal-flow blocks in a zero-height box's bottom padding.
+#[derive(Clone, Copy)]
+struct Clip {
+    remaining: f64,
+    margin: f64,
+}
+
+impl Clip {
+    fn past(&mut self, top: f64, height: f64, bottom: f64) -> bool {
+        // Adjacent positive margins collapse. Unknown heights contribute no
+        // advance, so a partially visible line never disappears on a guess.
+        let gap = self.margin.max(top);
+        let past = gap >= self.remaining;
+        if height > 0.0 {
+            self.remaining -= gap + height;
+            self.margin = bottom;
+        } else {
+            self.margin = gap.max(bottom);
+        }
+        past
+    }
 }
 
 #[derive(Default)]
@@ -127,20 +177,26 @@ fn prune_for(dom: &RcDom, medium: &str) -> Resolved {
     let mut resolved = Resolved::default();
     let rules = PrintRules::read(dom, medium);
     let mut ancestors = Vec::new();
-    let root = Visibility { visible: true, ..Default::default() };
+    let root = Visibility { visible: true, font: Font { em: 16.0, rem: 16.0 }, ..Default::default() };
     let mut todo = vec![(dom.document.clone(), 0, Element::new(), root)];
-    while let Some((node, depth, keys, parent)) = todo.pop() {
+    while let Some((node, depth, keys, mut parent)) = todo.pop() {
         ancestors.truncate(depth);
         ancestors.push(keys);
         // Count elements before pruning: hidden siblings count, text and comments do not.
         let mut children = node.children.borrow_mut();
-        let count = children.iter().filter(|child| matches!(child.data, NodeData::Element { .. })).count();
+        let mut count = 0usize;
+        let mut bounds = HashMap::new();
+        for child in children.iter() {
+            if let NodeData::Element { name, .. } = &child.data {
+                count += 1;
+                bounds.entry((name.ns.clone(), name.local.clone())).or_insert((count, count)).1 = count;
+            }
+        }
         let mut position = 0;
-        let mut types = HashSet::new();
         children.retain(|child| {
             let NodeData::Element { name, attrs, .. } = &child.data else { return parent.visible };
             position += 1;
-            let first_of_type = types.insert((name.ns.clone(), name.local.clone()));
+            let (first, last) = bounds[&(name.ns.clone(), name.local.clone())];
             let attrs = attrs.borrow();
             let in_svg = &*name.ns == "http://www.w3.org/2000/svg";
             if attr(&attrs, "hidden").is_some() || super::is_banned(&name.local, in_svg) {
@@ -156,8 +212,11 @@ fn prune_for(dom: &RcDom, medium: &str) -> Resolved {
             if count == 1 {
                 keys.insert(ONLY_CHILD.to_string());
             }
-            if first_of_type {
+            if position == first {
                 keys.insert(FIRST_OF_TYPE.to_string());
+            }
+            if position == last {
+                keys.insert(LAST_OF_TYPE.to_string());
             }
             if let Some(id) = attr(&attrs, "id") {
                 keys.insert(format!("#{id}"));
@@ -165,7 +224,8 @@ fn prune_for(dom: &RcDom, medium: &str) -> Resolved {
             if let Some(names) = attr(&attrs, "class") {
                 keys.extend(names.split_ascii_whitespace().map(|name| format!(".{name}")));
             }
-            let Some(show) = rules.visibility(&name.local, &keys, &ancestors, &attrs, parent) else { return false };
+            let style = rules.visibility(&name.local, &keys, &ancestors, &attrs, &mut parent);
+            let Some(show) = style else { return false };
             if !show.visible && child.children.borrow().is_empty() {
                 return false;
             }
@@ -282,7 +342,8 @@ impl PrintRules {
                     names.push(token.to_string());
                 } else if token.starts_with(':') {
                     let pseudo = token.to_ascii_lowercase();
-                    if !matches!(pseudo.as_str(), FIRST_CHILD | LAST_CHILD | ONLY_CHILD | FIRST_OF_TYPE) {
+                    let structural = [FIRST_CHILD, LAST_CHILD, ONLY_CHILD, FIRST_OF_TYPE, LAST_OF_TYPE];
+                    if !structural.contains(&pseudo.as_str()) {
                         return;
                     }
                     specificity.1 += 1;
@@ -322,7 +383,7 @@ impl PrintRules {
         keys: &Element,
         ancestors: &[Element],
         attrs: &[Attribute],
-        parent: Visibility,
+        parent: &mut Visibility,
     ) -> Option<Visibility> {
         use Flag::*;
 
@@ -348,10 +409,15 @@ impl PrintRules {
             Some((_, Value::Test(value))) => Some(value),
             _ => None,
         };
-        let pixels = |flag: Flag| match winners[flag as usize] {
-            Some((_, Value::Pixels(value))) => value,
-            _ => Some(0.0),
-        };
+        if chosen(NoBox) == Some(true) {
+            return None;
+        }
+        // Font-size percentages and em use the inherited size. Other em lengths
+        // use the winning size on the element itself, and rem uses the root.
+        let value = |flag: Flag| winners[flag as usize].map(|(_, v)| v);
+        let em = value(FontSize).and_then(|v| v.resolve(parent.font)).unwrap_or(parent.font.em);
+        let font = Font { em, rem: if tag == "html" { em } else { parent.font.rem } };
+        let pixels = |flag| value(flag).map_or(Some(0.0), |v| v.resolve(font));
         let yes = |flag| chosen(flag) == Some(true);
         // Direct children of flex and grid containers get block boxes, even spans.
         // A display:contents wrapper contributes no box of its own.
@@ -364,12 +430,27 @@ impl PrintRules {
         // Overflow clips at the padding edge. A line can still fit below the content box.
         let clipped = sized && zero && yes(Clips) && !yes(HasMinimum);
         let clip_height = if clipped { pixels(BottomPadding) } else { None };
-        // A block whose top margin already exhausts the parent's padding is
-        // entirely outside that clip. Leave unresolved units alone.
-        let past_clip = sized && parent.clip_height.zip(pixels(TopMargin)).is_some_and(|(h, y)| y >= h);
-        if yes(NoBox) || yes(Transparent) || clip_height == Some(0.0) || past_clip {
+        // A transparent block still takes up space. Inline boxes, floats,
+        // positioned elements and flex/grid items do not stack this way.
+        let block = sized && !item && !yes(AtomicInline) && !yes(Positioned) && !yes(Floated);
+        let replaced = matches!(tag, "img" | "input" | "button" | "canvas" | "svg" | "video" | "select" | "textarea");
+        if let Some(clip) = parent.clip.as_mut().filter(|_| block && !replaced) {
+            let height = pixels(Height).unwrap_or_default();
+            let limit = value(HeightLimit).map_or(height, |v| v.resolve(font).unwrap_or_default());
+            let used = height.min(limit).max(pixels(MinHeight).unwrap_or_default());
+            if let Some((top, bottom)) = pixels(TopMargin).zip(pixels(BottomMargin)) {
+                if clip.past(top, used, bottom) {
+                    return None;
+                }
+            } else {
+                // An unresolved or negative margin may bring later text back into view.
+                parent.clip = None;
+            }
+        }
+        if yes(Transparent) || clip_height == Some(0.0) {
             return None;
         }
+        let clip = clip_height.map(|remaining| Clip { remaining, margin: 0.0 });
         let definite = yes(FixedHeight) || parent.definite_height && yes(RelativeHeight);
         let visible = chosen(Hidden).map_or(parent.visible, |hide| !hide);
         let blockify_children = yes(FlexOrGrid) || yes(Contents) && parent.blockify_children;
@@ -378,8 +459,9 @@ impl PrintRules {
         let tiny = if tag == "img" {
             let width = chosen(TinyWidth).unwrap_or_else(|| tiny_attribute(attrs, "width"));
             let height = chosen(TinyHeight).unwrap_or_else(|| tiny_attribute(attrs, "height"));
-            ((width || yes(TinyMaxWidth)) && !yes(LargeMinWidth))
-                || ((height || yes(TinyMaxHeight)) && !yes(LargeMinHeight))
+            let large = |flag| pixels(flag).is_some_and(|n| n > 3.0);
+            let narrow = (width || yes(TinyMaxWidth)) && !large(MinWidth);
+            narrow || (height || yes(TinyMaxHeight)) && !large(MinHeight)
         } else {
             false
         };
@@ -395,7 +477,7 @@ impl PrintRules {
             None
         };
         let definite_height = sized && definite;
-        Some(Visibility { visible, definite_height, blockify_children, clip_height, strike_active, formatting, tiny })
+        Some(Visibility { visible, definite_height, blockify_children, clip, font, strike_active, formatting, tiny })
     }
 }
 
@@ -522,6 +604,28 @@ fn pixels(value: &str) -> Option<f64> {
     if value.ends_with("pt") { Some(n / 0.75) } else { value.ends_with("px").then_some(n) }
 }
 
+fn dimension(value: &str) -> Value {
+    if let Some(n) = length(value) {
+        if value.ends_with("rem") {
+            return Value::Rem(n);
+        }
+        if value.ends_with("em") {
+            return Value::Em(n);
+        }
+    }
+    Value::Pixels(pixels(value))
+}
+
+/// Inline flow-root is the two-keyword spelling of inline-block.
+fn atomic_inline(value: &str) -> bool {
+    let mut words = value.split_ascii_whitespace();
+    let inner = |word| matches!(word, "flow-root" | "flex" | "grid" | "table");
+    match (words.next(), words.next(), words.next()) {
+        (Some("inline"), Some(other), None) | (Some(other), Some("inline"), None) => inner(other),
+        _ => matches!(value, "inline-block" | "inline-flex" | "inline-grid" | "inline-table"),
+    }
+}
+
 fn declarations(css: &str) -> Declarations {
     use Flag::*;
 
@@ -548,10 +652,19 @@ fn declarations(css: &str) -> Declarations {
                 set(Sized, sized || container);
                 set(FlexOrGrid, container);
                 set(Contents, value == "contents");
-                let atomic = matches!(value, "inline-block" | "inline-flex" | "inline-grid" | "inline-table");
-                set(AtomicInline, atomic);
+                set(AtomicInline, atomic_inline(value));
             }
             "visibility" => set(Hidden, matches!(value, "hidden" | "collapse")),
+            "position" => set(Positioned, matches!(value, "absolute" | "fixed")),
+            "float" => set(Floated, matches!(value, "left" | "right" | "inline-start" | "inline-end")),
+            "font-size" => {
+                let size = match value {
+                    "initial" | "medium" | "revert" => Value::Pixels(Some(16.0)),
+                    "inherit" | "unset" => Value::Em(1.0),
+                    _ => percentage(value).map_or_else(|| dimension(value), |n| Value::Em(n / 100.0)),
+                };
+                assign(&mut values[FontSize as usize], size);
+            }
             "opacity" => {
                 let n = value.strip_suffix('%').unwrap_or(value).parse::<f32>();
                 set(Transparent, n.is_ok_and(|v| v.is_finite() && v <= 0.0));
@@ -564,22 +677,33 @@ fn declarations(css: &str) -> Declarations {
                 } else {
                     sides.next().unwrap_or(first)
                 };
-                assign(&mut values[BottomPadding as usize], Value::Pixels(pixels(bottom)));
+                assign(&mut values[BottomPadding as usize], dimension(bottom));
             }
-            "margin" | "margin-top" | "margin-block" | "margin-block-start" => {
-                let top = value.split_ascii_whitespace().next().and_then(pixels);
-                assign(&mut values[TopMargin as usize], Value::Pixels(top));
+            "margin" | "margin-block" => {
+                let mut sides = value.split_ascii_whitespace();
+                let Some(top) = sides.next() else { continue };
+                let block = name.trim_ascii().eq_ignore_ascii_case("margin-block");
+                let bottom = sides.nth(usize::from(!block)).unwrap_or(top);
+                assign(&mut values[TopMargin as usize], dimension(top));
+                assign(&mut values[BottomMargin as usize], dimension(bottom));
             }
+            "margin-top" | "margin-block-start" => assign(&mut values[TopMargin as usize], dimension(value)),
+            "margin-bottom" | "margin-block-end" => assign(&mut values[BottomMargin as usize], dimension(value)),
             "text-decoration" | "text-decoration-line" => {
                 set(Strike, value.split_ascii_whitespace().any(|word| word == "line-through"));
             }
             "width" => set(TinyWidth, super::is_tiny_css_length(value)),
             "max-width" => set(TinyMaxWidth, super::is_tiny_css_length(value)),
-            "min-width" => set(LargeMinWidth, pixels(value).is_some_and(|n| n > 3.0)),
+            "min-width" => assign(&mut values[MinWidth as usize], dimension(value)),
             "max-height" => {
                 set(TinyMaxHeight, super::is_tiny_css_length(value));
                 set(ZeroMaximum, length(value) == Some(0.0));
                 set(ZeroMaximumPercent, percentage(value) == Some(0.0));
+                let limit = match value {
+                    "none" | "initial" | "unset" | "revert" => Value::Pixels(Some(f64::INFINITY)),
+                    _ => dimension(value),
+                };
+                assign(&mut values[HeightLimit as usize], limit);
             }
             "overflow" => {
                 let mut axes = value.split_ascii_whitespace();
@@ -589,10 +713,10 @@ fn declarations(css: &str) -> Declarations {
             }
             "overflow-y" => set(Clips, matches!(value, "hidden" | "clip")),
             "min-height" => {
-                set(LargeMinHeight, pixels(value).is_some_and(|n| n > 3.0));
                 // A zero percentage imposes no minimum, even with a definite parent height.
                 let zero = length(value) == Some(0.0) || percentage(value) == Some(0.0);
                 set(HasMinimum, !matches!(value, "auto" | "initial" | "unset") && !zero);
+                assign(&mut values[MinHeight as usize], dimension(value));
             }
             "height" => {
                 set(TinyHeight, super::is_tiny_css_length(value));
@@ -602,6 +726,7 @@ fn declarations(css: &str) -> Declarations {
                 set(ZeroHeightPercent, percent == Some(0.0));
                 set(FixedHeight, height.is_some());
                 set(RelativeHeight, percent.is_some());
+                assign(&mut values[Height as usize], dimension(value));
             }
             "all" => {
                 for slot in &mut values {

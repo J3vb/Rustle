@@ -304,6 +304,34 @@ impl WebPane for SystemPane {
         }
     }
 
+    fn check_print_ready(&self, ready: async_channel::Sender<bool>) -> Result<(), String> {
+        // A fixed host script, with only our numeric navigation ID and internal
+        // origin. Never enable page scripts or interpolate mail content here.
+        // ExecuteScript does not await promises. Poll the same document after
+        // decoding and two animation frames, allowing a paint in between.
+        let script = r#"(() => {
+            if (location.href !== 'PAGE_URL' || document.readyState !== 'complete') return false;
+            const key = Symbol.for('rustle.printReady');
+            if (window[key] === undefined) {
+                window[key] = false;
+                const images = Array.from(document.images);
+                Promise.all(images.map(image => {
+                    image.loading = 'eager';
+                    return image.decode();
+                })).then(() => requestAnimationFrame(() => requestAnimationFrame(() => {
+                    window[key] = images.every(image => image.complete && image.naturalWidth > 0);
+                }))).catch(() => {});
+            }
+            return window[key] === true;
+        })()"#
+            .replace("PAGE_URL", &format!("{ORIGIN}{PAGE_PATH}?v={}", self.loads));
+        self.view
+            .evaluate_script_with_callback(&script, move |result| {
+                let _ = ready.try_send(result == "true");
+            })
+            .map_err(|e| e.to_string())
+    }
+
     fn print(&mut self) -> Result<(), String> {
         // Runs from the app (ExecuteScript), not from the page: page scripts stay off.
         self.view.print().map_err(|e| e.to_string())
@@ -750,6 +778,55 @@ mod tests {
         unsafe {
             let _ = DestroyWindow(hwnd);
         }
+    }
+
+    #[test]
+    #[ignore = "needs the WebView2 runtime and a desktop session"]
+    fn print_readiness_waits_for_webview2_decoding_and_paint_of_the_current_page() {
+        let (hwnd, parent) = test_window();
+        let dir = tempfile::tempdir().unwrap();
+        let (links, _) = async_channel::unbounded::<FromPage>();
+        let mut pane = SystemPane::create(parent, dir.path().join("webview"), links).unwrap();
+        let mut page = Page {
+            id: 1,
+            html: r#"<!doctype html><img src="/pic?src=ticket">"#.into(),
+            policy: "default-src 'none'; img-src 'self'".into(),
+            files: HashMap::new(),
+        };
+        let key = "/pic?src=ticket".to_string();
+        page.files.insert(key.clone(), ("image/gif".into(), Arc::new(crate::NOTHING.to_vec())));
+        pane.place(0., 0., 600., 400.);
+        pane.show(&page).unwrap();
+        let (tx, rx) = async_channel::bounded(1);
+        let mut waiting = false;
+        pump_until("image decoded and painted", &pane, |_| {
+            if let Ok(ready) = rx.try_recv() {
+                if ready {
+                    return true;
+                }
+                waiting = false;
+            }
+            if !waiting {
+                pane.check_print_ready(tx.clone()).unwrap();
+                waiting = true;
+            }
+            false
+        });
+        // A new document must never borrow the previous image's ready state.
+        page.id = 2;
+        page.files.insert(key, ("image/gif".into(), Arc::new(b"invalid image".to_vec())));
+        pane.show(&page).unwrap();
+        pump_until("second document", &pane, |asked| asked.iter().any(|a| a.starts_with("/mail?v=2")));
+        pump_for(Duration::from_millis(800), &pane);
+        for _ in 0..2 {
+            pane.check_print_ready(tx.clone()).unwrap();
+            pump_until("readiness result", &pane, |_| !rx.is_empty());
+            assert!(!rx.try_recv().unwrap());
+            pump_for(Duration::from_millis(100), &pane);
+        }
+        drop(pane);
+        // SAFETY: our own window, made above.
+        unsafe { DestroyWindow(hwnd).unwrap() };
     }
 
     /// Jeroen, Dec 2026: hovering a link, button or picture in a mail shows where it goes.

@@ -53,3 +53,36 @@ fn no_print_button_without_a_web_view(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(cx.debug_bounds("print").is_none());
 }
+
+#[gpui::test]
+fn print_waits_past_the_old_delay_until_the_browser_has_painted_once(cx: &mut TestAppContext) {
+    let (_view, _rec, cx, seen, _, _) = open_shop_mail(cx);
+    seen.borrow_mut().decoding = true;
+    click(cx, "print");
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    assert_eq!(seen.borrow().prints, 0);
+    seen.borrow_mut().decoding = false;
+    for _ in 0..3 {
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+    }
+    assert_eq!(seen.borrow().prints, 1);
+}
+
+#[gpui::test]
+fn an_unresponsive_preview_never_prints_unconfirmed_images(cx: &mut TestAppContext) {
+    let (_view, _rec, cx, seen, _, _) = open_shop_mail(cx);
+    seen.borrow_mut().decoding = true;
+    click(cx, "print");
+    cx.run_until_parked();
+    for _ in 0..151 {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+    }
+    seen.borrow_mut().decoding = false;
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(seen.borrow().prints, 0);
+}

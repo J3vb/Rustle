@@ -353,10 +353,15 @@ mod tests {
             store.upsert_messages(inbox, &[mail]).unwrap();
             folders.push(inbox);
         }
-        for broken in ["{", r#"["not an object"]"#, r#"{"a":{"email":"work@example.org"}}"#] {
+        // Also cover an array of strings and an object instead of a list.
+        // A string that itself looks like JSON must never count as an address.
+        for broken in ["{", r#"["{\"email\":\"work@example.org\"}"]"#, r#"{"a":{"email":"work@example.org"}}"#] {
             store
                 .conn()
-                .execute("UPDATE messages SET to_json = ?1 WHERE folder_id = ?2", rusqlite::params![broken, folders[1].0])
+                .execute(
+                    "UPDATE messages SET to_json = ?1 WHERE folder_id = ?2",
+                    rusqlite::params![broken, folders[1].0],
+                )
                 .unwrap();
             let hits = store.search("with:work@example.org", 10).unwrap();
             assert_eq!(hits.len(), 1);

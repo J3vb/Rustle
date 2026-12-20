@@ -685,6 +685,21 @@ fn print_respects_first_of_type_when_restoring_an_only_child() {
 }
 
 #[test]
+fn print_restores_the_price_with_only_child_and_last_of_type() {
+    let html = r#"<style>div>.price:only-child{display:none}
+        div>.price:only-child:last-of-type{display:block}
+        div>.price:only-child{display:none}
+        section>.price{display:none} section>.price:LAST-OF-TYPE{display:block}</style>
+        <div>Due <span class=price>€42</span> <!--note--></div>
+        <section><p class=price>Old</p><p class=price>New</p><i>today</i></section>
+        <section><p class=price>Duplicate</p><p hidden>Preview</p></section>"#;
+    let (page, _) = safe_page(html);
+    let print = print_page("Test", &[], Some(&page), "");
+    assert!(print.contains("Due <span>€42</span>") && print.contains("<p>New</p>"), "{print}");
+    assert!(!print.contains("Old") && !print.contains("Duplicate"), "{print}");
+}
+
+#[test]
 fn print_omits_a_block_starting_beyond_the_bottom_padding() {
     let html = r#"<div style="height:0;overflow:hidden;padding-bottom:1px">
         <div style="margin-top:8px">Clipped preview</div></div>
@@ -699,6 +714,26 @@ fn print_omits_a_block_starting_beyond_the_bottom_padding() {
 }
 
 #[test]
+fn print_subtracts_previous_block_heights_from_the_clip() {
+    let html = r#"<style>.crop{height:0;overflow:hidden;padding-bottom:20px} .gap{height:12px}</style>
+        <div class=crop><div style="height:24px"></div><div>Clipped preview</div></div>
+        <div class=crop><div class=gap></div><div class=gap></div><div>Clipped sum</div></div>
+        <div class=crop><div class=gap></div><div style="margin-top:8px">Clipped at edge</div></div>
+        <div class=crop><div style="min-height:24px"></div><div>Clipped by minimum</div></div>
+        <div class=crop><div style="height:24px;opacity:0"></div><div>Clipped by spacer</div></div>
+        <div class=crop><div class=gap></div><div>Visible total</div></div>
+        <div class=crop><div style="display:none;height:24px"></div><div>Still visible</div></div>
+        <div class=crop><div style="height:24px;max-height:8px"></div><div>Short gap</div></div>
+        <div class=crop style="display:flex"><div style="height:24px"></div><div>Side by side</div></div>"#;
+    let (page, _) = safe_page(html);
+    let print = print_page("Test", &[], Some(&page), "");
+    assert!(!print.contains("Clipped"), "{print}");
+    for amount in ["Visible total", "Still visible", "Short gap", "Side by side"] {
+        assert!(print.contains(amount), "{print}");
+    }
+}
+
+#[test]
 fn crossed_out_price_does_not_cross_out_an_inline_block() {
     let page = safe_parts(&[
         r#"<p style="text-decoration:line-through">€90 <span style="display:inline-block">€42</span></p>"#.into(),
@@ -709,6 +744,18 @@ fn crossed_out_price_does_not_cross_out_an_inline_block() {
         assert!(html.contains(r#"<p style="text-decoration:line-through">€90 "#), "{html}");
         assert!(html.contains(r#"<span style="display:inline-block">€42</span>"#), "{html}");
         assert!(html.contains("<span>€18</span>"), "{html}");
+    }
+}
+
+#[test]
+fn inline_flow_root_stops_the_old_price_strike_on_screen_and_paper() {
+    for display in ["inline-block", "inline flow-root", "flow-root  inline"] {
+        let part = format!(r#"<s>€90 <span style="display:{display}">€42</span></s>"#);
+        let page = safe_parts(&[part, "<p>Other part</p>".into()]);
+        let print = print_page("Prices", &[], Some(&page.html), "");
+        for html in [&page.html, &print] {
+            assert!(html.contains(r#"<s>€90 <span style="display:inline-block">€42</span></s>"#), "{html}");
+        }
     }
 }
 

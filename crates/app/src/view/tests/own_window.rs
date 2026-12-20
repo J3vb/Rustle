@@ -244,14 +244,51 @@ fn own_windows_follow_the_settings_and_close_with_the_main_window(cx: &mut TestA
 
 #[gpui::test]
 fn snooze_in_a_reader_updates_the_main_window(cx: &mut TestAppContext) {
-    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    let store = store_with_mail();
+    cx.update(crate::notify::identify);
+    let (view, rec, cx) = open_with(cx, store.clone());
+    cx.update(|window, cx| crate::notify::open_on_click(window, &view, cx));
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+    let at = |hour| day.and_hms_opt(hour, 0, 0).unwrap();
+    view.update(cx, |v, _| v.fixed_now = Some(at(9)));
     double_click(cx, "message-0");
     let mut windows = own_windows(&view, cx);
     let (id, reader, own) = &mut windows[0];
-    let when = chrono::NaiveDate::from_ymd_opt(2099, 1, 1).unwrap().and_hms_opt(9, 0, 0).unwrap();
-    reader.update(own, |r, cx| r.snooze_until(when, cx));
+    let id = *id;
+    assert!(store.message_summary(id).unwrap().unwrap().flags.seen);
+    reader.update(own, |r, _| r.fixed_now = Some(at(9)));
+    own.simulate_keystrokes("b");
+    let later = center(own, "snooze-choice-0");
+    own.simulate_click(later, Modifiers::none());
     cx.run_until_parked();
-    view.read_with(cx, |v, _| assert_eq!(v.snoozed[0].0.id, *id));
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.snoozed[0].0.id, id);
+        assert!(v.state.messages.iter().all(|m| m.id != id));
+    });
+
+    rec.take();
+    view.update(cx, |v, _| v.fixed_now = Some(at(12)));
+    cx.executor().advance_clock(Duration::from_secs(21));
+    cx.run_until_parked();
+    assert!(cx.shown_system_notifications().is_empty());
+    view.update(cx, |v, _| v.fixed_now = Some(at(13)));
+    cx.executor().advance_clock(Duration::from_secs(21));
+    cx.run_until_parked();
+    assert!(!store.message_summary(id).unwrap().unwrap().flags.seen);
+    assert!(rec.take().iter().any(|c| matches!(c, Command::SetFlagsMany { messages, change }
+        if messages.as_slice() == [id] && change.seen == Some(false))));
+    view.read_with(cx, |v, _| {
+        assert!(v.snoozed.is_empty());
+        assert!(v.state.messages.iter().any(|m| m.id == id && !m.flags.seen));
+        assert_ne!(v.state.selected().map(|m| m.id), Some(id));
+    });
+    let shown = cx.shown_system_notifications();
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].title.as_ref(), "Snoozed mail is back");
+    let tag = shown[0].tag.clone();
+    cx.simulate_system_notification_response(gpui::SystemNotificationResponse { tag, action_id: None });
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| assert_eq!(v.state.selected().map(|m| m.id), Some(id)));
 }
 
 #[gpui::test]

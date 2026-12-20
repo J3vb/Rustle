@@ -5,7 +5,18 @@ use std::collections::HashMap;
 use rusqlite::params;
 use rustle_domain::{AccountId, Folder, FolderId, MessageSummary, Rule, RuleAction, RuleField, RuleId};
 
-use crate::{Result, SUMMARY_COLUMNS, Store, StoreError, summary_row};
+use crate::{Result, SUMMARY_COLUMNS, Store, StoreError, summary_row, write_tx};
+
+/// A changed UIDVALIDITY can mean either a rebuild or a different mailbox.
+/// Preserve the rule and its old path for review until the user picks a target.
+pub(crate) fn detach_moves(tx: &rusqlite::Transaction<'_>, folder: FolderId) -> Result<()> {
+    tx.execute(
+        "UPDATE rules SET enabled = 0, detached_path = (SELECT path FROM folders WHERE id = ?1),
+                folder_id = NULL WHERE action = 'move' AND folder_id = ?1",
+        [folder.0],
+    )?;
+    Ok(())
+}
 
 fn action_parts(action: RuleAction) -> Result<(&'static str, Option<i64>)> {
     Ok(match action {
@@ -68,10 +79,17 @@ impl Store {
 
     /// The account's rules, in the order they run.
     pub fn rules(&self, account: AccountId) -> Result<Vec<Rule>> {
+        Ok(self.rules_with_validity(account)?.into_iter().map(|(rule, _)| rule).collect())
+    }
+
+    /// Take the destination generation in the same snapshot as the rule. A sync
+    /// can detach a rule while a manual batch waits for earlier flag changes.
+    pub fn rules_with_validity(&self, account: AccountId) -> Result<Vec<(Rule, Option<u32>)>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT id, field, value, action, folder_id, enabled FROM rules
-             WHERE account_id = ?1 ORDER BY position, id",
+            "SELECT r.id, r.field, r.value, r.action, r.folder_id, r.enabled, f.uid_validity
+             FROM rules r LEFT JOIN folders f ON r.folder_id = f.id AND r.account_id = f.account_id
+             WHERE r.account_id = ?1 ORDER BY r.position, r.id",
         )?;
         let rows = stmt.query_map([account.0], |r| {
             Ok((
@@ -81,19 +99,38 @@ impl Store {
                 r.get::<_, String>(3)?,
                 r.get::<_, Option<i64>>(4)?,
                 r.get::<_, bool>(5)?,
+                r.get::<_, Option<u32>>(6)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, field, contains, action, folder, enabled) = row?;
+            let (id, field, contains, action, folder, enabled, validity) = row?;
             let field =
                 RuleField::from_name(&field).ok_or(StoreError::Corrupt { column: "rules.field", value: field })?;
             let action =
                 action_from(&action, folder).ok_or(StoreError::Corrupt { column: "rules.action", value: action })?;
             let enabled = enabled && action != RuleAction::DetachedMove;
-            out.push(Rule { id: Some(RuleId(id)), account, field, contains, action, enabled });
+            let rule = Rule { id: Some(RuleId(id)), account, field, contains, action, enabled };
+            out.push((rule, validity));
         }
         Ok(out)
+    }
+
+    /// A rule can see a replacement before the next full sync. Only pause the
+    /// rules if the cached destination is still the one that was checked.
+    pub fn pause_moves_to(&self, dest: &Folder) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = write_tx(&mut conn)?;
+        if tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM folders WHERE id = ?1 AND account_id = ?2 AND path = ?3
+             AND uid_validity = ?4 AND NOT EXISTS (SELECT 1 FROM pending_folder_renames WHERE folder_id = ?1))",
+            params![dest.id.0, dest.account_id.0, dest.path, dest.uid_validity],
+            |r| r.get::<_, bool>(0),
+        )? {
+            detach_moves(&tx, dest.id)?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Previous paths are display hints only. New servers may use identical names for unrelated folders.

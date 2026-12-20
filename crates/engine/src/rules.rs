@@ -54,14 +54,32 @@ impl RulesReport {
     }
 }
 
+struct ActiveRules {
+    rules: Vec<Rule>,
+    destinations: BTreeMap<FolderId, u32>,
+}
+
 /// Resolve Trash before matching. An unavailable destination must not stop later
 /// rules, and a Trash rule must never turn into a permanent delete.
-fn active_rules(store: &Store, account: AccountId) -> rustle_storage::Result<Vec<Rule>> {
-    let mut rules = store.rules(account)?;
-    rules.retain(|r| r.enabled);
+fn active_rules(store: &Store, account: AccountId) -> rustle_storage::Result<ActiveRules> {
+    let mut rules = Vec::new();
+    let mut destinations = BTreeMap::new();
+    for (rule, validity) in store.rules_with_validity(account)? {
+        if !rule.enabled {
+            continue;
+        }
+        if let RuleAction::Move(id) = rule.action {
+            let Some(generation) = validity.filter(|v| *v != 0) else { continue };
+            destinations.insert(id, generation);
+        }
+        rules.push(rule);
+    }
     if rules.iter().any(|r| r.action == RuleAction::Trash) {
         let folders = store.list_folders(account)?;
-        if let Some(trash) = folders.iter().find(|f| f.role == Some(FolderRole::Trash) && f.selectable) {
+        if let Some(trash) = folders.iter().find(|f| f.role == Some(FolderRole::Trash) && f.selectable)
+            && let Some(generation) = trash.uid_validity.filter(|v| *v != 0)
+        {
+            destinations.entry(trash.id).or_insert(generation);
             for rule in rules.iter_mut().filter(|r| r.action == RuleAction::Trash) {
                 rule.action = RuleAction::Move(trash.id);
             }
@@ -76,11 +94,12 @@ fn active_rules(store: &Store, account: AccountId) -> rustle_storage::Result<Vec
         let pending = store.pending_folder_renames(account)?;
         rules.retain(|r| !matches!(r.action, RuleAction::Move(id) if pending.iter().any(|p| p.0 == id)));
     }
-    Ok(rules)
+    Ok(ActiveRules { rules, destinations })
 }
 
 /// Run the account's rules on a single batch of mail.
-async fn run(pool: &SessionPool, inbox: &Folder, rules: &[Rule], mail: &[MessageSummary]) -> RulesReport {
+async fn run(pool: &SessionPool, inbox: &Folder, active: &ActiveRules, mail: &[MessageSummary]) -> RulesReport {
+    let rules = &active.rules;
     let account = inbox.account_id;
     if rules.is_empty() || mail.is_empty() {
         return RulesReport::default();
@@ -137,7 +156,8 @@ async fn run(pool: &SessionPool, inbox: &Folder, rules: &[Rule], mail: &[Message
         }
     }
     for (to, mut ids) in moves {
-        match pool.move_for_rule(inbox, &mut ids, to).await {
+        let Some(&generation) = active.destinations.get(&to) else { continue };
+        match pool.move_for_rule(inbox, &mut ids, to, generation).await {
             Ok(_) if ids.is_empty() => continue,
             Ok(_) => {
                 succeeded.extend(ids.iter().copied());
@@ -178,9 +198,9 @@ pub async fn on_new_mail(
 ) -> (Vec<NewMail>, RulesReport) {
     // A sync can merge arrivals from several folders. Keep each selection
     // with its Inbox so both automatic and manual rules claim the same way.
-    let automatic = active_rules(store, account).and_then(|rules| {
+    let automatic = active_rules(store, account).and_then(|active| {
         let mut batches = BTreeMap::<FolderId, Vec<MessageSummary>>::new();
-        if !rules.is_empty() {
+        if !active.rules.is_empty() {
             let ambiguous = store.ambiguous_returns(account)?;
             for n in &new {
                 if !ambiguous.contains(&n.message)
@@ -191,17 +211,17 @@ pub async fn on_new_mail(
                 }
             }
         }
-        Ok((rules, batches))
+        Ok((active, batches))
     });
     let mut report = RulesReport::default();
     match automatic {
-        Ok((rules, batches)) => {
+        Ok((active, batches)) => {
             for (id, mail) in batches {
                 if let Ok(inbox) = store.folder(id)
                     && inbox.account_id == account
                     && inbox.role == Some(FolderRole::Inbox)
                 {
-                    report.include(run(pool, &inbox, &rules, &mail).await);
+                    report.include(run(pool, &inbox, &active, &mail).await);
                 }
             }
         }
@@ -231,9 +251,9 @@ pub async fn on_folder(store: &Store, pool: &SessionPool, folder: FolderId) -> R
         return Err(crate::EngineError::Invalid("Rules work on the Inbox only.".into()));
     }
     let account = f.account_id;
-    let rules = active_rules(store, account)?;
+    let active = active_rules(store, account)?;
     let mut report = RulesReport::default();
-    if rules.is_empty() {
+    if active.rules.is_empty() {
         return Ok(report);
     }
     let mut through = u32::MAX;
@@ -248,7 +268,7 @@ pub async fn on_folder(store: &Store, pool: &SessionPool, folder: FolderId) -> R
             }
         };
         let Some(last) = mail.last() else { break };
-        report.include(run(pool, &f, &rules, &mail).await);
+        report.include(run(pool, &f, &active, &mail).await);
         let Some(next) = last.uid.checked_sub(1) else { break };
         through = next;
         tokio::task::yield_now().await;

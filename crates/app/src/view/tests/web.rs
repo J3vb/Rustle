@@ -24,6 +24,7 @@ struct Seen {
     placed: Option<(f32, f32, f32, f32)>,
     zoom: f64,
     prints: usize,
+    decoding: bool,
     clears: usize,
     /// A click on a link in the page, or the link the mouse rests on, arrives here.
     links: Option<async_channel::Sender<FromPage>>,
@@ -77,6 +78,10 @@ impl WebPane for FakePane {
 
     fn set_zoom(&mut self, factor: f64) {
         self.seen.borrow_mut().zoom = factor;
+    }
+
+    fn check_print_ready(&self, ready: async_channel::Sender<bool>) -> Result<(), String> {
+        ready.try_send(!self.seen.borrow().decoding).map_err(|e| e.to_string())
     }
 
     fn print(&mut self) -> Result<(), String> {

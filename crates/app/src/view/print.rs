@@ -20,8 +20,8 @@ use crate::icons::Icon;
 use crate::state::{BodyView, Status};
 use crate::theme::Theme;
 
-/// The print window opens when the page had a moment to load.
-const SETTLE: Duration = Duration::from_millis(700);
+/// Poll without blocking GPUI or the WebView2 message loop.
+const PRINT_POLL: Duration = Duration::from_millis(100);
 /// Allow a scanner retry, but a stalled scanner or download must not prevent printing the text.
 const PICTURE_WAIT: Duration = Duration::from_secs(20);
 const WAITING: &str = "Waiting for pictures before printing…";
@@ -195,6 +195,7 @@ pub(super) struct PrintView {
     page: Page,
     pane: PrintPane,
     note: SharedString,
+    waiting_for_paint: bool,
     window: gpui::AnyWindowHandle,
     main: gpui::WeakEntity<MailView>,
 }
@@ -246,7 +247,7 @@ impl PrintView {
                     Ok(mut pane) => match pane.show(&view.page) {
                         Ok(()) => {
                             view.pane = PrintPane::Ready(Rc::new(RefCell::new(pane)));
-                            view.note = "".into();
+                            view.note = "Preparing print preview…".into();
                         }
                         Err(e) => view.failed(e),
                     },
@@ -258,15 +259,56 @@ impl PrintView {
             if !matches!(ready, Ok(true)) {
                 return;
             }
-            cx.background_executor().timer(SETTLE).await;
+            // Only one probe at a time. A slow or closed browser must never
+            // produce a late dialog or cause an incomplete automatic print.
+            let (send, receive) = async_channel::bounded(1);
+            let mut in_flight = false;
+            for _ in 0..150 {
+                cx.background_executor().timer(PRINT_POLL).await;
+                let pending = this.update(cx, |view, cx| {
+                    let PrintPane::Ready(pane) = &view.pane else { return false };
+                    if view.is_locked(cx) {
+                        return false;
+                    }
+                    if !in_flight {
+                        in_flight = pane.borrow().check_print_ready(send.clone()).is_ok();
+                    }
+                    match receive.try_recv() {
+                        Ok(true) => {
+                            view.waiting_for_paint = false;
+                            view.note = "".into();
+                            view.print(cx);
+                            cx.notify();
+                            false
+                        }
+                        Ok(false) => {
+                            in_flight = false;
+                            true
+                        }
+                        Err(_) => true,
+                    }
+                });
+                if !pending.unwrap_or(false) {
+                    return;
+                }
+            }
             let _ = this.update(cx, |view, cx| {
-                if !view.is_locked(cx) {
-                    view.print(cx);
+                if matches!(view.pane, PrintPane::Ready(_)) && !view.is_locked(cx) {
+                    view.waiting_for_paint = false;
+                    view.note = "Some pictures may be missing. Check the preview before choosing Print.".into();
+                    cx.notify();
                 }
             });
         })
         .detach();
-        Self { page, pane: PrintPane::Starting, note: "Getting the page ready…".into(), window, main }
+        Self {
+            page,
+            pane: PrintPane::Starting,
+            note: "Getting the page ready…".into(),
+            waiting_for_paint: true,
+            window,
+            main,
+        }
     }
 
     fn is_locked(&self, cx: &gpui::App) -> bool {
@@ -310,6 +352,9 @@ impl PrintView {
     }
 
     fn print(&mut self, cx: &mut Context<Self>) {
+        if self.waiting_for_paint || self.is_locked(cx) {
+            return;
+        }
         let PrintPane::Ready(pane) = &self.pane else { return };
         if let Err(e) = pane.borrow_mut().print() {
             tracing::warn!(error = %e, "could not open the print window");

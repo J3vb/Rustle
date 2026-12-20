@@ -12,8 +12,8 @@ use crate::icons::Icon;
 use crate::snooze::{choices, from_unix, to_unix, when};
 use crate::theme::{Theme, scaled};
 
-/// The notice for mail that came back; a newer one replaces it.
-pub const BACK_TAG: &str = "snooze-back";
+/// A newer return replaces the previous notice, but its clicks get their own tag.
+const BACK_PREFIX: &str = "snooze-back:";
 
 impl MailView {
     /// The time snooze goes by: the computer's clock, or the one a test set.
@@ -102,10 +102,14 @@ impl MailView {
                 (false, 1) => format!("{from}: {subject}"),
                 (false, n) => format!("{from}: {subject}\nand {} more", n - 1),
             };
-            self.noticed
-                .insert(BACK_TAG.to_string(), NewMail { message: first.id, folder: first.folder_id, from, subject });
+            if let Some(old) = self.noticed.keys().find(|tag| tag.starts_with(BACK_PREFIX)).cloned() {
+                self.noticed.remove(&old);
+                cx.dismiss_system_notification(&old).detach();
+            }
+            let tag = format!("{BACK_PREFIX}{}", self.next_notice_serial());
+            self.noticed.insert(tag.clone(), NewMail { message: first.id, folder: first.folder_id, from, subject });
             cx.show_system_notification(SystemNotification {
-                tag: BACK_TAG.into(),
+                tag: tag.into(),
                 title: "Snoozed mail is back".into(),
                 body: body.into(),
                 actions: Vec::new(),

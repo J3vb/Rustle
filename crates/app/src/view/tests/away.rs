@@ -78,6 +78,58 @@ fn lock_now_keeps_the_draft_closes_the_mail_windows_and_lets_go_of_the_view(cx: 
 }
 
 #[gpui::test]
+fn a_snoozed_graph_alarm_notifies_again_after_lock_and_two_resource_changes(cx: &mut TestAppContext) {
+    use crate::reminders::tests::graph::{graph_url, save_graph};
+
+    let (store, cal, _) = crate::calendar_state::tests::store_with_events();
+    save_graph(&store, cal, "A", "meeting", 15);
+    cx.update(crate::notify::identify);
+    let (view, _rec, cx) = open_with(cx, store.clone());
+    let check = |view: &Entity<MailView>, cx: &mut VisualTestContext, minute| {
+        // The Graph fixture starts at 09:00 UTC, regardless of the machine's zone.
+        let instant = crate::reminders::tests::at(14, 8, minute).and_utc();
+        view.update(cx, |v, cx| {
+            v.fixed_now = Some(v.calendar.read(cx).state.zone().show(instant));
+            v.plan_reminders(cx);
+        });
+        cx.run_until_parked();
+    };
+    check(&view, cx, 45);
+    assert_eq!(cx.shown_system_notifications().len(), 1);
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let into = seen.clone();
+    cx.update(|_, cx| cx.subscribe(&view, move |_, l: &Locked, _| into.borrow_mut().push(l.clone())).detach());
+    view.update(cx, |v, cx| {
+        v.away.away.probes = crate::away::Probes::NONE;
+        v.use_security(Some(security_with_password()), cx);
+        v.lock_now(Why::Asked, cx);
+    });
+    cx.run_until_parked();
+    let kept = seen.borrow()[0].reminders.clone();
+    assert!(cx.delivered_system_notifications().is_empty());
+
+    store.delete_calendar_objects(cal, &[graph_url("A")]).unwrap();
+    save_graph(&store, cal, "B", "meeting", 15);
+    let (again, _rec, cx) = open_with(cx, store.clone());
+    again.update(cx, |v, _| v.restore_reminders(kept));
+    check(&again, cx, 46);
+    assert_eq!(cx.shown_system_notifications().len(), 1, "the restored line is silent");
+    click(cx, "reminder-snooze-0");
+    assert!(cx.debug_bounds("reminder-bar").is_none());
+
+    store.delete_calendar_objects(cal, &[graph_url("B")]).unwrap();
+    save_graph(&store, cal, "A", "meeting", 15);
+    check(&again, cx, 55);
+    assert!(cx.debug_bounds("reminder-bar").is_none());
+    assert_eq!(cx.shown_system_notifications().len(), 1);
+    check(&again, cx, 56);
+    assert!(cx.debug_bounds("reminder-0").is_some());
+    assert_eq!(cx.shown_system_notifications().len(), 2, "one fresh notice when the snooze ends");
+    check(&again, cx, 57);
+    assert_eq!(cx.shown_system_notifications().len(), 2);
+}
+
+#[gpui::test]
 fn locks_after_the_idle_time(cx: &mut TestAppContext) {
     let (view, _rec, cx) = open_with(cx, store_with_mail());
     view.update(cx, |v, cx| {

@@ -433,10 +433,14 @@ impl Reminders {
             }
             let mut line = r.clone();
             for id in r.identities() {
-                if let Some((at, tag)) = self.quiet.remove(id)
-                    && at == r.order_at()
-                {
-                    line.live_tag = Some(tag);
+                if let Some(previous) = self.quiet.remove(id) {
+                    // A Graph resource ID may have changed while locked. Consume
+                    // every alias of this notice, even one absent from this sync.
+                    self.quiet.retain(|_, other| *other != previous);
+                    let (at, tag) = previous;
+                    if at == r.order_at() {
+                        line.live_tag = Some(tag);
+                    }
                 }
             }
             let silent = line.live_tag.is_some();
@@ -502,7 +506,7 @@ impl Reminders {
 pub(crate) mod tests {
     use super::*;
 
-    mod graph;
+    pub(crate) mod graph;
 
     const BRUSSELS: DisplayZone = DisplayZone::Zone(chrono_tz::Europe::Brussels);
 

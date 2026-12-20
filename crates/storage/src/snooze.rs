@@ -1,8 +1,8 @@
 //! Snoozed mail: hidden from its folder's list until a chosen moment. Only on
 //! this PC; the server and other mail programs still show it.
 
-use rusqlite::params;
-use rustle_domain::{AccountId, MessageId, MessageSummary};
+use rusqlite::{OptionalExtension, params};
+use rustle_domain::{AccountId, FolderId, MessageId, MessageSummary};
 
 use crate::{Result, Store, write_tx};
 
@@ -48,6 +48,14 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// A notice can still point to a snoozed message. Check its current folder
+    /// and whether it is hidden in the same snapshot, without reading the whole list.
+    pub fn message_folder_and_snooze(&self, id: MessageId) -> Result<Option<(FolderId, bool)>> {
+        let sql = "SELECT folder_id, EXISTS(SELECT 1 FROM snoozed WHERE message_id = m.id)
+                   FROM messages m WHERE m.id = ?1";
+        Ok(self.conn().query_row(sql, [id.0], |r| Ok((FolderId(r.get(0)?), r.get(1)?))).optional()?)
     }
 
     /// Hide these messages until `until` (Unix seconds). Snoozing again moves the time.
@@ -104,8 +112,15 @@ impl Store {
             wake(&tx, &due)?;
         }
         tx.execute("DELETE FROM snoozed WHERE until <= ?1", [now])?;
-        // A kept snooze (migration 35) whose time passed has nothing left to hide.
-        tx.execute("DELETE FROM snoozed_kept WHERE until <= ?1", [now])?;
+        // A reset clears last_synced. Until the folder is rebuilt, even an
+        // overdue timer may still find its mail in the next batch of headers.
+        tx.execute(
+            "DELETE FROM snoozed_kept WHERE until <= ?1 AND EXISTS (
+                 SELECT 1 FROM folders f WHERE f.id = snoozed_kept.folder_id
+                     AND f.last_synced IS NOT NULL AND f.older_on_server = 0
+             )",
+            [now],
+        )?;
         tx.commit()?;
         Ok(due)
     }
@@ -268,16 +283,45 @@ mod tests {
     }
 
     #[test]
-    fn a_kept_snooze_whose_time_passed_is_dropped() {
+    fn an_overdue_snooze_waits_for_the_renumbered_mail_even_in_an_older_batch() {
+        let (store, inbox, ids) = store_with_three();
+        store.set_uid_validity(inbox, 1).unwrap();
+        store.mark_folder_synced(inbox).unwrap();
+        store.snooze(&[ids[0]], 5_000).unwrap();
+        store.set_uid_validity(inbox, 2).unwrap();
+        assert!(store.take_due_snoozes(5_000).unwrap().is_empty());
+
+        store.upsert_messages(inbox, &[mail(31, 4)]).unwrap();
+        store.set_older_on_server(inbox, 1).unwrap();
+        store.mark_folder_synced(inbox).unwrap();
+        assert!(store.take_due_snoozes(5_001).unwrap().is_empty());
+
+        let mut header = mail(30, 3);
+        header.flags.seen = true;
+        let new_id = store.upsert_messages(inbox, &[header]).unwrap()[0].1;
+        store.set_older_on_server(inbox, 0).unwrap();
+        assert_ne!(new_id, ids[0]);
+        assert_eq!(store.take_due_snoozes(5_002).unwrap(), [new_id]);
+        assert!(store.has_pending_wake(new_id).unwrap());
+        assert!(!store.message_summary(new_id).unwrap().unwrap().flags.seen);
+        assert!(store.take_due_snoozes(5_003).unwrap().is_empty());
+        assert!(store.snoozed().unwrap().is_empty());
+        let kept: i64 = store.conn().query_row("SELECT count(*) FROM snoozed_kept", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, 0);
+    }
+
+    #[test]
+    fn an_expired_snooze_without_a_match_is_forgotten_after_the_full_refetch() {
         let (store, inbox, ids) = store_with_three();
         store.set_uid_validity(inbox, 1).unwrap();
         store.snooze(&[ids[0]], 5_000).unwrap();
         store.set_uid_validity(inbox, 2).unwrap();
-        store.take_due_snoozes(5_000).unwrap();
-        store.upsert_messages(inbox, &[mail(30, 3)]).unwrap();
+        store.upsert_messages(inbox, &[mail(31, 4)]).unwrap();
+        store.mark_folder_synced(inbox).unwrap();
+        assert!(store.take_due_snoozes(5_000).unwrap().is_empty());
+        store.upsert_messages(inbox, &[mail(32, 3)]).unwrap();
         assert!(store.snoozed().unwrap().is_empty());
-        let kept: i64 = store.conn().query_row("SELECT count(*) FROM snoozed_kept", [], |r| r.get(0)).unwrap();
-        assert_eq!(kept, 0);
+        assert!(store.take_due_snoozes(5_001).unwrap().is_empty());
     }
 
     #[test]

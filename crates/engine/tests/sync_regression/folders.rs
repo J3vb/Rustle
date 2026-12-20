@@ -468,16 +468,74 @@ async fn mail_arriving_during_a_folder_delete_is_safe() {
 }
 
 #[tokio::test]
-async fn a_refused_folder_delete_reports_mail_already_in_trash() {
+async fn a_refused_delete_returns_only_the_confirmed_moves_from_trash() {
+    let s = setup();
+    s.server.add_folder("Trash", Some(FolderRole::Trash));
+    s.server.add_folder("Work", None);
+    s.server.deliver("Trash", "unrelated", "x@example.com", 1);
+    s.server.deliver("Work", "keep", "x@example.com", 2);
+    s.sync().await;
+    let work = folder_id(&s, "Work");
+    let server = s.server.clone();
+    s.server.after_next_uid_list(move || {
+        let other = server.clone();
+        server.after_next_uid_list(move || {
+            other.deliver("Trash", "late", "x@example.com", 3);
+        });
+    });
+    s.server.refuse_folder_delete();
+    let err = s.pool().delete_folder(work).await.unwrap_err();
+    assert!(err.to_string().contains("restored"), "{err}");
+    assert_eq!(s.server.uids("Trash"), [1, 3]);
+    assert_eq!(s.server.uids("Work"), [2]);
+    s.sync().await;
+    assert_eq!(s.store.list_messages(work, 10, 0).unwrap()[0].subject, "keep");
+}
+
+#[tokio::test]
+async fn a_refused_delete_cannot_move_unidentified_or_renumbered_trash_mail() {
+    for (renumbered, refused) in [(false, false), (true, false), (false, true)] {
+        let s = setup();
+        s.server.add_folder("Trash", Some(FolderRole::Trash));
+        s.server.add_folder("Work", None);
+        s.server.deliver("Work", "keep", "x@example.com", 1);
+        s.sync().await;
+        s.server.refuse_folder_delete();
+        if renumbered {
+            let server = s.server.clone();
+            s.server.after_next_uid_list(move || {
+                let other = server.clone();
+                server.after_next_uid_list(move || {
+                    other.expunge("Trash", 1);
+                    other.reset_uid_validity("Trash");
+                    other.deliver("Trash", "unrelated", "x@example.com", 2);
+                });
+            });
+        } else if refused {
+            s.server.refuse_moves_from("Trash");
+        } else {
+            s.server.without_uidplus(true);
+        }
+        let err = s.pool().delete_folder(folder_id(&s, "Work")).await.unwrap_err();
+        assert!(err.to_string().contains("Trash"), "{err}");
+        assert!(s.server.has_folder("Work"));
+        assert!(s.server.uids("Work").is_empty());
+        assert_eq!(s.server.uids("Trash"), [1]);
+    }
+}
+
+#[tokio::test]
+async fn a_failed_store_after_copy_never_returns_a_duplicate_from_trash() {
     let s = setup();
     s.server.add_folder("Trash", Some(FolderRole::Trash));
     s.server.add_folder("Work", None);
     s.server.deliver("Work", "keep", "x@example.com", 1);
     s.sync().await;
-    s.server.refuse_folder_delete();
+    s.server.without_move(true);
+    s.server.refuse_store_after_copy_as_mail_arrives("late", "x@example.com");
     let err = s.pool().delete_folder(folder_id(&s, "Work")).await.unwrap_err();
     assert!(err.to_string().contains("Trash"), "{err}");
-    assert!(s.server.has_folder("Work"));
+    assert_eq!(s.server.uids("Work"), [1]);
     assert_eq!(s.server.uids("Trash"), [1]);
 }
 

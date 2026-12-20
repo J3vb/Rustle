@@ -93,6 +93,7 @@ impl Store {
         }
         let reset = matches!(old, Some(v) if v as u32 != uid_validity);
         if reset {
+            crate::rules::detach_moves(&tx, folder)?;
             // Only renumbering needs restoration. An ordinary removal (including a
             // server-side move) ends the snooze no matter which folder syncs first.
             tx.execute(
@@ -276,11 +277,7 @@ impl Store {
         if removed == 0 {
             return Err(StoreError::InvalidInput("Folder recovery changed. Sync and try again."));
         }
-        tx.execute(
-            "UPDATE rules SET enabled = 0, detached_path = (SELECT path FROM folders WHERE id = ?1),
-                    folder_id = NULL WHERE action = 'move' AND folder_id = ?1",
-            [id.0],
-        )?;
+        crate::rules::detach_moves(&tx, id)?;
         tx.execute("DELETE FROM folders WHERE id = ?1", [id.0])?;
         tx.commit()?;
         Ok(())

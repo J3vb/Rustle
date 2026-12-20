@@ -886,4 +886,17 @@ pub const MIGRATIONS: &[&str] = &[
     ALTER TABLE invite_answers ADD COLUMN calendar_started INTEGER NOT NULL DEFAULT 0;
     CREATE INDEX invite_calendar_work ON invite_answers(reply_id) WHERE calendar_request IS NOT NULL;
     "#,
+    // 58: A snooze that expired during a UIDVALIDITY reset still needs its unread update and notice.
+    r#"
+    DROP TRIGGER messages_snooze_again;
+    CREATE TRIGGER messages_snooze_again AFTER INSERT ON messages
+    WHEN NEW.message_id_header IS NOT NULL AND EXISTS (SELECT 1 FROM snoozed_kept) BEGIN
+        INSERT INTO snoozed (message_id, until)
+        SELECT NEW.id, k.until FROM snoozed_kept k JOIN folders f ON f.id = NEW.folder_id
+        WHERE k.folder_id = NEW.folder_id AND k.message_id_header = NEW.message_id_header
+            AND f.role IS NOT 'trash' AND f.role IS NOT 'junk'
+        ON CONFLICT (message_id) DO NOTHING;
+        DELETE FROM snoozed_kept WHERE folder_id = NEW.folder_id AND message_id_header = NEW.message_id_header;
+    END;
+    "#,
 ];
