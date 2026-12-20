@@ -229,12 +229,9 @@ pub async fn sync_contacts_at(
     let mut complete = true;
     let homes = match session.find_homes(&start, cached).await {
         Ok(homes) if !homes.is_empty() => homes,
-        Err(e) if cached.is_some() && e.is_auth() => {
-            credentials.invalidate(account.id);
-            let _ = store.set_dav_endpoint(account.id, FAILED, None, now);
-            return Err(e);
-        }
         _ if cached.is_some() => {
+            // Discovery can have its own access rules. Only a rejection by the
+            // known endpoint itself should invalidate this session.
             // The cached endpoint can still supply updates, never a complete set for removal.
             complete = false;
             cached.into_iter().map(str::to_owned).collect()

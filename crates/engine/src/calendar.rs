@@ -453,11 +453,9 @@ async fn sync_calendars_round(
     let homes = match dav.find_calendar_homes(&start, cached).await {
         _ if address_changed()? => return Ok(Round::AddressChanged),
         Ok(homes) if !homes.is_empty() => homes,
-        Err(e) if cached.is_some() && e.is_auth() => {
-            credentials.invalidate(account.id);
-            return Err(e);
-        }
         _ if cached.is_some() => {
+            // Discovery can have its own access rules. Only a rejection by the
+            // known endpoint itself should invalidate this session.
             // A cached home can supply updates, but cannot confirm what was removed elsewhere.
             complete = false;
             cached.into_iter().map(str::to_owned).collect()
