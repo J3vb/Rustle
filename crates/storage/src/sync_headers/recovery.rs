@@ -15,6 +15,8 @@ const SAME_DELIVERY: &str = "m.folder_id = k.folder_id
     AND (k.headers = json_array(m.subject, m.from_name, m.from_email, m.to_json, m.date, m.size, m.cc_json)
          OR k.headers = json_array(m.subject, m.from_name, m.from_email, m.to_json, m.date, m.size)
          OR k.headers = '')";
+const SAME_REPLACEMENT: &str = "r.message_id = m.id
+    AND (r.folder_id, r.message_id_header, r.headers) = (k.folder_id, k.message_id_header, k.headers)";
 
 /// Remember which live row the user snoozed. A matching row can disappear
 /// before the last page, so leave the preserved action intact until recovery.
@@ -34,6 +36,23 @@ pub(crate) fn supersede_snooze(tx: &Transaction<'_>, id: MessageId) -> Result<()
 /// Run under the same writer lock as the deletion. Do not guess which delivery
 /// survived when the old folder already contained indistinguishable copies.
 pub(super) fn preserve(tx: &Transaction<'_>, folder: FolderId) -> Result<()> {
+    // A replacement on the sole current match survives a second reset.
+    // Reconciliation has already removed markers for deleted rows.
+    tx.execute(
+        &format!(
+            "UPDATE snoozed_kept AS k SET until = NULL, origins = '[]', wake = 0
+             WHERE k.folder_id = ?1 AND EXISTS (
+                 SELECT 1 FROM messages m LEFT JOIN snooze_replacements r ON {SAME_REPLACEMENT}
+                 WHERE {SAME_DELIVERY}
+                 GROUP BY m.folder_id HAVING count(*) = 1 AND count(r.message_id) = 1
+             )"
+        ),
+        [folder.0],
+    )?;
+    tx.execute(
+        "DELETE FROM snoozed_kept WHERE folder_id = ?1 AND until IS NULL AND wake = 0 AND arrival = 0",
+        [folder.0],
+    )?;
     tx.execute(
         "INSERT OR REPLACE INTO snoozed_kept
              (folder_id, message_id_header, headers, until, origins, wake, arrival)
@@ -81,8 +100,7 @@ fn restore(tx: &Transaction<'_>, folder: FolderId) -> Result<()> {
         "SELECT min(m.id), CASE WHEN r.message_id IS NULL THEN k.until END,
                  k.origins, k.wake AND r.message_id IS NULL, k.arrival
          FROM snoozed_kept k JOIN messages m ON {SAME_DELIVERY}
-         LEFT JOIN snooze_replacements r ON r.message_id = m.id
-             AND (r.folder_id, r.message_id_header, r.headers) = (k.folder_id, k.message_id_header, k.headers)
+         LEFT JOIN snooze_replacements r ON {SAME_REPLACEMENT}
          WHERE k.folder_id = ?1
          GROUP BY k.message_id_header, k.headers HAVING count(*) = 1"
     ))?;
