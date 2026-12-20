@@ -49,10 +49,11 @@ fn alternative(plain: &str, html: &str) -> String {
     )
 }
 
+const PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACgAAAAUCAYAAAD/Rn+7AAAAMElEQVR4\
+                   nO3OsQ0AAAjDsJ7O5+UKFIYM3p1O+lnogEGDdMCgQTpg0CAdMGiQDhi8toT2yioiEGpUAAAAAElFTkSuQmCC";
+
 #[test]
 fn ticket_minimum_width_uses_the_font_shorthand() {
-    const PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACgAAAAUCAYAAAD/Rn+7AAAAMElEQVR4\
-                       nO3OsQ0AAAjDsJ7O5+UKFIYM3p1O+lnogEGDdMCgQTpg0CAdMGiQDhi8toT2yioiEGpUAAAAAElFTkSuQmCC";
     let html = format!("<img style='font:200px Arial;width:1px;min-width:.2em' src='{PNG}'>");
     let opened = open_mail(alternative("Your ticket", &html).as_bytes(), 0);
     let page = opened.original.expect("the ticket is 40px wide");
@@ -104,4 +105,61 @@ fn an_absolute_price_stops_the_strike_on_screen_and_paper() {
         assert!(html.contains(r#"<span style="display:inline-block">€42</span>"#), "{html}");
         assert!(html.contains("<span>€18</span>"), "{html}");
     }
+}
+
+#[test]
+fn print_resolves_compact_and_spaced_negations_together() {
+    let print = printed(
+        r#"<style>.prijs:not(.oud){display:none}
+            .prijs.actueel:not( .oud ){display:inline}</style>
+            <div><span class="prijs actueel">€42</span><span class=prijs>€90</span></div>"#,
+    );
+    assert!(print.contains("€42") && !print.contains("€90"), "{print}");
+}
+
+#[test]
+fn print_keeps_a_line_whose_top_padding_brings_its_text_inside_the_clip() {
+    let print = printed(
+        r#"<div style="height:0;overflow:hidden;padding-bottom:20px">
+            <div style="height:16px;line-height:16px;padding-top:24px;position:relative;top:-48px">Old price</div></div>
+            <div style="height:0;overflow:hidden;padding-bottom:20px">
+            <div style="height:16px;line-height:16px;padding-top:24px;position:relative;top:-24px">€42</div></div>"#,
+    );
+    assert!(print.contains("€42") && !print.contains("Old price"), "{print}");
+}
+
+#[test]
+fn a_later_inset_shorthand_resets_the_bottom_offset_of_a_flex_price() {
+    let print = printed(
+        r#"<div style="display:flex;align-items:flex-start;height:0;overflow:hidden;padding-bottom:20px">
+            <span style="margin-top:24px;line-height:16px;position:relative;bottom:24px;inset:0">€90</span>
+            <span style="margin-top:24px;line-height:16px;position:relative;top:auto;bottom:24px">€42</span></div>"#,
+    );
+    assert!(print.contains("€42") && !print.contains("€90"), "{print}");
+}
+
+#[test]
+fn ticket_in_inches_matches_the_same_font_size_in_pixels() {
+    for size in ["192px", "2in"] {
+        let html = format!("<img style='font-size:192px;font:{size} Arial;width:1px;min-width:.2em' src='{PNG}'>");
+        let opened = open_mail(alternative("Your ticket", &html).as_bytes(), 0);
+        let page = opened.original.expect("the ticket has a minimum width of 38.4 pixels");
+        let print = print_page("Ticket", &[], Some(&page.html), &opened.body.text);
+        assert!(page.html.contains(PNG) && print.contains(PNG), "{size}: {print}");
+    }
+}
+
+#[test]
+fn missing_cid_alt_keeps_the_price_from_becoming_an_only_child() {
+    let raw = alternative(
+        "---",
+        r#"<style>.price:only-child{display:none}</style>
+            <div><img src="cid:missing" alt="Code 4832"><span class=price>€42</span></div>
+            <div><span class=price>€90</span></div>"#,
+    );
+    let opened = open_mail(raw.as_bytes(), 0);
+    let page = opened.original.expect("the HTML carries the code and current price");
+    let print = print_page("Ticket", &[], Some(&page.html), &opened.body.text);
+    assert!(page.html.contains(">Code 4832<") && page.html.contains(">€42<"), "{}", page.html);
+    assert!(print.contains(">Code 4832<") && print.contains(">€42<") && !print.contains("€90"), "{print}");
 }
