@@ -129,7 +129,9 @@ fn transfer_parts(
         let sql = "SELECT position, filename FROM draft_attachments WHERE draft_id = ?1 ORDER BY position";
         let mut stmt = tx.prepare(sql)?;
         content.saved_attachments = stmt
-            .query_map([id.0], |r| Ok(DraftAttachment { draft: id, position: r.get(0)?, filename: r.get(1)? }))?
+            .query_map([id.0], |r| {
+                Ok(DraftAttachment { draft: id, position: r.get(0)?, filename: r.get(1)?, source_path: None })
+            })?
             .collect::<rusqlite::Result<_>>()?;
         crate::drafts::write_draft(tx, Some(id), item.account, &content, None)?;
     }

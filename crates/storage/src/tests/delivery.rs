@@ -1,7 +1,7 @@
 //! Outbox safety across retries, stale windows, broken rows and upgrades.
 
 use super::*;
-use rustle_domain::{DraftContent, OutboxId, OutboxState, OutgoingAttachment, OutgoingDraft};
+use rustle_domain::{DraftAttachment, DraftContent, OutboxId, OutboxState, OutgoingAttachment, OutgoingDraft};
 
 #[test]
 fn an_old_batch_and_undo_cannot_reach_a_replacement_message() {
@@ -67,7 +67,7 @@ fn failed_draft_insert_keeps_the_message_and_its_attachment_snapshot() {
 
     let mut content = DraftContent { subject: "Returned".into(), ..Default::default() };
     let saved = store.outbox_to_draft(id, |_| content.clone()).unwrap().unwrap();
-    let copy = rustle_domain::DraftAttachment { draft: saved, position: 0, filename: part.filename.clone() };
+    let copy = DraftAttachment { draft: saved, position: 0, filename: part.filename.clone(), source_path: None };
     content.saved_attachments.push(copy);
     assert_eq!(store.get_draft(saved).unwrap().unwrap().content, content);
     assert_eq!(store.draft_attachments(&content.saved_attachments).unwrap(), [part]);
@@ -400,8 +400,6 @@ fn a_pre_upgrade_copy_with_duplicate_names_can_only_supply_the_original() {
 
 #[test]
 fn recovering_a_forward_keeps_saved_references_between_original_and_disk_parts() {
-    use rustle_domain::DraftAttachment;
-
     let (store, account, inbox) = setup();
     let source = store.upsert_messages(inbox, &[msg(1, 100, false)]).unwrap()[0].1;
     let mut content = DraftContent {
@@ -420,7 +418,7 @@ fn recovering_a_forward_keeps_saved_references_between_original_and_disk_parts()
             [id.0],
         )
         .unwrap();
-    let saved = DraftAttachment { draft: id, position: 0, filename: "same.pdf".into() };
+    let saved = DraftAttachment { draft: id, position: 0, filename: "same.pdf".into(), source_path: None };
     content.saved_attachments.push(saved.clone());
     store.save_draft(Some(id), account, &content).unwrap();
     let draft = OutgoingDraft {

@@ -31,6 +31,10 @@ pub struct DraftAttachment {
     pub draft: DraftId,
     pub position: i64,
     pub filename: String,
+    /// Local identity for an explicit re-pick of a recovered disk file.
+    /// Never read this path for delivery. Only the immutable bytes are sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<std::path::PathBuf>,
 }
 
 /// Place a remaining disk file among the immutable parts of a restored forward.

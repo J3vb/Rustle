@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use gpui::prelude::*;
 use gpui::{App, Context, Focusable, FontWeight, PathPromptOptions, Window, div, px};
+use rustle_domain::FilePlacement;
 use tracing::{debug, warn};
 
 use super::ComposeView;
@@ -128,12 +129,21 @@ impl ComposeView {
                 Ok(meta) if meta.is_file() => {
                     self.change_files();
                     let token = rustle_protocol::smtp::draft_token();
+                    let saved = self.saved_attachments.iter().position(|a| a.source_path.as_ref() == Some(&path));
                     if let Some(i) = self.files.iter().position(|(p, _)| *p == path) {
                         self.files[i].1 = Some(meta.len());
                         self.file_tokens[i] = token;
                         if let Some(placement) = self.file_placements.get_mut(i) {
                             placement.older_copy = None;
                         }
+                    } else if let Some(ix) = saved {
+                        // Replace in place, including between two other recovered files.
+                        // A source attachment with the same basename has no disk identity.
+                        let at = self.file_placements.partition_point(|p| p.saved_before <= ix).min(self.files.len());
+                        self.take_saved(ix, cx);
+                        self.files.insert(at, (path, Some(meta.len())));
+                        self.file_tokens.insert(at, token);
+                        self.file_placements.insert(at, FilePlacement { saved_before: ix, older_copy: None });
                     } else {
                         self.files.push((path, Some(meta.len())));
                         self.file_tokens.push(token);
@@ -159,15 +169,19 @@ impl ComposeView {
         }
     }
 
+    fn take_saved(&mut self, ix: usize, cx: &mut Context<Self>) {
+        self.saved_attachments.remove(ix);
+        for placement in &mut self.file_placements {
+            if placement.saved_before > ix {
+                placement.saved_before -= 1;
+            }
+        }
+        self.check_saved_forward(cx);
+    }
+
     fn remove_saved(&mut self, ix: usize, cx: &mut Context<Self>) {
         if ix < self.saved_attachments.len() {
-            self.saved_attachments.remove(ix);
-            for placement in &mut self.file_placements {
-                if placement.saved_before > ix {
-                    placement.saved_before -= 1;
-                }
-            }
-            self.check_saved_forward(cx);
+            self.take_saved(ix, cx);
             self.touched(cx);
         }
     }
@@ -176,13 +190,13 @@ impl ComposeView {
     /// Once selected, the copy needs the same check as any recovered forward.
     fn choose_older_copy(&mut self, ix: usize, cx: &mut Context<Self>) {
         let Some(placement) = self.file_placements.get(ix) else { return };
-        let Some(part) = placement.older_copy.clone() else { return };
+        let Some(mut part) = placement.older_copy.clone() else { return };
         let at = placement.saved_before;
         if at > self.saved_attachments.len() || !matches!(self.files.get(ix), Some((_, None))) {
             return;
         }
         self.change_files();
-        self.files.remove(ix);
+        part.source_path = Some(self.files.remove(ix).0);
         self.file_tokens.remove(ix);
         self.file_placements.remove(ix);
         for later in &mut self.file_placements[ix..] {

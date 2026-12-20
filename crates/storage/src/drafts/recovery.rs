@@ -159,6 +159,25 @@ impl Layout {
     }
 }
 
+/// Jobs from schema 52 have no layout or selection counter. A post-upgrade
+/// append gives the old prefix positional tokens and the new picks fresh
+/// identities. Never offer an old MIME part for any of the new picks.
+fn legacy_prefix(content: &DraftContent, tail: usize) -> Option<&[PathBuf]> {
+    let count = tail.checked_sub(content.saved_attachments.len())?;
+    let (files, added) = content.files.split_at_checked(count)?;
+    if !added.is_empty() {
+        let (old, new) = content.file_tokens.split_at_checked(count)?;
+        if old != rustle_domain::legacy_file_tokens(0, count)
+            || new.len() != added.len()
+            || new.iter().any(|token| token.is_empty() || token.contains(':'))
+            || content.file_selection < added.len() as u64
+        {
+            return None;
+        }
+    }
+    Some(files)
+}
+
 /// Validate the full MIME layout before using offsets, even for files the
 /// user removed. The MIME order is original, saved copies, then disk files.
 fn recoverable(content: &DraftContent, parts: &[OutgoingAttachment], encoded: Option<&str>) -> Option<Recovery> {
@@ -169,11 +188,11 @@ fn recoverable(content: &DraftContent, parts: &[OutgoingAttachment], encoded: Op
     }
     let layout = encoded.map(serde_json::from_str::<Layout>).transpose().ok()?;
     let (saved, files) = match &layout {
-        Some(layout) if layout.source == content.attachments_from => (&layout.saved, &layout.files),
+        Some(layout) if layout.source == content.attachments_from => (&layout.saved, layout.files.as_slice()),
         Some(_) => return None,
         // A pre-upgrade job can validate the original prefix, but cannot
         // prove a disk file is still the one the user selected.
-        None => (&content.saved_attachments, &content.files),
+        None => (&content.saved_attachments, legacy_prefix(content, tail.len())?),
     };
     let names = saved
         .iter()
@@ -183,8 +202,9 @@ fn recoverable(content: &DraftContent, parts: &[OutgoingAttachment], encoded: Op
         return None;
     }
     let first = count + saved.len();
+    let old_count = files.len();
     let Some(layout) = layout else {
-        let choices = (0..content.files.len())
+        let choices = (0..old_count)
             .filter(|&i| content.file_tokens.get(i).is_none_or(|token| token.contains(':')))
             .map(|i| (i, first + i))
             .collect();
@@ -199,11 +219,8 @@ fn recoverable(content: &DraftContent, parts: &[OutgoingAttachment], encoded: Op
 /// selection. A draft might have added, removed or replaced paths since then.
 fn recovered_picks(layout: Layout, content: &DraftContent, parts: &[OutgoingAttachment]) -> Vec<(usize, usize)> {
     let saved = layout.saved.iter().map(|a| (a.filename.as_str(), false)).collect();
-    let files = layout
-        .files
-        .iter()
-        .map(|p| (p.file_name().and_then(|n| n.to_str()).unwrap_or_default(), true))
-        .collect();
+    let files =
+        layout.files.iter().map(|p| (p.file_name().and_then(|n| n.to_str()).unwrap_or_default(), true)).collect();
     let ordered = rustle_domain::merge_attachments(saved, files, &layout.placements);
     if !ordered.iter().map(|(name, _)| *name).eq(parts.iter().map(|a| a.filename.as_str())) {
         return Vec::new();
@@ -235,7 +252,7 @@ fn restore_parts(
     let mut position = first;
     let mut keep = |part: &OutgoingAttachment| -> Result<DraftAttachment> {
         insert.execute(params![id.0, position, part.filename, part.mime, part.data])?;
-        let copy = DraftAttachment { draft: id, position, filename: part.filename.clone() };
+        let copy = DraftAttachment { draft: id, position, filename: part.filename.clone(), source_path: None };
         position += 1;
         Ok(copy)
     };
@@ -248,7 +265,9 @@ fn restore_parts(
     let mut previous = std::mem::take(&mut content.file_placements).into_iter();
     for i in 0..content.files.len() {
         if let Some((_, index)) = matches.next_if(|&(file, _)| file == i) {
-            restored.push(keep(&parts[index])?);
+            let mut copy = keep(&parts[index])?;
+            copy.source_path = Some(content.files[i].clone());
+            restored.push(copy);
         } else {
             let mut slot = FilePlacement { saved_before: restored.len(), older_copy: None };
             if originals == 0 {
