@@ -27,7 +27,7 @@ const FULL_FRAME_GIF: &str = "R0lGODlhIANYAoAAAAAAAP///ywAAAAAIANYAgAC/4SPqcvtD6
     vvvv8OfPDCD0988cYfj3zyyi/PfPPOPw999NJPT3311l9vUgEAOw==";
 
 fn gif(frames: usize) -> Vec<u8> {
-    let source = STANDARD.decode(FULL_FRAME_GIF).unwrap();
+    let source = STANDARD.decode(FULL_FRAME_GIF).expect("valid base64 GIF fixture");
     // The logical screen and two-color palette occupy the first 19 bytes.
     // Repeat the independent image block and keep a single final GIF trailer.
     let mut gif = source[..19].to_vec();
@@ -49,7 +49,7 @@ fn alternative(plain: &str, html: &str, bytes: &[u8]) -> String {
     );
     let encoded = STANDARD.encode(bytes);
     for line in encoded.as_bytes().chunks(76) {
-        raw.push_str(std::str::from_utf8(line).unwrap());
+        raw.push_str(std::str::from_utf8(line).expect("base64 is ASCII"));
         raw.push_str("\r\n");
     }
     raw.push_str("--R--\r\n--X--\r\n");
@@ -60,7 +60,7 @@ fn alternative(plain: &str, html: &str, bytes: &[u8]) -> String {
 fn an_unreadable_cid_displays_the_only_code_on_screen_and_paper() {
     let html = format!("<img src='{CID}' alt='Code 4832'>");
     let good = open_mail(alternative("---", &html, &gif(1)).as_bytes(), 0);
-    let good_page = good.original.unwrap();
+    let good_page = good.original.expect("the valid image keeps HTML available");
     let good_print = print_page("Ticket", &[], Some(&good_page.html), &good.body.text);
     for html in [&good_page.html, &good_print] {
         assert!(html.contains(&picture_address(CID)) && !html.contains(">Code 4832<"), "{html}");
@@ -81,7 +81,7 @@ fn an_unreadable_cid_displays_the_only_code_on_screen_and_paper() {
 fn a_complete_animation_over_the_decoded_budget_keeps_the_gate_text() {
     let html = format!("<img src='{CID}'>");
     let good = open_mail(alternative(GATE, &html, &gif(139)).as_bytes(), 0);
-    let good_page = good.original.unwrap();
+    let good_page = good.original.expect("the valid image keeps HTML available");
     assert!(good_page.html.contains(&picture_address(CID)));
     assert!(!good.body.text.contains(GATE));
 
