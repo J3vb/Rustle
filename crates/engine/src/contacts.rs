@@ -226,15 +226,18 @@ pub async fn sync_contacts_at(
     };
     let session = backend.contacts(account, creds).await?;
     let cached = known.as_ref().and_then(|e| e.url.as_deref());
+    let mut complete = true;
     let homes = match session.find_homes(&start, cached).await {
         Ok(homes) if !homes.is_empty() => homes,
-        failed if cached.is_some() => {
-            let error = failed.err().unwrap_or_else(incomplete);
-            if error.is_auth() {
-                credentials.invalidate(account.id);
-            }
+        Err(e) if cached.is_some() && e.is_auth() => {
+            credentials.invalidate(account.id);
             let _ = store.set_dav_endpoint(account.id, FAILED, None, now);
-            return Err(error);
+            return Err(e);
+        }
+        _ if cached.is_some() => {
+            // The cached endpoint can still supply updates, never a complete set for removal.
+            complete = false;
+            cached.into_iter().map(str::to_owned).collect()
         }
         Err(e) if oauth => {
             if e.is_auth() {
@@ -262,7 +265,7 @@ pub async fn sync_contacts_at(
     let result = async {
         let (homes, listed) = match session.contact_versions_for_homes(&homes).await {
             // A single cached endpoint may have moved. Never prune on a failed listing.
-            Err(e) if !oauth && homes.len() == 1 && homes.first().map(String::as_str) == cached => {
+            Err(e) if complete && !oauth && homes.len() == 1 && homes.first().map(String::as_str) == cached => {
                 let moved = match session.find_homes(&start, None).await {
                     Ok(found) if !found.is_empty() && found != homes => found,
                     Err(discovery) if !e.is_auth() => return Err(discovery),
@@ -278,7 +281,7 @@ pub async fn sync_contacts_at(
         if first != cached {
             store.set_dav_endpoint(account.id, CARDDAV, first, now)?;
         }
-        apply_listing(store, account, session.as_ref(), listed, now).await
+        apply_listing(store, account, session.as_ref(), listed, now, complete).await
     }
     .await;
     if let Err(e) = &result {
@@ -312,6 +315,7 @@ async fn apply_listing(
     session: &dyn ContactSession,
     listed: Vec<(String, String)>,
     now: i64,
+    complete: bool,
 ) -> Result<Option<ContactReport>, EngineError> {
     let local = store.contact_etags(account.id)?;
     let mut versions = HashMap::new();
@@ -340,6 +344,11 @@ async fn apply_listing(
             report.fetched += 1;
         }
     }
+    if !complete {
+        // Retry discovery sooner. Unconfirmed removals stay visible meanwhile.
+        store.set_dav_endpoint(account.id, FAILED, None, now)?;
+        return Ok(Some(report));
+    }
     report.removed = store.delete_contacts(account.id, &gone)?;
     let _ = store.forget_dav_endpoint(account.id, FAILED);
     store.set_dav_endpoint(account.id, SYNCED, None, now)?;
@@ -360,7 +369,7 @@ mod tests {
         store.upsert_contact(id, "old", "", "Ann", &["old@example.org".into()]).unwrap();
         let session = ListedContacts::new(|| Box::pin(async { Ok(Vec::new()) }));
         let missing = vec![("unavailable".into(), "c1".into())];
-        assert!(apply_listing(&store, &account, &session, missing, 1).await.is_err());
+        assert!(apply_listing(&store, &account, &session, missing, 1, true).await.is_err());
         assert!(store.contact_etags(id).unwrap().contains_key("old"));
         assert!(store.dav_endpoint(id, SYNCED).unwrap().is_none());
 
@@ -368,7 +377,7 @@ mod tests {
             RemoteContact { source: "old".into(), emails: vec!["new@example.org".into()], ..Default::default() };
         session.cache.lock().unwrap().insert("old".into(), contact);
         let listed = vec![("old".into(), String::new())];
-        assert_eq!(apply_listing(&store, &account, &session, listed, 2).await.unwrap().unwrap().fetched, 1);
+        assert_eq!(apply_listing(&store, &account, &session, listed, 2, true).await.unwrap().unwrap().fetched, 1);
         assert_eq!(store.suggest_addresses("new").unwrap()[0].email, "new@example.org");
     }
 
