@@ -12,6 +12,8 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  # A tag created by GitHub Actions needs an explicit dispatch. Only run on version tags.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -22,6 +24,7 @@ env:
 
 jobs:
   build:
+    if: startsWith(github.ref, 'refs/tags/v')
     name: Build and test (Windows)
     runs-on: windows-latest
     steps:
@@ -66,6 +69,7 @@ jobs:
           if-no-files-found: error
 
   deny:
+    if: startsWith(github.ref, 'refs/tags/v')
     name: Dependency check (cargo deny)
     runs-on: ubuntu-latest
     steps:
@@ -85,6 +89,7 @@ jobs:
       - run: cargo deny --locked check
 
   signer:
+    if: startsWith(github.ref, 'refs/tags/v')
     name: Build the signer
     runs-on: ubuntu-latest
     steps:
