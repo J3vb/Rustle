@@ -3,6 +3,44 @@
 use super::*;
 use rustle_domain::{DraftAttachment, DraftContent, OutboxId, OutboxState, OutgoingAttachment, OutgoingDraft};
 
+/// Hold the other connection's WAL write lock until our operation has started.
+fn with_busy_writer(other: &Store, write: impl FnOnce()) {
+    let (ready, wait) = std::sync::mpsc::sync_channel(0);
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let mut conn = other.conn();
+            let tx = write_tx(&mut conn).unwrap();
+            ready.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            tx.commit().unwrap();
+        });
+        wait.recv().unwrap();
+        write();
+    });
+}
+
+#[test]
+fn durable_writes_wait_for_the_other_connection_before_reading() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rustle.db");
+    let store = Store::open(&path, &test_key()).unwrap();
+    let other = Store::open(&path, &test_key()).unwrap();
+    store.conn().busy_timeout(std::time::Duration::from_secs(2)).unwrap();
+    let account = store.insert_account(&sample_config("me@example.org")).unwrap();
+    let queued = store.outbox_add(account, &OutgoingDraft::default(), None).unwrap();
+    with_busy_writer(&other, || {
+        assert_eq!(store.outbox_take(queued).unwrap().unwrap().id, queued);
+    });
+    let mut draft =
+        DraftContent { server_token: Some("example".into()), files: vec!["report.pdf".into()], ..Default::default() };
+    let id = store.save_draft(None, account, &draft).unwrap();
+    draft.subject = "Updated".into();
+    with_busy_writer(&other, || {
+        store.save_draft_with_revision(Some(id), account, &draft, Some("revision")).unwrap();
+    });
+    assert_eq!(store.get_draft(id).unwrap().unwrap().content, draft);
+}
+
 #[test]
 fn an_old_batch_and_undo_cannot_reach_a_replacement_message() {
     let (store, account, _) = setup();

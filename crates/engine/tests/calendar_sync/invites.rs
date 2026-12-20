@@ -3,6 +3,57 @@
 use super::*;
 
 #[tokio::test]
+async fn an_accept_checks_every_calendar_with_the_same_uid_for_the_invited_guest() {
+    use rustle_calendar::Answer;
+    use rustle_engine::calendar::{AnswerWritten, event_url, write_invite_answer};
+
+    const PERSONAL: &str = "https://dav.example.org/cal/me/personal/";
+    let uid = "shared";
+    let request = invite(uid);
+    let stored = request.replace("METHOD:REQUEST\r\n", "");
+    let other = event_url(WORK, uid);
+    let target = event_url(PERSONAL, uid);
+    for different in [ics(uid, "Different meeting"), stored.replace("me@example.org", "other@example.org")] {
+        let s = setup();
+        s.server.serve_calendars(HOME);
+        s.server.add_calendar(WORK, "Work");
+        s.server.put_event(WORK, &other, &different);
+        s.sync_at(1000).await.unwrap(); // Give Work the lower id.
+        s.server.add_calendar(PERSONAL, "Personal");
+        s.server.put_event(PERSONAL, &target, &stored);
+        s.sync_at(1100).await.unwrap();
+
+        let result = write_invite_answer(&s.store, &s.server, s.creds.as_ref(), s.account.id, &request, Answer::Accept);
+        assert_eq!(result.await.unwrap(), AnswerWritten::Updated);
+        assert_eq!(s.server.event_file(WORK, &other), Some(different));
+        assert!(s.server.event_file(PERSONAL, &target).unwrap().contains("PARTSTAT=ACCEPTED"));
+        assert_eq!(s.server.calendar_writes(), 1);
+    }
+}
+
+#[tokio::test]
+async fn an_unusable_uid_match_never_adds_another_meeting() {
+    use rustle_calendar::Answer;
+    use rustle_engine::calendar::{AnswerWritten, write_invite_answer};
+
+    let s = setup();
+    let request = invite("shared");
+    let other = ics("shared", "Different meeting");
+    let another_guest = request.replace("METHOD:REQUEST\r\n", "").replace("me@example.org", "other@example.org");
+    s.server.serve_calendars(HOME);
+    s.server.add_calendar(WORK, "Work");
+    s.server.put_event(WORK, &format!("{WORK}a.ics"), &other);
+    let accept = || write_invite_answer(&s.store, &s.server, s.creds.as_ref(), s.account.id, &request, Answer::Accept);
+    s.sync_at(1000).await.unwrap();
+    assert_eq!(accept().await.unwrap(), AnswerWritten::NotMatching);
+
+    s.server.put_event(WORK, &format!("{WORK}b.ics"), &another_guest);
+    s.sync_at(1100).await.unwrap();
+    assert_eq!(accept().await.unwrap(), AnswerWritten::Skipped);
+    assert_eq!(s.server.calendar_writes(), 0);
+}
+
+#[tokio::test]
 async fn an_alias_answer_leaves_the_primary_guest_line_alone() {
     use rustle_calendar::Answer;
     use rustle_engine::calendar::{AnswerWritten, write_invite_answer};
@@ -540,6 +591,15 @@ async fn a_mailed_decline_follows_a_move_when_the_old_calendar_is_unreadable() {
 
 #[tokio::test]
 async fn a_mailed_decline_stays_pending_if_the_only_readable_uid_does_not_match() {
+    recover_decline(true).await;
+}
+
+#[tokio::test]
+async fn a_decline_recovers_even_if_the_unrelated_meeting_with_the_same_uid_remains() {
+    recover_decline(false).await;
+}
+
+async fn recover_decline(remove_other: bool) {
     use rustle_calendar::Answer;
     use rustle_engine::calendar::{AnswerWritten, event_url};
 
@@ -553,9 +613,9 @@ async fn a_mailed_decline_stays_pending_if_the_only_readable_uid_does_not_match(
     let different = ics(uid, "Different meeting");
     s.server.serve_calendars(HOME);
     s.server.add_calendar(WORK, "Work");
-    s.server.add_calendar(PERSONAL, "Personal");
     s.server.put_event(WORK, &other, &different);
     s.sync_at(1000).await.unwrap();
+    s.server.add_calendar(PERSONAL, "Personal");
     s.server.put_event(PERSONAL, &target, &stored);
     s.server.break_calendar(PERSONAL, true);
 
@@ -565,19 +625,44 @@ async fn a_mailed_decline_stays_pending_if_the_only_readable_uid_does_not_match(
     handle.send(Command::SendOutbox);
     assert!(matches!(calendar_result(&handle).await, Event::InviteAnswerNotWritten { .. }));
     assert_eq!(s.store.delivered_calendar_replies().unwrap(), [id]);
-    assert_eq!(s.server.event_file(WORK, &other), Some(different));
+    assert_eq!(s.server.event_file(WORK, &other), Some(different.clone()));
     assert_eq!(s.server.calendar_writes(), 0);
 
-    s.server.delete_event(WORK, &other);
+    if remove_other {
+        s.server.delete_event(WORK, &other);
+    }
     s.server.break_calendar(PERSONAL, false);
     handle.send(Command::SyncAccount(account));
-    while !matches!(next_event(&handle).await, Event::InviteAnswerWritten { written: AnswerWritten::Updated, .. }) {}
+    loop {
+        if let Event::InviteAnswerWritten { written, .. } = next_event(&handle).await {
+            assert_eq!(written, AnswerWritten::Updated);
+            break;
+        }
+    }
     handle.shutdown();
 
+    assert_eq!(s.server.event_file(WORK, &other), (!remove_other).then_some(different));
     assert!(s.server.event_file(PERSONAL, &target).unwrap().contains("PARTSTAT=DECLINED"));
     assert_eq!(s.server.calendar_writes(), 1);
     assert_eq!(s.server.sent().len(), 1);
     assert!(s.store.delivered_calendar_replies().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn discovery_failure_cannot_confirm_that_a_declined_meeting_is_absent() {
+    let s = setup();
+    s.server.serve_calendars(HOME);
+    s.sync_at(1000).await.unwrap();
+    s.server.stop_serving_calendars();
+
+    let handle = calendar_engine(&s);
+    let id = queue(&s, &handle, "unconfirmed", rustle_calendar::Answer::Decline).await;
+    assert!(s.store.outbox_retry_now(id).unwrap());
+    handle.send(Command::SendOutbox);
+    assert!(matches!(calendar_result(&handle).await, Event::InviteAnswerNotWritten { .. }));
+    handle.shutdown();
+    assert_eq!(s.store.delivered_calendar_replies().unwrap(), [id]);
+    assert_eq!(s.server.calendar_writes(), 0);
 }
 
 #[tokio::test]

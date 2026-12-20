@@ -258,6 +258,33 @@ mod tests {
     }
 
     #[test]
+    fn activity_redacts_whole_fields_with_closing_delimiters() {
+        use tracing_subscriber::prelude::*;
+
+        let buffer = crate::LogBuffer::new(4);
+        let subscriber = tracing_subscriber::registry().with(crate::BufferLayer::new(buffer.clone()));
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(
+                subject = "Re:(Urgent)Invoice",
+                filename = "tax(2025)return.pdf",
+                location = "Room[B]204",
+                calendar = r"Work\Private",
+                "meeting saved"
+            );
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("support.zip");
+        let parts = BundleParts { activity: buffer.snapshot(), ..Default::default() };
+        write(&parts, &dest).unwrap();
+        let (_, activity) = read_zip(&dest).into_iter().find(|(name, _)| name == "activity.txt").unwrap();
+        assert!(activity.contains("meeting saved"));
+        for suffix in ["Invoice", "return.pdf", "]204", "Private"] {
+            assert!(!activity.contains(suffix), "{activity}");
+        }
+        assert_eq!(activity.matches("[removed]").count(), 4);
+    }
+
+    #[test]
     fn missing_days_are_never_filled_with_old_or_future_logs() {
         let dir = tempfile::tempdir().unwrap();
         let today = chrono::NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();

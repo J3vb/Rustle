@@ -9,7 +9,7 @@ use gpui::{Context, FontWeight, KeyContext, Window, div, px};
 use rustle_domain::MessageId;
 use rustle_engine::Command;
 
-use super::{AnswerDeleteNo, AnswerDeleteYes, DeleteMessage, MailView, Screen, UndoDelete};
+use super::{AnswerDeleteNo, AnswerDeleteYes, DeleteMessage, MailView, UndoDelete};
 use crate::account_form::button;
 use crate::state::Status;
 use crate::theme::{Theme, scaled};
@@ -183,7 +183,7 @@ impl MailView {
             return keys;
         }
         keys.add("MailView");
-        if self.screen == Screen::Mail && self.menu.is_none() {
+        if self.shows_actions() && self.menu.is_none() {
             keys.add("MailScreen");
         }
         keys

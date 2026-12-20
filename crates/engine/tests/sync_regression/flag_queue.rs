@@ -407,6 +407,79 @@ async fn explicit_mark_read_supersedes_a_pending_wake() {
     assert!(!s.store.has_pending_wake(id).unwrap());
 }
 
+#[tokio::test(start_paused = true)]
+async fn retry_wakes_does_not_hold_up_local_clicks_on_another_account() {
+    let s = setup();
+    s.server.deliver("INBOX", "A", "a@example.org", 100);
+    s.sync().await;
+    let a = s.first_inbox_message().id;
+    s.store.snooze(&[a], 100).unwrap();
+    s.store.unsnooze(&[a]).unwrap();
+
+    let other = s.store.insert_account(&preset(Provider::Telenet, "other@telenet.be", "Other")).unwrap();
+    let secrets = Arc::new(MemorySecrets::default());
+    for id in [s.account.id, other] {
+        secrets.set(id, SecretKind::Password, "pw").unwrap();
+    }
+    let creds = Arc::new(StoredCredentials::new(secrets, OAuthClients::default()));
+    let b =
+        Setup { store: s.store.clone(), account: s.store.get_account(other).unwrap(), server: s.server.clone(), creds };
+    b.sync().await;
+    let mail = b.first_inbox_message().id;
+    let pool = b.pool();
+    s.server.slow_open(Some(Duration::from_secs(10)));
+    let slow = pool.set_flags(a, rustle_engine::FlagChange { flagged: Some(true), ..Default::default() });
+    let retry = pool.retry_wakes(s.account.id);
+    let click = pool.set_flags(mail, read());
+    tokio::pin!(slow, retry, click);
+    assert!(futures::poll!(&mut slow).is_pending());
+    assert!(futures::poll!(&mut retry).is_pending());
+    assert!(futures::poll!(&mut click).is_pending());
+    assert!(s.store.message_flags(mail).unwrap().seen, "B must be updated before A finishes");
+    let (slow, retry, click) = tokio::join!(slow, retry, click);
+    slow.unwrap();
+    retry.unwrap();
+    click.unwrap();
+    assert!(!s.store.has_pending_wake(a).unwrap());
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_wakes_yields_to_a_read_click_while_waiting_for_store() {
+    for refuse in [false, true] {
+        let s = setup();
+        let uid = s.server.deliver("INBOX", "A", "a@example.org", 100);
+        s.sync().await;
+        let id = s.first_inbox_message().id;
+        s.store.snooze(&[id], 100).unwrap();
+        s.store.unsnooze(&[id]).unwrap();
+        let pool = s.pool();
+        s.server.slow_open(Some(Duration::from_secs(10)));
+        let slow = pool.set_flags(id, rustle_engine::FlagChange { flagged: Some(true), ..Default::default() });
+        let retry = pool.retry_wakes(s.account.id);
+        let click = pool.set_flags(id, read());
+        tokio::pin!(slow, retry, click);
+        assert!(futures::poll!(&mut slow).is_pending());
+        assert!(futures::poll!(&mut retry).is_pending());
+        assert!(futures::poll!(&mut click).is_pending());
+        assert!(s.store.message_flags(id).unwrap().seen);
+        slow.await.unwrap();
+        if refuse {
+            s.server.fail_actions(true);
+        }
+        let (retry, click) = tokio::join!(retry, click);
+        retry.unwrap();
+        assert_eq!(click.is_err(), refuse);
+        assert_eq!(s.store.message_flags(id).unwrap().seen, !refuse);
+        assert_eq!(s.server.flags("INBOX", uid).unwrap().seen, !refuse);
+        assert_eq!(s.store.has_pending_wake(id).unwrap(), refuse);
+        if refuse {
+            s.server.fail_actions(false);
+            pool.retry_wakes(s.account.id).await.unwrap();
+            assert!(!s.store.has_pending_wake(id).unwrap());
+        }
+    }
+}
+
 #[tokio::test]
 async fn reading_another_label_settles_an_offline_wake_and_allows_later_server_changes() {
     for bulk in [false, true] {

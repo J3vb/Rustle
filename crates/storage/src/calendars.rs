@@ -153,14 +153,22 @@ impl Store {
         Ok(removed)
     }
 
+    /// (URL, ICS) of files held through an incomplete sync. These are never write targets.
+    pub fn pending_calendar_removals(&self, id: CalendarId) -> Result<Vec<(String, String)>> {
+        let conn = self.conn();
+        let mut stmt =
+            conn.prepare("SELECT url, ics FROM calendar_pending_removals WHERE calendar_id = ?1 ORDER BY url, etag")?;
+        let rows = stmt.query_map([id.0], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
     /// Every calendar was readable, so any moved events are present at their current location.
-    pub fn clear_calendar_pending_removals(&self, account: AccountId) -> Result<()> {
-        self.conn().execute(
+    pub fn clear_calendar_pending_removals(&self, account: AccountId) -> Result<usize> {
+        Ok(self.conn().execute(
             "DELETE FROM calendar_pending_removals
              WHERE calendar_id IN (SELECT id FROM calendars WHERE account_id = ?1)",
             [account.0],
-        )?;
-        Ok(())
+        )?)
     }
 
     /// Event file URL → version tag, for what is stored locally.
@@ -412,6 +420,20 @@ mod tests {
         assert!(!s.calendar_has_snapshot(CalendarId(2)).unwrap(), "an unseen calendar has no proof");
         assert!(s.calendar_has_snapshot(CalendarId(3)).unwrap(), "a ctag proves even an empty snapshot");
         assert!(s.calendar_has_snapshot(CalendarId(1)).unwrap(), "cached DAV files prove the calendar was read");
+    }
+
+    #[test]
+    fn pending_files_are_readable_until_all_calendars_have_synced() {
+        let (store, account) = store_with_account();
+        let work = store.upsert_calendar(account, "https://x/work/", "Work", None).unwrap();
+        let url = "https://x/work/meeting.ics";
+        let ics = "BEGIN:VEVENT\r\nUID:meeting\r\nDTSTART:20261214T100000\r\nEND:VEVENT\r\n";
+        store.upsert_calendar_object(work, url, "e1", ics).unwrap();
+        store.finish_calendar_snapshot(work, None, &[url.into()], true).unwrap();
+        assert!(store.calendar_files(work).unwrap().is_empty());
+        assert_eq!(store.pending_calendar_removals(work).unwrap(), [(url.into(), ics.into())]);
+        store.clear_calendar_pending_removals(account).unwrap();
+        assert!(store.pending_calendar_removals(work).unwrap().is_empty());
     }
 
     #[test]

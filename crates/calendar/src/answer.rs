@@ -218,6 +218,15 @@ mod tests {
     }
 
     #[test]
+    fn a_leading_bom_does_not_change_an_invitation_or_its_answer() {
+        let text = format!("\u{feff}{INVITE}");
+        assert_eq!(crate::ics::parse_events(&text, false), crate::parse(INVITE));
+        assert_eq!(crate::ics::method(&text).as_deref(), Some("REQUEST"));
+        assert_eq!(with_my_answer(&text, &me(), Answer::Accept), with_my_answer(INVITE, &me(), Answer::Accept));
+        assert_eq!(invite_to_store(&text, &me(), Answer::Accept), invite_to_store(INVITE, &me(), Answer::Accept));
+    }
+
+    #[test]
     fn only_my_guest_line_gets_the_answer() {
         let out = with_my_answer(INVITE, &me(), Answer::Accept).unwrap();
         let lines = unfold(&out);

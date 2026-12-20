@@ -269,6 +269,29 @@ async fn a_calendar_with_no_readable_snapshot_does_not_block_deletion_in_its_hom
 }
 
 #[tokio::test]
+async fn clearing_the_last_retained_event_refreshes_the_calendar_even_without_new_files() {
+    const PERSONAL: &str = "https://dav.example.org/cal/me/personal/";
+    let s = setup();
+    let deleted = format!("{WORK}deleted.ics");
+    s.server.serve_calendars(HOME);
+    s.server.add_calendar(WORK, "Work");
+    s.server.put_event(WORK, &deleted, &ics("deleted", "Deleted"));
+    s.sync_at(1000).await.unwrap();
+
+    s.server.add_calendar(PERSONAL, "Personal");
+    s.server.break_calendar(PERSONAL, true);
+    s.server.delete_event(WORK, &deleted);
+    let partial = s.sync_at(1100).await.unwrap();
+    assert_eq!((partial.failed, partial.removed), (1, 1));
+
+    s.server.break_calendar(PERSONAL, false);
+    let complete = s.sync_at(1200).await.unwrap();
+    assert_eq!((complete.failed, complete.fetched, complete.removed), (0, 0, 0));
+    assert!(complete.changed(), "drop the retained copy from the view");
+    assert!(!s.sync_at(1300).await.unwrap().changed());
+}
+
+#[tokio::test]
 async fn an_event_can_reappear_after_a_partial_sync_removed_its_old_location() {
     const PERSONAL: &str = "https://dav.example.org/cal/me/personal/";
     for returns in [false, true] {
@@ -313,6 +336,44 @@ async fn an_event_can_reappear_after_a_partial_sync_removed_its_old_location() {
             assert_eq!(url, to);
             assert_eq!(s.work_events(), [replacement]);
         }
+    }
+}
+
+#[tokio::test]
+async fn discovery_failure_is_never_counted_as_a_failed_calendar() {
+    for (broken, expected) in [
+        (false, "Could not refresh the calendar list. Will retry."),
+        (true, "Could not sync 1 of 1 calendars. Will retry."),
+    ] {
+        let s = setup();
+        let account = s.account.id;
+        s.server.serve_calendars(HOME);
+        s.server.add_calendar(WORK, "Work");
+        s.sync_at(1000).await.unwrap();
+        let work = s.work_id();
+        s.server.stop_serving_calendars();
+        s.server.remove_calendar(WORK);
+        if broken {
+            let other = "https://dav.example.org/cal/me/other/";
+            s.server.add_calendar(other, "Other");
+            s.server.break_calendar(other, true);
+        }
+
+        let handle = calendar_engine(&s);
+        handle.send(Command::SyncAccount(account));
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(5), handle.events.recv()).await.unwrap().unwrap();
+            match event {
+                Event::CalendarSynced { .. } => panic!("missing discovery failure"),
+                Event::CalendarFailed { error, .. } => {
+                    assert_eq!(error, expected);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        handle.shutdown();
+        assert_eq!(s.work_id(), work, "a cached home cannot confirm calendar removals");
     }
 }
 
@@ -372,7 +433,9 @@ async fn refresh_after_partial_discovery(unauthorized: bool, home_rejects: bool)
     let calendars = s.store.list_calendars(account).unwrap();
     assert!(calendars.iter().any(|c| c.id == id && c.name == "Updated"));
     assert!(calendars.iter().any(|c| c.id == other));
-    assert!(result.unwrap().unwrap().failed > 0);
+    let report = result.unwrap().unwrap();
+    assert!(report.discovery_failed);
+    assert_eq!((report.failed, report.calendars), (0, 1));
     replies.await.unwrap();
 }
 

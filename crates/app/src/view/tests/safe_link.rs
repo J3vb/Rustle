@@ -61,6 +61,23 @@ fn escape_closes_the_card_without_opening(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_link_warning_takes_the_keyboard_from_search(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    open_first_with_body(&view, cx, PHISH.as_bytes());
+    cx.simulate_keystrokes("ctrl-e");
+    cx.simulate_input("Subject");
+    view.update(cx, |v, cx| v.open_link("https://bank.be.evil.net/login", cx));
+    cx.run_until_parked();
+    assert!(warning_site(&view, cx).is_some());
+    cx.simulate_keystrokes("x");
+    assert_eq!(search_text(&view, cx), "Subject");
+    cx.simulate_keystrokes("escape");
+    assert_eq!(warning_site(&view, cx), None);
+    assert_eq!(search_text(&view, cx), "Subject");
+    assert!(opened(&view, cx).is_empty());
+}
+
+#[gpui::test]
 fn ordinary_links_open_at_once(cx: &mut TestAppContext) {
     let (view, _rec, cx) = open_with(cx, store_with_mail());
     open_first_with_body(&view, cx, PHISH.as_bytes());

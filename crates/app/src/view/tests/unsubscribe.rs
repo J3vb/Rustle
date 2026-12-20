@@ -63,6 +63,26 @@ fn cancel_and_escape_send_nothing(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_unsubscribe_card_takes_the_keyboard_from_search(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    open_first_with_body(&view, cx, list_mail(ONE_CLICK).as_bytes());
+    cx.simulate_keystrokes("ctrl-e");
+    cx.simulate_input("Subject");
+    // A normal mouse-down focuses the pane. Keep search focused when the click completes.
+    let search = view.read_with(cx, |v, cx| v.search.read(cx).focus_handle(cx));
+    let at = center(cx, "unsubscribe");
+    cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+    cx.update(|window, cx| window.focus(&search, cx));
+    cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |v, _| v.unsubscribe_ask.is_some()));
+    cx.simulate_keystrokes("escape");
+    assert!(view.read_with(cx, |v, _| v.unsubscribe_ask.is_none()));
+    assert_eq!(search_text(&view, cx), "Subject");
+    assert!(unsubscribes(&rec).is_empty());
+}
+
+#[gpui::test]
 fn a_mail_address_only_list_gets_a_short_mail_from_the_account(cx: &mut TestAppContext) {
     let (view, rec, cx) = open_with(cx, store_with_mail());
     open_first_with_body(

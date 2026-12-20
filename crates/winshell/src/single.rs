@@ -57,7 +57,9 @@ mod windows_impl {
     use windows::Win32::Foundation::{
         CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_OBJECT_0, WIN32_ERROR,
     };
-    use windows::Win32::System::Threading::{CreateEventW, CreateMutexW, INFINITE, SetEvent, WaitForMultipleObjects};
+    use windows::Win32::System::Threading::{
+        CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent, WaitForMultipleObjects,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
     use windows::core::{HSTRING, PCWSTR};
 
@@ -153,6 +155,12 @@ mod windows_impl {
         Ok((!busy).then_some(StartupGuard { _mutex: guard }))
     }
 
+    fn open_wake_event(name: &HSTRING) -> windows::core::Result<Handle> {
+        // Only the mutex owner may create the event. Otherwise it can mistake a wake attempt for a closing copy.
+        // SAFETY: the name remains valid throughout the call. Handle owns the returned event.
+        unsafe { OpenEventW(EVENT_MODIFY_STATE, false, name) }.map(Handle)
+    }
+
     pub fn claim(name: &str, wake: bool) -> Claim {
         let mutex_name = HSTRING::from(format!("Local\\{name}.Instance"));
         let event_name = HSTRING::from(format!("Local\\{name}.Show"));
@@ -174,12 +182,8 @@ mod windows_impl {
         };
         if taken {
             if wake {
-                // SAFETY: `event_name` is a valid HSTRING; opens the running copy's wake event.
-                match unsafe { CreateEventW(None, false, false, &event_name) } {
-                    Ok(e) => {
-                        let event = Handle(e);
-                        wake_first(event.0);
-                    }
+                match open_wake_event(&event_name) {
+                    Ok(event) => wake_first(event.0),
                     Err(e) => tracing::warn!(error = %e, "could not open wake event for running Rustle"),
                 }
             }
@@ -253,6 +257,24 @@ mod windows_impl {
         assert!(reserve_with_retry(&name, || false).unwrap().is_none());
         drop(child);
         assert!(try_reserve(&name).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_second_start_cannot_create_the_owners_wake_event() {
+        let name = format!("RustleStartingTest.{}", std::process::id());
+        let mutex_name = HSTRING::from(format!("Local\\{name}.Instance"));
+        let event_name = HSTRING::from(format!("Local\\{name}.Show"));
+        // SAFETY: the name stays valid. The local guard owns the first copy's mutex.
+        let _owner = Handle(unsafe { CreateMutexW(None, false, &mutex_name) }.unwrap());
+        assert!(matches!(super::claim_named(&name, true), Claim::Second));
+
+        // Pause another wake attempt before it drops its handle, while the owner starts.
+        let _pending_wake = open_wake_event(&event_name);
+        // SAFETY: the name stays valid and the local guard closes the event on return.
+        let _event = Handle(unsafe { CreateEventW(None, false, false, &event_name) }.unwrap());
+        // SAFETY: read the calling thread's status immediately after CreateEventW.
+        let status = unsafe { GetLastError() };
+        assert_ne!(status, ERROR_ALREADY_EXISTS, "the owner would exit as a second copy");
     }
 
     #[test]

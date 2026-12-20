@@ -20,6 +20,7 @@ mod download;
 mod invite_target;
 
 pub(crate) use download::CalendarSnapshot;
+use invite_target::Target;
 
 /// Key for the calendar server in the store's endpoint table.
 pub const CALDAV: &str = "caldav";
@@ -342,18 +343,24 @@ impl DavSession for GraphSession {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CalendarReport {
     pub calendars: usize,
-    /// Calendar additions, removals, renames and colour changes count even without events.
+    /// Calendar metadata changed or retained copies expired, even if no live files changed.
     pub calendars_changed: bool,
     /// Event files downloaded because they were new or changed.
     pub fetched: usize,
     pub removed: usize,
-    /// Failed calendars or incomplete discovery (tried again next round).
+    /// Number of listed calendars that could not be read.
     pub failed: usize,
+    /// Only a cached home was checked, so other calendars may be missing.
+    pub discovery_failed: bool,
 }
 
 impl CalendarReport {
     pub fn changed(&self) -> bool {
         self.calendars_changed || self.fetched > 0 || self.removed > 0
+    }
+
+    pub(crate) fn all_read(&self) -> bool {
+        self.failed == 0 && !self.discovery_failed
     }
 }
 
@@ -517,7 +524,7 @@ async fn sync_calendars_round(
     // can publish per-calendar removals. Across multiple homes, preserve visible
     // copies until each unreadable calendar has supplied an initial snapshot.
     let mut may_hide = complete && before.iter().filter(|cal| !cal.web).all(|cal| seen.contains_key(&cal.url));
-    let mut report = CalendarReport { calendars: remote.len(), failed: usize::from(!complete), ..Default::default() };
+    let mut report = CalendarReport { calendars: remote.len(), discovery_failed: !complete, ..Default::default() };
     for cal in &remote {
         if address_changed()? {
             return Ok(Round::AddressChanged);
@@ -551,21 +558,22 @@ async fn sync_calendars_round(
     }
     // A readable source confirms that its file is gone. An unreadable destination
     // can still hold a moved event, so retain recoverable copies through partial rounds.
-    let all_read = report.failed == 0;
+    let all_read = report.all_read();
     for snapshot in &read {
         report.removed += snapshot.apply(store, !all_read, all_read || may_hide)?;
     }
     if all_read {
         let keep: Vec<&str> = remote.iter().map(|c| c.url.as_str()).collect();
         store.remove_calendars_except(account.id, &keep)?;
-        store.clear_calendar_pending_removals(account.id)?;
+        report.calendars_changed = store.clear_calendar_pending_removals(account.id)? > 0;
     }
-    report.calendars_changed = before != store.list_calendars(account.id)?;
+    report.calendars_changed |= before != store.list_calendars(account.id)?;
     info!(
         calendars = report.calendars,
         fetched = report.fetched,
         removed = report.removed,
         failed = report.failed,
+        discovery_failed = report.discovery_failed,
         "calendars synced"
     );
     Ok(Round::Done(Some(CalendarSnapshot { report, read })))
@@ -789,18 +797,15 @@ pub(crate) async fn write_invite_answer_as(
     let me = [selected];
     let uid = &inv.event.uid;
     let partial = reply.and_then(|r| r.partial_snapshot);
-    let target = match partial {
-        Some(snapshot) => invite_target::find_confirmed(store, account, snapshot, &inv.event, &organizer, &me[0])?,
-        None => store.event_by_uid(account, uid)?,
+    let target = match invite_target::find_matching(store, account, partial, &inv.event, &organizer, &me[0])? {
+        Target::Stored(row) => Some(row),
+        Target::Missing => None,
+        Target::NotMatching => return Ok(AnswerWritten::NotMatching),
+        Target::NotGuest => return Ok(AnswerWritten::Skipped),
     };
     if let Some((calendar, url, etag, ics)) = target {
-        let events = rustle_calendar::parse(&ics);
-        if !invite_target::matches_invitation(&events, &inv.event, &organizer) {
-            info!("the stored meeting with this id does not fit the invitation; calendar left alone");
-            return Ok(AnswerWritten::NotMatching);
-        }
         if reply.is_some_and(|r| r.recovering)
-            && events
+            && rustle_calendar::parse(&ics)
                 .iter()
                 .flat_map(|e| &e.attendees)
                 .filter(|a| a.who.email.eq_ignore_ascii_case(&me[0]))
@@ -829,9 +834,6 @@ pub(crate) async fn write_invite_answer_as(
         store.set_calendar_ctag(cal.id, None)?;
         info!("answer written into the calendar");
         return Ok(AnswerWritten::Updated);
-    }
-    if partial.is_some() {
-        return Ok(AnswerWritten::NotMatching);
     }
     if answer == Answer::Decline {
         debug!("declined and not in the calendar; nothing to add");

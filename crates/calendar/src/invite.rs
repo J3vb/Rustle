@@ -1,10 +1,10 @@
 //! Meeting invitations that arrive by mail (iTIP / iMIP): read what is asked,
 //! and write the answer that goes back to the organizer.
 
-use chrono::{DateTime, TimeZone, Utc};
+use chrono::{DateTime, Utc};
 
 use crate::ics::{EventTime, PartStat, Person, VEvent, method, parse_events};
-use crate::recur::known_zone;
+use crate::recur::{known_zone, resolve_local_in_zone};
 use crate::write::{escape, fold};
 
 /// What the sender wants done with the event.
@@ -84,14 +84,8 @@ fn time_line(name: &str, t: &EventTime) -> String {
         EventTime::Floating(l) => format!("{name}:{}", l.format("%Y%m%dT%H%M%S")),
         EventTime::Zoned { local, tzid } => {
             if let Some(z) = known_zone(tzid) {
-                let real = z.from_local_datetime(local).earliest().or_else(|| {
-                    local
-                        .checked_add_signed(chrono::Duration::hours(1))
-                        .and_then(|t| z.from_local_datetime(&t).earliest())
-                });
-                if let Some(real) = real {
-                    return format!("{name}:{}", real.with_timezone(&Utc).format("%Y%m%dT%H%M%SZ"));
-                }
+                let real = resolve_local_in_zone(*local, z);
+                return format!("{name}:{}", real.with_timezone(&Utc).format("%Y%m%dT%H%M%SZ"));
             }
             let safe_tz: String = tzid.chars().filter(|c| !c.is_control() && !matches!(c, '"' | ';' | ':')).collect();
             let safe_tz = safe_tz.trim();
@@ -155,6 +149,7 @@ pub fn reply_ics(event: &VEvent, me: &Person, answer: Answer, now: DateTime<Utc>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::TimeZone;
 
     #[test]
     fn cancellations_and_answers_can_identify_a_meeting_by_uid_alone() {
@@ -261,6 +256,14 @@ BEGIN:VEVENT\nUID:s\nDTSTART:20261214T090000Z\nRRULE:FREQ=WEEKLY\nSUMMARY:Weekly
         assert!(read_invite("BEGIN:VCALENDAR\nMETHOD:REQUEST\nEND:VCALENDAR").is_none(), "no event inside");
         let cancel = "BEGIN:VCALENDAR\nMETHOD:CANCEL\nBEGIN:VEVENT\nUID:x\nDTSTART:20261214T090000Z\nSTATUS:CANCELLED\nEND:VEVENT\nEND:VCALENDAR";
         assert_eq!(read_invite(cancel).unwrap().method, Method::Cancel);
+    }
+
+    #[test]
+    fn a_lord_howe_reply_uses_the_offset_before_the_half_hour_jump() {
+        let text = INVITE.replace("Europe/Brussels:20261214T100000", "Australia/Lord_Howe:20261004T020000");
+        let event = read_invite(&text).unwrap().event;
+        let reply = reply_ics(&event, &event.attendees[0].who, Answer::Accept, now());
+        assert!(reply.contains("DTSTART:20261003T153000Z\r\n"), "{reply}");
     }
 
     #[test]

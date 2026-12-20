@@ -123,7 +123,7 @@ impl Store {
         revision: Option<&str>,
     ) -> Result<DraftId> {
         let id = self.durable(|conn| {
-            let tx = conn.unchecked_transaction()?;
+            let tx = crate::durable_write_tx(conn)?;
             let saved = write_draft(&tx, id, account, content, revision)?;
             tx.commit()?;
             Ok(saved)
@@ -283,7 +283,7 @@ impl Store {
         let data =
             serde_json::to_string(&(draft, parts.len())).map_err(|_| StoreError::InvalidInput("Invalid forward."))?;
         self.durable(|conn| {
-            let tx = conn.unchecked_transaction()?;
+            let tx = crate::durable_write_tx(conn)?;
             let job = queue_job(&tx, account, token, None, Some(&data), layout.as_deref(), revision.as_deref())?;
             let Some(id) = job else {
                 return Ok(None);
@@ -327,7 +327,7 @@ impl Store {
     /// close has a different id, so it wins even when the download was slow.
     pub fn finish_server_forward(&self, account: AccountId, id: i64, raw: &[u8]) -> Result<()> {
         self.durable(|conn| {
-            let tx = conn.unchecked_transaction()?;
+            let tx = crate::durable_write_tx(conn)?;
             let changed = tx.execute(
                 "UPDATE server_draft_jobs SET raw = ?3, pending_forward = NULL
                   WHERE account_id = ?1 AND id = ?2 AND pending_forward IS NOT NULL AND retired_for IS NULL",
@@ -350,7 +350,7 @@ impl Store {
     /// can race both sides of the file read, even with an unchanged server mark.
     pub fn begin_server_upload(&self, account: AccountId, token: &str, revision: Option<&str>) -> Result<bool> {
         self.durable(|conn| {
-            let tx = conn.unchecked_transaction()?;
+            let tx = crate::durable_write_tx(conn)?;
             let matching = tx.execute(
                 "UPDATE drafts SET local_only = 1 WHERE upload_revision IS ?3
                  AND CASE WHEN json_valid(data) THEN
@@ -411,7 +411,7 @@ impl Store {
     /// A newer request for the same draft has another id and must survive.
     pub fn finish_server_draft_job(&self, account: AccountId, id: i64) -> Result<()> {
         self.durable(|conn| {
-            let tx = conn.unchecked_transaction()?;
+            let tx = crate::durable_write_tx(conn)?;
             recovery::keep_uploaded_files(&tx, account, id)?;
             tx.execute(
                 "DELETE FROM server_draft_jobs WHERE account_id = ?1 AND id = ?2 AND retired_for IS NULL",

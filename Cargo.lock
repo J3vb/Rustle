@@ -5976,6 +5976,7 @@ dependencies = [
  "rustle-protocol",
  "rustle-storage",
  "rustle-telemetry",
+ "tempfile",
  "tokio",
  "tracing",
  "zeroize",

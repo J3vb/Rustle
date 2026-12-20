@@ -147,20 +147,20 @@ fn clean_terminal_text(s: &str) -> String {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let paths = AppPaths::resolve();
-    let _telemetry = rustle_telemetry::init(TelemetryOptions {
-        log_dir: Some(paths.log_dir()),
-        file_prefix: "rustle-cli".into(),
-        console: true,
-        ..Default::default()
-    });
     let cli = Cli::parse();
+    let paths = AppPaths::resolve();
     if let Cmd::Paths = cli.command {
         println!("database: {}", paths.db_path().display());
         println!("logs:     {}", paths.log_dir().display());
         println!("oauth:    {}", paths.oauth_clients().display());
         return Ok(());
     }
+    let _telemetry = rustle_telemetry::init(TelemetryOptions {
+        log_dir: if matches!(cli.command, Cmd::Demo) { None } else { Some(paths.log_dir()) },
+        file_prefix: "rustle-cli".into(),
+        console: true,
+        ..Default::default()
+    });
     if let Cmd::Demo = cli.command {
         // Keep demo isolated in memory so it never pollutes the user's real database.
         let demo_store = Store::open_in_memory().context("opening in-memory demo store")?;

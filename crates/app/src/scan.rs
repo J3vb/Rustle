@@ -125,13 +125,21 @@ pub fn refuse_attachment(bytes: &[u8], name: &str) -> Result<bool, Flagged> {
 const MAX_DEPTH: usize = 4;
 
 fn refuse_nested(bytes: &[u8], name: &str, depth: usize) -> Result<bool, Flagged> {
-    let mut checked = refuse_if_flagged(bytes, name)?;
+    let verdict = refuse_if_flagged(bytes, name);
     if depth < MAX_DEPTH && is_a_mail(bytes, name) {
-        for (inner, part) in rustle_protocol::mime::every_file_part(bytes) {
-            checked &= refuse_nested(&part, &inner, depth + 1)?;
-        }
+        return check_mail_parts(bytes, depth, verdict);
     }
-    Ok(checked)
+    verdict
+}
+
+fn check_mail_parts(bytes: &[u8], depth: usize, verdict: Result<bool, Flagged>) -> Result<bool, Flagged> {
+    // Windows may flag the whole message first. Prefer a more specific file
+    // name if a part is flagged too, but always keep the original refusal.
+    let mut parts_checked = true;
+    for (inner, part) in rustle_protocol::mime::every_file_part(bytes) {
+        parts_checked &= refuse_nested(&part, &inner, depth + 1)?;
+    }
+    verdict.map(|checked| checked && parts_checked)
 }
 
 /// A `.eml` name, or a header block that starts the file: only `Name: value`
@@ -360,12 +368,7 @@ pub fn in_time<T: Send + 'static>(
 /// Check every file part of a whole mail (attachments, inline pictures, files in
 /// forwarded mails), and the mail as a whole, before the mail is written to disk.
 pub fn refuse_if_any_attachment_flagged(raw: &[u8]) -> Result<bool, Flagged> {
-    let mut checked = refuse_if_flagged(raw, "mail.eml")?;
-    // A part that is itself a mail (sent as plain bytes) is unpacked too.
-    for (name, bytes) in rustle_protocol::mime::every_file_part(raw) {
-        checked &= refuse_nested(&bytes, &name, 1)?;
-    }
-    Ok(checked)
+    check_mail_parts(raw, 0, refuse_if_flagged(raw, "mail.eml"))
 }
 
 #[cfg(windows)]
@@ -478,6 +481,20 @@ pub mod tests {
         if cfg!(not(windows)) {
             assert!(matches!(v, Verdict::NotScanned(_)));
         }
+    }
+
+    #[test]
+    fn a_flagged_message_reports_its_flagged_file_but_stays_blocked_without_one() {
+        let flagged = || Err(Flagged { name: "mail.eml".into(), by: "Test scanner" });
+        let mail = |part: &[u8]| {
+            let mut raw = b"Content-Type: application/octet-stream\r\n\
+                Content-Disposition: attachment; filename=\"document.bin\"\r\n\r\n"
+                .to_vec();
+            raw.extend_from_slice(part);
+            check_mail_parts(&raw, 0, flagged()).unwrap_err().name
+        };
+        assert_eq!(mail(b"ordinary content"), "mail.eml");
+        assert_eq!(mail(&eicar()), "document.bin");
     }
 
     /// Review finding: "Save as .eml" wrote a mail with a flagged attachment to disk.

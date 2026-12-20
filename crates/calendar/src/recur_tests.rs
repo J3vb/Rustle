@@ -129,6 +129,41 @@ BEGIN:VEVENT\nUID:r\nRECURRENCE-ID;TZID=Europe/Brussels:20261202T180000\nSUMMARY
 }
 
 #[test]
+fn a_lord_howe_duration_applies_exact_hours_after_the_half_hour_jump() {
+    let events =
+        cal("BEGIN:VEVENT\nUID:x\nDTSTART;TZID=Australia/Lord_Howe:20261003T020000\nDURATION:P1DT1H\nEND:VEVENT");
+    assert_eq!(events[0].end.as_ref().unwrap().naive(), at(2026, 10, 4, 3, 30));
+}
+
+#[test]
+fn a_lord_howe_exdate_in_the_gap_removes_the_corresponding_utc_occurrence() {
+    let events = cal("BEGIN:VEVENT\nUID:x\nDTSTART:20261002T153000Z\nRRULE:FREQ=DAILY;COUNT=2\n\
+                      EXDATE;TZID=Australia/Lord_Howe:20261004T020000\nEND:VEVENT");
+    let (from, to) = month(2026, 10);
+    let got = expand(&events, from, to, &DisplayZone::Zone(chrono_tz::UTC));
+    assert_eq!(got.iter().map(|o| o.start).collect::<Vec<_>>(), [at(2026, 10, 2, 15, 30)]);
+}
+
+#[test]
+fn a_lord_howe_until_in_the_gap_ends_at_0230() {
+    let events = cal("BEGIN:VEVENT\nUID:x\nDTSTART;TZID=Australia/Lord_Howe:20261003T024500\n\
+                      RRULE:FREQ=DAILY;UNTIL=20261004T020000\nEND:VEVENT");
+    let (from, to) = month(2026, 10);
+    let got = expand(&events, from, to, &DisplayZone::Zone(chrono_tz::Australia::Lord_Howe));
+    assert_eq!(got.iter().map(|o| o.start).collect::<Vec<_>>(), [at(2026, 10, 3, 2, 45)]);
+}
+
+#[test]
+fn a_large_interval_landing_in_the_lord_howe_gap_still_counts() {
+    // 10,001 minutes after the first local start is October 4 at 02:00.
+    let events = cal("BEGIN:VEVENT\nUID:x\nDTSTART;TZID=Australia/Lord_Howe:20260927T031900\n\
+                      RRULE:FREQ=MINUTELY;INTERVAL=10001;COUNT=2\nEND:VEVENT");
+    let (from, to) = month(2026, 10);
+    let got = expand(&events, from, to, &DisplayZone::Zone(chrono_tz::Australia::Lord_Howe));
+    assert_eq!(got.iter().map(|o| o.start).collect::<Vec<_>>(), [at(2026, 10, 4, 2, 30)]);
+}
+
+#[test]
 fn until_and_long_running_rules() {
     let evs = cal(
         "BEGIN:VEVENT\nUID:d\nDTSTART;TZID=Europe/Brussels:20200101T080000\nDTEND;TZID=Europe/Brussels:20200101T081500\nRRULE:FREQ=DAILY;UNTIL=20261203T225959Z\nEND:VEVENT",

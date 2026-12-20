@@ -716,7 +716,10 @@ fn parse_rows(
                     (!trimmed.is_empty()).then(|| trimmed.to_owned())
                 };
                 if strict
-                    && matches!(property, (Some(DAV), "getetag") | (Some(CARDDAV), "address-data"))
+                    && matches!(
+                        property,
+                        (Some(DAV), "getetag") | (Some(CARDDAV), "address-data") | (Some(CALDAV), "calendar-data")
+                    )
                     && p.children().any(|n| n.is_element())
                 {
                     return Err(incomplete());
@@ -737,7 +740,7 @@ fn parse_rows(
                     (Some(CARDDAV), "address-data") => r.address_data = Some(fragments(p)),
                     (Some(DAV), "current-user-principal") => r.principal = child_href(p),
                     (Some(DAV), "getetag") => r.etag = text(),
-                    (Some(CALDAV), "calendar-data") => r.calendar_data = p.text().map(str::to_string),
+                    (Some(CALDAV), "calendar-data") => r.calendar_data = Some(fragments(p)),
                     (Some(CALDAV), "supported-calendar-component-set") => component_sets.push(p),
                     (Some(CALSERVER), "getctag") => r.ctag = text(),
                     (Some(APPLE), "calendar-color") => r.color = text(),

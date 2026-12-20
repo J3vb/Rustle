@@ -217,7 +217,9 @@ impl Visit for FieldCollector {
     fn record_str(&mut self, field: &Field, value: &str) {
         if field.name() == "message" {
             self.message.push_str(value);
-        } else if value.is_empty() || value.chars().any(|c| c.is_whitespace() || matches!(c, '"' | '}' | ',' | '=')) {
+        } else if value.is_empty()
+            || value.chars().any(|c| c.is_whitespace() || matches!(c, '"' | '}' | ',' | '=' | ')' | ']' | '\\'))
+        {
             let _ = write!(self.fields, "{}={value:?} ", field.name());
         } else {
             let _ = write!(self.fields, "{}={} ", field.name(), value);

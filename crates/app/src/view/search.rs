@@ -17,8 +17,8 @@ impl MailView {
             search.update(cx, |input, cx| input.select_everything(cx));
             return;
         }
-        // The mail search box is only rendered on the Mail screen.
-        if self.screen != Screen::Mail {
+        // Keep the keyboard in the editor or list that replaced the message pane.
+        if !self.shows_actions() {
             return;
         }
         let handle = self.search.read(cx).focus_handle(cx);
