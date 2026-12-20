@@ -412,7 +412,10 @@ async fn a_completed_upload_preserves_the_latest_bytes_for_explicit_recovery() {
     opened.saved_attachments.insert(choice.saved_before, copy);
     opened.files.clear();
     opened.file_tokens.clear();
-    store.save_draft(Some(f.id), f.owner, &opened).unwrap();
-    f.check_delivery(f.owner, &[1, 4, 3]).await;
+    let reviewed = f.close(f.owner, opened, "reviewed").await.unwrap().unwrap();
+    assert!(f.pool.apply_draft_job(f.owner, reviewed).await.unwrap());
+    let [uid] = f.server.uids("Drafts").try_into().unwrap();
+    let raw = f.server.raw("Drafts", uid).unwrap();
+    assert_eq!(all_attachments(&raw).into_iter().map(|p| p.data).collect::<Vec<_>>(), [vec![1], vec![4], vec![3]]);
     assert_eq!(std::fs::read(moved).unwrap(), [4]);
 }

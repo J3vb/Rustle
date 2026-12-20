@@ -119,12 +119,14 @@ fn saving_a_trash_rule_left_open_during_sync_keeps_it_paused(cx: &mut TestAppCon
             enabled: true,
         })
         .unwrap();
-    let (view, _rec, cx) = open_with(cx, store.clone());
+    let (view, rec, cx) = open_with(cx, store.clone());
     let name: &'static str = Box::leak(format!("account-{}", account.0).into_boxed_str());
     right_click(cx, name);
     pick(cx, "menu-rules");
     click(cx, "rule-edit-0");
     assert!(store.set_uid_validity(trash, 8).unwrap());
+    rec.events.try_send(Event::FoldersRefreshed { account }).unwrap();
+    cx.run_until_parked();
     assert!(!stored_rules(&view, cx)[0].enabled);
     click(cx, "rule-save");
     assert!(cx.debug_bounds("rules-problem").is_some());

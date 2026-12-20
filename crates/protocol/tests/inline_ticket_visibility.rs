@@ -69,7 +69,7 @@ fn an_unreadable_cid_displays_the_only_code_on_screen_and_paper() {
     let raw = alternative("---", &html, b"abc");
     let broken = open_mail(raw.as_bytes(), 0);
     assert_eq!(parse_body(raw.as_bytes()), broken.body);
-    assert_eq!(broken.body.text, "Code 4832");
+    assert!(broken.body.lines.iter().filter_map(|line| line.image.as_ref()).any(|image| image.alt == "Code 4832"));
     let page = broken.original.expect("the HTML carries the only readable code");
     let print = print_page("Ticket", &[], Some(&page.html), &broken.body.text);
     for html in [&page.html, &print] {
