@@ -216,3 +216,36 @@ fn a_snooze_due_during_uidvalidity_reset_notifies_once_for_the_new_row(cx: &mut 
     cx.update(|window, cx| view.update(cx, |v, cx| v.open_from_notice(&shown[0].tag, None, window, cx)));
     view.read_with(cx, |v, _| assert_eq!(v.state.selected().map(|m| m.id), Some(new)));
 }
+
+#[gpui::test]
+fn back_now_uses_the_restored_snooze_after_uidvalidity_changes(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let account = store.list_accounts().unwrap()[0].id;
+    let inbox = store.list_folders(account).unwrap().into_iter().find(|f| f.role == Some(FolderRole::Inbox)).unwrap();
+    store.set_uid_validity(inbox.id, 1).unwrap();
+    let mut header = store_headers(1).pop().unwrap();
+    header.uid = 31;
+    header.message_id_header = Some("<back-now@example.org>".into());
+    let old = store.upsert_messages(inbox.id, std::slice::from_ref(&header)).unwrap()[0].1;
+    store.mark_folder_synced(inbox.id).unwrap();
+    store.snooze(&[old], 4_102_444_800).unwrap();
+    let (view, rec, cx) = open_with(cx, store.clone());
+    click(cx, "snoozed-button");
+
+    // Sync has rebuilt the folder, but the button on screen still points to the old row.
+    assert!(store.set_uid_validity(inbox.id, 2).unwrap());
+    header.uid = 101;
+    let new = store.save_sync_headers(&inbox, 2, &[header]).unwrap()[0].1;
+    store.mark_folder_synced(inbox.id).unwrap();
+    assert_ne!(old, new);
+    assert_eq!(store.snoozed().unwrap()[0].0.id, new);
+    view.read_with(cx, |v, _| assert_eq!(v.snoozed[0].0.id, old));
+    rec.take();
+    click(cx, "snoozed-back-0");
+
+    assert!(store.snoozed().unwrap().is_empty());
+    assert!(store.has_pending_wake(new).unwrap());
+    assert!(rec.take().iter().any(|c| matches!(c, Command::SetFlagsMany { messages, change }
+        if messages.as_slice() == [new] && change.seen == Some(false))));
+    assert!(cx.debug_bounds("snoozed").is_none());
+}

@@ -85,3 +85,27 @@ async fn stale_or_duplicate_return_pairs_do_not_partly_update_the_cache() {
     assert_eq!(s.store.message_folder_and_snooze(sleep).unwrap(), Some((work.id, true)));
     assert!(s.store.has_pending_wake(wake).unwrap());
 }
+
+#[tokio::test]
+async fn a_reused_name_cannot_lend_its_subscription_to_a_temporary_folder() {
+    let s = setup();
+    s.server.add_folder("Work", None);
+    s.server.deliver("Work", "Original", "a@example.org", 1);
+    s.sync().await;
+    let work = folder_id(&s, "Work");
+    s.server.refuse_next_lsub();
+    s.server.disconnect_after_rename(true);
+    assert!(s.pool().delete_folder_confirmed(work, true).await.is_err());
+    let temporary = s.store.pending_folder_renames(s.account.id).unwrap().remove(0).1;
+    assert_eq!(s.store.rename_subscription(work, &temporary).unwrap(), None);
+
+    s.server.add_folder("Work", None);
+    s.server.reset_uid_validity("Work");
+    s.server.subscribe("Work");
+    s.server.unreachable(false);
+    s.sync().await;
+    assert_eq!(folder_id(&s, &temporary), work);
+    assert_ne!(folder_id(&s, "Work"), work);
+    assert!(s.server.subscribed("Work"));
+    assert!(!s.server.subscribed(&temporary));
+}

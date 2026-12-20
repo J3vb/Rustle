@@ -59,3 +59,21 @@ async fn invalid_exception_dates_cannot_replace_the_cached_series() {
     assert!(refresh(&s.store, &s.server, account, now + REFRESH_SECS).await.unwrap());
     assert_ne!(s.store.calendar_objects(id).unwrap(), before);
 }
+
+#[tokio::test]
+async fn an_impossible_until_cannot_replace_the_cached_series() {
+    use rustle_engine::webcal::{REFRESH_SECS, refresh, subscribe};
+
+    let s = setup();
+    let good = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:u\r\nDTSTART:20260201T090000Z\r\n\
+                RRULE:FREQ=DAILY;UNTIL=20260207T090000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    s.server.serve_web(FEED, "text/calendar", good.as_bytes());
+    let account = s.account.id;
+    let (id, _) = subscribe(&s.store, &s.server, account, FEED, 1000).await.unwrap();
+    let before = s.store.calendar_objects(id).unwrap();
+    let broken = good.replace("20260207", "20260230");
+    s.server.serve_web(FEED, "text/calendar", broken.as_bytes());
+    assert!(!refresh(&s.store, &s.server, account, 1000 + REFRESH_SECS).await.unwrap());
+    assert_eq!(s.server.web_fetch_count(), 2);
+    assert_eq!(s.store.calendar_objects(id).unwrap(), before);
+}

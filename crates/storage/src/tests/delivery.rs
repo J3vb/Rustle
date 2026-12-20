@@ -440,3 +440,42 @@ fn recovering_a_forward_keeps_saved_references_between_original_and_disk_parts()
     assert_eq!(opened.content.saved_attachments[1], saved);
     assert_eq!(store.draft_attachments(&opened.content.saved_attachments).unwrap(), parts);
 }
+
+#[test]
+fn appending_after_schema_52_preserves_the_original_and_offers_the_old_file_for_review() {
+    let conn = old_database(52);
+    conn.execute_batch("INSERT INTO messages (id, folder_id, uid, subject, date) VALUES (42, 1, 1, 'A', 1)").unwrap();
+    let content = DraftContent {
+        kind: "forward".into(),
+        attachments_from: Some(rustle_domain::MessageId(42)),
+        attachment_names: vec!["original.pdf".into()],
+        server_token: Some("pending1".into()),
+        files: vec!["missing.pdf".into()],
+        ..Default::default()
+    };
+    let old = serde_json::to_string(&content).unwrap();
+    conn.execute("INSERT INTO drafts (id, account_id, data, updated_at) VALUES (1, 1, ?1, 1)", [old]).unwrap();
+    conn.execute("INSERT INTO server_draft_jobs (account_id, token, raw) VALUES (1, 'pending1', x'01')", []).unwrap();
+    let store = Store::init(conn).unwrap();
+    let draft = store.list_drafts().unwrap().remove(0);
+    let mut editor = draft.content;
+    editor.file_tokens = rustle_domain::legacy_file_tokens(editor.file_selection, editor.files.len());
+    editor.file_selection += 1;
+    editor.files.push("extra.pdf".into());
+    editor.file_tokens.push("newpick".into());
+    store.save_draft_with_revision(Some(draft.id), draft.account, &editor, Some("append")).unwrap();
+    let mut cfg = store.get_account(draft.account).unwrap().config;
+    cfg.imap.port += 1;
+    store.set_servers(draft.account, &cfg.imap, &cfg.smtp).unwrap();
+
+    let part = |s: &str, n| OutgoingAttachment { filename: s.into(), mime: "application/pdf".into(), data: vec![n] };
+    let original = part("original.pdf", 1);
+    let older = part("missing.pdf", 2);
+    let opened = store.resume_draft(draft.id, |_| vec![original.clone(), older.clone()]).unwrap().unwrap().content;
+    assert_eq!(opened.files, editor.files);
+    assert_eq!(store.draft_attachments(&opened.saved_attachments).unwrap(), [original]);
+    let choice = opened.file_placements[0].older_copy.as_ref().expect("older selection must be available for review");
+    assert_eq!(store.draft_attachments(std::slice::from_ref(choice)).unwrap(), [older]);
+    assert!(opened.file_placements[1].older_copy.is_none());
+    assert_eq!(store.resume_draft(draft.id, |_| unreachable!()).unwrap().unwrap().content, opened);
+}

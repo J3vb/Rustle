@@ -134,3 +134,23 @@ fn the_setting_one_row_per_mail_turns_conversations_off_and_is_saved(cx: &mut Te
     view.read_with(cx, |v, _| assert_eq!(v.state.messages.len(), 31));
     assert!(file.load().conversations);
 }
+
+#[gpui::test]
+fn next_unread_skips_the_selected_unread_head_of_a_closed_conversation(cx: &mut TestAppContext) {
+    let store = store_with_conversation();
+    let account = store.list_accounts().unwrap()[0].id;
+    let inbox = store.list_folders(account).unwrap().into_iter().find(|f| f.role == Some(FolderRole::Inbox)).unwrap();
+    let messages = store.list_messages(inbox.id, 2, 0).unwrap();
+    let (head, next) = (messages[0].id, messages[1].id);
+    store.set_messages_flags(&[(head, Flags::default())]).unwrap();
+    store.save_body(head, b"Subject: Re: Plan\r\n\r\nNewest").unwrap();
+    let (view, _rec, cx) = open_with(cx, store);
+    click(cx, "message-0");
+    assert!(cx.debug_bounds("thread-note").is_some());
+    view.read_with(cx, |v, _| assert_eq!(v.state.read_later, Some(head)));
+
+    // Press N before the 1.5 second read timer has marked the head read.
+    cx.simulate_keystrokes("n");
+    view.read_with(cx, |v, _| assert_eq!(v.state.selected().unwrap().id, next));
+    assert!(cx.debug_bounds("thread-note").is_none());
+}

@@ -3,6 +3,13 @@
 use super::*;
 use rustle_domain::OutgoingDraft;
 
+const INVOICE: &[u8] = b"From: billing@example.com\r\nSubject: Invoice\r\nMIME-Version: 1.0\r\n\
+    Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
+    --b\r\nContent-Type: text/plain\r\n\r\nSee attached\r\n\
+    --b\r\nContent-Type: application/pdf; name=\"inv.pdf\"\r\n\
+    Content-Disposition: attachment; filename=\"inv.pdf\"\r\n\
+    Content-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--b--\r\n";
+
 fn draft(to: &str) -> OutgoingDraft {
     OutgoingDraft { to: vec![to.into()], subject: "Hello".into(), body: "Hi there".into(), ..Default::default() }
 }
@@ -81,8 +88,7 @@ async fn reply_threads_and_marks_original_answered() {
 #[tokio::test]
 async fn forward_carries_the_attachments() {
     let s = setup();
-    let raw = b"From: billing@example.com\r\nSubject: Invoice\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nSee attached\r\n--b\r\nContent-Type: application/pdf; name=\"inv.pdf\"\r\nContent-Disposition: attachment; filename=\"inv.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--b--\r\n";
-    s.server.deliver_with_raw("INBOX", "Invoice", "billing@example.com", 100, raw.to_vec());
+    s.server.deliver_with_raw("INBOX", "Invoice", "billing@example.com", 100, INVOICE.to_vec());
     s.sync().await;
     let original = s.first_inbox_message();
     let mut d = draft("bookkeeper@example.be");
@@ -456,10 +462,32 @@ fn a_working_sync_sends_waiting_mail_without_waiting_for_its_turn() {
 }
 
 #[test]
+fn fetching_forwarded_attachments_does_not_spend_the_undo_delay() {
+    let s = setup();
+    s.server.deliver_with_raw("INBOX", "Invoice", "billing@example.com", 100, INVOICE.to_vec());
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(s.sync());
+    let mut mail = draft("anna@example.be");
+    mail.attachments_from = Some(s.first_inbox_message().id);
+    s.server.slow_open(Some(Duration::from_millis(250)));
+    let handle = outbox_engine(&s, 60_000);
+    let initial_deadline = chrono::Utc::now().timestamp_millis() + 5_000;
+    mail.undo_delay = true;
+    mail.send_at = Some(initial_deadline);
+    handle.send(Command::Send { account: s.account.id, draft: mail, source: None });
+    wait_for(&handle, |e| matches!(e, Event::SendQueued { .. }));
+
+    // Even 200 ms beyond the original deadline, the five seconds after admission have not passed.
+    let queued = s.store.outbox_list().unwrap().remove(0);
+    assert_eq!(queued.scheduled_at(), None);
+    assert!(s.store.outbox_due(initial_deadline + 200).unwrap().is_empty());
+    assert_eq!(s.store.outbox_due(queued.send_at).unwrap()[0].id, queued.id);
+    handle.shutdown();
+}
+
+#[test]
 fn queued_and_retried_mail_keeps_local_and_forwarded_attachment_bytes() {
     let s = setup();
-    let raw = b"From: billing@example.com\r\nSubject: Invoice\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nSee attached\r\n--b\r\nContent-Type: application/pdf; name=\"inv.pdf\"\r\nContent-Disposition: attachment; filename=\"inv.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--b--\r\n";
-    s.server.deliver_with_raw("INBOX", "Invoice", "billing@example.com", 100, raw.to_vec());
+    s.server.deliver_with_raw("INBOX", "Invoice", "billing@example.com", 100, INVOICE.to_vec());
     tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(s.sync());
     let original = s.first_inbox_message();
     let dir = tempfile::tempdir().unwrap();

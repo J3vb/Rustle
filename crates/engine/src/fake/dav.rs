@@ -148,7 +148,8 @@ impl DavSession for FakeBackend {
         let held = self.state.lock().unwrap().dav.held_put.take();
         if let Some((wrote, resume)) = held {
             let _ = wrote.send(());
-            let _ = resume.await;
+            // Dropping the confirmation simulates a timeout after the server saved the file.
+            resume.await.map_err(|_| EngineError::Server("calendar PUT timed out".into()))?;
         }
         Ok(saved)
     }

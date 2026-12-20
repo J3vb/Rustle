@@ -325,6 +325,32 @@ mod tests {
     }
 
     #[test]
+    fn an_overdue_snooze_waits_for_the_original_recipient_after_renumbering() {
+        let (store, inbox, _) = store_with_three();
+        store.set_uid_validity(inbox, 1).unwrap();
+        let delivery = |uid, recipient: &str| {
+            let mut header = mail(uid, 4);
+            header.to.push(Address { name: None, email: recipient.into() });
+            header.flags.seen = true;
+            store.upsert_messages(inbox, &[header]).unwrap()[0].1
+        };
+        let original = delivery(4, "one@example.org");
+        delivery(5, "two@example.org");
+        store.snooze(&[original], 100).unwrap();
+        store.set_uid_validity(inbox, 2).unwrap();
+        assert!(store.take_due_snoozes(100).unwrap().is_empty());
+
+        let other = delivery(15, "two@example.org");
+        assert!(store.take_due_snoozes(101).unwrap().is_empty());
+        assert!(store.message_flags(other).unwrap().seen);
+        let restored = delivery(14, "one@example.org");
+        assert_eq!(store.take_due_snoozes(102).unwrap(), [restored]);
+        assert!(store.has_pending_wake(restored).unwrap());
+        assert!(!store.message_flags(restored).unwrap().seen);
+        assert!(store.take_due_snoozes(103).unwrap().is_empty());
+    }
+
+    #[test]
     fn snoozed_mail_is_excluded_from_folder_counts() {
         let (store, inbox, ids) = store_with_three();
         assert_eq!((store.folder(inbox).unwrap().unread, store.folder(inbox).unwrap().total), (3, 3));

@@ -1,7 +1,7 @@
 //! An in-memory mail server for tests and the offline demo.
 //! Behaves like IMAP where it matters for sync: UIDs, UIDVALIDITY, flags, expunge.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -36,6 +36,8 @@ struct FakeFolder {
 #[derive(Debug, Default)]
 struct State {
     folders: BTreeMap<String, FakeFolder>,
+    subscriptions: BTreeSet<String>,
+    refuse_lsub: bool,
     reject_login: bool,
     /// Logging in gets no answer, as with the line down.
     unreachable: bool,
@@ -594,6 +596,18 @@ impl FakeBackend {
     /// The next folder delete gets through, but the connection is lost before the answer.
     pub fn lose_answer_of_next_folder_delete(&self) {
         self.state.lock().unwrap().lose_delete_answer = true;
+    }
+
+    pub fn refuse_next_lsub(&self) {
+        self.state.lock().unwrap().refuse_lsub = true;
+    }
+
+    pub fn subscribe(&self, path: &str) {
+        self.state.lock().unwrap().subscriptions.insert(path.into());
+    }
+
+    pub fn subscribed(&self, path: &str) -> bool {
+        self.state.lock().unwrap().subscriptions.contains(path)
     }
 
     pub fn rename_count(&self) -> usize {

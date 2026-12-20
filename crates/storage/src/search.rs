@@ -331,6 +331,17 @@ mod tests {
 
     #[test]
     fn show_mail_survives_corrupt_recipients_in_another_account() {
+        // A string that itself looks like JSON must never count as an address.
+        let quoted = r#"["{\"email\":\"work@example.org\"}"]"#;
+        check_other_recipients(&["{", quoted, r#"{"a":{"email":"work@example.org"}}"#]);
+    }
+
+    #[test]
+    fn show_mail_ignores_non_text_email_fields_in_another_account() {
+        check_other_recipients(&[r#"[{"email":42}]"#, r#"[{"email":true}]"#, r#"[{"email":1.5}]"#]);
+    }
+
+    fn check_other_recipients(samples: &[&str]) {
         use rustle_domain::{Address, FolderRole, MessageHeaders};
 
         let store = crate::Store::open_in_memory().unwrap();
@@ -353,9 +364,7 @@ mod tests {
             store.upsert_messages(inbox, &[mail]).unwrap();
             folders.push(inbox);
         }
-        // Also cover an array of strings and an object instead of a list.
-        // A string that itself looks like JSON must never count as an address.
-        for broken in ["{", r#"["{\"email\":\"work@example.org\"}"]"#, r#"{"a":{"email":"work@example.org"}}"#] {
+        for &broken in samples {
             store
                 .conn()
                 .execute(

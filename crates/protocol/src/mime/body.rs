@@ -190,6 +190,46 @@ mod tests {
         }
     }
 
+    fn cid_alternative(png: &str) -> String {
+        format!(
+            "Content-Type: multipart/alternative; boundary=X\r\n\r\n\
+             --X\r\nContent-Type: text/plain\r\n\r\nRead this\r\n\
+             --X\r\nContent-Type: multipart/related; boundary=R\r\n\r\n\
+             --R\r\nContent-Type: text/html\r\n\r\n<img src='cid:ticket%40example'>\r\n\
+             --R\r\nContent-Type: image/png\r\nContent-ID: <ticket@example>\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n{png}\r\n--R--\r\n--X--\r\n"
+        )
+    }
+
+    #[test]
+    fn a_decorative_plain_alternative_preserves_alt_text_for_a_missing_cid() {
+        let raw = alternative("<img src='cid:missing' alt='Code 4832'>").replace("Read this", "---");
+        let opened = open_mail(raw.as_bytes(), 0);
+        assert_eq!(parse_body(raw.as_bytes()), opened.body);
+        assert!(opened.inline.is_empty());
+        assert!(opened.body.lines.iter().filter_map(|line| line.image.as_ref()).any(|img| img.alt == "Code 4832"));
+    }
+
+    #[test]
+    fn a_ticket_tiny_at_the_default_body_font_size_prints_the_plain_alternative() {
+        let html = format!("<img width=1 style='min-width:.2em' src='{PNG}'>");
+        let opened = open_mail(alternative(&html).as_bytes(), 0);
+        let page = opened.original.as_ref().map(|p| p.html.as_str());
+        let print = crate::original::print_page("Test", &[], page, &opened.body.text);
+        assert!(print.contains("Read this"), "{print}");
+    }
+
+    #[test]
+    fn an_unreadable_cid_png_does_not_replace_the_plain_alternative() {
+        let raw = cid_alternative("YWJj");
+        let opened = open_mail(raw.as_bytes(), 0);
+        assert_eq!(parse_body(raw.as_bytes()), opened.body);
+        assert_eq!(opened.body.text, "Read this");
+        assert!(opened.original.is_none() && opened.inline.is_empty() && !opened.body.from_html);
+        let print = crate::original::print_page("Test", &[], None, &opened.body.text);
+        assert!(print.contains("Read this"), "{print}");
+    }
+
     #[test]
     fn only_a_resolved_cid_can_replace_the_plain_alternative() {
         let missing = alternative("<img src='cid:missing'>");
@@ -199,15 +239,7 @@ mod tests {
         let print = crate::original::print_page("Test", &[], None, &opened.body.text);
         assert!(print.contains("Read this"), "{print}");
 
-        let png = PNG.split_once(',').unwrap().1;
-        let raw = format!(
-            "Content-Type: multipart/alternative; boundary=X\r\n\r\n\
-             --X\r\nContent-Type: text/plain\r\n\r\nRead this\r\n\
-             --X\r\nContent-Type: multipart/related; boundary=R\r\n\r\n\
-             --R\r\nContent-Type: text/html\r\n\r\n<img src='cid:ticket%40example'>\r\n\
-             --R\r\nContent-Type: image/png\r\nContent-ID: <ticket@example>\r\n\
-             Content-Transfer-Encoding: base64\r\n\r\n{png}\r\n--R--\r\n--X--\r\n"
-        );
+        let raw = cid_alternative(PNG.split_once(',').unwrap().1);
         let opened = open_mail(raw.as_bytes(), 0);
         assert_eq!(parse_body(raw.as_bytes()), opened.body);
         let page = opened.original.unwrap();

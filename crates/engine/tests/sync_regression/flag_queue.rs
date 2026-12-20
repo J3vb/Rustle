@@ -576,3 +576,75 @@ async fn same_folder_message_id_collision_cannot_acknowledge_another_wake() {
         assert!(!s.server.flags("INBOX", a).unwrap().seen);
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_queued_wake_follows_the_uid_returned_after_a_refused_delete() {
+    let s = setup();
+    s.server.add_folder("Trash", Some(FolderRole::Trash));
+    s.server.add_folder("Work", None);
+    for path in ["INBOX", "Work"] {
+        let uid = s.server.deliver(path, path, "a@example.org", 100);
+        s.server.set_flags(path, uid, Flags { seen: true, ..Default::default() });
+    }
+    s.sync().await;
+    let work = folder_id(&s, "Work");
+    let first = s.first_inbox_message().id;
+    let second = s.store.list_messages(work, 1, 0).unwrap()[0].id;
+    s.store.snooze(&[first, second], 100).unwrap();
+    let due = s.store.take_due_snoozes(100).unwrap();
+    assert_eq!(due, [first, second]);
+
+    // The batch already knows both UIDs but is still opening the first mailbox.
+    let pool = s.pool();
+    s.server.slow_open(Some(Duration::from_secs(10)));
+    let wakes = pool.set_flags_many(&due, unread());
+    tokio::pin!(wakes);
+    assert!(futures::poll!(&mut wakes).is_pending());
+    s.server.slow_open(None);
+    s.server.refuse_folder_delete();
+    assert!(s.pool().delete_folder(work).await.is_err());
+    let returned = s.store.message_location(second).unwrap().uid;
+    assert_eq!(returned, 2);
+    assert_eq!(s.server.uids("Work"), [returned]);
+
+    assert!(wakes.await.error.is_none());
+    assert!(!s.server.flags("Work", returned).unwrap().seen);
+    assert!(s.store.pending_wakes(s.account.id).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_different_recipient_in_another_folder_cannot_confirm_a_wake() {
+    for bulk in [false, true] {
+        let s = setup();
+        s.server.add_folder("All", Some(FolderRole::All));
+        s.server.add_folder("Work", None);
+        for (path, recipient) in [("INBOX", "one@example.org"), ("Work", "two@example.org")] {
+            let raw = b"Message-ID: <collision@example.org>\r\n\r\nHello";
+            let uid = s.server.deliver_with_raw(path, "Notice", "a@example.org", 100, raw.to_vec());
+            s.server.set_recipient(path, uid, recipient);
+            s.server.set_flags(path, uid, Flags { seen: true, ..Default::default() });
+        }
+        s.sync().await;
+        let first = s.first_inbox_message();
+        let other = &s.store.list_messages(folder_id(&s, "Work"), 1, 0).unwrap()[0];
+        assert_eq!(first.message_id_header.as_deref(), Some("<collision@example.org>"));
+        assert_eq!(first.message_id_header, other.message_id_header);
+        s.store.snooze(&[first.id], 100).unwrap();
+        s.server.unreachable(true);
+        let due = s.store.take_due_snoozes(100).unwrap();
+        assert!(s.pool().set_flags_many(&due, unread()).await.error.is_some());
+        s.server.unreachable(false);
+
+        let pool = s.pool();
+        if bulk {
+            assert!(pool.set_flags_many(&[other.id], unread()).await.error.is_none());
+        } else {
+            pool.set_flags(other.id, unread()).await.unwrap();
+        }
+        assert!(!s.server.flags("Work", other.uid).unwrap().seen);
+        assert!(s.server.flags("INBOX", first.uid).unwrap().seen);
+        assert_eq!(s.store.pending_wakes(s.account.id).unwrap(), [first.id]);
+        assert!(pool.set_flags_many(&due, unread()).await.error.is_none());
+        assert!(!s.server.flags("INBOX", first.uid).unwrap().seen);
+    }
+}

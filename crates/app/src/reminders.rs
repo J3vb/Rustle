@@ -580,6 +580,27 @@ pub(crate) mod tests {
         list.iter().map(|r| r.title.as_str()).collect()
     }
 
+    #[test]
+    fn dense_repeats_keep_every_imminent_reminder() {
+        let (store, ..) = crate::calendar_state::tests::store_with_events();
+        add_event(
+            &store,
+            "dense",
+            "Check",
+            "20261130T090000",
+            "20261130T090500",
+            "RRULE:FREQ=MINUTELY;INTERVAL=5;COUNT=12096\r\n\
+             BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:PT0S\r\nEND:VALARM\r\n",
+        );
+        let start = at(1, 9, 0) - Duration::days(1);
+        let mut plan = Reminders::default();
+        plan.plan(find(&store, &BRUSSELS, start));
+        for minute in [0, 5, 10, 15] {
+            let at = start + Duration::minutes(minute);
+            assert_eq!(titles(&plan.tick(at)), ["Check"], "{at}");
+        }
+    }
+
     /// Review: "Reminders: VALARM is ignored today."
     #[test]
     fn a_reminder_shows_when_its_time_comes_and_only_once() {

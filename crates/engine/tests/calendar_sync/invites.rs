@@ -333,3 +333,64 @@ async fn a_reply_does_not_change_scheduling_for_another_meeting_in_the_same_file
     assert_eq!(s.server.event_file(WORK, file), Some(bundle));
     assert_eq!(s.server.calendar_writes(), 0);
 }
+
+#[tokio::test]
+async fn a_second_delivered_reply_does_not_hide_a_lost_calendar_acknowledgement() {
+    use rustle_calendar::Answer;
+    use rustle_engine::calendar::event_url;
+
+    let s = setup();
+    s.server.serve_calendars(HOME);
+    s.server.add_calendar(WORK, "Work");
+    s.sync_at(1000).await.unwrap();
+    let (mut written, confirm) = s.server.hold_next_calendar_put();
+    let handle = calendar_engine(&s);
+    for answer in [Answer::Accept, Answer::Decline] {
+        let id = queue(&s, &handle, "held", answer).await;
+        assert!(s.store.outbox_retry_now(id).unwrap());
+        handle.send(Command::SendOutbox);
+        assert!(matches!(next_event(&handle).await, Event::OutboxChanged));
+        assert!(matches!(next_event(&handle).await, Event::MessageSent { .. }));
+        if answer == Answer::Accept {
+            // Wait for the first PUT before sending the replacement.
+            tokio::time::timeout(Duration::from_secs(5), &mut written).await.unwrap().unwrap();
+        }
+    }
+    assert_eq!(s.server.sent().len(), 2);
+    let file = s.server.event_file(WORK, &event_url(WORK, "held")).unwrap();
+    assert!(file.contains("PARTSTAT=ACCEPTED"));
+    drop(confirm);
+    let first = calendar_result(&handle).await;
+    let events = handle.events.clone();
+    handle.shutdown();
+    let mut results = vec![first];
+    while let Ok(event) = events.try_recv() {
+        results.push(event);
+    }
+    assert!(results.iter().any(|e| matches!(e, Event::InviteAnswerNotWritten { .. })), "{results:?}");
+    assert_eq!(s.store.invite_answer(s.account.id, "held").unwrap().unwrap().answer, "declined");
+    assert!(s.store.delivered_calendar_replies().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_impossible_recurrence_id_cannot_decline_the_whole_series() {
+    use rustle_calendar::Answer;
+    use rustle_engine::calendar::write_invite_answer;
+
+    let s = setup();
+    s.server.serve_calendars(HOME);
+    s.server.add_calendar(WORK, "Work");
+    let file = "https://dav.example.org/cal/me/work/series.ics";
+    let request = invite("series");
+    let stored = request.replace("METHOD:REQUEST\r\n", "");
+    let stored = stored.replace("DTSTART:", "RRULE:FREQ=DAILY;COUNT=7\r\nDTSTART:");
+    s.server.put_event(WORK, file, &stored);
+    s.sync_at(1000).await.unwrap();
+    let broken = request.replace("DTSTART:", "RECURRENCE-ID:20260230T090000Z\r\nDTSTART:");
+    let account = s.account.id;
+    let result = write_invite_answer(&s.store, &s.server, s.creds.as_ref(), account, &broken, Answer::Decline).await;
+    assert_eq!(s.server.calendar_writes(), 0);
+    assert_eq!(s.server.event_file(WORK, file), Some(stored));
+    assert!(result.is_err());
+    assert!(rustle_calendar::read_invite(&broken).is_none());
+}

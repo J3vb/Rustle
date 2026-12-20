@@ -774,3 +774,50 @@ fn mixed_parts_keep_a_root_strike_inside_its_own_section() {
         }
     }
 }
+
+#[test]
+fn print_resolves_only_of_type_together_with_last_of_type() {
+    let html = r#"<style>.prijs:last-of-type{display:none}
+        .prijs:last-of-type:only-of-type{display:inline}
+        .prijs:last-of-type{display:none}</style>
+        <div><i>Due</i><span class=prijs>€42</span></div>
+        <div><span hidden>Preview</span><span class=prijs>Duplicate</span></div>"#;
+    let (page, _) = safe_page(html);
+    let print = print_page("Test", &[], Some(&page), "");
+    assert!(print.contains("€42") && !print.contains("Duplicate"), "{print}");
+}
+
+#[test]
+fn print_keeps_a_price_shifted_back_into_the_padding() {
+    let html = r#"<div style="height:0;overflow:hidden;padding-bottom:20px">
+        <div style="height:24px"></div>
+        <div style="height:16px;line-height:16px;position:relative;top:-24px">€42</div>
+        <div style="position:relative;top:-20px">Clipped preview</div></div>"#;
+    let (page, _) = safe_page(html);
+    let print = print_page("Test", &[], Some(&page), "");
+    assert!(print.contains("€42") && !print.contains("Clipped preview"), "{print}");
+}
+
+#[test]
+fn print_clips_each_top_aligned_flex_item_at_its_own_margin() {
+    let html = r#"<div style="display:flex;align-items:flex-start;height:0;overflow:hidden;padding-bottom:20px">
+        <span style="margin-top:24px">Discount code</span>
+        <span style="margin-top:2px;line-height:16px">Visible amount</span></div>"#;
+    let (page, _) = safe_page(html);
+    let print = print_page("Test", &[], Some(&page), "");
+    assert!(!print.contains("Discount code") && print.contains("Visible amount"), "{print}");
+}
+
+#[test]
+fn a_floated_price_stops_the_strike_on_screen_and_paper() {
+    let page = safe_parts(&[
+        r#"<p style="text-decoration:line-through">€90 <span style="float:right">€42</span></p>"#.into(),
+        r#"<p><span style="float:right">€18</span></p>"#.into(),
+    ]);
+    let print = print_page("Prices", &[], Some(&page.html), "");
+    for html in [&page.html, &print] {
+        assert!(html.contains(r#"<p style="text-decoration:line-through">€90 "#), "{html}");
+        assert!(html.contains(r#"<span style="display:inline-block">€42</span>"#), "{html}");
+        assert!(html.contains("<span>€18</span>"), "{html}");
+    }
+}

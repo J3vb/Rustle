@@ -277,3 +277,25 @@ fn a_merged_contact_uses_the_book_of_the_chosen_address(cx: &mut TestAppContext)
     let compose = compose_of(&view, cx).unwrap();
     assert_eq!(compose.read_with(cx, |c, _| c.sender().unwrap().account), work);
 }
+
+#[gpui::test]
+fn returning_to_contacts_keeps_the_selected_book_and_sender_for_a_shared_address(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let home = store.list_accounts().unwrap()[0].id;
+    let work = store.insert_account(&preset(Provider::Custom, "work@example.org", "Work")).unwrap();
+    store.upsert_folder(work, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+    let shared = ["team@example.org".into()];
+    store.upsert_contact(home, "c1", "e", "Ann Janssens", &shared).unwrap();
+    store.upsert_contact(work, "c2", "e", "Bob Peeters", &shared).unwrap();
+    let (view, _rec, cx) = open_with(cx, store);
+    cx.simulate_keystrokes("down ctrl-3 down");
+    assert_eq!(selected_contact(&view, cx).as_deref(), Some("Bob Peeters"));
+
+    cx.simulate_keystrokes("ctrl-1 ctrl-3 enter");
+    cx.run_until_parked();
+    let compose = compose_of(&view, cx).unwrap();
+    compose.read_with(cx, |c, cx| {
+        assert_eq!(c.sender().unwrap().account, work);
+        assert_eq!(c.to_text(cx), "Bob Peeters <team@example.org>");
+    });
+}

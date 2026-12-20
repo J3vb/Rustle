@@ -437,6 +437,27 @@ mod tests {
     }
 
     #[test]
+    fn moving_an_imported_floating_event_keeps_its_day_alarm_on_the_local_clock() {
+        let ics = "BEGIN:VCALENDAR\nPRODID:-//Other//Calendar//EN\nBEGIN:VEVENT\nUID:u\nSUMMARY:Visit\n\
+                   DTSTART:20260404T100000\nDTEND:20260404T110000\n\
+                   BEGIN:VALARM\nACTION:DISPLAY\nDESCRIPTION:Custom\nTRIGGER:-P1D\nEND:VALARM\n\
+                   END:VEVENT\nEND:VCALENDAR";
+        let from = d(2026, 4, 4);
+        let to = d(2026, 3, 29);
+        let mut form = FormValues::for_event(&read_occurrence(ics, from));
+        assert_eq!(form.reminder, Some(1440));
+        form.start_date = show_date(to);
+        form.end_date = show_date(to);
+        let fields = form.to_fields(&BRUSSELS, from).unwrap();
+        let saved = rustle_calendar::update_event_ics(ics, &fields, true, Utc::now());
+        assert!(saved.contains("DESCRIPTION:Custom"));
+        let moved = read_occurrence(&saved, to);
+        let prior = d(2026, 3, 28).and_hms_opt(10, 0, 0).unwrap();
+        assert_eq!(moved.reminders, [prior]);
+        assert_eq!(moved.reminder_utc, [BRUSSELS.to_utc(prior)]);
+    }
+
+    #[test]
     fn changing_only_a_floating_alarm_keeps_the_same_clock_time_on_the_previous_day() {
         for day in [d(2026, 3, 29), d(2026, 10, 25)] {
             let date = day.format("%Y%m%d");

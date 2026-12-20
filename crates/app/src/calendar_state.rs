@@ -551,6 +551,23 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_agenda_counts_dense_utc_repeats_from_local_midnight() {
+        let (store, work, _) = store_with_events();
+        let file = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:dense\r\nDTSTART:20261213T000000Z\r\n\
+                    RRULE:FREQ=MINUTELY;COUNT=2880\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        store.upsert_calendar_object(work, "https://x/work/dense.ics", "e", file).unwrap();
+        let day = d(2026, 12, 14);
+        let state = CalendarState::new(store, day, BRUSSELS);
+        let grid = state.day(day).iter().filter(|e| e.occurrence.uid == "dense").count();
+        assert_eq!(grid, 1440);
+        let agenda = state.agenda(day);
+        let mut times = agenda.iter().filter(|(_, o)| o.uid == "dense").map(|(_, o)| o.start);
+        let midnight = day.and_time(NaiveTime::MIN);
+        assert_eq!(times.next(), Some(midnight));
+        assert_eq!(times.next(), Some(midnight + Duration::minutes(1)));
+    }
+
+    #[test]
     fn the_agenda_lists_a_day_whatever_month_is_on_screen() {
         let (store, _, home) = store_with_events();
         let mut s = CalendarState::new(store, d(2026, 12, 12), BRUSSELS);

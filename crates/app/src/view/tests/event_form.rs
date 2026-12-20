@@ -222,6 +222,39 @@ fn an_event_shows_its_reminder_and_only_a_changed_one_is_sent(cx: &mut TestAppCo
 }
 
 #[gpui::test]
+fn reselecting_one_day_overrides_outlooks_exact_minutes(cx: &mut TestAppContext) {
+    use crate::calendar_state::{CalendarState, tests::store_with_events};
+    use rustle_calendar::DisplayZone;
+    use rustle_protocol::graph::{event_json, event_to_ics};
+
+    let (store, work, _) = store_with_events();
+    let original = serde_json::json!({
+        "id": "appointment", "subject": "Visit",
+        "start": {"dateTime": "2026-03-29T08:00:00"},
+        "end": {"dateTime": "2026-03-29T09:00:00"},
+        "isReminderOn": true, "reminderMinutesBeforeStart": 1440,
+    });
+    let ics = event_to_ics(&original).unwrap();
+    store.upsert_calendar_object(work, "appointment", "e", &ics).unwrap();
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 3, 29).unwrap();
+    let zone = DisplayZone::Zone(chrono_tz::Europe::Brussels);
+    let state = CalendarState::new(store.clone(), day, zone);
+    let event = state.day(day)[0].clone();
+    assert_eq!(event.occurrence.exact_reminder_minutes, Some(1440));
+    let (view, rec, cx) = open_with(cx, store);
+    view.update(cx, |v, cx| {
+        v.calendar.update(cx, |c, _| c.state = state);
+        v.open_event_form(crate::event_form::Target::Existing(Box::new(event)), cx);
+    });
+    cx.run_until_parked();
+    pick_reminder(cx, "event-reminder-15");
+    pick_reminder(cx, "event-reminder-1440");
+    let draft = save_event_form(&rec, cx);
+    let patch = event_json(&draft.fields, draft.change_times);
+    assert_eq!(patch["reminderMinutesBeforeStart"], 1380);
+}
+
+#[gpui::test]
 fn edit_and_delete_an_event(cx: &mut TestAppContext) {
     let (view, rec, cx) = open_calendar(cx);
     select_day(&view, cx, 24);

@@ -258,3 +258,53 @@ fn an_unreviewed_group_cannot_start_mail_until_its_address_is_confirmed(cx: &mut
     store.save_own_contact(Some(id), "Alex", &["new@example.org".into()], 2).unwrap();
     assert_eq!(store.groups().unwrap()[0].members[0].1, "new@example.org");
 }
+
+#[gpui::test]
+fn a_group_button_only_toggles_the_selected_card_when_two_contacts_share_an_address(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let shared = "team@example.org";
+    let ann = store.save_own_contact(None, "Ann", &[shared.into()], 1).unwrap();
+    store.save_own_contact(None, "Bob", &[shared.into(), "bob@example.org".into()], 2).unwrap();
+    let group = store.add_group("Team").unwrap().unwrap();
+    assert!(store.add_contact_to_group(group, ann, shared).unwrap());
+    let (view, _rec, cx) = open_with(cx, store.clone());
+    cx.simulate_keystrokes("ctrl-3");
+    cx.simulate_input("bob@example.org");
+    assert_eq!(selected_contact(&view, cx).as_deref(), Some("Bob"));
+
+    click(cx, "contact-group-0");
+    let groups = store.groups().unwrap();
+    assert_eq!(groups[0].members, [("Bob".into(), "bob@example.org".into()), ("Ann".into(), shared.into())]);
+    click(cx, "contact-group-0");
+    store.save_own_contact(Some(ann), "Ann", &["ann@example.org".into()], 3).unwrap();
+    assert_eq!(store.groups().unwrap()[0].members, [("Ann".into(), "ann@example.org".into())]);
+}
+
+#[gpui::test]
+fn the_contacts_filter_follows_local_additions_and_deletions_before_sync(cx: &mut TestAppContext) {
+    let store = crate::contacts_state::tests::store_with_people();
+    let (view, _rec, cx) = open_with(cx, store);
+    click(cx, "quick-contacts");
+    assert!(view.read_with(cx, |v, _| v.state.messages.is_empty()));
+
+    cx.simulate_keystrokes("ctrl-3");
+    click(cx, "contacts-new");
+    cx.simulate_input("Carl");
+    cx.simulate_keystrokes("tab");
+    cx.simulate_input("carl@example.org");
+    cx.simulate_keystrokes("enter ctrl-1");
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.screen, Screen::Mail);
+        assert!(v.state.quick_filter().contacts);
+        assert_eq!(v.state.messages.len(), 1);
+        assert_eq!(v.state.messages[0].subject, "Subject 3");
+    });
+
+    cx.simulate_keystrokes("ctrl-3");
+    click(cx, "contact-delete");
+    click(cx, "contact-delete");
+    cx.simulate_keystrokes("ctrl-1");
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |v, _| v.state.messages.is_empty()));
+}

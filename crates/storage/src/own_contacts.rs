@@ -577,4 +577,23 @@ mod tests {
         assert!(!s.add_to_group(g, "", "one-more@example.org").unwrap());
         assert!(s.add_to_group(g, "Renamed", "p0@example.org").unwrap(), "a member already in can still be renamed");
     }
+
+    #[test]
+    fn removing_a_legacy_group_member_uses_the_stored_unicode_spelling() {
+        let s = Store::open_in_memory().unwrap();
+        let group = s.add_group("Team").unwrap().unwrap();
+        let legacy = "team@mÜller.de";
+        s.conn()
+            .execute(
+                "INSERT INTO contact_group_members (group_id, email, needs_review) VALUES (?1, ?2, 1)",
+                params![group, legacy],
+            )
+            .unwrap();
+        assert!(s.add_to_group(group, "New", "team@müller.de").unwrap());
+        s.remove_from_group(group, legacy).unwrap();
+        let groups = s.groups().unwrap();
+        assert_eq!(groups[0].members, [("New".into(), "team@müller.de".into())]);
+        assert!(groups[0].unconfirmed.is_empty());
+        assert!(s.remove_from_group(group, "gone@example.org").is_err());
+    }
 }

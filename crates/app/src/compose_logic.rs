@@ -799,6 +799,18 @@ mod tests {
     }
 
     #[test]
+    fn address_comments_keep_both_recipients_in_sent_and_server_drafts() {
+        let seed = Seed::default();
+        for team in ["Team (Support @ HQ) <help@example.org>", "Team (Support, HQ) <help@example.org>"] {
+            let other = "other@example.org";
+            let typed = Typed { to: format!("{team}, {other}"), ..Default::default() };
+            assert_eq!(to_server_draft(&seed, &typed).to, [team, other]);
+            assert_eq!(to_draft(&seed, &typed).unwrap().to, [team, other]);
+            assert!(!is_address(&format!("{other} {team}")));
+        }
+    }
+
+    #[test]
     fn joined_addresses_cannot_hide_a_recipient() {
         assert!(!is_address("Anne <a@example.org> Bill <b@example.org>"));
         assert!(!is_address("\"Anne\" <a@example.org> \"Bill\" <b@example.org>"));
@@ -827,6 +839,17 @@ mod tests {
         let fwd = format!("FYI\n\n{FORWARD_LINE}\nSubject: plan\n\nThe plan is attached.");
         assert!(!mentions_attachment("Fwd: plan", &fwd, "something else"));
         assert!(!mentions_attachment("", "-- \nAttached Ltd.", ""));
+    }
+
+    #[test]
+    fn yearless_leap_day_can_fall_in_the_next_year() {
+        use chrono::{TimeZone, Utc};
+        let now = Utc.with_ymd_and_hms(2027, 3, 1, 12, 0, 0).unwrap();
+        let leap_day = Utc.with_ymd_and_hms(2028, 2, 29, 8, 0, 0).unwrap();
+        assert_eq!(parse_send_time("29/02/2028 08:00", &now), Ok(leap_day));
+        assert_eq!(parse_send_time("29/02 08:00", &now), Ok(leap_day));
+        assert_eq!(parse_send_time("29-02 08:00", &now), Ok(leap_day));
+        assert!(parse_send_time("29/02/2027 08:00", &now).is_err());
     }
 
     #[test]

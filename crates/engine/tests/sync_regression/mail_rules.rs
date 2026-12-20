@@ -493,3 +493,77 @@ async fn a_rule_waiting_for_flags_cannot_follow_a_replaced_destination() {
     assert_eq!(s.server.uids("INBOX"), [uid]);
     assert!(s.server.uids("Work").is_empty());
 }
+
+#[tokio::test]
+async fn a_failed_destination_check_keeps_later_rules_and_the_unread_notice() {
+    for changed in [true, false] {
+        let s = setup();
+        s.server.add_folder("Trash", Some(FolderRole::Trash));
+        s.sync().await;
+        let account = s.account.id;
+        let pool = s.pool();
+        let inbox = s.inbox().id;
+        let action = if changed { RuleAction::Trash } else { RuleAction::Move(folder_id(&s, "Trash")) };
+        rule(&s, RuleField::Subject, "offer", action);
+        rule(&s, RuleField::Subject, "offer", RuleAction::Flag);
+        if changed {
+            s.server.reset_uid_validity("Trash");
+        } else {
+            s.server.fail_folder(Some("Trash"));
+        }
+        let uid = s.server.deliver("INBOX", "Offer", "shop@example.org", 1);
+        let batch = pool.refresh_folders(account, &[inbox], &SyncOptions::default()).await.unwrap();
+        assert_eq!(batch.new_mail.len(), 1);
+        let (notices, report) = rustle_engine::rules::on_new_mail(&s.store, &pool, account, batch.new_mail).await;
+        assert!(report.moved.is_empty());
+        assert_eq!(s.server.uids("INBOX"), [uid]);
+        assert!(s.server.uids("Trash").is_empty());
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].message, s.first_inbox_message().id);
+        assert!(s.server.flags("INBOX", uid).unwrap().flagged);
+    }
+}
+
+#[tokio::test]
+async fn a_rejected_reconnect_does_not_consume_committed_inbox_arrivals() {
+    let s = setup();
+    s.server.add_folder("Work", None);
+    s.sync().await;
+    rule(&s, RuleField::Subject, "Invoice", RuleAction::Flag);
+    let uid = s.server.deliver("INBOX", "Invoice", "a@example.org", 1);
+    let server = s.server.clone();
+    s.server.after_next_uid_list(move || server.reject_login(true));
+    s.server.lose_connection_on("Sent", 1);
+    let err =
+        sync_account(&s.store, &s.server, s.creds.as_ref(), &s.account, &SyncOptions::default()).await.unwrap_err();
+    assert!(err.is_auth());
+    let saved = s.first_inbox_message().id;
+
+    // New sync options and pool, as after restarting and signing in again.
+    s.server.reject_login(false);
+    let arrivals = s.sync().await.new_mail;
+    let (notices, report) = rustle_engine::rules::on_new_mail(&s.store, &s.pool(), s.account.id, arrivals).await;
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].message, saved);
+    assert_eq!(report.acted, 1);
+    assert!(s.server.flags("INBOX", uid).unwrap().flagged);
+    assert!(s.sync().await.new_mail.is_empty());
+}
+
+#[tokio::test]
+async fn every_delivery_after_an_empty_sync_runs_rules_even_beyond_the_initial_window() {
+    let s = setup();
+    let opts = SyncOptions { initial_window: 2, ..Default::default() };
+    s.sync_with(&opts).await;
+    rule(&s, RuleField::Subject, "Invoice", RuleAction::Flag);
+    let first = s.server.deliver("INBOX", "Invoice", "a@example.org", 1);
+    s.server.deliver("INBOX", "Next", "a@example.org", 2);
+    s.server.deliver("INBOX", "Last", "a@example.org", 3);
+    let arrivals = s.sync_with(&opts).await.new_mail;
+    let (notices, report) = rustle_engine::rules::on_new_mail(&s.store, &s.pool(), s.account.id, arrivals).await;
+    assert!(s.server.flags("INBOX", first).unwrap().flagged);
+    assert_eq!(report.acted, 1);
+    assert_eq!(notices.len(), 3);
+    assert_eq!(s.store.older_on_server(s.inbox().id).unwrap(), 0);
+    assert!(s.sync_with(&opts).await.new_mail.is_empty());
+}

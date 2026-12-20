@@ -30,6 +30,23 @@ fn send_waits_once_when_the_text_mentions_a_missing_attachment(cx: &mut TestAppC
 }
 
 #[gpui::test]
+fn a_postscript_below_the_signature_can_trigger_the_attachment_warning(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let account = store.list_accounts().unwrap()[0].id;
+    store.set_signature(account, "Kind regards,\nJan").unwrap();
+    let (view, rec, cx) = open_with(cx, store);
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("anna@example.be");
+    let compose = compose_of(&view, cx).unwrap();
+    let signature = compose.read_with(cx, |c, cx| c.fields(cx).3);
+    let body = format!("Tot morgen!{signature}\n\nP.S. Zie bijlage.");
+    compose.update(cx, |c, cx| c.set_body_for_test(&body, cx));
+    cx.simulate_keystrokes("ctrl-enter");
+    assert!(rec.take().is_empty());
+    assert_eq!(compose.read_with(cx, |c, _| c.error.clone()).as_deref(), Some(FORGOT_ATTACHMENT));
+}
+
+#[gpui::test]
 fn a_second_send_goes_out_without_the_attachment(cx: &mut TestAppContext) {
     let (view, rec, cx) = open_with(cx, store_with_mail());
     cx.simulate_keystrokes("ctrl-n");

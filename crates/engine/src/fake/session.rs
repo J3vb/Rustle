@@ -423,6 +423,23 @@ impl MailSession for FakeSession {
         Ok(())
     }
 
+    async fn is_subscribed(&mut self, path: &str) -> Result<bool, EngineError> {
+        let mut st = self.state.lock().unwrap();
+        if std::mem::take(&mut st.refuse_lsub) {
+            return Err(st.failure("LSUB refused"));
+        }
+        Ok(st.subscriptions.contains(path))
+    }
+
+    async fn subscribe_folder(&mut self, path: &str) -> Result<(), EngineError> {
+        self.state.lock().unwrap().subscriptions.insert(path.into());
+        Ok(())
+    }
+
+    async fn unsubscribe_folder(&mut self, path: &str) {
+        self.state.lock().unwrap().subscriptions.remove(path);
+    }
+
     async fn delete_folder(&mut self, path: &str) -> Result<(), EngineError> {
         let mut st = self.state.lock().unwrap();
         if st.fail_actions || st.refuse_delete {

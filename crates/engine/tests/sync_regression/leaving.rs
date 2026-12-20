@@ -268,3 +268,31 @@ fn a_delete_that_fails_during_a_sync_comes_back_without_waiting_for_the_timer() 
     assert_eq!(subjects(&s), ["Delete me", "Keep"], "back after the sync that followed");
     handle.shutdown();
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_move_from_the_old_generation_does_not_hide_a_reused_uid() {
+    let s = setup();
+    s.server.add_folder("Work", None);
+    let uid = s.server.deliver("INBOX", "Old", "a@example.org", 1);
+    s.sync().await;
+    let opts = SyncOptions::default();
+    let pool = s.pool().with_leaving(opts.leaving.clone());
+    let ids = [s.first_inbox_message().id];
+    s.server.slow_open(Some(Duration::from_secs(10)));
+    let moving = pool.move_messages(&ids, folder_id(&s, "Work"));
+    tokio::pin!(moving);
+    assert!(futures::poll!(&mut moving).is_pending());
+    assert!(subjects(&s).is_empty());
+
+    s.server.slow_open(None);
+    s.server.expunge("INBOX", uid);
+    s.server.reset_uid_validity("INBOX");
+    assert_eq!(s.server.deliver("INBOX", "Replacement", "b@example.org", 2), uid);
+    s.server.deliver("INBOX", "Next", "c@example.org", 3);
+    s.sync_with(&opts).await;
+    assert!(moving.await.is_err());
+    s.sync_with(&opts).await;
+    assert!(s.server.uids("Work").is_empty());
+    assert_eq!(subjects(&s), ["Next", "Replacement"]);
+    assert_eq!(s.store.older_on_server(s.inbox().id).unwrap(), 0);
+}

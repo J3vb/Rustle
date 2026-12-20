@@ -239,6 +239,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unsubscribe_matches_unicode_case_in_delivery_aliases() {
+        let aliases = crate::compose_logic::parse_aliases("Info <info@müller.de>", "me@example.org").unwrap();
+        let delivered = [Address { name: None, email: "info@MÜLLER.de".into() }];
+        assert_eq!(delivery_alias(&aliases, &delivered, &[]), Some(aliases[0].clone()));
+        assert_eq!(delivery_alias(&aliases, &[], &delivered), Some(aliases[0].clone()));
+    }
+
+    #[test]
     fn unsubscribe_uses_only_configured_aliases_and_prefers_to_over_cc() {
         let addr = |email: &str| Address { name: None, email: email.to_string() };
         let aliases = [addr("shop@example.org"), addr("info@example.org")];
