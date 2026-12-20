@@ -714,9 +714,7 @@ fn a_stopped_undo_send_says_the_outbox_needs_attention(cx: &mut TestAppContext) 
     assert!(draft.undo_delay);
     let id = store.outbox_add(account, &draft, source.as_deref()).unwrap();
     // The durable first write succeeded; only starting the undo timer failed.
-    store
-        .outbox_failed(id, rustle_domain::OutboxState::Stopped, "The undo timer could not start.", 0)
-        .unwrap();
+    store.outbox_failed(id, rustle_domain::OutboxState::Stopped, "The undo timer could not start.", 0).unwrap();
     rec.events.try_send(Event::SendQueued { account, id }).unwrap();
     cx.run_until_parked();
 

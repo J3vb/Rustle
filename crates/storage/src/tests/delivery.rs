@@ -124,12 +124,13 @@ fn the_write_starting_undo_does_not_spend_its_five_seconds() {
         )
         .unwrap();
     }
-    let deadline = chrono::Utc::now().timestamp_millis() + 5_000;
-    let scheduled = OutgoingDraft { send_at: Some(deadline), ..outgoing("Scheduled") };
+    let scheduled_at = chrono::Utc::now().timestamp_millis() + 5_000;
+    let scheduled = OutgoingDraft { send_at: Some(scheduled_at), ..outgoing("Scheduled") };
     let scheduled_id = store.outbox_add(account, &scheduled, None).unwrap();
-    assert_eq!(store.outbox_get(scheduled_id).unwrap().unwrap().send_at, deadline);
+    assert_eq!(store.outbox_get(scheduled_id).unwrap().unwrap().send_at, scheduled_at);
 
-    let undo = OutgoingDraft { undo_delay: true, ..scheduled };
+    let deadline = chrono::Utc::now().timestamp_millis() + 5_000;
+    let undo = OutgoingDraft { send_at: Some(deadline), undo_delay: true, ..outgoing("Undo") };
     let id = store.outbox_add(account, &undo, None).unwrap();
     let returned = chrono::Utc::now().timestamp_millis();
     assert!(returned > deadline, "the release write really outlasted the original deadline");

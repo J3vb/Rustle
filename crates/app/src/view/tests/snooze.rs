@@ -254,7 +254,8 @@ fn back_now_uses_the_restored_snooze_after_uidvalidity_changes(cx: &mut TestAppC
 fn restored_snooze_shows_back_now_after_starting_with_an_empty_list(cx: &mut TestAppContext) {
     let store = store_with_mail();
     let account = store.list_accounts().unwrap()[0].id;
-    let inbox = store.list_folders(account).unwrap().into_iter().find(|f| f.role == Some(FolderRole::Inbox)).unwrap().id;
+    let folders = store.list_folders(account).unwrap();
+    let inbox = folders.into_iter().find(|f| f.role == Some(FolderRole::Inbox)).unwrap().id;
     store.set_uid_validity(inbox, 1).unwrap();
     let mut header = store_headers(1).remove(0);
     header.uid = 31;
