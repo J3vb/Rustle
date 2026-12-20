@@ -561,7 +561,7 @@ mod tests {
         editor.file_tokens.remove(1);
         store.save_draft_with_revision(Some(draft.id), draft.account, &editor, Some("removed")).unwrap();
 
-        let part = |name: &str, n| OutgoingAttachment { filename: name.into(), mime: "application/pdf".into(), data: vec![n] };
+        let part = |n: &str, b| OutgoingAttachment { filename: n.into(), mime: "application/pdf".into(), data: vec![b] };
         let parts = [part("original.pdf", 1), part("kept.pdf", 2), part("removed.pdf", 3)];
         let reopened = store.resume_draft(draft.id, |_| parts.to_vec()).unwrap().unwrap().content;
         assert_eq!(reopened.files, [keep]);
