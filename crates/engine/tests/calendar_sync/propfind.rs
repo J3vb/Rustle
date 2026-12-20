@@ -253,6 +253,8 @@ async fn incomplete_discovery_can_refresh_a_known_calendar_without_pruning_other
 
 #[tokio::test]
 async fn a_large_valid_interval_does_not_block_independent_caldav_changes() {
+    use rustle_calendar::{DisplayZone, expand_for_reminders, expand_with_status, parse};
+
     let s = setup();
     s.server.serve_calendars(HOME);
     s.server.add_calendar(WORK, "Work");
@@ -260,8 +262,13 @@ async fn a_large_valid_interval_does_not_block_independent_caldav_changes() {
     let meeting_url = format!("{WORK}meeting.ics");
     let removed_url = format!("{WORK}removed.ics");
     let weekly = |interval| {
-        ics("weekly", "Weekly check")
-            .replace("END:VEVENT", &format!("RRULE:FREQ=MINUTELY;INTERVAL={interval};COUNT=2\r\nEND:VEVENT"))
+        ics("weekly", "Weekly check").replace(
+            "END:VEVENT",
+            &format!(
+                "RRULE:FREQ=MINUTELY;INTERVAL={interval};COUNT=2\r\n\
+                 BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT15M\r\nEND:VALARM\r\nEND:VEVENT"
+            ),
+        )
     };
     s.server.put_event(WORK, &series_url, &weekly(1));
     s.server.put_event(WORK, &meeting_url, &ics("meeting", "Before"));
@@ -276,6 +283,25 @@ async fn a_large_valid_interval_does_not_block_independent_caldav_changes() {
     assert_eq!((report.failed, report.fetched, report.removed), (0, 2, 1));
     let id = s.work_id();
     assert_eq!(s.store.calendar_object(id, &meeting_url).unwrap().unwrap().1, revised);
-    assert_eq!(s.store.calendar_object(id, &series_url).unwrap().unwrap().1, weekly(10080));
+    let (_, stored) = s.store.calendar_object(id, &series_url).unwrap().unwrap();
+    assert_eq!(stored, weekly(10080));
     assert!(s.store.calendar_object(id, &removed_url).unwrap().is_none());
+
+    let events = parse(&stored);
+    let at = |day, hour, minute| {
+        chrono::NaiveDate::from_ymd_opt(2026, 12, day).unwrap().and_hms_opt(hour, minute, 0).unwrap()
+    };
+    let zone = DisplayZone::Zone("UTC".parse().unwrap());
+    let full = expand_with_status(&events, at(14, 0, 0), at(31, 0, 0), &zone);
+    assert!(!full.truncated);
+    let times: Vec<_> = full.occurrences.iter().map(|event| (event.start, event.reminders.as_slice())).collect();
+    assert_eq!(times, [(at(14, 9, 0), [at(14, 8, 45)].as_slice()), (at(21, 9, 0), [at(21, 8, 45)].as_slice())]);
+
+    let later = expand_with_status(&events, at(21, 8, 40), at(21, 10, 0), &zone);
+    assert!(!later.truncated);
+    assert_eq!(later.occurrences, full.occurrences[1..]);
+
+    let reminders = expand_for_reminders(&events, at(21, 8, 40), at(21, 10, 0), &zone);
+    assert!(!reminders.truncated);
+    assert_eq!(reminders.occurrences, full.occurrences[1..]);
 }

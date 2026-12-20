@@ -419,3 +419,48 @@ async fn a_completed_upload_preserves_the_latest_bytes_for_explicit_recovery() {
     assert_eq!(all_attachments(&raw).into_iter().map(|p| p.data).collect::<Vec<_>>(), [vec![1], vec![4], vec![3]]);
     assert_eq!(std::fs::read(moved).unwrap(), [4]);
 }
+
+#[tokio::test]
+async fn an_uploaded_forward_requires_review_of_a_missing_disk_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("note.pdf");
+    std::fs::write(&path, [2]).unwrap();
+    let f = Forward::queued(vec![path.clone()], vec!["first".into()]).await;
+    let store = &f.pool.store;
+    let [job] = store.server_draft_jobs(f.owner).unwrap().try_into().unwrap();
+    assert!(f.pool.apply_draft_job(f.owner, job).await.unwrap());
+    assert!(store.server_draft_jobs(f.owner).unwrap().is_empty());
+
+    let uploaded_parts = || {
+        let [uid] = f.server.uids("Drafts").try_into().unwrap();
+        all_attachments(&f.server.raw("Drafts", uid).unwrap())
+    };
+    let uploaded = uploaded_parts();
+    assert_eq!(uploaded.iter().map(|p| p.data.as_slice()).collect::<Vec<_>>(), [&[1][..], &[2][..]]);
+    assert_eq!(f.reopen(), f.content);
+
+    std::fs::write(&path, [3]).unwrap();
+    let moved = dir.path().join("moved.pdf");
+    std::fs::rename(&path, &moved).unwrap();
+    let mut opened = f.reopen();
+    assert_eq!(opened.files, [path], "the missing selection must still block Send");
+    assert_eq!(f.reopen(), opened);
+    assert!(f.pool.send(f.owner, outgoing(&opened)).await.unwrap_err().to_string().contains("note.pdf"));
+    assert!(f.server.sent().is_empty());
+
+    let choice = opened.file_placements.remove(0);
+    let copy = choice.older_copy.expect("the uploaded copy must be offered for review");
+    assert_eq!(store.draft_attachments(std::slice::from_ref(&copy)).unwrap(), uploaded[1..]);
+    opened.saved_attachments.insert(choice.saved_before, copy);
+    opened.files.clear();
+    opened.file_tokens.clear();
+    let reviewed = f.close(f.owner, opened, "reviewed").await.unwrap().unwrap();
+    assert!(f.pool.apply_draft_job(f.owner, reviewed).await.unwrap());
+    assert_eq!(uploaded_parts(), uploaded);
+    assert_eq!(std::fs::read(moved).unwrap(), [3]);
+
+    let reopened = f.reopen();
+    assert!(reopened.files.is_empty() && reopened.file_placements.is_empty());
+    assert_eq!(f.reopen(), reopened);
+    assert_eq!(f.pool.prepare_outgoing(f.owner, &outgoing(&reopened)).await.unwrap(), uploaded);
+}
