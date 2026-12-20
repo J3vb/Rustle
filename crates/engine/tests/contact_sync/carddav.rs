@@ -106,6 +106,10 @@ async fn serve(server: &TcpListener, book: &str, etag: &str, data: Option<&str>)
         <propstat><prop><resourcetype><collection/></resourcetype></prop>
          <status>HTTP/1.1 200 OK</status></propstat></response></multistatus>"#;
     dav::reply(server, "PROPFIND /empty/ ", "resourcetype", empty).await;
+    serve_book(server, book, etag, data).await;
+}
+
+async fn serve_book(server: &TcpListener, book: &str, etag: &str, data: Option<&str>) {
     let books = format!(
         r#"<multistatus xmlns="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav">
           <response><href>/home/</href><propstat><prop><resourcetype><collection/></resourcetype></prop>
@@ -205,4 +209,35 @@ async fn split_etags_preserve_the_suffix_and_detect_a_changed_card() {
         assert_eq!(s.suggested("test"), vec![email]);
         now += CONTACTS_EVERY_SECS;
     }
+}
+
+#[tokio::test]
+async fn incomplete_discovery_can_refresh_cached_contacts_without_deleting_other_books() {
+    let mut s = setup();
+    s.account.config.imap.host = "127.0.0.1".into();
+    s.account.config.auth = AuthKind::OAuth2;
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", server.local_addr().unwrap());
+    let backend = LoopbackBackend(format!("{origin}/discovery/"));
+    let id = s.account.id;
+    let source = format!("{origin}/home/book/1.vcf");
+    let other = format!("{origin}/other/book/2.vcf");
+    s.store.set_dav_endpoint(id, CARDDAV, Some(&format!("{origin}/home/")), 1000).unwrap();
+    s.store.upsert_contact(id, &source, "v1", "Test", &["old@example.org".into()]).unwrap();
+    s.store.upsert_contact(id, &other, "v1", "Other", &["other@example.org".into()]).unwrap();
+    let replies = tokio::spawn(async move {
+        let discovery = r#"<multistatus xmlns="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav">
+         <response><href>/discovery/</href><propstat><prop>
+          <c:addressbook-home-set><href>/home/</href><href/></c:addressbook-home-set>
+         </prop><status>HTTP/1.1 200 OK</status></propstat></response></multistatus>"#;
+        dav::reply(&server, "PROPFIND /discovery/ ", "addressbook-home-set", discovery).await;
+        serve_book(&server, BOOK, "v2", Some(NEW)).await;
+    });
+    let sync = sync_contacts_at(&s.store, &backend, &LoopbackLogin, &s.account, 1100);
+    let _ = tokio::time::timeout(Duration::from_secs(10), sync).await.unwrap();
+    let etags = s.store.contact_etags(id).unwrap();
+    assert_eq!(etags[&source], "v2");
+    assert_eq!(etags[&other], "v1");
+    assert_eq!(s.suggested("test"), ["new@example.org"]);
+    replies.await.unwrap();
 }

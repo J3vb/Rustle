@@ -23,6 +23,10 @@ async fn listing(server: &TcpListener, statuses: &str) {
         <propstat><prop><resourcetype><collection/></resourcetype></prop>
          <status>HTTP/1.1 200 OK</status></propstat></response></multistatus>"#;
     dav::reply(server, "PROPFIND /empty/ ", "resourcetype", empty).await;
+    home_listing(server, statuses).await;
+}
+
+async fn home_listing(server: &TcpListener, statuses: &str) {
     let xml = format!(
         r#"<multistatus xmlns="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
       <response><href>/home/</href><propstat><prop>
@@ -183,4 +187,66 @@ async fn a_moved_calendar_keeps_cached_events_until_its_new_home_is_read() {
     s.server.delete_event(MOVED, &moved_event);
     assert_eq!(s.sync_at(1400).await.unwrap().removed, 1);
     assert!(s.store.calendar_objects(moved_id).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_old_calendar_keeps_its_events_when_the_destination_report_fails() {
+    const HOME_B: &str = "https://dav.example.org/cal/other/";
+    const MOVED: &str = "https://dav.example.org/cal/other/work/";
+    let s = setup();
+    let original = ics("1", "Standup");
+    let file = format!("{WORK}1.ics");
+    s.server.serve_calendars(HOME);
+    s.server.add_calendar(WORK, "Work");
+    s.server.put_event(WORK, &file, &original);
+    s.sync_at(1000).await;
+    let before = s.work_events();
+    let tag = s.store.calendar_ctag(s.work_id()).unwrap();
+
+    // The old collection is still listed, but the meeting now lives under the second home.
+    s.server.serve_calendar_homes(&[HOME, HOME_B]);
+    s.server.delete_event(WORK, &file);
+    s.server.add_calendar(MOVED, "Work");
+    s.server.put_event(MOVED, &format!("{MOVED}1.ics"), &original);
+    s.server.break_calendar(MOVED, true);
+    assert_eq!(s.sync_at(1100).await.unwrap().failed, 1);
+    assert_eq!(s.work_events(), before);
+    assert_eq!(s.store.calendar_ctag(s.work_id()).unwrap(), tag);
+    s.server.break_calendar(MOVED, false);
+    let report = s.sync_at(1200).await.unwrap();
+    assert_eq!((report.fetched, report.removed), (1, 1));
+    assert!(s.work_events().is_empty());
+}
+
+#[tokio::test]
+async fn incomplete_discovery_can_refresh_a_known_calendar_without_pruning_other_homes() {
+    let mut s = setup();
+    s.account.config.imap.host = "127.0.0.1".into();
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", server.local_addr().unwrap());
+    let account = s.account.id;
+    let manual = rustle_engine::calendar::CALDAV_MANUAL;
+    s.store.set_dav_endpoint(account, manual, Some(&format!("{origin}/discovery/")), 1000).unwrap();
+    s.store.set_dav_endpoint(account, CALDAV, Some(&format!("{origin}/home/")), 1000).unwrap();
+    let id = s.store.upsert_calendar(account, &format!("{origin}/home/work/"), "Before", None).unwrap();
+    s.store.set_calendar_ctag(id, Some("c1")).unwrap();
+    let other = s.store.upsert_calendar(account, &format!("{origin}/other/work/"), "Other", None).unwrap();
+    let replies = tokio::spawn(async move {
+        let discovery = r#"<multistatus xmlns="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+         <response><href>/discovery/</href><propstat><prop>
+          <c:calendar-home-set><href>/home/</href><href/></c:calendar-home-set>
+         </prop><status>HTTP/1.1 200 OK</status></propstat></response></multistatus>"#;
+        dav::reply(&server, "PROPFIND /discovery/ ", "calendar-home-set", discovery).await;
+        let props = r#"<resourcetype><collection/><c:calendar/></resourcetype>
+          <displayname>Updated</displayname><getctag xmlns="http://calendarserver.org/ns/">c1</getctag>
+          <c:supported-calendar-component-set><c:comp name="VEVENT"/></c:supported-calendar-component-set>"#;
+        home_listing(&server, &successful(props)).await;
+    });
+    let sync = sync_calendars_at(&s.store, &ImapBackend, s.creds.as_ref(), &s.account, 1100);
+    let result = tokio::time::timeout(Duration::from_secs(10), sync).await.unwrap();
+    let calendars = s.store.list_calendars(account).unwrap();
+    assert!(calendars.iter().any(|c| c.id == id && c.name == "Updated"));
+    assert!(calendars.iter().any(|c| c.id == other));
+    assert!(result.unwrap().unwrap().failed > 0);
+    replies.await.unwrap();
 }
