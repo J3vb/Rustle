@@ -173,6 +173,7 @@ impl MailView {
 
     pub(super) fn detach_compose(&mut self, cx: &mut Context<Self>) -> Option<Entity<ComposeView>> {
         let compose = self.compose.take()?.into_view();
+        self.contacts.update(cx, |c, cx| c.set_write_blocked_by_draft(false, cx));
         self.pending_focus = Some(self.focus.clone());
         compose.update(cx, |c, cx| c.set_popped(true, cx));
         let sub =

@@ -76,32 +76,45 @@ impl ContactsState {
     /// Read everybody again (after a contact sync or new mail). The selected person stays selected.
     pub fn reload(&mut self) {
         let keep = self.selected().cloned();
+        let unselected = keep.is_none() && !self.shown.is_empty();
         self.people = self.store.contact_lists().unwrap_or_else(|e| {
             warn!(error = %e, "could not read the contacts");
             ContactLists::default()
         });
         self.refresh();
-        if let Some(old) = keep {
-            // Different people, even in one address book, can share every address.
+        if unselected {
+            self.selected = None;
+        }
+        let Some(old) = keep else { return };
+        if !old.sources.is_empty() {
+            self.restore_server_selection(&old);
+        } else {
             let same = |p: &Person| match old.own {
                 Some(id) => p.own == Some(id),
-                None => p.own.is_none() && p.books == old.books && p.emails == old.emails,
+                None => p.own.is_none() && p.books.is_empty() && p.emails == old.emails,
             };
             let matches = self.shown.iter().enumerate().filter(|(_, p)| same(p));
             if let Some((ix, _)) = matches.min_by_key(|(_, p)| p.name != old.name) {
                 self.selected = Some(ix);
-            } else if old.own.is_none() && !old.books.is_empty() {
-                // A sync can merge another card into the selected person. Only
-                // follow a unique row retaining all original books and addresses.
-                let mut joined = self.shown.iter().enumerate().filter(|(_, p)| {
-                    p.own.is_none()
-                        && old.books.iter().all(|book| p.books.contains(book))
-                        && old.emails.iter().all(|email| p.emails.contains(email))
-                });
-                if let (Some((ix, _)), None) = (joined.next(), joined.next()) {
-                    self.selected = Some(ix);
-                }
             }
+        }
+    }
+
+    fn restore_server_selection(&mut self, old: &Person) {
+        let overlaps = |p: &Person| p.sources.iter().any(|source| old.sources.contains(source));
+        if let Some(ix) = self.shown.iter().position(|p| old.sources.iter().all(|source| p.sources.contains(source))) {
+            self.selected = Some(ix);
+            return;
+        }
+
+        // A joined person can lose a card. Keep the remaining part only when the row is unique.
+        // If a filter hides the card, leave the list unselected so Enter cannot address another row.
+        let mut rows = self.shown.iter().enumerate().filter(|(_, p)| overlaps(p));
+        match (rows.next(), rows.next()) {
+            (Some((ix, _)), None) => self.selected = Some(ix),
+            (Some(_), Some(_)) => self.selected = None,
+            (None, _) if self.people.all.iter().any(overlaps) => self.selected = None,
+            _ => {}
         }
     }
 

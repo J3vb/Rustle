@@ -535,11 +535,9 @@ impl MailView {
                 cx.notify();
             }
             ContactsEvent::Write(to, account) => {
-                if this.compose.is_some() {
-                    this.contacts.update(cx, |c, cx| {
-                        c.own.error = Some("Close the open draft in Mail before writing a new message.".into());
-                        cx.notify();
-                    });
+                let blocked = this.compose.is_some();
+                this.contacts.update(cx, |c, cx| c.set_write_blocked_by_draft(blocked, cx));
+                if blocked {
                     return;
                 }
                 this.show_screen(Screen::Mail, cx);

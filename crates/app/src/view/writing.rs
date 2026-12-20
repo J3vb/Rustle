@@ -221,6 +221,7 @@ impl MailView {
 
     pub(super) fn close_compose(&mut self, cx: &mut Context<Self>) {
         self.compose = None;
+        self.contacts.update(cx, |c, cx| c.set_write_blocked_by_draft(false, cx));
         self.pending_focus = Some(self.focus.clone());
         self.refresh_drafts(cx);
         self.show_waiting_compose(cx);

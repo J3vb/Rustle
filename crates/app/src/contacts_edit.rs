@@ -3,7 +3,8 @@
 
 use gpui::prelude::*;
 use gpui::{
-    ClickEvent, Context, Entity, Focusable, FontWeight, KeyDownEvent, MouseButton, SharedString, Window, div, px,
+    ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton, SharedString, Window,
+    div, px,
 };
 use rustle_storage::vault::ContactEdits;
 use rustle_storage::{Group, Person, Store, clean_email};
@@ -199,6 +200,32 @@ impl ContactsView {
         changed(&form.name, &form.original_name) || changed(&form.emails, &form.original_emails)
     }
 
+    pub(crate) fn has_unsaved_group_input(&self, cx: &gpui::App) -> bool {
+        !self.own.new_group.read(cx).text().trim().is_empty()
+            || self.own.group().is_some() && !self.own.member.read(cx).text().trim().is_empty()
+    }
+
+    pub(crate) fn finish_edits_before_exit(&mut self, cx: &mut Context<Self>) -> Option<FocusHandle> {
+        let group_pending = self.has_unsaved_group_input(cx);
+        if self.has_unsaved_contact(cx) || group_pending && self.own.form.is_some() {
+            self.finish_contact_first(cx);
+            return self.own.form.as_ref().map(|form| form.name.focus_handle(cx));
+        }
+        if !group_pending {
+            return None;
+        }
+        self.own.naming_group = !self.own.new_group.read(cx).text().trim().is_empty();
+        let input = if self.own.naming_group {
+            &self.own.new_group
+        } else {
+            self.state.set_show(Show::Groups);
+            &self.own.member
+        };
+        self.own.error = Some("Press Enter to save the group input, or Esc to cancel it before closing.".into());
+        cx.notify();
+        Some(input.focus_handle(cx))
+    }
+
     /// Drop the form and clear the group inputs and their undo history even if sealing fails.
     pub(crate) fn take_contact_edits(
         &mut self,
@@ -211,10 +238,7 @@ impl ContactsView {
             let addresses = f.emails.read(cx).text().to_owned();
             (f.id, name, addresses)
         });
-        let mut new_group = String::new();
-        if self.own.naming_group {
-            new_group = self.own.new_group.read(cx).text().to_owned();
-        }
+        let new_group = self.own.new_group.read(cx).text().to_owned();
         let addr = self.own.member.read(cx).text();
         let member = self.own.group().filter(|_| !addr.is_empty()).map(|g| (g.id, g.name.clone(), addr.to_owned()));
         self.own.new_group.update(cx, |input, cx| input.set_text("", cx));
@@ -568,6 +592,7 @@ impl ContactsView {
             }
             "escape" => {
                 self.own.naming_group = false;
+                self.own.new_group.update(cx, |i, cx| i.set_text("", cx));
                 self.own.error = None;
                 window.focus(&self.search.focus_handle(cx), cx);
             }
@@ -599,7 +624,11 @@ impl ContactsView {
                 }
                 self.own.reload_groups(cx);
             }
-            "escape" => window.focus(&self.search.focus_handle(cx), cx),
+            "escape" => {
+                self.own.member.update(cx, |i, cx| i.set_text("", cx));
+                self.own.error = None;
+                window.focus(&self.search.focus_handle(cx), cx);
+            }
             _ => return,
         }
         cx.stop_propagation();

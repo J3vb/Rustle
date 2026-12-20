@@ -200,6 +200,18 @@ impl ContactsView {
         cx.notify();
     }
 
+    pub(crate) fn set_write_blocked_by_draft(&mut self, blocked: bool, cx: &mut Context<Self>) {
+        const CLOSE_DRAFT: &str = "Close the open draft in Mail before writing a new message.";
+        if blocked {
+            self.own.error = Some(CLOSE_DRAFT.into());
+        } else if self.own.error.as_deref() == Some(CLOSE_DRAFT) {
+            self.own.error = None;
+        } else {
+            return;
+        }
+        cx.notify();
+    }
+
     fn moved(&mut self, cx: &mut Context<Self>) {
         self.copied = None;
         self.own.error = None;
@@ -600,6 +612,7 @@ mod tests {
             name: "Ann".into(),
             emails: vec!["ann@example.net".into()],
             books: books.iter().map(|b| AccountId(*b)).collect(),
+            sources: Vec::new(),
             email_books: Vec::new(),
             entries,
             score: 0,

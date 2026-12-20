@@ -14,6 +14,7 @@ pub struct AboutUpdate {
     pub update: Update,
     pub check: UpdateCheck,
     pub unsaved_contact: bool,
+    pub unsaved_group_input: bool,
 }
 
 impl AboutUpdate {
@@ -23,6 +24,9 @@ impl AboutUpdate {
         match &self.update {
             Update::Ready { .. } if self.unsaved_contact => {
                 return ("Close Settings and save or cancel the contact before restarting.".into(), Theme::warn());
+            }
+            Update::Ready { .. } if self.unsaved_group_input => {
+                return ("Close Settings and save or cancel the group input before restarting.".into(), Theme::warn());
             }
             Update::Ready { version, .. } => {
                 return (format!("Rustle {version} is downloaded. Restart to finish."), Theme::accent());
@@ -54,7 +58,7 @@ impl AboutUpdate {
     /// The big button: what it says, and whether it does anything now.
     pub fn button(&self) -> (String, bool) {
         match &self.update {
-            Update::Ready { .. } => ("Restart now".into(), !self.unsaved_contact),
+            Update::Ready { .. } => ("Restart now".into(), !self.unsaved_contact && !self.unsaved_group_input),
             Update::Downloading(_) => ("Downloading…".into(), false),
             Update::Available(v) => (format!("Download {v}"), true),
             Update::None if self.check.checking => ("Checking…".into(), false),

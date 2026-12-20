@@ -75,14 +75,14 @@ impl MailView {
         ready
     }
 
-    /// Contacts have no autosave. Let the user save or cancel the live form
-    /// before an exit or an update. Locking has its own encrypted recovery path.
+    /// Give pending contact and group edits a chance to be saved before an exit or update.
     pub(super) fn contact_blocks_exit(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.reader || !self.contacts.read(cx).has_unsaved_contact(cx) {
+        if self.reader {
             return false;
         }
+        let Some(focus) = self.contacts.update(cx, |c, cx| c.finish_edits_before_exit(cx)) else { return false };
         self.show_screen(super::Screen::Contacts, cx);
-        self.contacts.update(cx, |c, cx| c.finish_contact_first(cx));
+        self.pending_focus = Some(focus);
         true
     }
 

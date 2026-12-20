@@ -100,6 +100,7 @@ impl MailView {
             update: self.state.update.clone(),
             check: self.state.update_check.clone(),
             unsaved_contact: !self.reader && self.contacts.read(cx).has_unsaved_contact(cx),
+            unsaved_group_input: !self.reader && self.contacts.read(cx).has_unsaved_group_input(cx),
         }
     }
 

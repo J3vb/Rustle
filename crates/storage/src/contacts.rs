@@ -107,6 +107,8 @@ pub struct Person {
     pub emails: Vec<String>,
     /// The accounts whose address book has this person. Empty: only seen in mail.
     pub books: Vec<AccountId>,
+    /// Original server card identifiers, retained across edits and when several cards join.
+    pub sources: Vec<(AccountId, String)>,
     /// For people in several books only. A shared address can occur in more than one book.
     pub email_books: Vec<(String, AccountId)>,
     /// How many address book entries were joined into this person (0: only seen in mail).
@@ -164,8 +166,8 @@ pub struct ContactLists {
 /// One entry of an address book, as stored.
 #[derive(Clone)]
 struct Card {
-    /// The account whose address book has it; `None` for a contact made in Rustle.
-    account: Option<AccountId>,
+    /// An account and provider card id; `None` for a contact made in Rustle.
+    source: Option<(AccountId, String)>,
     own: Option<i64>,
     name: String,
     emails: Vec<String>,
@@ -263,8 +265,9 @@ fn join_duplicates(cards: Vec<Card>) -> Vec<Person> {
         match place.get(&head) {
             Some(at) => {
                 let p = &mut people[*at];
-                if let Some(account) = card.account {
-                    p.add_book(account, &card.emails);
+                if let Some(source) = card.source {
+                    p.add_book(source.0, &card.emails);
+                    p.sources.push(source);
                 }
                 for email in card.emails {
                     if !p.emails.contains(&email) {
@@ -283,7 +286,8 @@ fn join_duplicates(cards: Vec<Card>) -> Vec<Person> {
                 people.push(Person {
                     name: card.name,
                     emails: card.emails,
-                    books: card.account.into_iter().collect(),
+                    books: card.source.iter().map(|(account, _)| *account).collect(),
+                    sources: card.source.into_iter().collect(),
                     email_books: Vec::new(),
                     entries: 1,
                     score: 0,
@@ -299,11 +303,11 @@ fn read_cards(conn: &rusqlite::Connection, account: Option<AccountId>) -> Result
     let mut cards: Vec<Card> = Vec::new();
     // Address books first, then the contacts made in Rustle (account NULL).
     let mut stmt = conn.prepare(
-        "SELECT 0, c.id, c.account_id, c.name, rustle_lower(e.email), e.rowid FROM contacts c
+        "SELECT 0, c.id, c.account_id, c.name, rustle_lower(e.email), e.rowid, c.source FROM contacts c
            JOIN contact_emails e ON e.contact_id = c.id
           WHERE ?1 IS NULL OR c.account_id = ?1
          UNION ALL
-         SELECT 1, o.id, NULL, o.name, rustle_lower(e.email), e.rowid FROM own_contacts o
+         SELECT 1, o.id, NULL, o.name, rustle_lower(e.email), e.rowid, NULL FROM own_contacts o
            JOIN own_contact_emails e ON e.contact_id = o.id
           WHERE ?1 IS NULL
          ORDER BY 1, 2, 6",
@@ -320,7 +324,7 @@ fn read_cards(conn: &rusqlite::Connection, account: Option<AccountId>) -> Result
                 }
             }
             _ => cards.push(Card {
-                account: account.map(AccountId),
+                source: account.zip(r.get::<_, Option<String>>(6)?).map(|(id, source)| (AccountId(id), source)),
                 own: (kind == 1).then_some(id),
                 name,
                 emails: vec![email],
@@ -368,6 +372,7 @@ fn all_people(conn: &rusqlite::Connection, cards: Vec<Card>) -> Result<Vec<Perso
                     name,
                     emails,
                     books: Vec::new(),
+                    sources: Vec::new(),
                     email_books: Vec::new(),
                     entries: 0,
                     score,
@@ -465,8 +470,8 @@ impl Store {
         let cards = read_cards(&conn, None)?;
         let mut by_account: HashMap<AccountId, Vec<Card>> = HashMap::new();
         for card in &cards {
-            if let Some(id) = card.account {
-                by_account.entry(id).or_default().push(card.clone());
+            if let Some((id, _)) = &card.source {
+                by_account.entry(*id).or_default().push(card.clone());
             }
         }
         let all = all_people(&conn, cards)?;

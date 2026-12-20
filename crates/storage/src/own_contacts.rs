@@ -99,6 +99,16 @@ fn update_memberships(tx: &rusqlite::Transaction<'_>, id: i64, name: &str, kept:
                                   WHERE contact_id = ?1 AND rustle_lower(email) = ?2)",
                 params![id, email, added[0]],
             )?;
+            // An upgraded group can contain several spellings following this same card.
+            // Keep one of those rows per group before moving it to the new address.
+            tx.execute(
+                "DELETE FROM contact_group_members WHERE contact_id = ?1 AND rustle_lower(email) = ?2
+                   AND (group_id, email) NOT IN (
+                       SELECT group_id, MIN(email) FROM contact_group_members
+                       WHERE contact_id = ?1 AND rustle_lower(email) = ?2 GROUP BY group_id
+                   )",
+                params![id, email],
+            )?;
             tx.execute(
                 "UPDATE contact_group_members SET email = ?3 WHERE contact_id = ?1 AND rustle_lower(email) = ?2",
                 params![id, email, added[0]],
