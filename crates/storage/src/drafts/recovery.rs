@@ -23,8 +23,9 @@ struct Layout {
     file_tokens: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     placements: Vec<FilePlacement>,
-    #[serde(default, skip_serializing)]
-    uploaded: u8,
+    // A previous upload means disk snapshots need review, including after offline recloses.
+    #[serde(default, rename = "uploaded", skip_serializing)]
+    review_disk: u8,
 }
 
 pub(super) fn layout(draft: &OutgoingDraft) -> Result<Option<String>> {
@@ -39,7 +40,7 @@ pub(super) fn layout(draft: &OutgoingDraft) -> Result<Option<String>> {
         selection: draft.file_selection,
         file_tokens: draft.file_tokens.clone(),
         placements: draft.file_placements.clone(),
-        uploaded: 0,
+        review_disk: 0,
     };
     serde_json::to_string(&layout).map(Some).map_err(|_| StoreError::InvalidInput("Invalid draft attachments."))
 }
@@ -295,10 +296,10 @@ fn recoverable(content: &DraftContent, parts: &[OutgoingAttachment], encoded: Op
             .collect();
         return Some(Recovery { disk: Vec::new(), choices });
     };
-    let uploaded = layout.uploaded == 1;
+    let review_disk = layout.review_disk == 1;
     let mut choices = layout.older_copies(content, first);
     let mut disk = layout.matching_files(content, first);
-    if uploaded {
+    if review_disk {
         // A path may have changed on disk since this copy reached the server.
         choices.append(&mut disk);
     }
@@ -423,14 +424,16 @@ impl Store {
                               json_extract(forward_layout, '$.uploaded') = 1 ELSE 0 END)
                     ) OR (local_only = 1 AND EXISTS (
                         SELECT 1 FROM server_draft_jobs WHERE retired_for = ?1 AND raw IS NOT NULL
-                    )) OR CASE WHEN json_valid(d.data) THEN
-                        json_extract(d.data, '$.attachments_from') IS NULL AND EXISTS (
-                            SELECT 1 FROM queued_server_drafts j
-                             WHERE j.account_id = coalesce(json_extract(d.data, '$.server_account'), d.account_id)
-                               AND j.token = json_extract(d.data, '$.server_token')
-                               AND j.raw IS NOT NULL AND (j.forward_layout IS NOT NULL OR d.upload_revision IS NOT NULL)
-                        )
-                    ELSE 0 END
+                    )) OR CASE WHEN json_valid(d.data) THEN EXISTS (
+                        SELECT 1 FROM queued_server_drafts j
+                         WHERE j.account_id = coalesce(json_extract(d.data, '$.server_account'), d.account_id)
+                           AND j.token = json_extract(d.data, '$.server_token')
+                           AND j.raw IS NOT NULL
+                           AND CASE WHEN json_extract(d.data, '$.attachments_from') IS NULL THEN
+                               j.forward_layout IS NOT NULL OR d.upload_revision IS NOT NULL
+                           WHEN json_valid(j.forward_layout) THEN json_extract(j.forward_layout, '$.uploaded') = 1
+                           ELSE 0 END
+                    ) ELSE 0 END
                  )",
                 [id.0],
                 super::read_row,

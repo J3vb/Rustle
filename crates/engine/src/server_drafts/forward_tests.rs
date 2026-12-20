@@ -457,6 +457,11 @@ async fn review_missing_disk_selection(remove_source: bool) {
     }
 
     std::fs::write(&path, [3]).unwrap();
+    let readable = f.reopen();
+    assert_eq!(readable.files, std::slice::from_ref(&path));
+    let current = f.pool.prepare_outgoing(f.owner, &outgoing(&readable)).await.unwrap();
+    assert_eq!(current[1].data, [3]);
+
     let moved = dir.path().join("moved.pdf");
     std::fs::rename(&path, &moved).unwrap();
     let mut opened = f.reopen();
@@ -484,15 +489,20 @@ async fn review_missing_disk_selection(remove_source: bool) {
 
 #[tokio::test]
 async fn an_uploaded_forward_still_requires_review_after_offline_recloses() {
-    review_after_offline_recloses(false).await;
+    review_after_offline_recloses(false, false).await;
 }
 
 #[tokio::test]
 async fn an_uploaded_forward_still_requires_review_after_offline_recloses_and_source_removal() {
-    review_after_offline_recloses(true).await;
+    review_after_offline_recloses(true, false).await;
 }
 
-async fn review_after_offline_recloses(remove_source: bool) {
+#[tokio::test]
+async fn closing_an_uploaded_forward_with_a_missing_file_still_requires_review_on_reopen() {
+    review_after_offline_recloses(false, true).await;
+}
+
+async fn review_after_offline_recloses(remove_source: bool, close_missing: bool) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("note.pdf");
     std::fs::write(&path, [2]).unwrap();
@@ -505,7 +515,7 @@ async fn review_after_offline_recloses(remove_source: bool) {
     let first_offline = f.close(f.owner, f.reopen(), "first-offline").await.unwrap().unwrap();
     let opened = f.reopen();
     assert_eq!(opened.attachments_from, f.content.attachments_from);
-    assert_eq!(opened.files, [path.clone()]);
+    assert_eq!(opened.files, std::slice::from_ref(&path));
     assert!(opened.file_placements.is_empty());
     let latest = f.close(f.owner, opened, "second-offline").await.unwrap().unwrap();
     assert!(store.server_draft_job(f.owner, first_offline).unwrap().is_none());
@@ -519,9 +529,16 @@ async fn review_after_offline_recloses(remove_source: bool) {
     }
     std::fs::write(&path, [4]).unwrap();
     std::fs::rename(&path, dir.path().join("moved.pdf")).unwrap();
+    if close_missing {
+        let opened = f.reopen();
+        assert_eq!(opened.files, std::slice::from_ref(&path));
+        // With the file missing, the compose window saves locally without queueing an upload.
+        store.save_draft_with_revision(Some(f.id), f.owner, &opened, Some("missing-file")).unwrap();
+    }
     let opened = f.reopen();
     assert_eq!(opened.files, [path], "an older disk snapshot must still require review");
-    let choice = opened.file_placements[0].older_copy.as_ref().expect("offer the retained copy for review");
+    let choice = opened.file_placements.first().and_then(|slot| slot.older_copy.as_ref());
+    let choice = choice.expect("offer the retained copy for review");
     let parts = store.draft_attachments(std::slice::from_ref(choice)).unwrap();
     assert_eq!(parts[0].data, [3]);
     assert!(f.pool.send(f.owner, outgoing(&opened)).await.is_err());

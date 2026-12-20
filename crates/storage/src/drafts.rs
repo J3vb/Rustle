@@ -207,17 +207,28 @@ fn queue_job(
     layout: Option<&str>,
     revision: Option<&str>,
 ) -> Result<Option<i64>> {
+    // Carry the review requirement before the new job releases the retained copy.
     Ok(conn
         .query_row(
-            "INSERT OR REPLACE INTO server_draft_jobs (account_id, token, raw, pending_forward, forward_layout)
-             SELECT id, ?2, ?3, ?4, ?5 FROM accounts WHERE id = ?1 AND NOT EXISTS (
-                SELECT 1 FROM server_draft_jobs WHERE account_id = ?1 AND token = ?2 AND retired_for IS NOT NULL
-             ) AND ((?3 IS NULL AND ?4 IS NULL) OR EXISTS (
-                SELECT 1 FROM drafts WHERE upload_revision IS ?6 AND CASE WHEN json_valid(data) THEN
-                    json_extract(data, '$.server_token') = ?2 AND
-                    coalesce(json_extract(data, '$.server_account'), account_id) = ?1
-                ELSE 0 END
-             )) RETURNING id",
+            "WITH owner AS (
+                 SELECT id FROM drafts WHERE upload_revision IS ?6 AND CASE WHEN json_valid(data) THEN
+                     json_extract(data, '$.server_token') = ?2 AND
+                     coalesce(json_extract(data, '$.server_account'), account_id) = ?1
+                 ELSE 0 END
+             ), previous_layouts AS (
+                 SELECT forward_layout FROM draft_forward_copies WHERE draft_id IN (SELECT id FROM owner)
+                 UNION ALL
+                 SELECT forward_layout FROM server_draft_jobs WHERE retired_for IN (SELECT id FROM owner)
+             )
+             INSERT OR REPLACE INTO server_draft_jobs (account_id, token, raw, pending_forward, forward_layout)
+             SELECT id, ?2, ?3, ?4, CASE WHEN ?5 IS NOT NULL AND EXISTS (
+                 SELECT 1 FROM previous_layouts WHERE CASE WHEN json_valid(forward_layout) THEN
+                     json_extract(forward_layout, '$.uploaded') = 1 ELSE 0 END
+             ) THEN json_set(?5, '$.uploaded', 1) ELSE ?5 END
+               FROM accounts WHERE id = ?1 AND NOT EXISTS (
+                 SELECT 1 FROM server_draft_jobs WHERE account_id = ?1 AND token = ?2 AND retired_for IS NOT NULL
+             ) AND ((?3 IS NULL AND ?4 IS NULL) OR EXISTS (SELECT 1 FROM owner))
+             RETURNING id",
             params![account.0, token, raw, pending, layout, revision],
             |r| r.get(0),
         )
