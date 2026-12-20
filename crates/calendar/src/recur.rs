@@ -545,10 +545,32 @@ pub struct Expansion {
 enum Selection {
     Grid,
     Earliest,
+    Agenda,
+}
+
+impl Selection {
+    fn limit(self, span: Duration) -> usize {
+        match self {
+            // The agenda counts every minute, including the repeated hour and
+            // earlier starts that may overlap midnight. Both window ends are inclusive.
+            Self::Agenda => {
+                let count = span.num_minutes() + 1;
+                count.clamp(BASE_WINDOW_LIMIT as i64, MAX_WINDOW_LIMIT as i64) as usize
+            }
+            Self::Grid | Self::Earliest => window_limit(span),
+        }
+    }
 }
 
 pub fn expand_with_status(events: &[VEvent], from: NaiveDateTime, to: NaiveDateTime, zone: &DisplayZone) -> Expansion {
     expand_selected(events, from, to, zone, Selection::Grid)
+}
+
+/// Expand a local day for the agenda, independently of the visible month.
+pub fn expand_day(events: &[VEvent], day: chrono::NaiveDate, zone: &DisplayZone) -> Expansion {
+    let from = day.and_time(NaiveTime::MIN);
+    let to = from.checked_add_signed(Duration::days(1)).unwrap_or(NaiveDateTime::MAX);
+    expand_selected(events, from, to, zone, Selection::Agenda)
 }
 
 /// A rolling plan needs consecutive upcoming reminders even when the full horizon cannot fit.
@@ -748,7 +770,7 @@ fn repeat(
     let rule_before = until.map_or(max_before, |u| u.min(max_before));
     // Each inverse-shifted window keeps its own quota. A long explicit PERIOD never
     // expands the rule's lookback or spends the quota needed for ordinary occurrences.
-    let mut explicit_slots: Vec<_> = windows.iter().map(|&(a, b)| window_limit(b - a)).collect();
+    let mut explicit_slots: Vec<_> = windows.iter().map(|&(a, b)| selection.limit(b - a)).collect();
     let (mut dates, mut truncated) = rule_dates(set.into_iter(), windows, rule_before, selection);
 
     // UNTIL limits RRULE only. Check each RDATE with its own end, including periods
@@ -779,7 +801,7 @@ fn rule_dates(
 ) -> (BTreeSet<DateTime<RTz>>, bool) {
     let first = windows.iter().map(|&(a, _)| a).min().unwrap_or(until);
     let first_only = match windows {
-        [(a, b)] if selection == Selection::Earliest => Some(window_limit(*b - *a)),
+        [(a, b)] if selection != Selection::Grid => Some(selection.limit(*b - *a)),
         [(a, b)] if window_limit(*b - *a) == BASE_WINDOW_LIMIT => Some(BASE_WINDOW_LIMIT),
         _ => None,
     };
@@ -807,8 +829,8 @@ fn rule_dates(
         let start = candidates.partition_point(|&dt| dt < after);
         let end = candidates.partition_point(|&dt| dt <= before);
         let times = &candidates[start..end];
-        let limit = window_limit(before - after);
-        if times.len() <= limit || selection == Selection::Earliest {
+        let limit = selection.limit(before - after);
+        if times.len() <= limit || selection != Selection::Grid {
             truncated |= times.len() > limit;
             dates.extend(times.iter().take(limit).copied());
         } else {

@@ -533,6 +533,20 @@ fn ten_minute_repeats_fill_the_december_grid_and_match_january_tenth() {
 }
 
 #[test]
+fn the_agenda_counts_both_passes_of_the_autumn_hour() {
+    let events = cal("BEGIN:VEVENT\nUID:m\nDTSTART:20261024T000000Z\nRRULE:FREQ=MINUTELY;COUNT=2880\nEND:VEVENT");
+    let midnight = at(2026, 10, 25, 0, 0);
+    let day = expand_day(&events, midnight.date(), &BRUSSELS);
+    assert!(!day.truncated);
+    assert_eq!(day.occurrences.len(), 25 * 60);
+    assert_eq!(day.occurrences.last().unwrap().start, at(2026, 10, 25, 23, 59));
+    let repeated = at(2026, 10, 25, 2, 30);
+    let mut starts = day.occurrences.iter().filter(|o| o.start == repeated).map(|o| o.utc_bounds.unwrap().0);
+    assert_eq!(starts.next(), BRUSSELS.to_utc(repeated));
+    assert_eq!(starts.next(), BRUSSELS.to_utc_latest(repeated));
+}
+
+#[test]
 fn dense_months_keep_both_ends_and_report_the_limit() {
     let from = at(2026, 11, 30, 0, 0);
     let to = at(2027, 1, 11, 0, 0);

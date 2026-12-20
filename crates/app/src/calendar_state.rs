@@ -222,7 +222,7 @@ impl CalendarState {
         }
         let mut list: Vec<(CalendarId, Occurrence)> = Vec::new();
         for (cal, events) in by_calendar {
-            for occ in rustle_calendar::expand(&events, from, to, &self.zone) {
+            for occ in rustle_calendar::expand_day(&events, day, &self.zone).occurrences {
                 // Ends exactly at midnight: belongs to the day before.
                 let last_moment = if occ.end > occ.start { occ.end - Duration::seconds(1) } else { occ.start };
                 if occ.start < to && last_moment >= from {
