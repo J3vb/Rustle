@@ -274,9 +274,12 @@ fn prune_for(dom: &RcDom, medium: &str) -> Resolved {
                 bounds.entry((name.ns.clone(), name.local.clone())).or_insert((count, count)).1 = count;
             }
         }
+        // Direct text starts in the content box. A top-only padding clip can
+        // still show an offset child, but it does not reach that text.
+        let text_visible = parent.visible && parent.clip.is_none_or(|clip| clip.end > 0.0);
         let mut position = 0;
         children.retain(|child| {
-            let NodeData::Element { name, attrs, .. } = &child.data else { return parent.visible };
+            let NodeData::Element { name, attrs, .. } = &child.data else { return text_visible };
             position += 1;
             let (first, last) = bounds[&(name.ns.clone(), name.local.clone())];
             let attrs = attrs.borrow();
