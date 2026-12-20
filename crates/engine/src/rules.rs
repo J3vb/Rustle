@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use rustle_domain::{
-    AccountId, FolderId, FolderRole, MessageId, MessageSummary, NewMail, Rule, RuleAction, actions_for,
+    AccountId, Folder, FolderId, FolderRole, MessageId, MessageSummary, NewMail, Rule, RuleAction, actions_for,
 };
 use rustle_storage::Store;
 use tracing::{info, warn};
@@ -80,13 +80,8 @@ fn active_rules(store: &Store, account: AccountId) -> rustle_storage::Result<Vec
 }
 
 /// Run the account's rules on a single batch of mail.
-async fn run(
-    pool: &SessionPool,
-    account: AccountId,
-    rules: &[Rule],
-    mail: &[MessageSummary],
-    manual: Option<&rustle_domain::Folder>,
-) -> RulesReport {
+async fn run(pool: &SessionPool, inbox: &Folder, rules: &[Rule], mail: &[MessageSummary]) -> RulesReport {
+    let account = inbox.account_id;
     if rules.is_empty() || mail.is_empty() {
         return RulesReport::default();
     }
@@ -142,11 +137,7 @@ async fn run(
         }
     }
     for (to, mut ids) in moves {
-        let result = match manual {
-            Some(folder) => pool.move_for_rule(folder, &mut ids, to).await,
-            None => pool.move_messages(&ids, to).await,
-        };
-        match result {
+        match pool.move_for_rule(inbox, &mut ids, to).await {
             Ok(_) if ids.is_empty() => continue,
             Ok(_) => {
                 succeeded.extend(ids.iter().copied());
@@ -185,31 +176,48 @@ pub async fn on_new_mail(
     account: AccountId,
     new: Vec<NewMail>,
 ) -> (Vec<NewMail>, RulesReport) {
-    let mut mail: Vec<MessageSummary> =
-        new.iter().filter_map(|n| store.message_summary(n.message).ok().flatten()).collect();
-    let unread: std::collections::HashSet<_> =
-        mail.iter().filter(|m| !m.flags.seen && !m.flags.deleted).map(|m| m.id).collect();
+    // A sync can merge arrivals from several folders. Keep each selection
+    // with its Inbox so both automatic and manual rules claim the same way.
     let automatic = active_rules(store, account).and_then(|rules| {
+        let mut batches = BTreeMap::<FolderId, Vec<MessageSummary>>::new();
         if !rules.is_empty() {
             let ambiguous = store.ambiguous_returns(account)?;
-            mail.retain(|m| !ambiguous.contains(&m.id));
+            for n in &new {
+                if !ambiguous.contains(&n.message)
+                    && let Ok(Some(m)) = store.message_summary(n.message)
+                    && m.folder_id == n.folder
+                {
+                    batches.entry(n.folder).or_default().push(m);
+                }
+            }
         }
-        Ok(rules)
+        Ok((rules, batches))
     });
-    let report = match automatic {
-        Ok(rules) => run(pool, account, &rules, &mail, None).await,
+    let mut report = RulesReport::default();
+    match automatic {
+        Ok((rules, batches)) => {
+            for (id, mail) in batches {
+                if let Ok(inbox) = store.folder(id)
+                    && inbox.account_id == account
+                    && inbox.role == Some(FolderRole::Inbox)
+                {
+                    report.include(run(pool, &inbox, &rules, &mail).await);
+                }
+            }
+        }
         Err(e) => {
             warn!(%account, error = %e, "could not read the mail rules");
-            RulesReport { error: Some(e.to_string()), ..Default::default() }
+            report.error = Some(e.to_string());
         }
-    };
+    }
+    // A row skipped by the claim can already be gone or moving elsewhere.
     let keep = new
         .into_iter()
         .filter(|n| {
-            unread.contains(&n.message)
-                && !report.moved.contains(&n.message)
+            !report.moved.contains(&n.message)
                 && !report.read.contains(&n.message)
                 && !report.failed.contains(&n.message)
+                && store.visible_unread_arrival(account, n).unwrap_or(false)
         })
         .collect();
     (keep, report)
@@ -240,7 +248,7 @@ pub async fn on_folder(store: &Store, pool: &SessionPool, folder: FolderId) -> R
             }
         };
         let Some(last) = mail.last() else { break };
-        report.include(run(pool, account, &rules, &mail, Some(&f)).await);
+        report.include(run(pool, &f, &rules, &mail).await);
         let Some(next) = last.uid.checked_sub(1) else { break };
         through = next;
         tokio::task::yield_now().await;

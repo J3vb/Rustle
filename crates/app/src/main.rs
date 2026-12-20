@@ -292,11 +292,12 @@ struct AfterLock {
     back: Option<Back>,
 }
 
-/// The lock passes on reminder ids and times, and encrypted drafts only when a save failed.
+/// The lock passes on reminder ids and times, and encrypted unsaved edits.
 #[derive(Clone)]
 struct Back {
     reminders: crate::reminders::KeptReminders,
     drafts: Vec<rustle_storage::vault::LockedDraft>,
+    contact: Option<rustle_storage::vault::LockedContact>,
 }
 
 /// The small window that asks for the unlock password; opens the mail window once it is right.
@@ -311,7 +312,7 @@ fn open_unlock(
 ) -> gpui::Task<anyhow::Result<gpui::WindowHandle<UnlockView>>> {
     let appearance = SettingsFile(Some(paths.config_dir.join("settings.json"))).load().appearance;
     theme::use_appearance(appearance, cx.window_appearance());
-    let recovering = after.back.as_ref().is_some_and(|back| !back.drafts.is_empty());
+    let recovering = after.back.as_ref().is_some_and(|back| !back.drafts.is_empty() || back.contact.is_some());
     if recovering {
         lock::begin_recovery(cx);
     }
@@ -426,6 +427,8 @@ fn open_main(
         bar.appears_transparent = view::OWN_TITLE_BAR;
     }
     cx.open_window(options, move |window, cx| {
+        let mut back = back;
+        let contact = back.as_mut().and_then(|kept| kept.contact.take());
         let view = cx.new(|cx| {
             let mut view = MailView::new(store, link::EngineLink::new(engine), logs.clone(), layout_file, cx);
             view.use_settings(settings_file, cx);
@@ -452,6 +455,9 @@ fn open_main(
             window.minimize_window();
         }
         window.focus(&view.read(cx).focus_handle_clone(), cx);
+        if let Some(contact) = contact {
+            view.update(cx, |v, cx| v.recover_contact(&contact, window, cx));
+        }
         FRONT.set(Some(window.window_handle()));
         notify::open_on_click(window, &view, cx);
         view::set_main_window(&view, cx);
@@ -475,7 +481,11 @@ fn open_main(
                 view::remove_taskbar_badge();
                 let stopping = view.update(cx, |v, _| v.take_engine_stopper());
                 view.update(cx, |v, _| v.save_layout_now());
-                let back = Some(Back { reminders: locked.reminders.clone(), drafts: locked.drafts.clone() });
+                let back = Some(Back {
+                    reminders: locked.reminders.clone(),
+                    drafts: locked.drafts.clone(),
+                    contact: locked.contact.clone(),
+                });
                 let after = AfterLock { not_kept: locked.not_kept.clone(), stopping, back };
                 // The unlock window opens first, so the app is never without a window. Without
                 // it the mail must not stay on screen: close Rustle instead.

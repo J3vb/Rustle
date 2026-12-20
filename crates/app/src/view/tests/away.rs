@@ -149,11 +149,21 @@ fn a_lock_says_what_it_could_not_keep(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn an_idle_lock_reports_unsaved_contact_changes_without_saving_or_exposing_them(cx: &mut TestAppContext) {
-    let (view, store, _rec, cx) = open_contacts(cx);
+    recover_contact_form(cx, false);
+}
+
+#[gpui::test]
+fn an_edited_contact_reopens_after_unlock_and_requires_an_explicit_save(cx: &mut TestAppContext) {
+    recover_contact_form(cx, true);
+}
+
+fn recover_contact_form(app: &mut TestAppContext, existing: bool) {
+    let security = security_with_password();
+    let (view, store, _rec, cx) = open_contacts(app);
     view.update(cx, |v, cx| {
         v.settings.lock_after_minutes = 5;
         v.away.away.probes = crate::away::Probes::NONE;
-        v.use_security(Some(security_with_password()), cx);
+        v.use_security(Some(security.clone()), cx);
     });
     let seen = Rc::new(RefCell::new(Vec::new()));
     let into = seen.clone();
@@ -161,9 +171,22 @@ fn an_idle_lock_reports_unsaved_contact_changes_without_saving_or_exposing_them(
 
     click(cx, "contacts-new");
     view.read_with(cx, |v, cx| assert!(!v.contacts.read(cx).has_unsaved_contact(cx)));
-    cx.simulate_input("Alex");
-    cx.simulate_keystrokes("tab");
-    cx.simulate_input("alex@example.org");
+    let original = if existing {
+        cx.simulate_input("Original");
+        cx.simulate_keystrokes("tab");
+        cx.simulate_input("alex@example.org");
+        click(cx, "contact-form-save");
+        let id = store.list_people().unwrap().iter().find_map(|p| p.own).unwrap();
+        click(cx, "contact-edit");
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("Alex");
+        Some(id)
+    } else {
+        cx.simulate_input("Alex");
+        cx.simulate_keystrokes("tab");
+        cx.simulate_input("alex@example.org");
+        None
+    };
     view.update(cx, |v, _| v.away.away.last_key = Instant::now() - Duration::from_secs(5 * 60 + 1));
     cx.executor().advance_clock(CHECK_EVERY);
     cx.run_until_parked();
@@ -171,8 +194,37 @@ fn an_idle_lock_reports_unsaved_contact_changes_without_saving_or_exposing_them(
     let seen = seen.borrow();
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].why, Why::Idle);
-    assert_eq!(seen[0].not_kept.as_deref(), Some("Not kept: unsaved contact changes."));
-    assert!(store.list_people().unwrap().iter().all(|p| p.own.is_none()));
+    assert!(seen[0].not_kept.as_deref().unwrap().contains("Contact changes are held in memory"));
+    assert!(!format!("{:?}", seen[0]).contains("Alex"));
+    let contact = seen[0].contact.as_ref().unwrap();
+    drop(view);
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+
+    let (view, _rec, cx) = open_with(app, store.clone());
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.use_security(Some(security), cx);
+            v.recover_contact(contact, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("contact-form").is_some());
+    view.read_with(cx, |v, cx| assert!(v.contacts.read(cx).has_unsaved_contact(cx)));
+    if let Some(id) = original {
+        assert_eq!(store.own_contact(id).unwrap().unwrap().0, "Original");
+    } else {
+        assert!(store.list_people().unwrap().iter().all(|p| p.own.is_none()));
+    }
+    click(cx, "contact-form-save");
+    let ids = store.list_people().unwrap().iter().filter_map(|p| p.own).collect::<Vec<_>>();
+    assert_eq!(ids.len(), 1);
+    if let Some(id) = original {
+        assert_eq!(ids[0], id);
+    }
+    let (name, emails) = store.own_contact(ids[0]).unwrap().unwrap();
+    assert_eq!(name, "Alex");
+    assert_eq!(emails, ["alex@example.org"]);
 }
 
 /// Setting a password in Settings turns locking on at once, without a restart.

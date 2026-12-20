@@ -53,6 +53,19 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Decide whether to notify after rules have waited for other actions.
+    pub fn visible_unread_arrival(&self, account: AccountId, mail: &rustle_domain::NewMail) -> Result<bool> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM messages m JOIN folders f ON m.folder_id = f.id
+             WHERE m.id = ?1 AND f.id = ?2 AND f.account_id = ?3 AND f.role = 'inbox'
+               AND (m.flags & 9) = 0
+               AND NOT EXISTS (SELECT 1 FROM pending_moves WHERE message_id = m.id)
+               AND NOT EXISTS (SELECT 1 FROM snoozed WHERE message_id = m.id))",
+        )?;
+        Ok(stmt.query_row(params![mail.message.0, mail.folder.0, account.0], |r| r.get(0))?)
+    }
+
     /// The account's rules, in the order they run.
     pub fn rules(&self, account: AccountId) -> Result<Vec<Rule>> {
         let conn = self.conn();

@@ -54,7 +54,8 @@ impl MailView {
                     return;
                 }
                 let previous: Vec<_> = view.reminders.showing.iter().map(|r| r.tag()).collect();
-                view.reminders.plan(found);
+                let instant = view.reminder_instant(cx);
+                view.reminders.plan_saved(found, view.state.store(), instant);
                 for tag in previous {
                     if view.reminders.by_tag(&tag).is_none() {
                         cx.dismiss_system_notification(&tag).detach();

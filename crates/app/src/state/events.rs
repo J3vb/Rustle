@@ -252,7 +252,7 @@ impl MailState {
                 };
             }
             Event::SendQueued { id, .. } => {
-                self.status = self.scheduled_status(*id).unwrap_or_else(|| Status::Ok("Sending…".into()));
+                self.status = self.scheduled_status(*id).unwrap_or_else(|| self.queued_status(*id, "Sending…"));
             }
             Event::OutboxChanged => {}
             Event::SendFailed { error, kept, .. } => {

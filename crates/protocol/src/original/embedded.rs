@@ -1,5 +1,6 @@
 //! An image-only alternative must be usable before it displaces readable text.
 
+use imagesize::ImageType;
 use markup5ever_rcdom::NodeData;
 
 struct Budget {
@@ -7,10 +8,11 @@ struct Budget {
     pixels: usize,
 }
 
-pub(super) fn has_picture(parts: &[String]) -> bool {
+pub(super) fn picture(parts: &[String]) -> Option<ImageType> {
     // All parts share a budget, even if the same data URL occurs repeatedly.
     let mut budget = Budget { encoded: 32 * 1024 * 1024, pixels: 25_000_000 };
-    parts
+    let mut candidate = None;
+    for img in parts
         .iter()
         .filter_map(|html| super::parse_html(html))
         .flat_map(|dom| super::print_rules::prune_screen(&dom).images)
@@ -19,10 +21,18 @@ pub(super) fn has_picture(parts: &[String]) -> bool {
             attrs.borrow().iter().any(|a| &*a.name.local == "src" && is_data_url(a.value.trim()))
         })
         .take(64)
-        .any(|img| {
-            let NodeData::Element { attrs, .. } = &img.data else { return false };
-            attrs.borrow().iter().any(|a| &*a.name.local == "src" && embedded_raster(a.value.trim(), &mut budget))
-        })
+    {
+        let NodeData::Element { attrs, .. } = &img.data else { continue };
+        let attrs = attrs.borrow();
+        let Some(src) = attrs.iter().find(|a| &*a.name.local == "src") else { continue };
+        if let Some(kind) = embedded_raster(src.value.trim(), &mut budget) {
+            if matches!(kind, ImageType::Png) {
+                return Some(kind);
+            }
+            candidate = Some(kind);
+        }
+    }
+    candidate
 }
 
 pub(super) fn is_data_url(src: &str) -> bool {
@@ -30,43 +40,68 @@ pub(super) fn is_data_url(src: &str) -> bool {
 }
 
 /// A declared MIME type alone can't make an image-only alternative readable.
-/// Check only local bytes. Stop as soon as one visible image is usable.
-fn embedded_raster(src: &str, budget: &mut Budget) -> bool {
+/// Check only local bytes. PNG is the only type we decode here.
+fn embedded_raster(src: &str, budget: &mut Budget) -> Option<ImageType> {
     use base64::Engine as _;
     use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
-    use imagesize::ImageType;
 
     let limit = crate::mime::MAX_INLINE_IMAGE_BYTES;
-    let Some((header, data)) = src.split_once(',') else { return false };
+    let (header, data) = src.split_once(',')?;
     if header.len() > 1024 || data.len() > limit.div_ceil(3) * 4 {
-        return false;
+        return None;
     }
     let header = header.to_ascii_lowercase();
     if !super::is_safe_raster_data_image(&format!("{header},")) {
-        return false;
+        return None;
     }
-    let Some(left) = budget.encoded.checked_sub(data.len()) else { return false };
-    budget.encoded = left;
+    budget.encoded = budget.encoded.checked_sub(data.len())?;
     let mut bytes = crate::mime::percent_decode_bytes(data);
     if header.ends_with(";base64") {
         bytes.retain(|b| !b.is_ascii_whitespace());
         let decoder = if bytes.ends_with(b"=") { STANDARD } else { STANDARD_NO_PAD };
-        let Ok(decoded) = decoder.decode(bytes) else { return false };
-        bytes = decoded;
+        bytes = decoder.decode(bytes).ok()?;
     }
     if bytes.len() > limit {
-        return false;
+        return None;
     }
     let mime = header.split(';').next().unwrap_or_default();
-    let matches_type = match imagesize::image_type(&bytes) {
-        Ok(ImageType::Png) => return mime == "data:image/png" && readable_png(&bytes, budget),
-        Ok(ImageType::Jpeg) => matches!(mime, "data:image/jpeg" | "data:image/jpg"),
-        Ok(ImageType::Gif) => mime == "data:image/gif",
-        Ok(ImageType::Webp) => mime == "data:image/webp",
-        Ok(ImageType::Bmp) => mime == "data:image/bmp",
+    let kind = imagesize::image_type(&bytes).ok()?;
+    let usable = match kind {
+        ImageType::Png => mime == "data:image/png" && readable_png(&bytes, budget),
+        ImageType::Jpeg => matches!(mime, "data:image/jpeg" | "data:image/jpg"),
+        ImageType::Gif => mime == "data:image/gif" && first_gif_frame(&bytes).is_some(),
+        ImageType::Webp => mime == "data:image/webp",
+        ImageType::Bmp => mime == "data:image/bmp",
         _ => false,
     };
-    matches_type && imagesize::blob_size(&bytes).is_ok_and(|s| s.width > 0 && s.height > 0)
+    (usable && imagesize::blob_size(&bytes).is_ok_and(|s| s.width > 0 && s.height > 0)).then_some(kind)
+}
+
+/// The logical screen size exists even in a GIF with no image. Skip palettes
+/// and extensions by length so a comma inside them cannot look like a frame.
+fn first_gif_frame(data: &[u8]) -> Option<&[u8]> {
+    let palette = |flags: u8| if flags & 0x80 == 0 { 0 } else { 6usize << (flags & 7) };
+    let mut rest = data.get(13 + palette(*data.get(10)?)..)?;
+    while rest.first() == Some(&0x21) {
+        rest = rest.get(2..)?;
+        loop {
+            let len = usize::from(*rest.first()?);
+            rest = rest.get(1 + len..)?;
+            if len == 0 {
+                break;
+            }
+        }
+    }
+    let descriptor = rest.get(..10)?;
+    if descriptor[0] != 0x2c || descriptor[5..7] == [0, 0] || descriptor[7..9] == [0, 0] {
+        return None;
+    }
+    let image = rest.get(10 + palette(descriptor[9])..)?;
+    let len = usize::from(*image.get(1)?);
+    if !(2..=8).contains(image.first()?) || len == 0 {
+        return None;
+    }
+    image.get(2..2 + len)
 }
 
 /// A complete header and trailer can still surround unusable IDAT bytes.

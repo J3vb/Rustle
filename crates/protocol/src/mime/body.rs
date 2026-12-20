@@ -49,7 +49,7 @@ pub(super) fn read(msg: &Message<'_>) -> (MessageBody, Option<Vec<String>>) {
     let mut body = from_lines(lines, has_html, attachment_list(msg));
     body.invite = invite_in(msg);
     // A ticket in a data URL can coexist with a better text alternative for quoting and search.
-    let keep_page = has_html || embedded && crate::original::has_embedded_picture(&page);
+    let keep_page = has_html || embedded && crate::original::keep_embedded_picture(&mut page, &body.text);
     (body, keep_page.then_some(page))
 }
 
@@ -183,6 +183,54 @@ mod tests {
         assert_eq!(opened.body.text, "Read this");
         let raw = alternative(&format!("<img src='{broken}'><img src='{PNG}'>"));
         assert!(open_mail(raw.as_bytes(), 0).original.is_some());
+    }
+
+    #[test]
+    fn gif_without_an_image_frame_leaves_the_readable_text_for_print() {
+        for src in [
+            "data:image/gif;base64,R0lGODlhKAAUAIAAAAAAAP///zs=",
+            // A comment containing a comma is not an image descriptor.
+            "data:image/gif;base64,R0lGODlhBAAEAIAAAAAAAP///yH+ASwAOw==",
+        ] {
+            let raw = alternative(&format!("<img src='{src}'>"));
+            let opened = open_mail(raw.as_bytes(), 0);
+            let page = opened.original.as_ref().map(|p| p.html.as_str());
+            let print = crate::original::print_page("Test", &[], page, &opened.body.text);
+            assert!(page.is_none() && print.contains("Read this"), "{src}");
+        }
+    }
+
+    #[test]
+    fn gif_ticket_keeps_the_escaped_text_alternative_alongside_it() {
+        let gif = "data:image/gif;base64,R0lGODlhBAAEAIAAAAAAAP///ywAAAAABAAEAAACDQTDEAxBMAxBMATDEAUAOw==";
+        let raw = alternative(&format!("<img src='{gif}'>")).replace("Read this", "Read <b>this</b>");
+        let opened = open_mail(raw.as_bytes(), 0);
+        let page = opened.original.unwrap();
+        assert!(page.pictures.is_empty());
+        let print = crate::original::print_page("Test", &[], Some(&page.html), &opened.body.text);
+        for html in [&page.html, &print] {
+            assert!(html.contains(gif) && html.contains("Read &lt;b&gt;this&lt;/b&gt;"), "{html}");
+            assert!(!html.contains("<b>this</b>"), "{html}");
+        }
+    }
+
+    #[test]
+    fn printing_a_ticket_does_not_restore_overridden_tiny_dimensions() {
+        for size in [
+            r#"width=1 style="width:200px""#,
+            r#"height=1 style="min-height:20px""#,
+            r#"width=1 height=2 class=ticket"#,
+        ] {
+            let html = format!("<style>.ticket{{width:200px;height:20px}}</style><img {size} src='{PNG}'>");
+            let opened = open_mail(alternative(&html).as_bytes(), 0);
+            let page = opened.original.unwrap();
+            let print = crate::original::print_page("Test", &[], Some(&page.html), &opened.body.text);
+            assert!(print.contains(PNG) && !print.contains("width=") && !print.contains("height="), "{print}");
+        }
+        let tracker = "<img width=1 style='width:200px' src='https://tracker.example/o.gif'>";
+        let (page, pictures) = crate::original::safe_page(tracker);
+        let print = crate::original::print_page("Test", &[], Some(&page), "");
+        assert!(pictures.is_empty() && print.contains(r#"width="1""#), "{print}");
     }
 
     #[test]

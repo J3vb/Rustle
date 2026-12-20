@@ -519,11 +519,7 @@ fn pixels(value: &str) -> Option<f64> {
         return Some(0.0);
     }
     let n = length(value)?;
-    if value.ends_with("pt") {
-        Some(n / 0.75)
-    } else {
-        value.ends_with("px").then_some(n)
-    }
+    if value.ends_with("pt") { Some(n / 0.75) } else { value.ends_with("px").then_some(n) }
 }
 
 fn declarations(css: &str) -> Declarations {

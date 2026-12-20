@@ -20,6 +20,7 @@ pub struct Locked {
     /// Snoozed and shown reminders, so they do not go off again after unlocking.
     pub reminders: crate::reminders::KeptReminders,
     pub drafts: Vec<rustle_storage::vault::LockedDraft>,
+    pub contact: Option<rustle_storage::vault::LockedContact>,
 }
 
 impl EventEmitter<Locked> for MailView {}
@@ -285,7 +286,13 @@ impl MailView {
                 });
             }
         }
-        let mut not_kept = self.not_kept(saved, cx);
+        let key = self.security.as_ref().map(|s| &s.key);
+        let (contact, lost_contact) = self.contacts.update(cx, |c, cx| c.take_contact_edits(key, cx));
+        let mut not_kept = self.not_kept(saved, lost_contact);
+        if contact.is_some() {
+            let note = "Contact changes are held in memory. Unlock before quitting to recover them.";
+            not_kept = Some(not_kept.map_or(note.to_string(), |n| format!("{n} {note}")));
+        }
         if saved {
             let note = "Your password was changed. Use the new password.";
             not_kept = Some(not_kept.map_or(note.to_string(), |n| format!("{n} {note}")));
@@ -307,7 +314,7 @@ impl MailView {
         }
         self.away.stopping = self.engine.stop_in_background();
         let reminders = self.reminders.keep_over_lock();
-        cx.emit(Locked { why, not_kept, reminders, drafts });
+        cx.emit(Locked { why, not_kept, reminders, drafts, contact });
     }
 
     fn keep_locked_drafts(&self, cx: &mut Context<Self>) -> (Vec<rustle_storage::vault::LockedDraft>, bool) {
@@ -327,6 +334,22 @@ impl MailView {
             }
         }
         (backups, lost)
+    }
+
+    pub fn recover_contact(
+        &mut self,
+        contact: &rustle_storage::vault::LockedContact,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(edits) = self.security.as_ref().and_then(|s| s.key.unlock_contact(contact).ok()) else {
+            self.state.status = crate::state::Status::Error("Could not recover unsaved contact changes.".into());
+            return cx.notify();
+        };
+        self.show_screen(super::Screen::Contacts, cx);
+        // Keep focus on the form rather than the contacts search box.
+        self.pending_focus = None;
+        self.contacts.update(cx, |c, cx| c.restore_contact_edits(edits, window, cx));
     }
 
     pub fn recover_drafts(&mut self, drafts: Vec<rustle_storage::vault::LockedDraft>, cx: &mut Context<Self>) {
@@ -393,7 +416,7 @@ impl MailView {
 
     /// Open forms whose content a lock throws away. Security comes first, so they do not
     /// hold the lock back, but the user is told. (A mail being written is kept as a draft.)
-    fn not_kept(&self, password_saved: bool, cx: &gpui::App) -> Option<String> {
+    fn not_kept(&self, password_saved: bool, lost_contact: bool) -> Option<String> {
         let mut lost = Vec::new();
         if self.event_form.is_some() {
             lost.push("the calendar event you were making or changing");
@@ -404,7 +427,7 @@ impl MailView {
         if self.folder_dialog.is_some() {
             lost.push("the folder name you were typing");
         }
-        if self.contacts.read(cx).has_unsaved_contact(cx) {
+        if lost_contact {
             lost.push("unsaved contact changes");
         }
         if self.password_dialog.is_some() && !password_saved {

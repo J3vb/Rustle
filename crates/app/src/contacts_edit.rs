@@ -198,6 +198,43 @@ impl ContactsView {
         changed(&form.name, &form.original_name) || changed(&form.emails, &form.original_emails)
     }
 
+    /// Drop the form and its input history, including when a backup fails.
+    pub(crate) fn take_contact_edits(
+        &mut self,
+        key: Option<&rustle_storage::DbKey>,
+        cx: &gpui::App,
+    ) -> (Option<rustle_storage::vault::LockedContact>, bool) {
+        let dirty = self.has_unsaved_contact(cx);
+        let Some(form) = self.own.form.take().filter(|_| dirty) else { return (None, false) };
+        let name = form.name.read(cx).text();
+        let addresses = form.emails.read(cx).text();
+        let saved = key.and_then(|key| key.lock_contact(form.id, name, addresses).ok());
+        let lost = saved.is_none();
+        (saved, lost)
+    }
+
+    pub(crate) fn restore_contact_edits(
+        &mut self,
+        edits: (Option<i64>, String, String),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (id, name, addresses) = edits;
+        self.open_form(id, window, cx);
+        if self.own.form.is_none() {
+            // Keep the text accessible even if the original contact is no longer available.
+            self.open_form(None, window, cx);
+        }
+        if let Some(form) = &mut self.own.form {
+            form.name.update(cx, |input, cx| input.set_text(name, cx));
+            form.emails.update(cx, |input, cx| input.set_text(addresses, cx));
+            if form.id != id {
+                form.error = Some("The original contact is unavailable. Save to create a new contact.".into());
+            }
+        }
+        cx.notify();
+    }
+
     pub(crate) fn finish_contact_first(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(form) = &mut self.own.form else { return false };
         form.error = Some("Save or cancel this contact first.".into());

@@ -347,3 +347,53 @@ async fn manual_rules_claim_only_available_rows_after_waiting_for_flags() {
         assert_eq!(s.store.count_messages(inbox.id).unwrap(), u32::from(pending));
     }
 }
+
+#[tokio::test]
+async fn automatic_rules_claim_only_available_arrivals_and_recheck_notices() {
+    for (pending, move_b) in [(false, true), (true, true), (false, false)] {
+        let s = setup();
+        s.server.add_folder("Archive", Some(FolderRole::Archive));
+        s.sync().await;
+        let inbox = s.inbox();
+        let archive = folder_id(&s, "Archive");
+        rule(&s, RuleField::Subject, "Sale", RuleAction::Move(archive));
+        let a = s.server.deliver("INBOX", "Sale A", "shop@example.org", 1);
+        let subject = if move_b { "Sale B" } else { "Invoice B" };
+        s.server.deliver("INBOX", subject, "shop@example.org", 2);
+        let arrivals = s.sync().await.new_mail;
+        assert_eq!(arrivals.len(), 2);
+        let b = s.first_inbox_message().id;
+
+        let pool = s.pool();
+        let flag = pool.start_flags(b, rustle_engine::FlagChange { flagged: Some(true), ..Default::default() });
+        let rules = rustle_engine::rules::on_new_mail(&s.store, &pool, s.account.id, arrivals);
+        let change = async {
+            let hidden = if pending {
+                Some(s.store.hide_for_move(inbox.id, inbox.uid_validity, &[a]).unwrap())
+            } else {
+                s.server.expunge("INBOX", a);
+                s.store.delete_uids(inbox.id, &[a]).unwrap();
+                None
+            };
+            pool.send_flags(flag).await.unwrap();
+            hidden
+        };
+        let ((notices, report), hidden) = tokio::join!(biased; rules, change);
+        assert_eq!(report.error, None);
+        assert!(report.failed.is_empty() && report.retry.is_empty());
+        assert_eq!(report.acted, usize::from(move_b));
+        if move_b {
+            assert!(notices.is_empty());
+            assert_eq!(report.moved, [b]);
+            assert_eq!(report.refresh, [archive]);
+            assert_eq!(s.server.uids("Archive"), [1]);
+            assert!(s.server.flags("Archive", 1).unwrap().flagged);
+        } else {
+            assert_eq!(notices.len(), 1);
+            assert_eq!(notices[0].message, b);
+            assert!(s.server.uids("Archive").is_empty());
+        }
+        drop(hidden);
+        assert!(s.sync().await.new_mail.is_empty());
+    }
+}

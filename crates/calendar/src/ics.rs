@@ -204,7 +204,15 @@ pub fn complete_calendar_file(ics: &str) -> bool {
     let mut event_count = 0;
     let lines = unfold(ics.trim_start_matches('\u{feff}'));
     for line in &lines {
-        let Some((name, value)) = name_and_value(line) else { continue };
+        let Some((name, params, value)) = split_line(line) else { continue };
+        // A missing end is optional. Silently losing a supplied end shortens
+        // the cached event, and losing a recurrence ID changes its identity.
+        if blocks.last().is_some_and(|kind| kind == "VEVENT")
+            && matches!(name.as_str(), "DTSTART" | "DTEND" | "RECURRENCE-ID")
+            && parse_time(value, &params).is_none()
+        {
+            return false;
+        }
         match name.as_str() {
             "BEGIN" => {
                 let kind = value.trim().to_ascii_uppercase();

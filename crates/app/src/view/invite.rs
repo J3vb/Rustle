@@ -153,12 +153,13 @@ impl MailView {
         // Only one send at a time can wait for admission to the Outbox across windows.
         let submitting = self.invite_confirm.submitting;
         match event {
-            Event::SendQueued { account, .. } if submitting == Some(*account) => {
+            Event::SendQueued { account, id } if submitting == Some(*account) => {
                 self.invite_confirm.submitting = None;
                 if self.reader {
+                    let queued = self.state.queued_status(*id, "Your answer was queued.");
                     for status in std::iter::once(&mut self.state.status).chain(&mut self.before_print) {
                         if matches!(status, Status::Ok(s) if s == ADDING_ANSWER) {
-                            *status = Status::Ok("Your answer was queued.".into());
+                            *status = queued.clone();
                         }
                     }
                 }

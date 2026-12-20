@@ -18,6 +18,8 @@ use rustle_storage::Store;
 mod invites;
 #[path = "calendar_sync/propfind.rs"]
 mod propfind;
+#[path = "calendar_sync/webcal_dates.rs"]
+mod webcal_dates;
 
 const HOME: &str = "https://dav.example.org/cal/me/";
 const WORK: &str = "https://dav.example.org/cal/me/work/";
@@ -752,22 +754,6 @@ fn web_subscriptions_do_not_report_a_successful_server_sync() {
     handle.send(Command::RemoveWebCalendar(web));
     assert_eq!(next(), Event::WebCalendarsChanged { account });
     handle.shutdown();
-}
-
-#[tokio::test]
-async fn an_unreadable_event_cannot_replace_the_last_good_web_calendar() {
-    use rustle_engine::webcal::{REFRESH_SECS, refresh, subscribe};
-    let s = setup();
-    let good = feed("Kerstmis");
-    s.server.serve_web(FEED, "text/calendar", &good);
-    let account = s.account.id;
-    let (id, _) = subscribe(&s.store, &s.server, account, FEED, 1000).await.unwrap();
-    let before = s.store.calendar_objects(id).unwrap();
-    let broken = String::from_utf8(good).unwrap().replace("20261225", "20260230");
-    s.server.serve_web(FEED, "text/calendar", broken.as_bytes());
-    assert!(!refresh(&s.store, &s.server, account, 1000 + REFRESH_SECS).await.unwrap());
-    assert_eq!(s.server.web_fetch_count(), 2);
-    assert_eq!(s.store.calendar_objects(id).unwrap(), before);
 }
 
 #[tokio::test]

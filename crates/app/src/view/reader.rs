@@ -317,7 +317,7 @@ impl MailView {
                 }
                 let queued = at
                     .and_then(|_| self.state.scheduled_status(*id))
-                    .unwrap_or_else(|| Status::Ok("Your message was queued.".into()));
+                    .unwrap_or_else(|| self.state.queued_status(*id, "Your message was queued."));
                 if let Some(previous) = &mut self.before_print
                     && !matches!(self.state.status, Status::Error(_))
                 {

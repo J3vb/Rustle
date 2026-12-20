@@ -17,8 +17,17 @@ use crate::mime::OriginalPage;
 mod embedded;
 mod print_rules;
 
-pub(crate) fn has_embedded_picture(parts: &[String]) -> bool {
-    embedded::has_picture(parts)
+/// Keep an image-only ticket. If its pixels could not be verified, keep the
+/// readable alternative too, isolated from the ticket's styles in its own part.
+pub(crate) fn keep_embedded_picture(parts: &mut Vec<String>, text: &str) -> bool {
+    match embedded::picture(parts) {
+        Some(imagesize::ImageType::Png) => true,
+        Some(_) => {
+            parts.push(format!("<pre>{}</pre>", escape(text)));
+            true
+        }
+        None => false,
+    }
 }
 
 /// Sent with the page. Even if something slipped through the cleaning: no scripts, no
@@ -330,6 +339,18 @@ fn cleaned(html: &str, view: View) -> Option<(RcDom, Vec<String>)> {
         }
         todo.extend(node.children.borrow().iter().rev().cloned().map(|c| (c, this_hidden)));
     }
+    // Only visible, non-tiny images reach this list. Once CSS is removed,
+    // a superseded width=1 must not shrink a local ticket back to a pixel.
+    for node in resolved.images {
+        let NodeData::Element { attrs, .. } = &node.data else { continue };
+        let mut attrs = attrs.borrow_mut();
+        if attrs.iter().any(|a| &*a.name.local == "src" && embedded::is_data_url(a.value.trim())) {
+            attrs.retain(|a| {
+                !matches!(&*a.name.local, "width" | "height")
+                    || !is_tiny_css_length(&a.value.trim_ascii().to_ascii_lowercase())
+            });
+        }
+    }
     // Preserve crossed-out prices and their inline boundaries with fixed declarations
     // after removing sender styles, so they cannot change another part or the header.
     for (node, style) in resolved.formatting {
@@ -588,7 +609,13 @@ fn find_css_paren(s: &str) -> Option<usize> {
 fn body_html(dom: &RcDom) -> String {
     let element = |node: &markup5ever_rcdom::Handle, tag: &str| matches!(&node.data, NodeData::Element { name, .. } if &*name.local == tag);
     let html = dom.document.children.borrow().iter().find(|n| element(n, "html")).cloned();
-    let body = html.and_then(|h| h.children.borrow().iter().find(|n| element(n, "body")).cloned());
+    let body = html.as_ref().and_then(|h| h.children.borrow().iter().find(|n| element(n, "body")).cloned());
+    // The part loses its html and body wrappers when joined. Preserve only
+    // the local strike already resolved by the cleaner on those two nodes.
+    let struck = html.iter().chain(&body).any(|node| {
+        let NodeData::Element { attrs, .. } = &node.data else { return false };
+        attrs.borrow().iter().any(|a| &*a.name.local == "style" && &*a.value == "text-decoration:line-through")
+    });
     let mut out = Vec::new();
     for child in body.map(|b| b.children.borrow().clone()).unwrap_or_default() {
         let handle: SerializableHandle = child.into();
@@ -601,7 +628,12 @@ fn body_html(dom: &RcDom) -> String {
             return String::new();
         }
     }
-    String::from_utf8(out).unwrap_or_default()
+    let content = String::from_utf8(out).unwrap_or_default();
+    if struck {
+        format!(r#"<div style="text-decoration:line-through">{content}</div>"#)
+    } else {
+        content
+    }
 }
 
 fn normalized_inline_style(attrs: &[html5ever::Attribute]) -> String {

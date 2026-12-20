@@ -70,7 +70,7 @@ impl MailView {
                 undo.ready.push((*id, name));
                 // The reader handles its own admission with or without an Undo delay.
                 if !self.reader {
-                    self.state.status = Status::Ok("Sending…".into());
+                    self.state.status = self.state.queued_status(*id, "Sending…");
                 }
                 let left = (until - chrono::Utc::now().timestamp_millis()).max(0) as u64;
                 let id = *id;

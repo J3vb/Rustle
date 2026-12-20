@@ -33,7 +33,9 @@ pub fn state_line(item: &OutboxItem) -> String {
 pub fn as_draft(item: &OutboxItem) -> DraftContent {
     let send_at = (item.send_at > 0).then_some(item.send_at);
     if let Some(source) = &item.source {
-        return DraftContent { send_at, ..source.clone() };
+        // The editor recorded the user's choice before the Undo timer was
+        // added to the outgoing mail. Send now can also clear the row's time.
+        return DraftContent { send_at: source.send_at.and(send_at), ..source.clone() };
     }
     let d = &item.draft;
     DraftContent {

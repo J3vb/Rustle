@@ -156,7 +156,7 @@ pub enum UnlockEvent {
     Unlocked(DbKey),
 }
 
-/// Failed saves live only in memory until the new mail window takes them back.
+/// Encrypted unsaved edits live only in memory until the new mail window takes them back.
 /// Ctrl+Q is global, including while the two windows are changing places.
 enum DraftRecovery {
     Opening,
@@ -258,7 +258,7 @@ impl UnlockView {
         let discard = button("unlock-discard", "Discard changes and quit", false);
         let discard = discard.on_click(cx.listener(|v, _, _, cx| {
             if v.confirm_quit && matches!(cx.try_global::<DraftRecovery>(), Some(DraftRecovery::Locked(_))) {
-                warn!("user chose to quit without recovering unsaved draft changes");
+                warn!("user chose to quit without recovering unsaved changes");
                 finish_recovery(cx);
                 cx.quit();
             }
@@ -269,7 +269,7 @@ impl UnlockView {
                 .flex_col()
                 .gap_2()
                 .text_color(Theme::error())
-                .child("Quitting will lose unsaved draft changes. Unlock to recover them.")
+                .child("Quitting will lose unsaved changes. Unlock to recover them.")
                 .child(div().flex().child(discard)),
         )
     }

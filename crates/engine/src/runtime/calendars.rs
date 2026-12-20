@@ -8,14 +8,7 @@ use tracing::{info, warn};
 
 use super::{Engine, Event};
 use crate::EngineError;
-
-/// Calendar writes can wait behind a sync. Keep the sender that passed validation
-/// with the queued choice, even after the outbox row has been sent.
-struct QueuedReply {
-    id: rustle_domain::OutboxId,
-    key: String,
-    sender: String,
-}
+use crate::calendar::QueuedReply;
 
 impl Engine {
     /// Per-account lock serializing calendar sync against SaveEvent/DeleteEvent/WriteInviteAnswer.
@@ -224,7 +217,7 @@ impl Engine {
                         account,
                         &invite,
                         answer,
-                        Some(&reply.sender),
+                        Some(&reply),
                     )
                     .await
                 }

@@ -2,21 +2,65 @@
 
 use super::*;
 
+fn graph_url(id: &str) -> String {
+    format!("https://graph.microsoft.com/v1.0/me/events/{id}")
+}
+
+fn save_graph(store: &Store, cal: CalendarId, id: &str, uid: &str, minutes: u32) {
+    let event = serde_json::json!({
+        "id": id, "iCalUId": uid, "subject": "Dentist", "isReminderOn": true,
+        "reminderMinutesBeforeStart": minutes,
+        "start": {"dateTime": "2026-12-14T09:00:00", "timeZone": "UTC"},
+        "end": {"dateTime": "2026-12-14T09:30:00", "timeZone": "UTC"}
+    });
+    let ics = rustle_protocol::graph::event_to_ics(&event).unwrap();
+    store.upsert_calendar_object(cal, &graph_url(id), "etag", &ics).unwrap();
+}
+
+#[test]
+fn successive_graph_identity_changes_keep_dismissal_and_snooze_after_restart() {
+    for snooze in [false, true] {
+        let (store, cal, _) = crate::calendar_state::tests::store_with_events();
+        let save = |id, uid, minutes| save_graph(&store, cal, id, uid, minutes);
+        let mut state = Reminders::default();
+        let now = utc_at(14, 9, 45);
+        let plan = |state: &mut Reminders, t| {
+            state.plan_saved(find(&store, &BRUSSELS, BRUSSELS.show(t)), &store, t);
+            state.tick_at(BRUSSELS.show(t), Some(t))
+        };
+        save("old", "meeting", 15);
+        let first = plan(&mut state, now);
+        assert_eq!(titles(&first), ["Dentist"]);
+        let until = now + Duration::minutes(SNOOZE_MINUTES);
+        if snooze {
+            state.snooze(&first[0].event, now.naive_utc());
+            let ids: Vec<_> = first[0].identities().collect();
+            store.snooze_reminders(&ids, until.timestamp()).unwrap();
+        } else {
+            let keys = state.dismiss(&first[0].event);
+            store.reminders_mark_done(&keys, now.timestamp()).unwrap();
+        }
+
+        store.delete_calendar_objects(cal, &[graph_url("old")]).unwrap();
+        save("new", "meeting", 15);
+        assert!(plan(&mut state, now + Duration::minutes(1)).is_empty());
+        save("new", "", 15);
+        let mut restarted = Reminders::with_done(store.reminders_done().unwrap());
+        restarted.restore_snoozes(store.reminder_snoozes().unwrap());
+        assert!(plan(&mut restarted, until - Duration::seconds(1)).is_empty());
+        if !snooze {
+            assert!(plan(&mut restarted, until).is_empty());
+            save("new", "", 5);
+        }
+        assert_eq!(titles(&plan(&mut restarted, until)), ["Dentist"]);
+    }
+}
+
 #[test]
 fn graph_identity_changes_keep_the_notice_actions_and_saved_decisions() {
     for (resource, uid) in [("old", ""), ("new", "meeting")] {
         let (store, cal, _) = crate::calendar_state::tests::store_with_events();
-        let url = |id: &str| format!("https://graph.microsoft.com/v1.0/me/events/{id}");
-        let save = |id: &str, uid: &str, minutes: u32| {
-            let event = serde_json::json!({
-                "id": id, "iCalUId": uid, "subject": "Dentist", "isReminderOn": true,
-                "reminderMinutesBeforeStart": minutes,
-                "start": {"dateTime": "2026-12-14T09:00:00", "timeZone": "UTC"},
-                "end": {"dateTime": "2026-12-14T09:30:00", "timeZone": "UTC"}
-            });
-            let ics = rustle_protocol::graph::event_to_ics(&event).unwrap();
-            store.upsert_calendar_object(cal, &url(id), "etag", &ics).unwrap();
-        };
+        let save = |id, uid, minutes| save_graph(&store, cal, id, uid, minutes);
         save("old", "meeting", 15);
         let now = at(14, 9, 45);
         let mut live = Reminders::default();
@@ -40,7 +84,7 @@ fn graph_identity_changes_keep_the_notice_actions_and_saved_decisions() {
         let mut snoozed = Reminders::default();
         snoozed.restore_snoozes(store.reminder_snoozes().unwrap());
 
-        store.delete_calendar_objects(cal, &[url("old")]).unwrap();
+        store.delete_calendar_objects(cal, &[graph_url("old")]).unwrap();
         save(resource, uid, 15);
         let later = at(14, 9, 47);
         let found = find(&store, &BRUSSELS, later);

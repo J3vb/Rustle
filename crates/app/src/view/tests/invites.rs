@@ -203,6 +203,31 @@ fn deleting_an_offline_reply_refreshes_the_open_invitation(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn deleting_an_offline_answer_clears_the_receipt_in_its_reader(cx: &mut TestAppContext) {
+    let store = store_with_invites();
+    let account = store.list_accounts().unwrap()[0].id;
+    let (view, rec, cx) = open_with(cx, store.clone());
+    open_first_with_body(&view, cx, &invite_mail("REQUEST", ""));
+    double_click(cx, "message-0");
+    let mut windows = own_windows(&view, cx);
+    let (_, reader, own) = &mut windows[0];
+    rec.take();
+    click(own, "invite-accept");
+    let commands = rec.take();
+    let [Command::WriteInviteAnswer { draft, .. }] = commands.as_slice() else { panic!("no reply") };
+    let choice = rustle_storage::InviteAnswer { answer: "accepted".into(), sequence: 1, answered_at: 20 };
+    let id = store.queue_invite_answer(account, draft, MEETING, &choice).unwrap().unwrap();
+    rec.events.try_send(Event::SendQueued { account, id }).unwrap();
+    cx.run_until_parked();
+    reader.read_with(own, |r, _| assert_eq!(r.state.status, Status::Ok("Your answer was queued.".into())));
+    click(cx, "outbox-button");
+    click(cx, "outbox-delete-0");
+    click(cx, "outbox-delete-0");
+    reader.read_with(own, |r, _| assert_eq!(r.state.status, Status::Idle));
+    assert!(own.debug_bounds("invite-accept").is_some());
+}
+
+#[gpui::test]
 fn a_changed_meeting_asks_again_and_cancelled_or_answer_mails_have_no_buttons(cx: &mut TestAppContext) {
     let store = store_with_invites();
     let account = store.list_accounts().unwrap()[0].id;

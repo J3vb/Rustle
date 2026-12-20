@@ -570,6 +570,7 @@ fn deleting_or_changing_a_scheduled_reply_clears_only_its_readers_status(cx: &mu
     click(cx, "outbox-edit-0");
     assert_eq!(store.outbox_count().unwrap(), 0);
     assert!(compose_of(&view, cx).is_some());
+    assert!(cx.debug_bounds("compose-scheduled").is_some(), "keep an explicit Send later choice");
     second.read_with(b, |r, _| assert_eq!(r.state.status, Status::Idle));
     assert!(b.debug_bounds("reader-status").is_none());
 }
@@ -595,7 +596,10 @@ fn deleting_a_reply_in_the_outbox_retires_only_its_readers_undo_button(cx: &mut 
         cx.run_until_parked();
         assert!(own.debug_bounds("undo-send").is_some());
     }
-    let [(_, _, first), (_, _, second)] = windows.as_mut_slice() else { panic!("expected two readers") };
+    let [(_, a, first), (_, b, second)] = windows.as_mut_slice() else { panic!("expected two readers") };
+    let queued = Status::Ok("Your message was queued.".into());
+    a.read_with(first, |r, _| assert_eq!(r.state.status, queued));
+    b.read_with(second, |r, _| assert_eq!(r.state.status, queued));
     click(cx, "outbox-button");
     click(cx, "outbox-delete-0");
     assert!(first.debug_bounds("undo-send").is_some(), "still awaiting confirmation");
@@ -603,6 +607,8 @@ fn deleting_a_reply_in_the_outbox_retires_only_its_readers_undo_button(cx: &mut 
     assert_eq!(store.outbox_count().unwrap(), 1);
     assert!(first.debug_bounds("undo-send").is_none());
     assert!(second.debug_bounds("undo-send").is_some());
+    a.read_with(first, |r, _| assert_eq!(r.state.status, Status::Idle));
+    b.read_with(second, |r, _| assert_eq!(r.state.status, queued));
     click(second, "undo-send-button");
     assert_eq!(store.outbox_count().unwrap(), 0);
     assert!(cx.debug_bounds("outbox-button").is_none());

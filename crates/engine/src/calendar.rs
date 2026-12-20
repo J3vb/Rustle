@@ -711,6 +711,13 @@ pub enum AnswerWritten {
     NotMatching,
 }
 
+/// Keep the sender and identity that passed validation even after SMTP delivery.
+pub(crate) struct QueuedReply {
+    pub id: rustle_domain::OutboxId,
+    pub key: String,
+    pub sender: String,
+}
+
 /// After an invitation answer went out by mail: put the same answer in the user's
 /// own calendar. Only for CalDAV servers other than Google's: Gmail and Outlook
 /// keep invitations in their own calendar and would send a second answer.
@@ -738,7 +745,7 @@ pub(crate) async fn write_invite_answer_as(
     account: AccountId,
     invite: &str,
     answer: Answer,
-    sender: Option<&str>,
+    reply: Option<&QueuedReply>,
 ) -> Result<AnswerWritten, EngineError> {
     let Some(inv) = rustle_calendar::read_invite(invite).filter(|i| i.method == rustle_calendar::Method::Request)
     else {
@@ -769,6 +776,12 @@ pub(crate) async fn write_invite_answer_as(
     }
     // Two copies can list both addresses. Only the sender chosen for this copy
     // may change its guest line. Recheck ownership after waiting for a sync.
+    let sender = reply.map(|r| r.sender.as_str());
+    // Calendar login can await a token refresh. Recheck just before either PUT.
+    let current = || match reply {
+        Some(r) => store.invite_reply_current(account, &r.key, r.id),
+        None => Ok(true),
+    };
     let selected = me.into_iter().find(|email| {
         sender.is_none_or(|s| email.eq_ignore_ascii_case(s.trim()))
             && inv.event.attendees.iter().any(|a| a.who.email.eq_ignore_ascii_case(email))
@@ -794,6 +807,9 @@ pub(crate) async fn write_invite_answer_as(
             return Ok(AnswerWritten::Skipped);
         };
         let (cal, dav) = open_calendar(store, backend, credentials, calendar).await?;
+        if !current()? {
+            return Ok(AnswerWritten::Skipped);
+        }
         let saved = match dav.put_ics(&url, &changed, Some(&etag)).await {
             Ok(s) => s,
             Err(e) => {
@@ -821,6 +837,9 @@ pub(crate) async fn write_invite_answer_as(
         return Ok(AnswerWritten::Skipped);
     };
     let (cal, dav) = open_calendar(store, backend, credentials, first.id).await?;
+    if !current()? {
+        return Ok(AnswerWritten::Skipped);
+    }
     let saved = match dav.put_ics(&event_url(&cal.url, &uid), &ics, None).await {
         Ok(s) => s,
         Err(e) => {
@@ -862,6 +881,9 @@ pub async fn delete_event(
     info!("event deleted");
     Ok(cal.account_id)
 }
+
+#[cfg(test)]
+mod invite_tests;
 
 #[cfg(test)]
 mod tests {

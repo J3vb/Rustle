@@ -711,3 +711,19 @@ fn crossed_out_price_does_not_cross_out_an_inline_block() {
         assert!(html.contains("<span>€18</span>"), "{html}");
     }
 }
+
+#[test]
+fn mixed_parts_keep_a_root_strike_inside_its_own_section() {
+    for old in [
+        "<body style='text-decoration:line-through'>Old 90</body>",
+        "<html style='text-decoration:line-through'><body>Old 90</body></html>",
+    ] {
+        let page = safe_parts(&[old.into(), "<p>New 42</p>".into()]);
+        let print = print_page("Test", &[], Some(&page.html), "");
+        for html in [&page.html, &print] {
+            assert!(html.contains(r#"<div style="text-decoration:line-through">Old 90</div>"#), "{html}");
+            assert!(html.contains("<section><p>New 42</p></section>"), "{html}");
+            assert_eq!(html.matches("line-through").count(), 1);
+        }
+    }
+}

@@ -269,6 +269,35 @@ fn undo_send_takes_the_message_back_into_the_compose_screen(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+fn changing_an_immediate_send_starts_a_fresh_undo_delay(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let (view, rec, cx) = open_with(cx, store.clone());
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("anna@example.be");
+    cx.simulate_keystrokes("ctrl-enter");
+    let first = queue_sent(&view, &rec, cx).send_at.unwrap();
+    assert!(cx.debug_bounds("undo-send").is_some());
+    view.read_with(cx, |v, _| assert_eq!(v.state.status, Status::Ok("Sending…".into())));
+
+    click(cx, "outbox-button");
+    click(cx, "outbox-edit-0");
+    assert!(cx.debug_bounds("undo-send").is_none());
+    assert!(cx.debug_bounds("compose-scheduled").is_none());
+    assert_eq!(store.list_drafts().unwrap()[0].content.send_at, None);
+    view.read_with(cx, |v, _| assert_eq!(v.state.status, Status::Ok("Ready".into())));
+
+    // Make the second deadline distinguishable without sleeping.
+    view.update(cx, |v, _| v.settings.undo_send_seconds = 20);
+    let before = chrono::Utc::now().timestamp_millis();
+    cx.simulate_keystrokes("ctrl-enter");
+    let next = queue_sent(&view, &rec, cx).send_at.unwrap();
+    assert!(next > first && next >= before + 20_000);
+    assert!(cx.debug_bounds("undo-send").is_some());
+    click(cx, "undo-send-button");
+    assert_eq!(store.outbox_count().unwrap(), 0);
+}
+
+#[gpui::test]
 fn two_accepted_sends_can_both_be_undone(cx: &mut TestAppContext) {
     let store = store_with_mail();
     let (view, rec, cx) = open_with(cx, store.clone());

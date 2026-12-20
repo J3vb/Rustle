@@ -337,17 +337,48 @@ impl Reminders {
         self.quiet.extend(kept.shown);
     }
 
-    /// Take a fresh list from the calendar. A line on screen leaves with its
-    /// event: when the event is over, was deleted or was moved.
+    #[cfg(test)]
     pub fn plan(&mut self, found: Vec<Reminder>) {
+        self.replan(found);
+    }
+
+    /// Keep a decision across successive Graph syncs even if first the resource ID
+    /// changes and then the iCalUId disappears. Only save newly learned aliases.
+    pub fn plan_saved(&mut self, found: Vec<Reminder>, store: &Store, now: DateTime<Utc>) {
+        let (keys, deadlines) = self.replan(found);
+        if let Err(e) = store.reminders_mark_done(&keys, now.timestamp()) {
+            warn!(error = %e, "could not save the new identifiers of dismissed reminders");
+        }
+        for (id, until) in deadlines {
+            if until > now.naive_utc()
+                && let Err(e) = store.snooze_reminder(&id, until.and_utc().timestamp())
+            {
+                warn!(error = %e, "could not save the new identifier of a snoozed reminder");
+            }
+        }
+    }
+
+    /// Take a fresh list from the calendar. A line on screen leaves with its
+    /// event when the event is over, was deleted or was moved.
+    fn replan(&mut self, found: Vec<Reminder>) -> (Vec<String>, HashMap<String, NaiveDateTime>) {
+        let mut keys = Vec::new();
+        let mut deadlines = HashMap::new();
         for r in &found {
             if let Some(legacy) = r.legacy_key() {
                 if self.done.contains(&legacy) || r.keys().any(|key| self.done.contains(&key)) {
-                    self.done.extend(r.keys());
+                    for key in r.keys() {
+                        if self.done.insert(key.clone()) {
+                            keys.push(key);
+                        }
+                    }
                 }
                 let until = r.identities().filter_map(|id| self.snoozed.get(id)).copied().max();
                 if let Some(until) = until {
-                    self.snoozed.extend(r.identities().map(|id| (id.to_string(), until)));
+                    for id in r.identities() {
+                        if self.snoozed.insert(id.to_string(), until) != Some(until) {
+                            deadlines.insert(id.to_string(), until);
+                        }
+                    }
                 }
             }
         }
@@ -363,6 +394,7 @@ impl Reminders {
             true
         });
         self.planned = found;
+        (keys, deadlines)
     }
 
     #[cfg(test)]
