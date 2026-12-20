@@ -282,3 +282,51 @@ impl Store {
         Ok(out)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use rustle_domain::{Address, FolderRole, MessageHeaders};
+
+    use super::*;
+    use crate::tests::sample_config;
+
+    #[test]
+    fn reading_legacy_label_copies_supersedes_an_offline_wake() {
+        for bulk in [false, true] {
+            let store = Store::open_in_memory().unwrap();
+            let account = store.insert_account(&sample_config("me@example.org")).unwrap();
+            let inbox = store.upsert_folder(account, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+            let all = store.upsert_folder(account, "All", Some("/"), Some(FolderRole::All)).unwrap();
+            let header = MessageHeaders {
+                uid: 1,
+                subject: "Old delivery".into(),
+                from: Some(Address { name: None, email: "sender@example.org".into() }),
+                to: Vec::new(),
+                cc: Vec::new(),
+                date: 100,
+                flags: Flags::default(),
+                size: 1024,
+                message_id_header: Some("<old@example.org>".into()),
+                has_attachments: false,
+                references: Vec::new(),
+            };
+            let inbox_id = store.upsert_messages(inbox, std::slice::from_ref(&header)).unwrap()[0].1;
+            let all_id = store.upsert_messages(all, std::slice::from_ref(&header)).unwrap()[0].1;
+            // The state left by migration 62 for headers already cached before Cc was stored.
+            store.conn().execute("UPDATE messages SET cc_json = NULL", []).unwrap();
+            let second = MessageHeaders { uid: 2, message_id_header: Some("<second@example.org>".into()), ..header };
+            let second_id = store.upsert_messages(all, &[second]).unwrap()[0].1;
+            store.snooze(&[inbox_id], 500).unwrap();
+            assert_eq!(store.take_due_snoozes(500).unwrap(), [inbox_id]);
+            assert!(store.has_pending_wake(inbox_id).unwrap());
+
+            let ids = if bulk { vec![all_id, second_id] } else { vec![all_id] };
+            store.apply_label_flags(&ids, 2, 0).unwrap();
+            assert!(store.has_pending_wake(inbox_id).unwrap(), "starring does not supersede a wake");
+            store.apply_label_flags(&ids, 1, 0).unwrap();
+
+            assert!(store.message_flags(inbox_id).unwrap().seen);
+            assert!(store.pending_wakes(account).unwrap().is_empty());
+        }
+    }
+}

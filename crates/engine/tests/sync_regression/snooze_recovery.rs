@@ -180,3 +180,119 @@ async fn a_missing_message_id_does_not_allow_guessing_between_copies() {
     assert!(s.store.take_due_snoozes(500).unwrap().is_empty());
     assert_eq!(s.store.count_messages(s.inbox().id).unwrap(), 2);
 }
+
+#[tokio::test]
+async fn replacing_a_timer_mid_rebuild_prevents_the_old_timer_from_returning() {
+    let s = setup();
+    s.server.add_folder("Work", None);
+    for date in 1..=2499 {
+        s.server.deliver("Work", "Old mail", "a@example.org", date);
+    }
+    let untouched = s.server.deliver_without_id("Work", "Unchanged timer", "a@example.org", 2500);
+    let replaced = s.server.deliver_without_id("Work", "Replaced timer", "a@example.org", 2501);
+    s.sync().await;
+    let folder = folder_id(&s, "Work");
+    let mails = s.store.list_messages(folder, 2, 0).unwrap();
+    let ids: Vec<_> = mails.iter().map(|m| m.id).collect();
+    s.store.snooze(&ids, 500).unwrap();
+
+    s.server.reset_uid_validity("Work");
+    s.sync().await;
+    assert_eq!(s.store.count_messages(folder).unwrap(), 2500);
+    assert!(s.store.has_pending_folder_actions(folder).unwrap());
+    let rebuilt = s.store.list_messages(folder, 2, 0).unwrap();
+    let row = rebuilt.iter().find(|m| m.uid == replaced).unwrap();
+    assert!(row.message_id_header.is_none());
+    assert!(!ids.contains(&row.id));
+
+    s.store.snooze(&[row.id], 1000).unwrap();
+    assert_eq!(s.store.unsnooze_row(row, 1000).unwrap(), Some(row.id));
+    s.sync().await;
+
+    assert!(!s.store.has_pending_folder_actions(folder).unwrap());
+    assert_eq!(s.store.message_folder_and_snooze(row.id).unwrap(), Some((folder, false)));
+    let (control, until) = s.store.snoozed().unwrap().remove(0);
+    assert_eq!((control.uid, until), (untouched, 500));
+}
+
+async fn recover_across_a_page_boundary(wake: bool) {
+    let s = setup();
+    let duplicate = |body: &str| {
+        let raw = format!(
+            "From: sender@example.org\r\nTo: me@example.com\r\nCc: audit@example.org\r\n\
+             Subject: Copy\r\nMessage-ID: <copy@example.org>\r\n\r\n{body}\r\n"
+        );
+        let uid = s.server.deliver_with_raw("INBOX", "Copy", "sender@example.org", 100, raw.into_bytes());
+        s.server.set_flags("INBOX", uid, Flags { seen: true, ..Default::default() });
+        uid
+    };
+    let original = duplicate("Body A");
+    s.sync().await;
+    let old = s.first_inbox_message().id;
+    s.store.snooze(&[old], 500).unwrap();
+    if wake {
+        assert_eq!(s.store.take_due_snoozes(500).unwrap(), [old]);
+    }
+    // A lands below the initial and extra recovery pages, B in the first page.
+    for date in 101..=2599 {
+        s.server.deliver("INBOX", "Other mail", "a@example.org", date);
+    }
+    let other = duplicate("Body B");
+
+    s.server.reset_uid_validity("INBOX");
+    s.sync().await;
+    let inbox = s.inbox().id;
+    let mut rows = s.store.list_messages(inbox, 2500, 0).unwrap();
+    assert!(!rows.iter().any(|m| m.uid == original));
+    // A wrongly attached timer hides the copy, so also look in the Snoozed view.
+    rows.extend(s.store.snoozed().unwrap().into_iter().map(|(m, _)| m));
+    let b = rows.iter().find(|m| m.uid == other).unwrap();
+    let pool = s.pool();
+    pool.fetch_body(b.id).await.unwrap();
+    let body = s.store.get_body(b.id).unwrap().unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("Body B"));
+    assert_eq!(s.store.message_folder_and_snooze(b.id).unwrap(), Some((inbox, false)));
+    assert!(s.store.message_flags(b.id).unwrap().seen);
+    assert!(!s.store.has_pending_wake(b.id).unwrap());
+
+    s.sync().await;
+    let rows = s.store.list_messages(inbox, 2501, 0).unwrap();
+    let a = rows.iter().find(|m| m.uid == original).unwrap();
+    pool.fetch_body(a.id).await.unwrap();
+    let body = s.store.get_body(a.id).unwrap().unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("Body A"));
+    assert!(s.store.snoozed().unwrap().is_empty());
+    assert!(s.store.pending_wakes(s.account.id).unwrap().is_empty());
+    assert!(s.store.message_flags(a.id).unwrap().seen);
+    assert!(s.store.message_flags(b.id).unwrap().seen);
+}
+
+#[tokio::test]
+async fn a_timer_waits_for_matching_deliveries_beyond_the_first_pages() {
+    recover_across_a_page_boundary(false).await;
+}
+
+#[tokio::test]
+async fn an_unconfirmed_wake_waits_for_matching_deliveries_beyond_the_first_pages() {
+    recover_across_a_page_boundary(true).await;
+}
+
+#[tokio::test]
+async fn a_timer_survives_renumbering_in_trash_and_junk() {
+    let s = setup();
+    for (path, role) in [("Trash", FolderRole::Trash), ("Junk", FolderRole::Junk)] {
+        s.server.add_folder(path, Some(role));
+        let uid = s.server.deliver(path, "Snoozed here", "a@example.org", 100);
+        s.sync().await;
+        let folder = folder_id(&s, path);
+        let old = s.store.list_messages(folder, 1, 0).unwrap()[0].id;
+        s.store.snooze(&[old], 500).unwrap();
+
+        s.server.reset_uid_validity(path);
+        s.sync().await;
+        let (row, until) = s.store.snoozed().unwrap().remove(0);
+        assert_ne!(row.id, old);
+        assert_eq!((row.folder_id, row.uid, until), (folder, uid, 500));
+        assert_eq!(s.store.take_due_snoozes(500).unwrap(), [row.id]);
+    }
+}
