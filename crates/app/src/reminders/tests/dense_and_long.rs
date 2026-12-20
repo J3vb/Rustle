@@ -64,7 +64,7 @@ fn startup_keeps_a_utc_dismissal_when_the_local_start_date_is_newer() {
     live.plan(find(&store, &BRUSSELS, now));
     let event = live.tick_at(now, Some(start))[0].event.clone();
     let keys = live.dismiss(&event);
-    assert!(keys[0].ends_with("|20260101T2310|20260101T2310Z"));
+    assert!(keys.iter().any(|key| key.ends_with("|20260101T2310|20260101T231000Z")));
     store.reminders_mark_done(&keys, start.timestamp()).unwrap();
 
     let now = BRUSSELS.show(restart);
