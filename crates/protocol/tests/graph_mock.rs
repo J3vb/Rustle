@@ -1,4 +1,4 @@
-//! The Graph and Google People clients against a tiny local HTTP server.
+//! Graph, Google People and OAuth sign-in against loopback servers.
 
 #![expect(clippy::unwrap_used, reason = "test helpers: a panic is the failure message")]
 
@@ -8,11 +8,33 @@ use chrono::{TimeZone, Utc};
 use rustle_protocol::ProtocolError;
 use rustle_protocol::graph::GraphClient;
 use rustle_protocol::people::PeopleClient;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+
+#[path = "graph_mock/oauth.rs"]
+mod oauth;
+
+/// The form or JSON body may arrive in a later TCP packet than the headers.
+async fn read_request(socket: &mut TcpStream) -> String {
+    let mut reader = BufReader::new(socket.take(16 * 1024));
+    let mut request = String::new();
+    while !request.ends_with("\r\n\r\n") {
+        assert_ne!(reader.read_line(&mut request).await.unwrap(), 0);
+    }
+    let size = request
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .map_or(0, |(_, value)| value.trim().parse::<usize>().unwrap());
+    assert!(size <= 16 * 1024);
+    let mut body = vec![0; size];
+    reader.read_exact(&mut body).await.unwrap();
+    request.push_str(std::str::from_utf8(&body).unwrap());
+    request
+}
 
 /// Serves canned JSON by path (first matching prefix) and records each
-/// request's head. `{SELF}` in a body becomes the server's own base address.
+/// request. `{SELF}` in a body becomes the server's own base address.
 async fn serve(routes: Vec<(&'static str, String)>) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://127.0.0.1:{}/v1.0", listener.local_addr().unwrap().port());
@@ -23,11 +45,9 @@ async fn serve(routes: Vec<(&'static str, String)>) -> (String, Arc<Mutex<Vec<St
     tokio::spawn(async move {
         loop {
             let Ok((mut sock, _)) = listener.accept().await else { break };
-            let mut buf = vec![0u8; 16 * 1024];
-            let n = sock.read(&mut buf).await.unwrap_or(0);
-            let head = String::from_utf8_lossy(&buf[..n]).to_string();
-            let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
-            log.lock().unwrap().push(head);
+            let request = read_request(&mut sock).await;
+            let path = request.split_whitespace().nth(1).unwrap_or("").to_string();
+            log.lock().unwrap().push(request);
             let body = routes
                 .iter()
                 .find(|(prefix, _)| path.starts_with(prefix))

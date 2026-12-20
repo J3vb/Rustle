@@ -38,6 +38,12 @@ sudo apt-get install libfontconfig-dev libfreetype-dev libwayland-dev libx11-xcb
   libxkbcommon-dev libxkbcommon-x11-dev libvulkan1
 ```
 
+### Windows startup and upgrades
+
+CI builds the original 0.1.0 and 0.2.0 command-line tools from pinned revisions on separate GitHub-hosted Windows runners. Each creates an encrypted demo mailbox. The current CLI opens it twice and checks the account, folders and messages. The old tools share a Windows credential even when `RUSTLE_HOME` differs. Run this check only on a fresh hosted runner.
+
+Separate process tests exercise the updater handoff with the mutex held or released during a send. The desktop check launches the built Windows app in demo mode with a temporary profile. These tests do not require a live account or signed release.
+
 ### Dependencies
 
 `cargo deny check` (rules in `deny.toml`, workflow `.github/workflows/deny.yml`) fails on a known security hole, a licence that is not on the list, or a crate from outside crates.io. It runs when a `Cargo.toml` or `Cargo.lock` changes, on main, and every day. Add a crate only when it saves real work, and say why in the PR.

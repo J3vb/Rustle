@@ -39,7 +39,7 @@ The exe is not code-signed, so Windows SmartScreen may warn the first time a new
 
 ## Updating from 0.1.0 or 0.2.0
 
-Wait for the Outbox to finish sending before clicking **Restart** in either older version. Both installers can launch the new copy while the old one is still closing. The new Windows app waits for its previous process when it can identify that launch. If Windows cannot report the parent process, only the usual single-instance check is available.
+Wait for the Outbox to finish sending before clicking **Restart** in either older version. Both installers can launch the new copy while the old one is still closing. The new Windows app waits for the previous process to exit before opening the Outbox. If Windows cannot identify the launching process, choose **Retry** to check again or **Cancel** to stop the new copy. Wait for the old copy to close before reopening Rustle.
 
 - **0.1.0** may still hold the single-instance lock. If no window appears, wait for the old copy to exit and open Rustle again.
 - **0.2.0** can release the lock while a send is still finishing. If a message looks interrupted, check **Sent** and confirm delivery before manually retrying. Retrying a delivered message can send a duplicate.
