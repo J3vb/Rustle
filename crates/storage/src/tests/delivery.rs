@@ -108,6 +108,40 @@ fn writing_attachment_copies_does_not_spend_the_undo_delay() {
 }
 
 #[test]
+fn the_write_starting_undo_does_not_spend_its_five_seconds() {
+    let (store, account, _) = setup();
+    {
+        let conn = store.conn();
+        conn.create_scalar_function("slow_start", 0, FunctionFlags::SQLITE_UTF8, |_| {
+            std::thread::sleep(std::time::Duration::from_millis(5_600));
+            Ok(0)
+        })
+        .unwrap();
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER slow_undo BEFORE UPDATE OF state ON outbox
+             WHEN OLD.state = 'stopped' AND NEW.state = 'waiting'
+             BEGIN SELECT slow_start(); END;",
+        )
+        .unwrap();
+    }
+    let deadline = chrono::Utc::now().timestamp_millis() + 5_000;
+    let scheduled = OutgoingDraft { send_at: Some(deadline), ..outgoing("Scheduled") };
+    let scheduled_id = store.outbox_add(account, &scheduled, None).unwrap();
+    assert_eq!(store.outbox_get(scheduled_id).unwrap().unwrap().send_at, deadline);
+
+    let undo = OutgoingDraft { undo_delay: true, ..scheduled };
+    let id = store.outbox_add(account, &undo, None).unwrap();
+    let returned = chrono::Utc::now().timestamp_millis();
+    assert!(returned > deadline, "the release write really outlasted the original deadline");
+    let item = store.outbox_get(id).unwrap().unwrap();
+    assert_eq!(item.state, OutboxState::Waiting);
+    assert_eq!(item.draft.send_at, Some(item.send_at));
+    let due = store.outbox_due(returned + 4_900).unwrap();
+    assert_eq!(due.iter().map(|item| item.id).collect::<Vec<_>>(), [scheduled_id]);
+    assert_eq!(store.outbox_due(item.send_at).unwrap()[1].id, id);
+}
+
+#[test]
 fn unreadable_mail_stays_on_disk_without_hiding_healthy_rows_or_spinning() {
     let (store, account, _) = setup();
     let bad = store.outbox_add(account, &OutgoingDraft::default(), None).unwrap();
@@ -519,4 +553,43 @@ fn check_schema_52_append(change_server: bool) {
     assert_eq!(store.draft_attachments(std::slice::from_ref(choice)).unwrap(), [older]);
     assert!(opened.file_placements[1].older_copy.is_none());
     assert_eq!(store.resume_draft(draft.id, |_| unreachable!()).unwrap().unwrap().content, opened);
+}
+
+#[test]
+fn a_failed_undo_release_keeps_one_stopped_copy_for_manual_retry() {
+    let (store, account, _) = setup();
+    {
+        let conn = store.conn();
+        conn.create_scalar_function("slow_first_write", 0, FunctionFlags::SQLITE_UTF8, |_| {
+            std::thread::sleep(std::time::Duration::from_millis(75));
+            Ok(0)
+        })
+        .unwrap();
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER slow_outbox AFTER INSERT ON outbox BEGIN SELECT slow_first_write(); END;
+             CREATE TEMP TRIGGER reject_undo BEFORE UPDATE OF state ON outbox
+             WHEN OLD.state = 'stopped' AND NEW.state = 'waiting'
+             BEGIN SELECT raise(ABORT, 'no room'); END;",
+        )
+        .unwrap();
+    }
+    for subject in ["First", "Second"] {
+        let draft = OutgoingDraft {
+            send_at: Some(chrono::Utc::now().timestamp_millis() + 5_000),
+            undo_delay: true,
+            ..outgoing(subject)
+        };
+        let id = store.outbox_add(account, &draft, None).unwrap();
+        let item = store.outbox_get(id).unwrap().unwrap();
+        assert_eq!(item.state, OutboxState::Stopped);
+        assert_eq!(item.draft.subject, subject);
+        assert!(item.last_error.as_deref().unwrap().contains("undo timer"));
+    }
+    assert_eq!(store.outbox_count().unwrap(), 2);
+    assert!(store.outbox_due(i64::MAX).unwrap().is_empty());
+
+    store.conn().execute_batch("DROP TRIGGER reject_undo").unwrap();
+    let id = store.outbox_list().unwrap()[0].id;
+    assert!(store.outbox_retry_now(id).unwrap());
+    assert_eq!(store.outbox_due(0).unwrap()[0].id, id);
 }

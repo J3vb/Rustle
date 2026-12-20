@@ -249,3 +249,40 @@ fn back_now_uses_the_restored_snooze_after_uidvalidity_changes(cx: &mut TestAppC
         if messages.as_slice() == [new] && change.seen == Some(false))));
     assert!(cx.debug_bounds("snoozed").is_none());
 }
+
+#[gpui::test]
+fn restored_snooze_shows_back_now_after_starting_with_an_empty_list(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let account = store.list_accounts().unwrap()[0].id;
+    let inbox = store.list_folders(account).unwrap().into_iter().find(|f| f.role == Some(FolderRole::Inbox)).unwrap().id;
+    store.set_uid_validity(inbox, 1).unwrap();
+    let mut header = store_headers(1).remove(0);
+    header.uid = 31;
+    header.message_id_header = Some("<snoozed@example.org>".into());
+    let original = store.upsert_messages(inbox, &[header.clone()]).unwrap()[0].1;
+    let until = chrono::Utc::now().timestamp() + 3_600;
+    store.snooze(&[original], until).unwrap();
+
+    // The failed download after renumbering leaves a timer with no cached mail.
+    store.set_uid_validity(inbox, 2).unwrap();
+    assert!(store.snoozed().unwrap().is_empty());
+    let (view, rec, cx) = open_with(cx, store.clone());
+    assert!(cx.debug_bounds("snoozed-button").is_none());
+
+    header.uid = 100;
+    let restored = store.upsert_messages(inbox, &[header]).unwrap()[0].1;
+    assert_ne!(restored, original);
+    store.mark_folder_synced(inbox).unwrap();
+    assert_eq!(store.snoozed().unwrap()[0].0.id, restored);
+    assert!(store.list_messages(inbox, 30, 0).unwrap().is_empty());
+    rec.events.try_send(Event::SyncFinished { account, report: Default::default() }).unwrap();
+    cx.run_until_parked();
+
+    let snoozed = center(cx, "snoozed-button");
+    cx.simulate_click(snoozed, Modifiers::none());
+    let back = center(cx, "snoozed-back-0");
+    cx.simulate_click(back, Modifiers::none());
+    assert!(store.snoozed().unwrap().is_empty());
+    assert_eq!(store.list_messages(inbox, 30, 0).unwrap()[0].id, restored);
+    assert!(view.read_with(cx, |v, _| !v.show_snoozed));
+}

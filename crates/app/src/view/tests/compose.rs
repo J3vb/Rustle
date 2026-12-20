@@ -696,3 +696,34 @@ fn closing_during_send_keeps_the_latest_text(cx: &mut TestAppContext) {
     assert!(compose_of(&view, cx).is_some());
     assert_eq!(stored_drafts(&view, cx)[0].content.body, saved.content.body);
 }
+
+#[gpui::test]
+fn a_stopped_undo_send_says_the_outbox_needs_attention(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let (view, rec, cx) = open_with(cx, store.clone());
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("anna@example.be");
+    let editor = compose_of(&view, cx).unwrap();
+    editor.update(cx, |c, cx| c.set_body_for_test("The retained version.", cx));
+    cx.simulate_keystrokes("ctrl-enter");
+
+    let (account, draft, source) = match rec.take().pop() {
+        Some(Command::Send { account, draft, source }) => (account, draft, source),
+        other => panic!("{other:?}"),
+    };
+    assert!(draft.undo_delay);
+    let id = store.outbox_add(account, &draft, source.as_deref()).unwrap();
+    // The durable first write succeeded; only starting the undo timer failed.
+    store
+        .outbox_failed(id, rustle_domain::OutboxState::Stopped, "The undo timer could not start.", 0)
+        .unwrap();
+    rec.events.try_send(Event::SendQueued { account, id }).unwrap();
+    cx.run_until_parked();
+
+    assert!(compose_of(&view, cx).is_none(), "submitting the same copy again would duplicate it");
+    assert_eq!(store.outbox_get(id).unwrap().unwrap().draft.body, "The retained version.");
+    view.read_with(cx, |v, _| {
+        assert!(matches!(&v.state.status, Status::Error(text) if text.contains("Outbox") && text.contains("Send now")));
+    });
+    assert!(cx.debug_bounds("undo-send").is_none());
+}
