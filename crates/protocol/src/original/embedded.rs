@@ -137,7 +137,11 @@ fn raster(bytes: &[u8], budget: &mut Budget) -> Option<Raster> {
             return None;
         }
         let area = size.width.saturating_mul(size.height);
-        let Some(remaining) = budget.pixels.checked_sub(area) else { return Some(Raster::Unchecked) };
+        let Some(remaining) = budget.pixels.checked_sub(area) else {
+            // Validate chunk framing and CRCs without inflating the image data.
+            png_reader(bytes)?.finish().ok()?;
+            return Some(Raster::Unchecked);
+        };
         budget.pixels = remaining;
         if !readable_png(bytes) {
             return None;
@@ -146,15 +150,19 @@ fn raster(bytes: &[u8], budget: &mut Budget) -> Option<Raster> {
     Some(Raster::Readable(kind))
 }
 
-/// A complete header and trailer can still surround unusable IDAT bytes.
-/// Read the first frame one row at a time without allocating an output bitmap.
-fn readable_png(bytes: &[u8]) -> bool {
+fn png_reader(bytes: &[u8]) -> Option<png::Reader<std::io::Cursor<&[u8]>>> {
     let limits = png::Limits { bytes: crate::mime::MAX_INLINE_IMAGE_BYTES };
     let mut decoder = png::Decoder::new_with_limits(std::io::Cursor::new(bytes), limits);
     decoder.set_ignore_text_chunk(true);
     decoder.set_ignore_iccp_chunk(true);
     decoder.ignore_checksums(false);
-    let Ok(mut reader) = decoder.read_info() else { return false };
+    decoder.read_info().ok()
+}
+
+/// A complete header and trailer can still surround unusable IDAT bytes.
+/// Read the first frame one row at a time without allocating an output bitmap.
+fn readable_png(bytes: &[u8]) -> bool {
+    let Some(mut reader) = png_reader(bytes) else { return false };
     loop {
         match reader.next_row() {
             Ok(Some(_)) => {}

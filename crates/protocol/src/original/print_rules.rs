@@ -157,6 +157,7 @@ struct Visibility {
     visible: bool,
     definite_height: bool,
     blockify_children: bool,
+    constrained_width: bool,
     clip: Option<Clip>,
     font: Font,
     strike_active: bool,
@@ -321,9 +322,12 @@ fn prune_for(dom: &RcDom, medium: &str) -> Resolved {
             if let Some(names) = attr(&attrs, "class") {
                 keys.extend(names.split_ascii_whitespace().map(|name| format!(".{name}")));
             }
-            let text_only = parent.clip.is_some()
-                && !child.children.borrow().iter().any(|node| matches!(node.data, NodeData::Element { .. }));
-            let style = rules.visibility(&name.local, &keys, &ancestors, &attrs, &mut parent, text_only);
+            let single_token = parent.clip.is_some() && {
+                let children = child.children.borrow();
+                matches!(children.first().map(|node| &node.data), Some(NodeData::Text { contents })
+                    if children.len() == 1 && contents.borrow().split_whitespace().nth(1).is_none())
+            };
+            let style = rules.visibility(&name.local, &keys, &ancestors, &attrs, &mut parent, single_token);
             let Some(show) = style else { return false };
             if !show.visible && child.children.borrow().is_empty() {
                 return false;
@@ -453,7 +457,7 @@ impl PrintRules {
         ancestors: &[Element],
         attrs: &[Attribute],
         parent: &mut Visibility,
-        text_only: bool,
+        single_token: bool,
     ) -> Option<Visibility> {
         use Flag::*;
 
@@ -520,18 +524,30 @@ impl PrintRules {
         let outer_height =
             if yes(BorderBox) { used.max(padding.unwrap_or_default()) } else { used + padding.unwrap_or_default() };
         let known_height = height > 0.0 && minimum.is_some() && padding.is_some();
-        // Bottom padding still advances the cursor. Ignore it for the clip's
-        // upper edge when the direct text's line fits inside the content box.
+        // A declared width can even wrap a single word under overflow-wrap.
+        let constrained_width = parent.constrained_width
+            || value(TinyWidth).is_some()
+            || value(TinyMaxWidth).is_some()
+            || attr(attrs, "width").is_some();
+        // Keep bottom padding in the cursor. Ignore it at the upper clip edge
+        // only for a single token whose line fits inside the content box.
         let content_end = outer_height - bottom_padding.unwrap_or_default();
         let line_fits = value(LineHeight)
             .and_then(|v| v.resolve(font))
             .is_some_and(|line| line > 0.0 && top_padding.unwrap_or_default() + line.max(font.em) <= content_end);
-        let paint_height =
-            if known_height && text_only && line_fits && !replaced && !clipped && !yes(Flex) && !yes(Grid) {
-                content_end
-            } else {
-                outer_height
-            };
+        let paint_height = if known_height
+            && single_token
+            && !constrained_width
+            && line_fits
+            && !replaced
+            && !clipped
+            && !yes(Flex)
+            && !yes(Grid)
+        {
+            content_end
+        } else {
+            outer_height
+        };
         // Top-aligned items in a flex row share an origin. Only this item's
         // margin counts, never the height or margin of the previous item.
         if item
@@ -594,7 +610,17 @@ impl PrintRules {
             None
         };
         let definite_height = sized && definite;
-        Some(Visibility { visible, definite_height, blockify_children, clip, font, strike_active, formatting, tiny })
+        Some(Visibility {
+            visible,
+            definite_height,
+            blockify_children,
+            constrained_width,
+            clip,
+            font,
+            strike_active,
+            formatting,
+            tiny,
+        })
     }
 }
 
