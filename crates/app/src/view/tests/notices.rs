@@ -294,3 +294,43 @@ fn a_notice_reveals_the_message_without_dismissing_settings(cx: &mut TestAppCont
         .any(|(id, _, window)| *id == message && window.debug_bounds("body").is_some());
     assert!(visible);
 }
+
+#[gpui::test]
+fn a_notice_reveals_the_message_above_the_key_list(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    cx.update(crate::notify::identify);
+    let (view, rec, cx) = open_with(cx, store.clone());
+    cx.update(|window, cx| crate::notify::open_on_click(window, &view, cx));
+    let message = incoming_notice(&store, &rec, cx);
+    store.save_body(message, b"From: Bart <sender@example.org>\r\nSubject: Incoming message\r\n\r\nHello").unwrap();
+    cx.simulate_keystrokes("f1");
+    assert!(cx.debug_bounds("key-list").is_some());
+    click_notice(cx);
+    assert!(cx.debug_bounds("key-list").is_some());
+    let visible = own_windows(&view, cx)
+        .iter_mut()
+        .any(|(id, _, window)| *id == message && window.debug_bounds("body").is_some());
+    assert!(visible);
+}
+
+#[gpui::test]
+fn a_notice_reveals_the_message_without_confirming_unsubscribe(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    cx.update(crate::notify::identify);
+    let (view, rec, cx) = open_with(cx, store.clone());
+    cx.update(|window, cx| crate::notify::open_on_click(window, &view, cx));
+    let body = b"From: News <news@example.org>\r\nList-Unsubscribe: <mailto:leave@example.org>\r\n\r\nNews";
+    open_first_with_body(&view, cx, body);
+    let at = center(cx, "unsubscribe");
+    cx.simulate_click(at, Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("unsubscribe-card").is_some());
+    let message = incoming_notice(&store, &rec, cx);
+    store.save_body(message, b"From: Bart <sender@example.org>\r\nSubject: Incoming message\r\n\r\nHello").unwrap();
+    click_notice(cx);
+    assert!(cx.debug_bounds("unsubscribe-card").is_some());
+    let visible = own_windows(&view, cx)
+        .iter_mut()
+        .any(|(id, _, window)| *id == message && window.debug_bounds("body").is_some());
+    assert!(visible);
+}

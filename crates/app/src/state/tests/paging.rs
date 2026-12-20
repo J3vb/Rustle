@@ -250,3 +250,24 @@ fn an_arrival_keeps_the_open_last_message_on_a_date_sorted_page() {
     assert!(s.show_more());
     assert_eq!(s.messages.iter().filter(|m| m.id == open).count(), 1);
 }
+
+#[test]
+fn the_last_inbox_mail_is_kept_below_an_expanded_sent_reply() {
+    let (store, inbox, sent) = store_with_many(MESSAGE_PAGE - 1);
+    let lead = talk(MESSAGE_PAGE, 1000, "Plan", "<plan@x>", &[]);
+    store.upsert_messages(inbox, &[lead]).unwrap();
+    let reply = talk(1, 1001, "Re: Plan", "<reply@x>", &["<plan@x>"]);
+    store.upsert_messages(sent, &[reply]).unwrap();
+    let mut s = MailState::new(store.clone());
+    s.set_thread_open(0, true);
+    assert_eq!(s.messages.len(), MESSAGE_PAGE as usize + 1);
+    s.select_last();
+    let open = s.selected().unwrap().id;
+    store.set_message_flags(open, Flags { seen: true, ..Default::default() }).unwrap();
+    store.upsert_messages(inbox, &[headers(MESSAGE_PAGE + 1, 1002)]).unwrap();
+    s.reload();
+    assert_eq!(s.selected().map(|m| m.id), Some(open));
+    assert_eq!(s.messages[0].uid, MESSAGE_PAGE + 1);
+    assert!(s.show_more());
+    assert_eq!(s.messages.iter().filter(|m| m.id == open).count(), 1);
+}
