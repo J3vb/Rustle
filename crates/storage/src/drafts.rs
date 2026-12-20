@@ -400,10 +400,13 @@ impl Store {
     /// A newer request for the same draft has another id and must survive.
     pub fn finish_server_draft_job(&self, account: AccountId, id: i64) -> Result<()> {
         self.durable(|conn| {
-            conn.execute(
+            let tx = conn.unchecked_transaction()?;
+            recovery::keep_uploaded_files(&tx, account, id)?;
+            tx.execute(
                 "DELETE FROM server_draft_jobs WHERE account_id = ?1 AND id = ?2 AND retired_for IS NULL",
                 params![account.0, id],
             )?;
+            tx.commit()?;
             Ok(())
         })
     }

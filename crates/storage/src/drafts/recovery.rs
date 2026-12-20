@@ -96,6 +96,24 @@ pub(super) fn keep_cross_account_copies(conn: &Connection, account: AccountId) -
     Ok(())
 }
 
+/// Advancing the server copy must also advance the local recovery bytes.
+/// Keep only snapshots with disk selections that can later become unavailable.
+pub(super) fn keep_uploaded_files(conn: &Connection, account: AccountId, job: i64) -> Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO draft_forward_copies (draft_id, raw, forward_layout)
+         SELECT d.id, j.raw, j.forward_layout FROM server_draft_jobs j
+         JOIN drafts d ON CASE WHEN json_valid(d.data) THEN
+             j.token = json_extract(d.data, '$.server_token')
+             AND j.account_id = coalesce(json_extract(d.data, '$.server_account'), d.account_id)
+         ELSE 0 END
+         WHERE j.account_id = ?1 AND j.id = ?2 AND j.retired_for IS NULL AND j.raw IS NOT NULL
+           AND CASE WHEN json_valid(j.forward_layout) THEN json_array_length(j.forward_layout, '$.files') > 0
+                    ELSE 0 END",
+        params![account.0, job],
+    )?;
+    Ok(())
+}
+
 struct Recovery {
     disk: Vec<(usize, usize)>,
     choices: Vec<(usize, usize)>,
@@ -212,8 +230,29 @@ fn legacy_prefix(content: &DraftContent, tail: usize) -> Option<&[PathBuf]> {
     Some(files)
 }
 
-/// Validate the full MIME layout before using offsets, even for files the
-/// user removed. The MIME order is original, saved copies, then disk files.
+/// The post-upgrade editor preserves the old positions when removing files.
+/// With only removals in the history, the retained tokens identify the MIME
+/// offsets. The bytes are still offered for review.
+fn legacy_remaining_files(content: &DraftContent, old: &[OutgoingAttachment], first: usize) -> Option<Recovery> {
+    let removed = old.len().checked_sub(content.files.len())?;
+    if removed == 0 || content.file_selection != removed as u64 || content.file_tokens.len() != content.files.len() {
+        return None;
+    }
+    let tokens = rustle_domain::legacy_file_tokens(0, old.len());
+    let mut parts = tokens.iter().zip(old).enumerate();
+    let mut choices = Vec::new();
+    for (i, (token, path)) in content.file_tokens.iter().zip(&content.files).enumerate() {
+        let (offset, (_, part)) = parts.find(|(_, (old_token, _))| *old_token == token)?;
+        if path.file_name()?.to_str()? != part.filename {
+            return None;
+        }
+        choices.push((i, first + offset));
+    }
+    Some(Recovery { disk: Vec::new(), choices })
+}
+
+/// Validate the full MIME layout before using offsets. The MIME order is
+/// original, saved copies, then disk files.
 fn recoverable(content: &DraftContent, parts: &[OutgoingAttachment], encoded: Option<&str>) -> Option<Recovery> {
     let count = content.attachment_names.len();
     let (original, tail) = parts.split_at_checked(count)?;
@@ -226,7 +265,16 @@ fn recoverable(content: &DraftContent, parts: &[OutgoingAttachment], encoded: Op
         Some(_) => return None,
         // A pre-upgrade job can validate the original prefix, but cannot
         // prove a disk file is still the one the user selected.
-        None => (&content.saved_attachments, legacy_prefix(content, tail.len())?),
+        None => {
+            let (saved, old_files) = tail.split_at_checked(content.saved_attachments.len())?;
+            if !saved.iter().map(|a| &a.filename).eq(content.saved_attachments.iter().map(|a| &a.filename)) {
+                return None;
+            }
+            if let Some(recovery) = legacy_remaining_files(content, old_files, count + saved.len()) {
+                return Some(recovery);
+            }
+            (&content.saved_attachments, legacy_prefix(content, tail.len())?)
+        }
     };
     let names = saved
         .iter()
@@ -359,9 +407,9 @@ impl Store {
             .query_row(
                 "SELECT id, account_id, updated_at, data FROM drafts d
                  WHERE id = ?1 AND (
-                    (local_only = 1 AND (
-                        EXISTS (SELECT 1 FROM draft_forward_copies WHERE draft_id = ?1) OR
-                        EXISTS (SELECT 1 FROM server_draft_jobs WHERE retired_for = ?1 AND raw IS NOT NULL)
+                    EXISTS (SELECT 1 FROM draft_forward_copies WHERE draft_id = ?1)
+                    OR (local_only = 1 AND EXISTS (
+                        SELECT 1 FROM server_draft_jobs WHERE retired_for = ?1 AND raw IS NOT NULL
                     )) OR CASE WHEN json_valid(d.data) THEN
                         json_extract(d.data, '$.attachments_from') IS NULL AND EXISTS (
                             SELECT 1 FROM queued_server_drafts j
@@ -562,8 +610,15 @@ mod tests {
         store.save_draft_with_revision(Some(draft.id), draft.account, &editor, Some("removed")).unwrap();
 
         let part =
-            |n: &str, b| OutgoingAttachment { filename: n.into(), mime: "application/pdf".into(), data: vec![b] };
+            |name: &str, n| OutgoingAttachment { filename: name.into(), mime: "application/pdf".into(), data: vec![n] };
         let parts = [part("original.pdf", 1), part("kept.pdf", 2), part("removed.pdf", 3)];
+        let mut reselected = editor.clone();
+        reselected.file_tokens[0] = "independent".into();
+        reselected.file_selection += 1;
+        store.save_draft_with_revision(Some(draft.id), draft.account, &reselected, Some("independent")).unwrap();
+        let other = store.resume_draft(draft.id, |_| parts.to_vec()).unwrap().unwrap().content;
+        assert!(other.file_placements.is_empty(), "a fresh selection cannot borrow a removed pick");
+        store.save_draft_with_revision(Some(draft.id), draft.account, &editor, Some("removed")).unwrap();
         let reopened = store.resume_draft(draft.id, |_| parts.to_vec()).unwrap().unwrap().content;
         assert_eq!(reopened.files, [keep]);
         assert_eq!(store.draft_attachments(&reopened.saved_attachments).unwrap(), parts[..1]);
