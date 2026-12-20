@@ -462,8 +462,8 @@ impl Store {
         Ok(())
     }
 
-    /// Without rules the report itself consumes the notice. With rules, keep
-    /// the delivery until a consumer has handled it, even across a restart.
+    /// A report consumes ordinary notices. Only deliveries matching a rule
+    /// need to stay queued until processing, even across a restart.
     pub fn take_inbox_arrivals(&self, inboxes: &[FolderId]) -> Result<Vec<rustle_domain::MessageSummary>> {
         let mut mail = Vec::new();
         let pending = "SELECT EXISTS(SELECT 1 FROM pending_inbox_arrivals)";
@@ -473,14 +473,14 @@ impl Store {
         let mut conn = self.conn();
         let tx = write_tx(&mut conn)?;
         {
+            Self::prepare_rule_claims(&tx)?;
             let mut pending = tx.prepare(
                 "SELECT p.message_id FROM pending_inbox_arrivals p
-                 JOIN messages m ON m.id = p.message_id WHERE m.folder_id = ?1 ORDER BY p.message_id",
+                 JOIN messages m ON m.id = p.message_id WHERE m.folder_id = ?1
+                 AND NOT EXISTS (SELECT 1 FROM temp.running_rules WHERE message_id = p.message_id)
+                 ORDER BY p.message_id",
             )?;
-            let mut has_rules = tx.prepare(
-                "SELECT EXISTS(SELECT 1 FROM rules r JOIN folders f ON r.account_id = f.account_id
-                 WHERE f.id = ?1 AND r.enabled)",
-            )?;
+            let mut owner = tx.prepare("SELECT account_id FROM folders WHERE id = ?1")?;
             let mut finish = tx.prepare("DELETE FROM pending_inbox_arrivals WHERE message_id = ?1")?;
             let mut find = tx.prepare(&format!(
                 "SELECT {} FROM messages WHERE id = ?1 AND (flags & 8) = 0
@@ -490,12 +490,16 @@ impl Store {
                 crate::SUMMARY_COLUMNS
             ))?;
             for folder in inboxes {
-                let rules: bool = has_rules.query_row([folder.0], |r| r.get(0))?;
+                let Some(account) = owner.query_row([folder.0], |r| r.get(0).map(AccountId)).optional()? else {
+                    continue;
+                };
+                let rules = Self::delivery_rules(&tx, account)?;
                 let rows = pending.query_map([folder.0], |row| row.get::<_, i64>(0))?;
                 for id in rows.collect::<rusqlite::Result<Vec<_>>>()? {
                     if let Some(summary) = find.query_row([id], crate::summary_row).optional()? {
+                        let matched = rules.iter().any(|rule| rule.matches(&summary));
                         mail.push(summary);
-                        if rules {
+                        if matched {
                             continue;
                         }
                     }

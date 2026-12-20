@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use rustle_domain::{
     AccountId, Folder, FolderId, MessageId, MessageSummary, NewMail, Rule, RuleAction, RuleField, RuleId,
 };
@@ -75,8 +75,13 @@ impl Drop for ArrivalClaims {
 }
 
 impl Store {
+    pub(crate) fn prepare_rule_claims(conn: &rusqlite::Connection) -> Result<()> {
+        conn.execute_batch("CREATE TEMP TABLE IF NOT EXISTS running_rules (message_id INTEGER PRIMARY KEY)")?;
+        Ok(())
+    }
+
     /// A report can be stale by the time its rules run. Only accept pending
-    /// deliveries, notices without rules, or explicit retries of refused moves.
+    /// deliveries, notices without matching rules, or explicit retries of refused moves.
     pub fn claim_rule_arrivals(
         &self,
         account: AccountId,
@@ -85,19 +90,30 @@ impl Store {
     ) -> Result<impl Drop + use<>> {
         let mut conn = self.conn();
         let tx = write_tx(&mut conn)?;
-        tx.execute_batch("CREATE TEMP TABLE IF NOT EXISTS running_rules (message_id INTEGER PRIMARY KEY)")?;
+        Self::prepare_rule_claims(&tx)?;
+        let rules = Self::delivery_rules(&tx, account)?;
         let mut ids = Vec::new();
         {
+            // An unqueued row can be a notice that needed no work, or an older
+            // report of a rule match already handled by another consumer.
+            let mut unqueued = tx.prepare(&format!(
+                "SELECT {SUMMARY_COLUMNS} FROM messages WHERE id = ?1
+                 AND NOT EXISTS (SELECT 1 FROM pending_inbox_arrivals WHERE message_id = ?1)"
+            ))?;
             let mut claim = tx.prepare(
                 "INSERT OR IGNORE INTO temp.running_rules (message_id)
                  SELECT m.id FROM messages m JOIN folders f ON m.folder_id = f.id
-                 WHERE m.id = ?1 AND f.id = ?2 AND f.account_id = ?3 AND f.role = 'inbox'
-                 AND (?4 OR EXISTS (SELECT 1 FROM pending_inbox_arrivals WHERE message_id = m.id)
-                         OR NOT EXISTS (SELECT 1 FROM rules WHERE account_id = ?3 AND enabled))",
+                 WHERE m.id = ?1 AND f.id = ?2 AND f.account_id = ?3 AND f.role = 'inbox'",
             )?;
             for n in std::mem::take(arrivals) {
-                let retry = retries.contains(&n.message);
-                if claim.execute(params![n.message.0, n.folder.0, account.0, retry])? == 1 {
+                if !rules.is_empty()
+                    && !retries.contains(&n.message)
+                    && let Some(mail) = unqueued.query_row([n.message.0], summary_row).optional()?
+                    && rules.iter().any(|rule| rule.matches(&mail))
+                {
+                    continue;
+                }
+                if claim.execute(params![n.message.0, n.folder.0, account.0])? == 1 {
                     ids.push(n.message);
                     arrivals.push(n);
                 }
@@ -166,7 +182,15 @@ impl Store {
     /// Take the destination generation in the same snapshot as the rule. A sync
     /// can detach a rule while a manual batch waits for earlier flag changes.
     pub fn rules_with_validity(&self, account: AccountId) -> Result<Vec<(Rule, Option<u32>)>> {
-        let conn = self.conn();
+        Self::read_rules(&self.conn(), account)
+    }
+
+    pub(crate) fn delivery_rules(conn: &rusqlite::Connection, account: AccountId) -> Result<Vec<Rule>> {
+        let rules = Self::read_rules(conn, account)?;
+        Ok(rules.into_iter().map(|(rule, _)| rule).filter(|r| r.enabled).collect())
+    }
+
+    fn read_rules(conn: &rusqlite::Connection, account: AccountId) -> Result<Vec<(Rule, Option<u32>)>> {
         let mut stmt = conn.prepare(
             "SELECT r.id, r.field, r.value, r.action, r.folder_id, r.enabled, f.uid_validity
              FROM rules r LEFT JOIN folders f ON r.folder_id = f.id AND r.account_id = f.account_id
