@@ -389,10 +389,7 @@ fn closing_the_draft_clears_the_contact_write_warning(cx: &mut TestAppContext) {
     assert!(compose_of(&view, cx).is_none());
     assert!(cx.debug_bounds("contact-error").is_none());
     click(cx, "contact-write-0");
-    assert_eq!(
-        compose_of(&view, cx).unwrap().read_with(cx, |c, cx| c.to_text(cx)),
-        "Bob Peeters <bob@example.org>"
-    );
+    assert_eq!(compose_of(&view, cx).unwrap().read_with(cx, |c, cx| c.to_text(cx)), "Bob Peeters <bob@example.org>");
     cx.simulate_keystrokes("ctrl-3");
     assert!(cx.debug_bounds("contact-error").is_none());
 }
