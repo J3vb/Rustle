@@ -277,3 +277,20 @@ fn a_notice_reveals_mail_even_when_both_windows_have_an_editor(cx: &mut TestAppC
         .any(|(id, _, window)| *id == message && window.debug_bounds("body").is_some());
     assert!(visible, "the notice must show the mail outside both editors");
 }
+
+#[gpui::test]
+fn a_notice_reveals_the_message_without_dismissing_settings(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    cx.update(crate::notify::identify);
+    let (view, rec, cx) = open_with(cx, store.clone());
+    cx.update(|window, cx| crate::notify::open_on_click(window, &view, cx));
+    let message = incoming_notice(&store, &rec, cx);
+    store.save_body(message, b"From: Bart <sender@example.org>\r\nSubject: Incoming message\r\n\r\nHello").unwrap();
+    open_settings_dialog(&view, cx);
+    click_notice(cx);
+    assert!(view.read_with(cx, |v, _| v.settings_view.is_some()));
+    let visible = own_windows(&view, cx)
+        .iter_mut()
+        .any(|(id, _, window)| *id == message && window.debug_bounds("body").is_some());
+    assert!(visible);
+}

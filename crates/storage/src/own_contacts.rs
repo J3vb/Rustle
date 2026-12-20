@@ -640,4 +640,27 @@ mod tests {
         assert!(groups[0].unconfirmed.is_empty());
         assert!(s.remove_from_group(group, "gone@example.org").is_err());
     }
+
+    #[test]
+    fn following_a_legacy_unicode_address_updates_the_reviewed_row() {
+        let store = Store::open_in_memory().unwrap();
+        let group = store.add_group("Team").unwrap().unwrap();
+        let legacy = "team@mÜller.de";
+        let id = store.save_own_contact(None, "Alex", &[legacy.into()], 1).unwrap();
+        store.conn().execute("UPDATE own_contact_emails SET email = ?1", [legacy]).unwrap();
+        store
+            .conn()
+            .execute(
+                "INSERT INTO contact_group_members (group_id, email, needs_review) VALUES (?1, ?2, 1)",
+                params![group, legacy],
+            )
+            .unwrap();
+        assert!(store.add_contact_to_group(group, id, legacy).unwrap());
+        let groups = store.groups().unwrap();
+        assert!(groups[0].unconfirmed.is_empty());
+        assert_eq!(groups[0].members.len(), 1);
+        assert_eq!(groups[0].linked.get(&groups[0].members[0].1), Some(&id));
+        store.save_own_contact(Some(id), "Alex", &["new@example.org".into()], 2).unwrap();
+        assert_eq!(store.groups().unwrap()[0].members, [("Alex".into(), "new@example.org".into())]);
+    }
 }

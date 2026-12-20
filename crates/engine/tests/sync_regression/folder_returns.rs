@@ -109,3 +109,44 @@ async fn a_reused_name_cannot_lend_its_subscription_to_a_temporary_folder() {
     assert!(s.server.subscribed("Work"));
     assert!(!s.server.subscribed(&temporary));
 }
+
+#[tokio::test]
+async fn confirmed_returns_keep_their_timers_when_the_next_return_fails() {
+    let s = setup();
+    s.server.add_folder("Trash", Some(FolderRole::Trash));
+    s.server.add_folder("Work", None);
+    for date in 1..=501 {
+        s.server.deliver("Work", "sleep", "x@example.org", date);
+    }
+    let opts = SyncOptions { initial_window: 501, ..Default::default() };
+    s.sync_with(&opts).await;
+    let work = folder_id(&s, "Work");
+    let mut mail = s.store.list_messages(work, 501, 0).unwrap();
+    mail.sort_unstable_by_key(|m| m.uid);
+    assert_eq!(mail.len(), 501);
+    let ids: Vec<_> = mail.iter().map(|m| m.id).collect();
+    s.store.snooze(&ids, i64::MAX).unwrap();
+
+    // Permit both outward moves and just the first 500-message return.
+    s.server.refuse_folder_delete();
+    let gate = s.server.hold_moves();
+    gate.add_permits(3);
+    let pool = s.pool();
+    let delete = pool.delete_folder(work);
+    tokio::pin!(delete);
+    assert!(futures::poll!(&mut delete).is_pending());
+    assert_eq!(s.server.uids("Trash"), [501]);
+    s.server.refuse_moves_from("Trash");
+    gate.add_permits(1);
+    let err = delete.await.unwrap_err();
+    assert!(err.to_string().contains("Trash"), "{err}");
+    assert_eq!(s.server.uids("Work").len(), 500);
+    assert_eq!(s.server.uids("Trash"), [501]);
+    assert!(s.sync_with(&opts).await.folder_errors.is_empty());
+    let timers = s.store.snoozed().unwrap();
+    assert_eq!(timers.len(), 500);
+    for (message, until) in timers {
+        assert_eq!((message.folder_id, until), (work, i64::MAX));
+        assert_eq!(message.id, ids[(message.uid - 502) as usize]);
+    }
+}

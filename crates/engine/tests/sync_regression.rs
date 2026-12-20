@@ -31,6 +31,8 @@ mod sending;
 #[path = "sync_regression/skipped.rs"]
 mod skipped;
 mod slow_servers;
+#[path = "sync_regression/snooze_recovery.rs"]
+mod snooze_recovery;
 #[path = "sync_regression/stopping.rs"]
 mod stopping;
 #[path = "sync_regression/watch.rs"]

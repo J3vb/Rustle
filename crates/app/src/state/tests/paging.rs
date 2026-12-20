@@ -235,3 +235,18 @@ fn a_notice_can_reach_beyond_ten_pages_in_its_own_folder() {
     assert!(s.show_message(inbox, wanted));
     assert_eq!(s.selected().unwrap().id, wanted);
 }
+
+#[test]
+fn an_arrival_keeps_the_open_last_message_on_a_date_sorted_page() {
+    let (store, inbox, _) = store_with_many(MESSAGE_PAGE);
+    let mut s = MailState::new(store.clone());
+    s.select_last();
+    let open = s.selected().unwrap().id;
+    store.set_message_flags(open, Flags { seen: true, ..Default::default() }).unwrap();
+    store.upsert_messages(inbox, &[headers(MESSAGE_PAGE + 1, i64::from(MESSAGE_PAGE) + 1)]).unwrap();
+    s.reload();
+    assert_eq!(s.selected().map(|m| m.id), Some(open));
+    assert_eq!(s.messages[0].uid, MESSAGE_PAGE + 1);
+    assert!(s.show_more());
+    assert_eq!(s.messages.iter().filter(|m| m.id == open).count(), 1);
+}

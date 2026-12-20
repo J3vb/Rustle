@@ -700,4 +700,26 @@ mod tests {
         store.upsert_contact(account, "alias", "e", "Work", std::slice::from_ref(&alias.email)).unwrap();
         assert!(store.suggest_addresses("work").unwrap().is_empty());
     }
+
+    #[test]
+    fn malformed_alias_entries_leave_people_and_suggestions_available() {
+        let store = Store::open_in_memory().unwrap();
+        let account = store.insert_account(&sample_config("me@example.net")).unwrap();
+        let aliases = r#"[{"email":42},{"email":"ALIAS@example.net"},"invalid",null]"#;
+        store.conn().execute("UPDATE accounts SET aliases = ?1", [aliases]).unwrap();
+        store
+            .conn()
+            .execute(
+                "INSERT INTO known_addresses (account_id, email, score) VALUES
+                 (?1, 'friend@example.net', 1), (?1, 'alias@example.net', 1)",
+                [account.0],
+            )
+            .unwrap();
+        let people = store.contact_lists().unwrap().all;
+        assert_eq!(people.len(), 1);
+        assert_eq!(people[0].emails, ["friend@example.net"]);
+        let suggestions = store.suggest_addresses("example.net").unwrap();
+        assert_eq!(suggestions.len(), 1);
+        assert_eq!(suggestions[0].email, "friend@example.net");
+    }
 }

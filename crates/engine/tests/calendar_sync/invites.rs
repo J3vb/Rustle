@@ -395,3 +395,49 @@ async fn an_impossible_recurrence_id_cannot_decline_the_whole_series() {
     assert!(result.is_err());
     assert!(rustle_calendar::read_invite(&broken).is_none());
 }
+
+#[tokio::test]
+async fn a_decline_delivered_after_a_lost_accept_acknowledgement_updates_the_meeting() {
+    use rustle_calendar::Answer;
+    use rustle_engine::calendar::event_url;
+
+    let s = setup();
+    let account = s.account.id;
+    s.server.serve_calendars(HOME);
+    s.server.add_calendar(WORK, "Work");
+    s.sync_at(1000).await.unwrap();
+    let (written, confirm) = s.server.hold_next_calendar_put();
+    let handle = calendar_engine(&s);
+    let first = queue(&s, &handle, "late", Answer::Accept).await;
+    assert!(s.store.outbox_retry_now(first).unwrap());
+    handle.send(Command::SendOutbox);
+    tokio::time::timeout(Duration::from_secs(5), written).await.unwrap().unwrap();
+    assert!(matches!(next_event(&handle).await, Event::OutboxChanged));
+    assert!(matches!(next_event(&handle).await, Event::MessageSent { .. }));
+    let url = event_url(WORK, "late");
+    assert!(s.server.event_file(WORK, &url).unwrap().contains("PARTSTAT=ACCEPTED"));
+
+    // The second reply is still awaiting SMTP acceptance when the first PUT times out.
+    let (arrived, deliver) = s.server.hold_next_send();
+    let second = queue(&s, &handle, "late", Answer::Decline).await;
+    assert!(s.store.outbox_retry_now(second).unwrap());
+    handle.send(Command::SendOutbox);
+    tokio::time::timeout(Duration::from_secs(5), arrived).await.unwrap().unwrap();
+    drop(confirm);
+    assert!(matches!(calendar_result(&handle).await, Event::InviteAnswerNotWritten { .. }));
+    deliver.send(()).unwrap();
+    loop {
+        match calendar_result(&handle).await {
+            Event::InviteAnswerWritten { .. } => break,
+            Event::InviteAnswerNotWritten { error, .. } => panic!("{error}"),
+            _ => {}
+        }
+    }
+    handle.shutdown();
+    s.sync_at(1100).await.unwrap();
+    assert_eq!(s.server.sent().len(), 2);
+    assert_eq!(s.store.invite_answer(account, "late").unwrap().unwrap().answer, "declined");
+    let file = s.server.event_file(WORK, &url).unwrap();
+    assert!(file.contains("PARTSTAT=DECLINED"));
+    assert_eq!(s.store.event_by_uid(account, "late").unwrap().unwrap().3, file);
+}

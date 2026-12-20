@@ -348,3 +348,32 @@ async fn first_reopen_after_an_external_edit_offers_the_latest_offline_copy() {
     store.save_draft(Some(f.id), f.owner, &opened).unwrap();
     f.check_delivery(f.owner, &[1, 4, 3]).await;
 }
+
+#[tokio::test]
+async fn changing_a_scheduled_forward_keeps_the_recovered_files_path() {
+    let (_dir, first, second) = same_named_files();
+    let files = vec![first.clone(), second.clone()];
+    let f = Forward::queued(files, vec!["first".into(), "second".into()]).await;
+    let store = &f.pool.store;
+    std::fs::remove_file(&second).unwrap();
+    store.save_draft_with_revision(Some(f.id), f.owner, &f.reopen(), Some("missing2")).unwrap();
+    let editor = f.reopen();
+    assert_eq!(editor.saved_attachments[1].source_path.as_ref(), Some(&second));
+
+    let mut draft = outgoing(&editor);
+    draft.send_at = Some(i64::MAX);
+    let parts = f.pool.prepare_outgoing(f.owner, &draft).await.unwrap();
+    let id = store.outbox_add_with_attachments(f.owner, &draft, Some(&editor), &parts).unwrap();
+    let returned = store.outbox_to_draft(id, |item| item.source.clone().unwrap()).unwrap().unwrap();
+    let reopened = store.get_draft(returned).unwrap().unwrap().content;
+
+    // The editor replaces a saved part by source path when the user picks it again.
+    // The forwarded original has the same name but must never match either path.
+    std::fs::write(&second, [4]).unwrap();
+    let saved = &reopened.saved_attachments;
+    assert!(reopened.files.is_empty());
+    assert_eq!(store.draft_attachments(saved).unwrap(), parts);
+    assert_eq!(saved[0].source_path, None);
+    assert_eq!(saved[2].source_path.as_ref(), Some(&second));
+    assert_eq!(saved[1].source_path.as_ref(), Some(&first));
+}

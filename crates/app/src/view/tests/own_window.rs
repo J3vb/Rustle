@@ -650,3 +650,32 @@ fn deleting_a_reply_in_the_outbox_retires_only_its_readers_undo_button(cx: &mut 
     assert_eq!(store.outbox_count().unwrap(), 0);
     assert!(cx.debug_bounds("outbox-button").is_none());
 }
+
+#[gpui::test]
+fn the_undo_button_outlives_the_original_of_a_reader_reply(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let (view, rec, cx) = open_with(cx, store.clone());
+    let first = view.read_with(cx, |v, _| v.state.messages[0].id);
+    store.save_body(first, RAW_WITH_ATTACHMENT).unwrap();
+    double_click(cx, "message-0");
+    let mut windows = own_windows(&view, cx);
+    let (_, reader, own) = &mut windows[0];
+    reader.update(own, |r, _| r.settings.undo_send_seconds = 10);
+    own.simulate_keystrokes("ctrl-r");
+    own.simulate_input("Thanks!");
+    let place = store.message_location(first).unwrap();
+    let account = place.account;
+    store.delete_uids(place.folder, &[place.uid]).unwrap();
+    rec.events.try_send(Event::Relocated { account, count: 1 }).unwrap();
+    cx.run_until_parked();
+    assert!(compose_of(reader, own).is_some());
+    own.simulate_keystrokes("ctrl-enter");
+    rec.events.try_send(Event::SendQueued { account, id: rustle_domain::OutboxId(1) }).unwrap();
+    cx.run_until_parked();
+    let in_reader = cx.windows().len() == 2 && own.debug_bounds("undo-send").is_some();
+    assert!(in_reader || cx.debug_bounds("undo-send").is_some());
+    cx.executor().advance_clock(Duration::from_secs(11));
+    cx.run_until_parked();
+    assert_eq!(cx.windows().len(), 1);
+    assert!(cx.debug_bounds("undo-send").is_none());
+}

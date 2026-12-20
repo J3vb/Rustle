@@ -300,3 +300,27 @@ fn leaving_a_retried_unsubscribe_for_cached_mail_does_not_restore_starting(cx: &
         assert!(!v.state.pending_unsubscribe.contains(&id));
     });
 }
+
+#[gpui::test]
+fn confirming_unsubscribe_after_a_mail_switch_cannot_use_the_primary_address(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let account = store.list_accounts().unwrap()[0].id;
+    let alias = Address { name: None, email: "alias@example.org".into() };
+    store.set_aliases(account, std::slice::from_ref(&alias)).unwrap();
+    let (view, rec, cx) = open_with(cx, store);
+    let list = list_mail("Cc: alias@example.org\r\nList-Unsubscribe: <mailto:leave@shop.example>\r\n");
+    let original = open_first_with_body(&view, cx, list.as_bytes());
+    click(cx, "unsubscribe");
+    view.update(cx, |v, cx| {
+        assert!(v.unsubscribe_ask.is_some());
+        v.state.select_message(1);
+        assert_ne!(v.state.selected().unwrap().id, original);
+        v.after_selection(Some(1), cx);
+        v.close_unsubscribe(true, cx);
+    });
+    cx.run_until_parked();
+    for cmd in unsubscribes(&rec) {
+        let Command::Send { draft, .. } = cmd else { panic!("unexpected unsubscribe method") };
+        assert_eq!(draft.from.as_ref(), Some(&alias));
+    }
+}

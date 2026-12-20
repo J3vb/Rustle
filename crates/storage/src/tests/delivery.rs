@@ -79,6 +79,35 @@ fn failed_draft_insert_keeps_the_message_and_its_attachment_snapshot() {
 }
 
 #[test]
+fn writing_attachment_copies_does_not_spend_the_undo_delay() {
+    let (store, account, _) = setup();
+    {
+        let conn = store.conn();
+        conn.create_scalar_function("slow_write", 0, FunctionFlags::SQLITE_UTF8, |_| {
+            std::thread::sleep(std::time::Duration::from_millis(75));
+            Ok(0)
+        })
+        .unwrap();
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER slow_attachment AFTER INSERT ON outbox_attachments
+             BEGIN SELECT slow_write(); END;",
+        )
+        .unwrap();
+    }
+    let part = OutgoingAttachment { filename: "note.pdf".into(), mime: "application/pdf".into(), data: vec![1] };
+    let deadline = chrono::Utc::now().timestamp_millis() + 5_000;
+    let mut draft = outgoing("Undo");
+    draft.files = vec!["note.pdf".into()];
+    draft.undo_delay = true;
+    draft.send_at = Some(deadline);
+    let id = store.outbox_add_with_attachments(account, &draft, None, &[part]).unwrap();
+    let queued = store.outbox_get(id).unwrap().unwrap();
+    assert!(store.outbox_due(deadline + 50).unwrap().is_empty());
+    assert_eq!(queued.draft.send_at, Some(queued.send_at));
+    assert_eq!(store.outbox_due(queued.send_at).unwrap()[0].id, id);
+}
+
+#[test]
 fn unreadable_mail_stays_on_disk_without_hiding_healthy_rows_or_spinning() {
     let (store, account, _) = setup();
     let bad = store.outbox_add(account, &OutgoingDraft::default(), None).unwrap();
@@ -441,6 +470,18 @@ fn recovering_a_forward_keeps_saved_references_between_original_and_disk_parts()
 
 #[test]
 fn appending_after_schema_52_preserves_the_original_and_offers_the_old_file_for_review() {
+    check_schema_52_append(true);
+}
+
+#[test]
+fn schema_52_offers_a_missing_file_for_review_while_the_original_is_present() {
+    check_schema_52_append(false);
+}
+
+fn check_schema_52_append(change_server: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let extra = dir.path().join("extra.pdf");
+    std::fs::write(&extra, [3]).unwrap();
     let conn = old_database(52);
     conn.execute_batch("INSERT INTO messages (id, folder_id, uid, subject, date) VALUES (42, 1, 1, 'A', 1)").unwrap();
     let content = DraftContent {
@@ -448,7 +489,7 @@ fn appending_after_schema_52_preserves_the_original_and_offers_the_old_file_for_
         attachments_from: Some(rustle_domain::MessageId(42)),
         attachment_names: vec!["original.pdf".into()],
         server_token: Some("pending1".into()),
-        files: vec!["missing.pdf".into()],
+        files: vec![dir.path().join("missing.pdf")],
         ..Default::default()
     };
     let old = serde_json::to_string(&content).unwrap();
@@ -459,12 +500,14 @@ fn appending_after_schema_52_preserves_the_original_and_offers_the_old_file_for_
     let mut editor = draft.content;
     editor.file_tokens = rustle_domain::legacy_file_tokens(editor.file_selection, editor.files.len());
     editor.file_selection += 1;
-    editor.files.push("extra.pdf".into());
+    editor.files.push(extra);
     editor.file_tokens.push("newpick".into());
     store.save_draft_with_revision(Some(draft.id), draft.account, &editor, Some("append")).unwrap();
-    let mut cfg = store.get_account(draft.account).unwrap().config;
-    cfg.imap.port += 1;
-    store.set_servers(draft.account, &cfg.imap, &cfg.smtp).unwrap();
+    if change_server {
+        let mut cfg = store.get_account(draft.account).unwrap().config;
+        cfg.imap.port += 1;
+        store.set_servers(draft.account, &cfg.imap, &cfg.smtp).unwrap();
+    }
 
     let part = |s: &str, n| OutgoingAttachment { filename: s.into(), mime: "application/pdf".into(), data: vec![n] };
     let original = part("original.pdf", 1);

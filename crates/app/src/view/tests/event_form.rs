@@ -425,3 +425,35 @@ fn a_calendar_or_contacts_error_about_a_switched_off_api_says_what_to_switch_on(
         other => panic!("{other:?}"),
     }
 }
+
+#[gpui::test]
+fn the_original_two_day_outlook_option_survives_repeated_changes(cx: &mut TestAppContext) {
+    use crate::calendar_state::{CalendarState, tests::store_with_events};
+    use rustle_calendar::DisplayZone;
+    use rustle_protocol::graph::event_to_ics;
+
+    let (store, work, _) = store_with_events();
+    let original = serde_json::json!({
+        "id": "appointment", "subject": "Visit",
+        "start": {"dateTime": "2026-03-29T08:00:00"},
+        "end": {"dateTime": "2026-03-29T09:00:00"},
+        "isReminderOn": true, "reminderMinutesBeforeStart": 2880,
+    });
+    let ics = event_to_ics(&original).unwrap();
+    store.upsert_calendar_object(work, "appointment", "e", &ics).unwrap();
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 3, 29).unwrap();
+    let state = CalendarState::new(store.clone(), day, DisplayZone::Zone(chrono_tz::Europe::Brussels));
+    let event = state.day(day)[0].clone();
+    assert_eq!(event.occurrence.exact_reminder_minutes, Some(2880));
+    let (view, rec, cx) = open_with(cx, store);
+    view.update(cx, |v, cx| {
+        v.calendar.update(cx, |c, _| c.state = state);
+        v.open_event_form(crate::event_form::Target::Existing(Box::new(event)), cx);
+    });
+    cx.run_until_parked();
+    pick_reminder(cx, "event-reminder-15");
+    pick_reminder(cx, "event-reminder-2880");
+    pick_reminder(cx, "event-reminder-15");
+    assert!(cx.debug_bounds("event-reminder-2880").is_some());
+    assert_eq!(save_event_form(&rec, cx).fields.reminder, rustle_calendar::ReminderChoice::Before(15));
+}

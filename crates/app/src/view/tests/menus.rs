@@ -227,3 +227,22 @@ fn a_nonselectable_parent_offers_creation_but_no_rename_or_delete(cx: &mut TestA
         assert!(!items.contains(&"menu-mark-all-read"));
     });
 }
+
+#[gpui::test]
+fn a_folder_picker_cannot_move_a_new_selection(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail_and_trash());
+    double_click(cx, "message-0");
+    let mut windows = own_windows(&view, cx);
+    let (id, _, own) = &mut windows[0];
+    right_click(cx, "message-0");
+    pick(cx, "menu-move");
+    assert!(cx.debug_bounds("move-to-Archive/2026").is_some());
+    own.simulate_keystrokes("delete");
+    cx.run_until_parked();
+    assert_eq!(moves_and_deletes(&rec), vec![Command::Delete(vec![*id])]);
+    view.read_with(cx, |v, _| assert_ne!(v.state.selected().unwrap().id, *id));
+    if cx.debug_bounds("move-to-Archive/2026").is_some() {
+        click(cx, "move-to-Archive/2026");
+    }
+    assert!(moves_and_deletes(&rec).is_empty());
+}

@@ -655,3 +655,65 @@ fn a_failed_save_keeps_the_editor_and_lock_recovers_the_latest_version(cx: &mut 
     let (_, _, draft) = security.key.unlock_draft(&locked[0].drafts[0]).unwrap();
     assert_eq!(draft.body, "Unsaved text");
 }
+
+#[gpui::test]
+fn an_unconfirmed_group_name_survives_lock_until_enter(cx: &mut TestAppContext) {
+    recover_group_input(cx, false);
+}
+
+#[gpui::test]
+fn an_unconfirmed_member_survives_lock_in_the_original_group(cx: &mut TestAppContext) {
+    recover_group_input(cx, true);
+}
+
+fn recover_group_input(app: &mut TestAppContext, member: bool) {
+    let security = security_with_password();
+    let (view, store, _rec, cx) = open_contacts(app);
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let into = seen.clone();
+    cx.update(|_, cx| cx.subscribe(&view, move |_, l: &Locked, _| into.borrow_mut().push(l.clone())).detach());
+    view.update(cx, |v, cx| {
+        v.away.away.probes = crate::away::Probes::NONE;
+        v.use_security(Some(security.clone()), cx);
+    });
+    click(cx, "contacts-new-group");
+    cx.simulate_input("Family");
+    if member {
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("alex@example.org");
+    }
+    let before = store.groups().unwrap();
+    view.update(cx, |v, cx| v.lock_now(Why::Idle, cx));
+    cx.run_until_parked();
+    let locked = seen.borrow()[0].clone();
+    assert!(!format!("{locked:?}").contains("Family"));
+    assert!(!format!("{locked:?}").contains("alex@example.org"));
+    let edits = locked.contact.as_ref().expect("group input held over the lock");
+    assert_eq!(store.groups().unwrap(), before);
+    drop(view);
+    cx.update(|window, _| window.remove_window());
+    cx.run_until_parked();
+
+    // The original group need no longer be the first one.
+    store.add_group("Colleagues").unwrap().unwrap();
+    let (view, _rec, cx) = open_with(app, store.clone());
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.use_security(Some(security), cx);
+            v.recover_contact(edits, window, cx);
+        });
+    });
+    cx.run_until_parked();
+    let groups = store.groups().unwrap();
+    assert_eq!(groups.len(), before.len() + 1);
+    assert!(groups.iter().all(|g| g.members.is_empty()));
+    assert!(cx.debug_bounds(if member { "group-add" } else { "group-new" }).is_some());
+    cx.simulate_keystrokes("enter");
+    let groups = store.groups().unwrap();
+    assert_eq!(groups.len(), 2);
+    assert!(groups[0].members.is_empty());
+    assert_eq!(groups[1].name, "Family");
+    if member {
+        assert_eq!(groups[1].members[0].1, "alex@example.org");
+    }
+}

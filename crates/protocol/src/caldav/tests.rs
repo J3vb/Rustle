@@ -308,10 +308,7 @@ fn non_public_urls_are_rejected_unless_loopback_is_explicitly_trusted() {
 
 #[test]
 fn href_preserves_query_and_xml_node_limit_is_enforced() {
-    assert_eq!(
-        href_from_url("https://dav.example.org/cal/item.ics?rev=42&fmt=ics"),
-        "/cal/item.ics?rev=42&fmt=ics"
-    );
+    assert_eq!(href_from_url("https://dav.example.org/cal/item.ics?rev=42&fmt=ics"), "/cal/item.ics?rev=42&fmt=ics");
     assert_eq!(href_from_url("/plain/path?x=1"), "/plain/path?x=1");
     let mut huge = String::from(r#"<d:multistatus xmlns:d="DAV:">"#);
     for _ in 0..MAX_DAV_XML_NODES + 10 {

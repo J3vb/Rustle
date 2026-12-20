@@ -560,3 +560,19 @@ fn dense_months_keep_both_ends_and_report_the_limit() {
     assert!(last.truncated);
     assert_eq!(last.occurrences.len(), BASE_WINDOW_LIMIT);
 }
+
+#[test]
+fn the_agenda_keeps_the_tail_of_a_range_override_after_fall_back() {
+    let events = cal(
+        "BEGIN:VEVENT\nUID:night\nDTSTART;TZID=Europe/Brussels:20261021T003000\n\
+         DURATION:PT1H\nRRULE:FREQ=DAILY;COUNT=5\nEND:VEVENT\n\
+         BEGIN:VEVENT\nUID:night\nRECURRENCE-ID;RANGE=THISANDFUTURE;TZID=Europe/Brussels:20261022T003000\n\
+         DTSTART;TZID=Europe/Brussels:20261022T003000\nDURATION:P1D\nEND:VEVENT",
+    );
+    let (from, to) = month(2026, 10);
+    let grid = expand(&events, from, to, &BRUSSELS);
+    let last = grid.last().unwrap();
+    assert_eq!(last.end, at(2026, 10, 26, 0, 30));
+    let agenda = expand_day(&events, last.end.date(), &BRUSSELS);
+    assert_eq!(agenda.occurrences.as_slice(), std::slice::from_ref(last));
+}

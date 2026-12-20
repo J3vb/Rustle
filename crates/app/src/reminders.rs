@@ -910,4 +910,44 @@ pub(crate) mod tests {
         assert!(r.tick(at(14, 10, 30)).is_empty());
         assert!(r.showing.is_empty(), "ended reminder must be pruned immediately in tick()");
     }
+
+    #[test]
+    fn a_week_ahead_alarm_reaches_the_last_minute_of_a_dense_series() {
+        let (store, ..) = crate::calendar_state::tests::store_with_events();
+        add_event(
+            &store,
+            "minute",
+            "Check",
+            "20261130T090000",
+            "20261130T090100",
+            "RRULE:FREQ=MINUTELY;COUNT=10081\r\n\
+             BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-P7D\r\nEND:VALARM\r\n",
+        );
+        let last = at(7, 9, 0);
+        let now = last - Duration::days(7);
+        let plan = find(&store, &BRUSSELS, now);
+        assert!(plan.iter().any(|r| r.start == now && r.at == now - Duration::days(7)));
+        assert!(plan.iter().any(|r| r.start == last && r.at == now));
+    }
+
+    #[test]
+    fn a_dismissed_utc_reminder_stays_quiet_after_changing_display_zone() {
+        let (store, ..) = crate::calendar_state::tests::store_with_events();
+        add_event(&store, "trip", "Trip", "20261214T090000Z", "20261214T100000Z", ALARM_DAY);
+        let now = at(13, 10, 0);
+        let instant = utc_at(13, 10, 0);
+        let mut live = Reminders::default();
+        live.plan(find(&store, &BRUSSELS, now));
+        let event = live.tick_at(now, Some(instant))[0].event.clone();
+        store.reminders_mark_done(&live.dismiss(&event), instant.timestamp()).unwrap();
+
+        let london = DisplayZone::Zone(chrono_tz::Europe::London);
+        let later = instant + Duration::hours(1);
+        let found = find_for_plan(&store, &london, london.show(later), true);
+        assert_eq!(titles(&found), ["Trip"]);
+        assert_eq!(found[0].at, at(13, 9, 0));
+        let mut restart = Reminders::with_done(store.reminders_done().unwrap());
+        restart.plan(found);
+        assert!(restart.tick_at(london.show(later), Some(later)).is_empty());
+    }
 }

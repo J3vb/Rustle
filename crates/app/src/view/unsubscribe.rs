@@ -245,6 +245,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unsubscribe_matches_the_ascii_and_unicode_forms_of_a_domain() {
+        let aliases = crate::compose_logic::parse_aliases("Info <info@müller.de>", "me@example.org").unwrap();
+        let delivered = [Address { name: None, email: "info@xn--mller-kva.de".into() }];
+        assert_eq!(delivery_alias(&aliases, &delivered, &[]), Some(aliases[0].clone()));
+        assert_eq!(delivery_alias(&delivered, &[], &aliases), Some(delivered[0].clone()));
+    }
+
+    #[test]
     fn unsubscribe_matches_unicode_case_in_delivery_aliases() {
         let aliases = crate::compose_logic::parse_aliases("Info <info@müller.de>", "me@example.org").unwrap();
         let delivered = [Address { name: None, email: "info@MÜLLER.de".into() }];

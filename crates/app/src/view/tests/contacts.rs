@@ -299,3 +299,51 @@ fn returning_to_contacts_keeps_the_selected_book_and_sender_for_a_shared_address
         assert_eq!(c.to_text(cx), "Bob Peeters <team@example.org>");
     });
 }
+
+#[gpui::test]
+fn enter_after_a_merge_keeps_the_selected_recipient_and_sender(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let home = store.list_accounts().unwrap()[0].id;
+    let work = store.insert_account(&preset(Provider::Custom, "work@example.org", "Work")).unwrap();
+    store.upsert_folder(work, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+    let addresses = ["zoe@example.org".into(), "team@example.org".into()];
+    store.upsert_contact(home, "c1", "e", "Zoe", &addresses).unwrap();
+    let (view, rec, cx) = open_with(cx, store.clone());
+    cx.simulate_keystrokes("down ctrl-3");
+    assert_eq!(selected_contact(&view, cx).as_deref(), Some("Zoe"));
+
+    store.upsert_contact(work, "c2", "e", "Ada", &["ada@example.org".into()]).unwrap();
+    store.upsert_contact(work, "c3", "e", "Zoe", &addresses[1..]).unwrap();
+    rec.events.try_send(Event::ContactsSynced { account: work, changed: true }).unwrap();
+    cx.run_until_parked();
+    assert_eq!(contact_names(&view, cx), ["Ada", "Zoe"]);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    compose_of(&view, cx).unwrap().read_with(cx, |c, cx| {
+        assert_eq!(c.to_text(cx), "Zoe <zoe@example.org>");
+        assert_eq!(c.sender().unwrap().account, home);
+    });
+}
+
+#[gpui::test]
+fn writing_from_contacts_explains_why_an_open_draft_blocks_a_new_message(cx: &mut TestAppContext) {
+    let (view, store, _rec, cx) = open_contacts(cx);
+    let group = store.add_group("Team").unwrap().unwrap();
+    store.add_to_group(group, "Alex", "alex@example.org").unwrap();
+    click(cx, "contact-write-1");
+    let draft = compose_of(&view, cx).unwrap();
+    click(cx, "screen-contacts");
+    cx.simulate_keystrokes("down");
+    assert_eq!(selected_contact(&view, cx).as_deref(), Some("Bob Peeters"));
+    click(cx, "contact-write-0");
+    assert_eq!(view.read_with(cx, |v, _| v.screen), Screen::Contacts);
+    assert!(cx.debug_bounds("contact-error").is_some());
+
+    click(cx, "contacts-group-0");
+    click(cx, "group-write");
+    assert_eq!(view.read_with(cx, |v, _| v.screen), Screen::Contacts);
+    assert!(cx.debug_bounds("groups-error").is_some());
+    let current = compose_of(&view, cx).unwrap();
+    assert_eq!(current.entity_id(), draft.entity_id());
+    assert_eq!(current.read_with(cx, |c, cx| c.to_text(cx)), "Ann Janssens <ann@home.example>");
+}

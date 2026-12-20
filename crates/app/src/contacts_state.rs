@@ -444,4 +444,13 @@ pub(crate) mod tests {
         assert!(s.selected().is_some());
         assert!(!names(&s).contains(&"Bob Peeters"));
     }
+
+    #[test]
+    fn a_legacy_group_address_offers_the_matching_local_contact() {
+        let store = Store::open_in_memory().unwrap();
+        let id = store.save_own_contact(None, "Team", &["team@müller.de".into()], 1).unwrap();
+        let state = ContactsState::new(store);
+        let matches: Vec<_> = state.local_contacts("team@mÜller.de").map(|(id, _)| id).collect();
+        assert_eq!(matches, [id]);
+    }
 }
