@@ -10,7 +10,7 @@ use rustle_domain::{
 use rustle_storage::Store;
 use tracing::{info, warn};
 
-use crate::actions::{FlagChange, RuleMove, SessionPool};
+use crate::actions::{FlagChange, RuleMove, SessionPool, UIDS_PER_COMMAND};
 
 /// Keep only a batch of message summaries in memory while running manual rules.
 const RULE_BATCH: u32 = 500;
@@ -45,6 +45,22 @@ impl RulesReport {
             self.look_again(folder);
         }
         self.error = self.error.take().or(batch.error);
+    }
+
+    fn moved_to(&mut self, to: FolderId, ids: Vec<MessageId>) {
+        if !ids.is_empty() {
+            self.moved.extend(ids);
+            self.look_again(to);
+        }
+    }
+
+    fn move_failed(&mut self, to: FolderId, ids: Vec<MessageId>, error: &crate::EngineError) {
+        if error.move_may_have_applied() {
+            self.look_again(to);
+        } else {
+            self.retry.extend(ids.iter().copied());
+        }
+        self.failed.extend(ids);
     }
 
     fn look_again(&mut self, folder: FolderId) {
@@ -113,7 +129,7 @@ async fn run(pool: &SessionPool, inbox: &Folder, active: &ActiveRules, mail: &[M
     // unattempted moves can continue, without repeating earlier flag changes.
     while !pending.is_empty() {
         let (mut read, mut flag) = (Vec::new(), Vec::new());
-        let mut moves: BTreeMap<FolderId, Vec<MessageId>> = BTreeMap::new();
+        let mut moves: BTreeMap<FolderId, Vec<(u32, MessageId)>> = BTreeMap::new();
         for m in &pending {
             for action in actions_for(&rules, m) {
                 let to = match action {
@@ -129,7 +145,7 @@ async fn run(pool: &SessionPool, inbox: &Folder, active: &ActiveRules, mail: &[M
                     _ => None,
                 };
                 if let Some(to) = to.filter(|to| *to != m.folder_id) {
-                    moves.entry(to).or_default().push(m.id);
+                    moves.entry(to).or_default().push((m.uid, m.id));
                 }
             }
         }
@@ -161,32 +177,34 @@ async fn run(pool: &SessionPool, inbox: &Folder, active: &ActiveRules, mail: &[M
             }
         }
         let mut remaining = HashSet::new();
-        for (to, mut ids) in moves {
+        for (to, mut matches) in moves {
             let Some(&generation) = active.destinations.get(&to) else { continue };
-            match pool.move_for_rule(inbox, &mut ids, to, generation).await {
-                Ok(_) if ids.is_empty() => continue,
-                Ok(RuleMove::Unavailable(e)) => {
-                    warn!(%account, folder = %to, error = %e, "skipping an unavailable rule destination");
-                    report.error.get_or_insert_with(|| e.to_string());
-                    rules.retain(|rule| rule.action != RuleAction::Move(to));
-                    remaining.extend(ids);
-                }
-                Ok(RuleMove::Applied) => {
-                    succeeded.extend(ids.iter().copied());
-                    report.moved.extend(ids);
-                    report.look_again(to);
-                }
-                Err(e) => {
-                    warn!(%account, folder = %to, error = %e, "a rule could not move mail");
-                    report.error.get_or_insert_with(|| e.to_string());
-                    if e.move_may_have_applied() {
-                        report.look_again(to);
-                    } else {
-                        report.retry.extend(ids.iter().copied());
+            matches.sort_unstable_by_key(|m| m.0);
+            let mut batches = matches.chunks(UIDS_PER_COMMAND);
+            while let Some(batch) = batches.next() {
+                let mut ids = batch.iter().map(|m| m.1).collect();
+                let error = match pool.move_for_rule(inbox, &mut ids, to, generation).await {
+                    Ok(RuleMove::Applied) => {
+                        succeeded.extend(ids.iter().copied());
+                        report.moved_to(to, ids);
+                        continue;
                     }
-                    report.failed.extend(ids);
-                    failed = true;
-                }
+                    Ok(RuleMove::Unavailable(e)) => {
+                        remaining.extend(ids);
+                        e
+                    }
+                    Err(e) => {
+                        report.move_failed(to, ids, &e);
+                        failed = true;
+                        e
+                    }
+                };
+                warn!(%account, folder = %to, %error, "a rule could not move mail");
+                report.error.get_or_insert_with(|| error.to_string());
+                // Earlier batches succeeded. No MOVE was sent for any later batch.
+                rules.retain(|rule| rule.action != RuleAction::Move(to));
+                remaining.extend(batches.flatten().map(|m| m.1));
+                break;
             }
         }
         pending.retain(|m| remaining.contains(&m.id));

@@ -64,17 +64,15 @@ impl MoveGroup {
         uids: &[u32],
         unavailable: &AtomicBool,
     ) -> Result<(), EngineError> {
-        // An Inbox-only sync may not have visited the destination in days.
-        for (index, batch) in uids.chunks(UIDS_PER_COMMAND).enumerate() {
-            if let Err(e) = check_destination(s, store, dest).await {
-                // A later failure may leave earlier batches moved.
-                unavailable.store(index == 0, Ordering::Relaxed);
-                return Err(e);
-            }
-            self.open_source(s, store, Some(dest)).await?;
-            s.move_messages(batch, &dest.path).await?;
+        // One result per command. The caller accounts for each completed batch
+        // before trying another against a possibly different destination.
+        debug_assert!(uids.len() <= UIDS_PER_COMMAND);
+        if let Err(e) = check_destination(s, store, dest).await {
+            unavailable.store(true, Ordering::Relaxed);
+            return Err(e);
         }
-        Ok(())
+        self.open_source(s, store, Some(dest)).await?;
+        s.move_messages(uids, &dest.path).await
     }
 }
 
