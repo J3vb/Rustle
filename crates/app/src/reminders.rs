@@ -292,7 +292,10 @@ pub fn find_for_plan(store: &Store, zone: &DisplayZone, now: NaiveDateTime, mut 
         let before = instant - Duration::days(KEEP_DONE_DAYS);
         let active = out
             .iter()
-            .filter(|r| r.start.date() <= before.date_naive())
+            .filter(|r| {
+                r.start.date() <= before.date_naive()
+                    || r.utc_bounds.is_some_and(|(start, _)| start.date_naive() <= before.date_naive())
+            })
             .flat_map(|r| r.keys().chain(r.legacy_key()))
             .collect();
         if let Err(e) = store.reminders_forget_before_except(before.timestamp(), &active) {
