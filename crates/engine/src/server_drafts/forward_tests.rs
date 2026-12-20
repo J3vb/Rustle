@@ -315,3 +315,36 @@ async fn a_new_selection_after_partial_recovery_keeps_its_latest_offline_bytes()
     }
     f.check_delivery(f.owner, &[1, 4, 3]).await;
 }
+
+#[tokio::test]
+async fn first_reopen_after_an_external_edit_offers_the_latest_offline_copy() {
+    let (_dir, first, second) = same_named_files();
+    let files = vec![first.clone(), second.clone()];
+    let f = Forward::queued(files, vec!["first".into(), "second".into()]).await;
+    let store = &f.pool.store;
+
+    std::fs::remove_file(second).unwrap();
+    store.save_draft_with_revision(Some(f.id), f.owner, &f.reopen(), Some("missing2")).unwrap();
+    let editor = f.reopen();
+    assert_eq!(editor.files, std::slice::from_ref(&first));
+    assert_eq!(editor.saved_attachments.len(), 2);
+
+    // The editor keeps the same selection and placement while the file changes on disk.
+    std::fs::write(&first, [4]).unwrap();
+    let job = f.close(f.owner, editor, "updated").await.unwrap().unwrap();
+    let raw = store.server_draft_job(f.owner, job).unwrap().unwrap().1.unwrap();
+    let parts = all_attachments(&raw);
+    assert_eq!(parts.into_iter().map(|p| p.data).collect::<Vec<_>>(), [vec![1], vec![4], vec![3]]);
+
+    // Choose "Use older copy" immediately, before another save or server change.
+    std::fs::remove_file(&first).unwrap();
+    let mut opened = f.reopen();
+    assert_eq!(opened.files, [first]);
+    let choice = opened.file_placements.remove(0);
+    assert_eq!(choice.saved_before, 1);
+    opened.saved_attachments.insert(choice.saved_before, choice.older_copy.unwrap());
+    opened.files.clear();
+    opened.file_tokens.clear();
+    store.save_draft(Some(f.id), f.owner, &opened).unwrap();
+    f.check_delivery(f.owner, &[1, 4, 3]).await;
+}

@@ -779,6 +779,35 @@ mod tests {
         assert_eq!(work.color.as_deref(), Some("#3A87ADFF"));
     }
 
+    #[test]
+    fn calendar_listing_keeps_the_entire_split_href() {
+        let home = Url::parse("https://dav.example.org/home/").unwrap();
+        let xml = r#"<multistatus xmlns="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+            <response><href>/home/</href><propstat><prop>
+                <resourcetype><collection/></resourcetype>
+            </prop><status>HTTP/1.1 200 OK</status></propstat></response>
+            <response><href>/home/wo<!--deel-->rk/</href><propstat><prop>
+                <resourcetype><collection/><c:calendar/></resourcetype>
+                <c:supported-calendar-component-set><c:comp name="VEVENT"/></c:supported-calendar-component-set>
+            </prop><status>HTTP/1.1 200 OK</status></propstat></response>
+        </multistatus>"#;
+        let calendars = calendar_list(xml, &home).unwrap();
+        assert_eq!(calendars.len(), 1);
+        assert_eq!(calendars[0].url, "https://dav.example.org/home/work/");
+    }
+
+    #[test]
+    fn addressbook_discovery_keeps_the_entire_split_href() {
+        let xml = r#"<multistatus xmlns="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav">
+            <response><href>/p/</href><propstat><prop>
+                <c:addressbook-home-set><href>/dav/<!--deel-->addressbooks/me/</href></c:addressbook-home-set>
+            </prop><status>HTTP/1.1 200 OK</status></propstat></response>
+        </multistatus>"#;
+        let rows = parse_multistatus(xml, &base()).unwrap();
+        let home = rows[0].addressbook_home.as_deref();
+        assert_eq!(home, Some("https://dav.example.org/dav/addressbooks/me/"));
+    }
+
     fn calendar_with(properties: &str) -> Result<Vec<RemoteCalendar>, ProtocolError> {
         let xml = format!(
             r#"<multistatus xmlns="DAV:" xmlns:c="{CALDAV}">
