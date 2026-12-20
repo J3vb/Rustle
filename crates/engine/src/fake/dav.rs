@@ -27,6 +27,17 @@ impl DavSession for FakeBackend {
         })
     }
 
+    async fn find_calendar_homes(&self, start: &str, cached: Option<&str>) -> Result<Vec<String>, EngineError> {
+        let homes = self.state.lock().unwrap().dav.homes.clone();
+        if !homes.is_empty() {
+            return Ok(homes);
+        }
+        if let Some(home) = cached {
+            return Ok(vec![home.to_owned()]);
+        }
+        Ok(self.find_calendar_home(start).await?.into_iter().collect())
+    }
+
     async fn list_calendars(&self, home: &str) -> Result<Vec<RemoteCalendar>, EngineError> {
         let hook = self.during_calendar_list.lock().unwrap().take();
         if let Some(f) = hook {
@@ -185,6 +196,17 @@ impl crate::contacts::ContactSession for FakeBackend {
             return Err(EngineError::Auth("fake address book said 403".into()));
         }
         Ok(st.contacts.home.clone())
+    }
+
+    async fn find_homes(&self, start: &str, cached: Option<&str>) -> Result<Vec<String>, EngineError> {
+        let homes = self.state.lock().unwrap().contacts.homes.clone();
+        if !homes.is_empty() {
+            return Ok(homes);
+        }
+        if let Some(home) = cached {
+            return Ok(vec![home.to_owned()]);
+        }
+        Ok(self.find_home(start).await?.into_iter().collect())
     }
 
     async fn contact_versions(&self, home: &str) -> Result<Vec<(String, String)>, EngineError> {

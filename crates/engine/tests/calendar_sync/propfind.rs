@@ -13,6 +13,16 @@ fn successful(properties: &str) -> String {
 }
 
 async fn listing(server: &TcpListener, statuses: &str) {
+    let discovery = r#"<multistatus xmlns="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+        <response><href>/discovery/</href><propstat><prop>
+         <c:calendar-home-set><href>/empty/</href><href>/home/</href></c:calendar-home-set>
+        </prop><status>HTTP/1.1 200 OK</status></propstat></response>
+    </multistatus>"#;
+    dav::reply(server, "PROPFIND /discovery/ ", "calendar-home-set", discovery).await;
+    let empty = r#"<multistatus xmlns="DAV:"><response><href>/empty/</href>
+        <propstat><prop><resourcetype><collection/></resourcetype></prop>
+         <status>HTTP/1.1 200 OK</status></propstat></response></multistatus>"#;
+    dav::reply(server, "PROPFIND /empty/ ", "resourcetype", empty).await;
     let xml = format!(
         r#"<multistatus xmlns="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
       <response><href>/home/</href><propstat><prop>
@@ -77,6 +87,10 @@ async fn check_statuses(statuses: &str) {
     let url = format!("{work}1.ics");
     let file = ics("1", "Standup");
     let account = s.account.id;
+    let start = format!("http://{}/discovery/", server.local_addr().unwrap());
+    let manual = rustle_engine::calendar::CALDAV_MANUAL;
+    s.store.set_dav_endpoint(account, manual, Some(&start), 1000).unwrap();
+
     s.store.set_dav_endpoint(account, CALDAV, Some(&home), 1000).unwrap();
     let id = s.store.upsert_calendar(account, &work, "Work", None).unwrap();
     s.store.upsert_calendar_object(id, &url, "v1", &file).unwrap();

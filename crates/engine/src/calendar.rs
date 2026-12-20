@@ -28,6 +28,12 @@ pub const RETRY_MISSING_SECS: i64 = 7 * 24 * 60 * 60;
 #[async_trait]
 pub trait DavSession: Send + Sync {
     async fn find_calendar_home(&self, start: &str) -> Result<Option<String>, EngineError>;
+    async fn find_calendar_homes(&self, start: &str, cached: Option<&str>) -> Result<Vec<String>, EngineError> {
+        if let Some(home) = cached {
+            return Ok(vec![home.to_owned()]);
+        }
+        Ok(self.find_calendar_home(start).await?.into_iter().collect())
+    }
     async fn list_calendars(&self, home: &str) -> Result<Vec<RemoteCalendar>, EngineError>;
     async fn list_events(&self, calendar: &str) -> Result<Vec<DavObject>, EngineError>;
     async fn fetch_events(&self, calendar: &str, urls: &[String]) -> Result<Vec<DavObject>, EngineError>;
@@ -68,6 +74,9 @@ pub fn event_url(calendar: &str, uid: &str) -> String {
 impl DavSession for DavClient {
     async fn find_calendar_home(&self, start: &str) -> Result<Option<String>, EngineError> {
         Ok(DavClient::find_calendar_home(self, start).await?)
+    }
+    async fn find_calendar_homes(&self, start: &str, _cached: Option<&str>) -> Result<Vec<String>, EngineError> {
+        Ok(DavClient::find_calendar_homes(self, start).await?)
     }
     async fn list_calendars(&self, home: &str) -> Result<Vec<RemoteCalendar>, EngineError> {
         Ok(DavClient::list_calendars(self, home).await?)
@@ -416,74 +425,62 @@ async fn sync_calendars_round(
     };
     let dav = backend.dav(account, creds, trusted_hosts_with(account, manual.as_deref())).await?;
 
-    let home = match known.and_then(|e| e.url) {
-        Some(url) => url,
-        None => match dav.find_calendar_home(&start).await {
-            _ if address_changed()? => return Ok(Round::AddressChanged),
-            Ok(Some(home)) => {
-                info!("calendar server found");
-                store.set_dav_endpoint(account.id, CALDAV, Some(&home), now)?;
-                // A new address saved between the check above and this write must not keep
-                // the old server: saving forgets what was found after it saved the address,
-                // so looking again after the write catches the rest.
-                if address_changed()? {
-                    store.forget_dav_endpoint(account.id, CALDAV)?;
-                    return Ok(Round::AddressChanged);
-                }
-                home
-            }
-            // Gmail and Outlook always have a calendar: a refusal means the sign-in lacks calendar access.
-            Err(e) if e.is_auth() && oauth => {
-                credentials.invalidate(account.id);
-                return Err(e);
-            }
-            // The user named this server (or OAuth provider always has calendars): report errors, never cache missing for 7 days.
-            Err(e) if manual.is_some() => {
-                if e.is_auth() {
-                    credentials.invalidate(account.id);
-                }
-                return Err(e);
-            }
-            Err(e) if oauth => return Err(e),
-            Ok(None) if manual.is_some() => {
-                return Err(EngineError::Server("no calendars found at the calendar address you typed".into()));
-            }
-            Ok(None) if !takes_calendar_address(account) => {
-                debug!("calendar server discovery returned none; will retry");
-                return Ok(Round::Done(None));
-            }
-            Ok(None) => {
-                debug!("no calendar server");
-                store.set_dav_endpoint(account.id, CALDAV, None, now)?;
-                return Ok(Round::Done(None));
-            }
-            Err(e) if e.is_auth() => {
-                debug!(error = %e, "no calendar server");
-                store.set_dav_endpoint(account.id, CALDAV, None, now)?;
-                return Ok(Round::Done(None));
-            }
-            Err(e) => {
-                debug!(error = %e, "calendar server discovery failed temporarily; will retry");
-                return Ok(Round::Done(None));
-            }
-        },
-    };
-
-    let remote = match dav.list_calendars(&home).await {
-        Ok(r) => r,
-        Err(e) => {
+    let cached = known.as_ref().and_then(|e| e.url.as_deref());
+    let homes = match dav.find_calendar_homes(&start, cached).await {
+        _ if address_changed()? => return Ok(Round::AddressChanged),
+        Ok(homes) if !homes.is_empty() => homes,
+        Ok(_) if cached.is_some() => return Err(EngineError::Server("calendar discovery incomplete".into())),
+        Ok(_) if manual.is_some() => {
+            return Err(EngineError::Server("no calendars found at the calendar address you typed".into()));
+        }
+        Ok(_) if !takes_calendar_address(account) => return Ok(Round::Done(None)),
+        Err(e) if cached.is_some() || oauth || manual.is_some() => {
             if e.is_auth() {
                 credentials.invalidate(account.id);
             }
             return Err(e);
         }
+        Err(e) if !e.is_auth() => {
+            debug!(error = %e, "calendar server discovery failed temporarily; will retry");
+            return Ok(Round::Done(None));
+        }
+        _ => {
+            debug!("no calendar server");
+            store.set_dav_endpoint(account.id, CALDAV, None, now)?;
+            return Ok(Round::Done(None));
+        }
     };
-    if address_changed()? {
-        return Ok(Round::AddressChanged);
+    let mut remote = Vec::new();
+    let mut seen = std::collections::HashMap::new();
+    for home in &homes {
+        let listing = dav.list_calendars(home).await.inspect_err(|e| {
+            if e.is_auth() {
+                credentials.invalidate(account.id);
+            }
+        })?;
+        if address_changed()? {
+            return Ok(Round::AddressChanged);
+        }
+        for cal in listing {
+            if let Some(index) = seen.get(&cal.url) {
+                if remote[*index] != cal {
+                    return Err(EngineError::Server("conflicting calendar listings".into()));
+                }
+                continue;
+            }
+            seen.insert(cal.url.clone(), remote.len());
+            remote.push(cal);
+        }
+    }
+    let first = homes.first().map(String::as_str);
+    if first != cached {
+        store.set_dav_endpoint(account.id, CALDAV, first, now)?;
+        if address_changed()? {
+            store.forget_dav_endpoint(account.id, CALDAV)?;
+            return Ok(Round::AddressChanged);
+        }
     }
     let before = store.list_calendars(account.id)?;
-    let keep: Vec<&str> = remote.iter().map(|c| c.url.as_str()).collect();
-    store.remove_calendars_except(account.id, &keep)?;
     let mut report = CalendarReport { calendars: remote.len(), ..Default::default() };
     for cal in &remote {
         if address_changed()? {
@@ -506,6 +503,14 @@ async fn sync_calendars_round(
                 warn!(calendar = %folder_label(&cal.name), error = %e, "calendar skipped");
             }
         }
+    }
+    // A moved calendar must be readable before we remove the copy at its old URL.
+    if address_changed()? {
+        return Ok(Round::AddressChanged);
+    }
+    if report.failed == 0 {
+        let keep: Vec<&str> = remote.iter().map(|c| c.url.as_str()).collect();
+        store.remove_calendars_except(account.id, &keep)?;
     }
     report.calendars_changed = before != store.list_calendars(account.id)?;
     info!(

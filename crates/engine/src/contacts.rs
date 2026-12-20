@@ -31,9 +31,26 @@ pub const RETRY_MISSING_SECS: i64 = 7 * 24 * 60 * 60;
 pub trait ContactSession: Send + Sync {
     /// The address book home, from the start address. `None`: there is none.
     async fn find_home(&self, start: &str) -> Result<Option<String>, EngineError>;
+    /// Single-home providers can reuse their cached endpoint.
+    async fn find_homes(&self, start: &str, cached: Option<&str>) -> Result<Vec<String>, EngineError> {
+        if let Some(home) = cached {
+            return Ok(vec![home.to_owned()]);
+        }
+        Ok(self.find_home(start).await?.into_iter().collect())
+    }
+
     /// Every contact as (source, etag).
     async fn contact_versions(&self, home: &str) -> Result<Vec<(String, String)>, EngineError>;
-    /// The contacts with these sources (from `contact_versions`).
+
+    async fn contact_versions_for_homes(&self, homes: &[String]) -> Result<Vec<(String, String)>, EngineError> {
+        let mut versions = Vec::new();
+        for home in homes {
+            versions.extend(self.contact_versions(home).await?);
+        }
+        Ok(versions)
+    }
+
+    /// The contacts with these sources from the combined listing.
     async fn fetch_contacts(&self, sources: &[String]) -> Result<Vec<RemoteContact>, EngineError>;
 }
 
@@ -68,13 +85,27 @@ impl ContactSession for CardDavSession {
         Ok(self.client.find_addressbook_home(start).await?)
     }
 
+    async fn find_homes(&self, start: &str, _cached: Option<&str>) -> Result<Vec<String>, EngineError> {
+        Ok(self.client.find_addressbook_homes(start).await?)
+    }
+
     async fn contact_versions(&self, home: &str) -> Result<Vec<(String, String)>, EngineError> {
+        self.contact_versions_for_homes(&[home.to_owned()]).await
+    }
+
+    async fn contact_versions_for_homes(&self, homes: &[String]) -> Result<Vec<(String, String)>, EngineError> {
         let mut out = Vec::new();
         let mut books = HashMap::new();
-        for book in self.client.list_addressbooks(home).await? {
-            for card in self.client.list_cards(&book).await? {
-                books.insert(card.url.clone(), book.clone());
-                out.push((card.url, card.etag));
+        let mut seen_books = std::collections::HashSet::new();
+        for home in homes {
+            for book in self.client.list_addressbooks(home).await? {
+                if !seen_books.insert(book.clone()) {
+                    continue;
+                }
+                for card in self.client.list_cards(&book).await? {
+                    books.insert(card.url.clone(), book.clone());
+                    out.push((card.url, card.etag));
+                }
             }
         }
         *self.books.lock().unwrap_or_else(PoisonError::into_inner) = books;
@@ -194,64 +225,59 @@ pub async fn sync_contacts_at(
         Err(e) => return Err(e.into()),
     };
     let session = backend.contacts(account, creds).await?;
-    let cached = known.as_ref().is_some_and(|e| e.url.is_some());
-    let home = match known.and_then(|e| e.url) {
-        Some(url) => url,
-        None => match session.find_home(&start).await {
-            Ok(Some(home)) => {
-                info!("address book server found");
-                store.set_dav_endpoint(account.id, CARDDAV, Some(&home), now)?;
-                home
-            }
-            Err(e) if e.is_auth() && oauth => {
+    let cached = known.as_ref().and_then(|e| e.url.as_deref());
+    let homes = match session.find_homes(&start, cached).await {
+        Ok(homes) if !homes.is_empty() => homes,
+        failed if cached.is_some() => {
+            let error = failed.err().unwrap_or_else(incomplete);
+            if error.is_auth() {
                 credentials.invalidate(account.id);
-                let _ = store.set_dav_endpoint(account.id, FAILED, None, now);
-                return Err(e);
             }
-            Err(e) if oauth => {
-                let _ = store.set_dav_endpoint(account.id, FAILED, None, now);
-                return Err(e);
+            let _ = store.set_dav_endpoint(account.id, FAILED, None, now);
+            return Err(error);
+        }
+        Err(e) if oauth => {
+            if e.is_auth() {
+                credentials.invalidate(account.id);
             }
-            Ok(None) if matches!(account.config.provider, Provider::Gmail | Provider::Microsoft) => {
-                debug!("address book discovery returned none; will retry");
-                return Ok(None);
-            }
-            Ok(None) => {
-                debug!("no address book server");
-                store.set_dav_endpoint(account.id, CARDDAV, None, now)?;
-                return Ok(None);
-            }
-            Err(e) if e.is_auth() => {
-                debug!(error = %e, "no address book server");
-                store.set_dav_endpoint(account.id, CARDDAV, None, now)?;
-                return Ok(None);
-            }
-            Err(e) => {
-                debug!(error = %e, "address book discovery failed temporarily; will retry");
-                let _ = store.set_dav_endpoint(account.id, FAILED, None, now);
-                return Ok(None);
-            }
-        },
+            let _ = store.set_dav_endpoint(account.id, FAILED, None, now);
+            return Err(e);
+        }
+        Ok(_) if matches!(account.config.provider, Provider::Gmail | Provider::Microsoft) => {
+            debug!("address book discovery returned none; will retry");
+            return Ok(None);
+        }
+        Err(e) if !e.is_auth() => {
+            debug!(error = %e, "address book discovery failed temporarily; will retry");
+            let _ = store.set_dav_endpoint(account.id, FAILED, None, now);
+            return Ok(None);
+        }
+        _ => {
+            debug!("no address book server");
+            store.set_dav_endpoint(account.id, CARDDAV, None, now)?;
+            return Ok(None);
+        }
     };
 
     let result = async {
-        let listed = match session.contact_versions(&home).await {
-            // A retired home may now require different access (401/403).
-            // Rediscover once via the configured server. If it cannot confirm
-            // a new home, keep the original failure and the last usable URL.
-            Err(e) if cached && !oauth => {
-                let moved = match session.find_home(&start).await {
-                    Ok(Some(url)) if url != home => url,
+        let (homes, listed) = match session.contact_versions_for_homes(&homes).await {
+            // A single cached endpoint may have moved. Never prune on a failed listing.
+            Err(e) if !oauth && homes.len() == 1 && homes.first().map(String::as_str) == cached => {
+                let moved = match session.find_homes(&start, None).await {
+                    Ok(found) if !found.is_empty() && found != homes => found,
                     Err(discovery) if !e.is_auth() => return Err(discovery),
                     _ => return Err(e),
                 };
-                let versions = session.contact_versions(&moved).await?;
-                store.set_dav_endpoint(account.id, CARDDAV, Some(&moved), now)?;
+                let versions = session.contact_versions_for_homes(&moved).await?;
                 info!("address book moved");
-                versions
+                (moved, versions)
             }
-            other => other?,
+            other => (homes, other?),
         };
+        let first = homes.first().map(String::as_str);
+        if first != cached {
+            store.set_dav_endpoint(account.id, CARDDAV, first, now)?;
+        }
         apply_listing(store, account, session.as_ref(), listed, now).await
     }
     .await;
@@ -288,13 +314,20 @@ async fn apply_listing(
     now: i64,
 ) -> Result<Option<ContactReport>, EngineError> {
     let local = store.contact_etags(account.id)?;
-    let changed: Vec<String> = listed
-        .iter()
-        .filter(|(s, etag)| etag.trim().is_empty() || local.get(s) != Some(etag))
-        .map(|(s, _)| s.clone())
-        .collect();
-    let listed_sources: std::collections::HashSet<&str> = listed.iter().map(|(l, _)| l.as_str()).collect();
-    let gone: Vec<String> = local.keys().filter(|s| !listed_sources.contains(s.as_str())).cloned().collect();
+    let mut versions = HashMap::new();
+    let mut changed = Vec::new();
+    for (source, etag) in &listed {
+        if let Some(previous) = versions.insert(source.as_str(), etag) {
+            if previous != etag {
+                return Err(incomplete());
+            }
+            continue;
+        }
+        if etag.trim().is_empty() || local.get(source) != Some(etag) {
+            changed.push(source.clone());
+        }
+    }
+    let gone: Vec<String> = local.keys().filter(|s| !versions.contains_key(s.as_str())).cloned().collect();
     let mut report = ContactReport::default();
     if !changed.is_empty() {
         let fetched = session.fetch_contacts(&changed).await?;

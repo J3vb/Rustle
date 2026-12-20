@@ -52,7 +52,7 @@ fn a_server_elsewhere_cannot_point_discovery_at_this_computer() {
 </d:multistatus>"#;
     let from_web = parse_multistatus(xml, &Url::parse("https://example.org/.well-known/caldav").unwrap()).unwrap();
     assert_eq!(from_web.len(), 1);
-    assert!(from_web[0].principal.is_none() && from_web[0].calendar_home.is_none(), "{:?}", from_web[0]);
+    assert!(from_web[0].principal.is_none() && from_web[0].calendar_homes.is_empty(), "{:?}", from_web[0]);
     // A calendar server on this computer may name addresses on this computer.
     let local = parse_multistatus(xml, &Url::parse("http://127.0.0.1:1080/").unwrap()).unwrap();
     assert_eq!(local.len(), 2);
@@ -110,7 +110,7 @@ fn addressbook_discovery_keeps_the_entire_split_href() {
         </prop><status>HTTP/1.1 200 OK</status></propstat></response>
     </multistatus>"#;
     let rows = parse_multistatus(xml, &base()).unwrap();
-    let home = rows[0].addressbook_home.as_deref();
+    let home = rows[0].addressbook_homes.first().map(String::as_str);
     assert_eq!(home, Some("https://dav.example.org/dav/addressbooks/me/"));
 }
 
@@ -122,7 +122,7 @@ fn calendar_home_set_keeps_each_resolved_href_in_order() {
         </prop><status>HTTP/1.1 200 OK</status></propstat></response>
     </multistatus>"#;
     let rows = parse_multistatus(xml, &base()).unwrap();
-    let homes = rows[0].calendar_home.as_slice();
+    let homes = rows[0].calendar_homes.as_slice();
     assert_eq!(homes, ["https://dav.example.org/empty/", "https://dav.example.org/data/"]);
 }
 
@@ -134,7 +134,7 @@ fn addressbook_home_set_keeps_each_resolved_href_in_order() {
         </prop><status>HTTP/1.1 200 OK</status></propstat></response>
     </multistatus>"#;
     let rows = parse_multistatus(xml, &base()).unwrap();
-    let homes = rows[0].addressbook_home.as_slice();
+    let homes = rows[0].addressbook_homes.as_slice();
     assert_eq!(homes, ["https://dav.example.org/empty/", "https://dav.example.org/data/"]);
 }
 
@@ -270,7 +270,7 @@ fn reads_principal_home_and_event_data() {
 END:VCALENDAR</calendar-data></prop></propstat></response></multistatus>"#;
     let all = parse_multistatus(xml, &base()).unwrap();
     assert_eq!(all[0].principal.as_deref(), Some("https://dav.example.org/principals/me/"));
-    assert_eq!(all[0].calendar_home.as_deref(), Some("https://other.example.org/home/"));
+    assert_eq!(all[0].calendar_homes.first().map(String::as_str), Some("https://other.example.org/home/"));
     assert_eq!(all[1].url, "https://dav.example.org/dav/calendars/me/work/a%20b.ics");
     assert_eq!(all[1].etag.as_deref(), Some("\"e1\""));
     assert!(all[1].calendar_data.as_deref().unwrap().starts_with("BEGIN:VCALENDAR"));
@@ -289,7 +289,7 @@ fn reads_address_books_and_cards() {
 FN:Ann&#13;
 END:VCARD</card:address-data></d:prop></d:propstat></d:response></d:multistatus>"#;
     let all = parse_multistatus(xml, &base()).unwrap();
-    assert_eq!(all[0].addressbook_home.as_deref(), Some("https://dav.example.org/addressbooks/me/"));
+    assert_eq!(all[0].addressbook_homes.first().map(String::as_str), Some("https://dav.example.org/addressbooks/me/"));
     assert!(all[1].is_addressbook && !all[1].is_calendar);
     assert!(all[2].address_data.as_deref().unwrap().contains("FN:Ann"));
 }

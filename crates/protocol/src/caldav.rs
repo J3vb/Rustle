@@ -247,19 +247,48 @@ impl DavClient {
         secure && url.host_str().is_some_and(|h| host_is_trusted(h, &self.trusted))
     }
 
-    /// Find the folder that holds the user's calendars, starting from a server
-    /// address, a `/.well-known/caldav` address, or a principal URL.
+    /// First calendar home for callers that only need one.
     #[instrument(skip_all)]
     pub async fn find_calendar_home(&self, start: &str) -> Result<Option<String>, ProtocolError> {
-        let body = propfind(&["d:current-user-principal", "c:calendar-home-set"]);
-        let (base, text) = self.request("PROPFIND", start, 0, body.clone()).await?;
-        let first = parse_multistatus(&text, &base)?.into_iter().next().unwrap_or_default();
-        if let Some(home) = first.calendar_home {
-            return Ok(Some(home));
+        Ok(self.find_calendar_homes(start).await?.into_iter().next())
+    }
+
+    /// The complete set is needed before reconciling local collections.
+    #[instrument(skip_all)]
+    pub async fn find_calendar_homes(&self, start: &str) -> Result<Vec<String>, ProtocolError> {
+        self.find_homes(start, "c:calendar-home-set", |row| row.calendar_homes).await
+    }
+
+    async fn find_homes(
+        &self,
+        start: &str,
+        property: &str,
+        select: fn(DavResponse) -> Vec<String>,
+    ) -> Result<Vec<String>, ProtocolError> {
+        let body = propfind(&["d:current-user-principal", property]);
+        let mut next = start.to_owned();
+        for step in 0..2 {
+            let (base, text) = self.request("PROPFIND", &next, 0, body.clone()).await?;
+            let mut rows = parse_multistatus(&text, &base)?;
+            // Depth zero describes a single resource. Never accept a partial set of homes.
+            if rows.len() != 1 || rows[0].incomplete_homes {
+                return Err(ProtocolError::Http("incomplete DAV home discovery, sync again".into()));
+            }
+            let mut row = rows.remove(0);
+            let principal = row.principal.take();
+            let mut homes = select(row);
+            if !homes.is_empty() {
+                let mut seen = std::collections::HashSet::new();
+                homes.retain(|home| seen.insert(home.clone()));
+                return Ok(homes);
+            }
+            let Some(url) = principal else { break };
+            if step > 0 || url == next {
+                break;
+            }
+            next = url;
         }
-        let Some(principal) = first.principal else { return Ok(None) };
-        let (base, text) = self.request("PROPFIND", &principal, 0, body).await?;
-        Ok(parse_multistatus(&text, &base)?.into_iter().find_map(|r| r.calendar_home))
+        Ok(Vec::new())
     }
 
     /// The calendars (that can hold events) inside the home folder.
@@ -312,19 +341,16 @@ impl DavClient {
 }
 
 impl DavClient {
-    /// Find the folder that holds the user's address books (CardDAV), like
-    /// [`DavClient::find_calendar_home`].
+    /// First address book home for callers that only need one.
     #[instrument(skip_all)]
     pub async fn find_addressbook_home(&self, start: &str) -> Result<Option<String>, ProtocolError> {
-        let body = propfind(&["d:current-user-principal", "card:addressbook-home-set"]);
-        let (base, text) = self.request("PROPFIND", start, 0, body.clone()).await?;
-        let first = parse_multistatus(&text, &base)?.into_iter().next().unwrap_or_default();
-        if let Some(home) = first.addressbook_home {
-            return Ok(Some(home));
-        }
-        let Some(principal) = first.principal else { return Ok(None) };
-        let (base, text) = self.request("PROPFIND", &principal, 0, body).await?;
-        Ok(parse_multistatus(&text, &base)?.into_iter().find_map(|r| r.addressbook_home))
+        Ok(self.find_addressbook_homes(start).await?.into_iter().next())
+    }
+
+    /// Find every address book home before listing any cards.
+    #[instrument(skip_all)]
+    pub async fn find_addressbook_homes(&self, start: &str) -> Result<Vec<String>, ProtocolError> {
+        self.find_homes(start, "card:addressbook-home-set", |row| row.addressbook_homes).await
     }
 
     /// The address books inside the home folder (URLs).
@@ -421,13 +447,14 @@ struct DavResponse {
     is_collection: bool,
     supports_events: bool,
     principal: Option<String>,
-    calendar_home: Option<String>,
+    calendar_homes: Vec<String>,
+    incomplete_homes: bool,
     etag: Option<String>,
     ctag: Option<String>,
     color: Option<String>,
     calendar_data: Option<String>,
     is_addressbook: bool,
-    addressbook_home: Option<String>,
+    addressbook_homes: Vec<String>,
     address_data: Option<String>,
 }
 
@@ -577,6 +604,20 @@ fn href_text(node: roxmltree::Node<'_, '_>) -> Option<String> {
     (!value.trim().is_empty()).then_some(value)
 }
 
+fn read_home_set(property: roxmltree::Node<'_, '_>, base: &Url, homes: &mut Vec<String>) -> bool {
+    for node in property.children().filter(|n| component_content(*n)) {
+        if !node.has_tag_name((DAV, "href")) {
+            return false;
+        }
+        let Some(url) = href_text(node).and_then(|href| base.join(href.trim()).ok()) else { return false };
+        if is_loopback(&url) && !is_loopback(base) {
+            return false;
+        }
+        homes.push(url.to_string());
+    }
+    true
+}
+
 fn parse_rows(
     xml: &str,
     base: &Url,
@@ -628,12 +669,31 @@ fn parse_rows(
         let mut component_sets = Vec::new();
         let mut seen_properties = std::collections::HashSet::new();
         for propstat in resp.children().filter(|c| is(c, DAV, "propstat")) {
-            let ok = dav_child(propstat, "status", required)?
+            let status = dav_child(propstat, "status", required)?
                 .and_then(|s| s.text())
-                .map_or(!strict, |s| s.split_whitespace().nth(1) == Some("200"));
+                .and_then(|s| s.split_whitespace().nth(1));
+            let ok = status.map_or(!strict, |code| code == "200");
             let Some(prop) = dav_child(propstat, "prop", required)? else { continue };
             for p in prop.children().filter(|c| c.is_element()) {
                 let property = (p.tag_name().namespace(), p.tag_name().name());
+                let homes = match property {
+                    (Some(CALDAV), "calendar-home-set") => Some(&mut r.calendar_homes),
+                    (Some(CARDDAV), "addressbook-home-set") => Some(&mut r.addressbook_homes),
+                    _ => None,
+                };
+                if let Some(homes) = homes {
+                    r.incomplete_homes |= !seen_properties.insert(property)
+                        || match status {
+                            Some("200") => !read_home_set(p, base, homes),
+                            None => {
+                                read_home_set(p, base, homes);
+                                true
+                            }
+                            Some("404") => false,
+                            _ => true,
+                        };
+                    continue;
+                }
                 // A failed property can contradict a successful one in either order.
                 // Count both before discarding unavailable values.
                 if strict
@@ -674,11 +734,9 @@ fn parse_rows(
                         r.is_calendar = p.children().any(|c| is(&c, CALDAV, "calendar"));
                         r.is_addressbook = p.children().any(|c| is(&c, CARDDAV, "addressbook"));
                     }
-                    (Some(CARDDAV), "addressbook-home-set") => r.addressbook_home = child_href(p),
                     (Some(CARDDAV), "address-data") => r.address_data = Some(fragments(p)),
                     (Some(DAV), "current-user-principal") => r.principal = child_href(p),
                     (Some(DAV), "getetag") => r.etag = text(),
-                    (Some(CALDAV), "calendar-home-set") => r.calendar_home = child_href(p),
                     (Some(CALDAV), "calendar-data") => r.calendar_data = p.text().map(str::to_string),
                     (Some(CALDAV), "supported-calendar-component-set") => component_sets.push(p),
                     (Some(CALSERVER), "getctag") => r.ctag = text(),

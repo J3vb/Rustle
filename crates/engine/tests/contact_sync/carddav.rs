@@ -4,8 +4,11 @@ use std::time::Duration;
 
 use rustle_accounts::{AccountsError, CredentialSource, Credentials};
 use rustle_domain::{AccountId, AuthKind};
-use rustle_engine::contacts::ContactReport;
-use rustle_engine::{EngineError, ImapBackend};
+use rustle_engine::calendar::DavSession;
+use rustle_engine::contacts::{ContactReport, ContactSession};
+use rustle_engine::{EngineError, ImapBackend, MailBackend, MailSession};
+use rustle_protocol::contacts::RemoteContact;
+use rustle_protocol::smtp::OutgoingMessage;
 use tokio::net::TcpListener;
 
 use super::*;
@@ -13,7 +16,7 @@ use super::*;
 #[path = "../support/dav.rs"]
 mod dav;
 
-// With token authentication a failed listing never triggers discovery on the mail domain.
+// Keep discovery and every subsequent request on the isolated listener.
 struct LoopbackLogin;
 
 #[async_trait::async_trait]
@@ -25,12 +28,84 @@ impl CredentialSource for LoopbackLogin {
     fn invalidate(&self, _account: AccountId) {}
 }
 
+struct LoopbackBackend(String);
+
+#[async_trait::async_trait]
+impl MailBackend for LoopbackBackend {
+    async fn connect(&self, _: &Account, _: &Credentials) -> Result<Box<dyn MailSession>, EngineError> {
+        unreachable!()
+    }
+
+    async fn send(&self, _: &Account, _: &Credentials, _: OutgoingMessage) -> Result<(), EngineError> {
+        unreachable!()
+    }
+
+    async fn fetch_web(&self, _: &str) -> Result<(String, Vec<u8>), EngineError> {
+        unreachable!()
+    }
+
+    async fn fetch_feed(&self, _: &str) -> Result<Vec<u8>, EngineError> {
+        unreachable!()
+    }
+
+    async fn unsubscribe_one_click(&self, _: &str) -> Result<(), EngineError> {
+        unreachable!()
+    }
+
+    async fn dav(&self, _: &Account, _: Credentials, _: Vec<String>) -> Result<Box<dyn DavSession>, EngineError> {
+        unreachable!()
+    }
+
+    async fn contacts(&self, account: &Account, creds: Credentials) -> Result<Box<dyn ContactSession>, EngineError> {
+        let inner = ImapBackend.contacts(account, creds).await?;
+        Ok(Box::new(LoopbackContacts { start: self.0.clone(), inner }))
+    }
+}
+
+struct LoopbackContacts {
+    start: String,
+    inner: Box<dyn ContactSession>,
+}
+
+#[async_trait::async_trait]
+impl ContactSession for LoopbackContacts {
+    async fn find_home(&self, _start: &str) -> Result<Option<String>, EngineError> {
+        self.inner.find_home(&self.start).await
+    }
+
+    async fn find_homes(&self, _start: &str, cached: Option<&str>) -> Result<Vec<String>, EngineError> {
+        self.inner.find_homes(&self.start, cached).await
+    }
+
+    async fn contact_versions(&self, home: &str) -> Result<Vec<(String, String)>, EngineError> {
+        self.inner.contact_versions(home).await
+    }
+
+    async fn contact_versions_for_homes(&self, homes: &[String]) -> Result<Vec<(String, String)>, EngineError> {
+        self.inner.contact_versions_for_homes(homes).await
+    }
+
+    async fn fetch_contacts(&self, sources: &[String]) -> Result<Vec<RemoteContact>, EngineError> {
+        self.inner.fetch_contacts(sources).await
+    }
+}
+
 const BOOK: &str = "<propstat><prop><resourcetype><collection/><c:addressbook/></resourcetype></prop>
     <status>HTTP/1.1 200 OK</status></propstat>
     <propstat><prop><displayname/></prop><status>HTTP/1.1 404 Missing</status></propstat>";
 const NEW: &str = "BEGIN:VCARD\nVERSION:3.0\nFN:Test\nEMAIL:new@example.org\nEND:VCARD\n";
 
 async fn serve(server: &TcpListener, book: &str, etag: &str, data: Option<&str>) {
+    let discovery = r#"<multistatus xmlns="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav">
+        <response><href>/discovery/</href><propstat><prop>
+         <c:addressbook-home-set><href>/empty/</href><href>/home/</href></c:addressbook-home-set>
+        </prop><status>HTTP/1.1 200 OK</status></propstat></response>
+    </multistatus>"#;
+    dav::reply(server, "PROPFIND /discovery/ ", "addressbook-home-set", discovery).await;
+    let empty = r#"<multistatus xmlns="DAV:"><response><href>/empty/</href>
+        <propstat><prop><resourcetype><collection/></resourcetype></prop>
+         <status>HTTP/1.1 200 OK</status></propstat></response></multistatus>"#;
+    dav::reply(server, "PROPFIND /empty/ ", "resourcetype", empty).await;
     let books = format!(
         r#"<multistatus xmlns="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav">
           <response><href>/home/</href><propstat><prop><resourcetype><collection/></resourcetype></prop>
@@ -66,7 +141,8 @@ async fn sync(
     etag: &str,
     data: Option<&str>,
 ) -> Result<Option<ContactReport>, EngineError> {
-    let sync = sync_contacts_at(&s.store, &ImapBackend, &LoopbackLogin, &s.account, now);
+    let backend = LoopbackBackend(format!("http://{}/discovery/", server.local_addr().unwrap()));
+    let sync = sync_contacts_at(&s.store, &backend, &LoopbackLogin, &s.account, now);
     let run = async { tokio::join!(sync, serve(server, book, etag, data)) };
     tokio::time::timeout(Duration::from_secs(10), run).await.unwrap().0
 }
