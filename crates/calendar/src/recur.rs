@@ -3,10 +3,15 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, Duration, NaiveDateTime, NaiveTime, Offset, TimeZone, Utc};
-use rrule::{RRule, Tz as RTz, Unvalidated};
+use rrule::Tz as RTz;
 use tracing::debug;
 
 use crate::ics::{Alarm, EventTime, VEvent};
+
+#[path = "recur_interval.rs"]
+mod interval;
+
+use interval::RepeatRule;
 
 /// The time zone the calendar is shown in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -809,35 +814,16 @@ fn repeat(
     periods: &HashMap<DateTime<RTz>, DateTime<RTz>>,
     selection: Selection,
 ) -> Result<(Vec<DateTime<RTz>>, bool), String> {
-    // UNTIL is applied here, so its zone can never clash with DTSTART's.
-    let mut until = None;
-    let mut kept = Vec::new();
-    for part in rule.split(';').filter(|p| !p.is_empty()) {
-        match part.split_once('=') {
-            Some((k, v)) if k.eq_ignore_ascii_case("UNTIL") => {
-                until = Some(parse_until(v, frame).ok_or_else(|| "invalid UNTIL".to_string())?);
-            }
-            _ => kept.push(part),
-        }
-    }
-    let parsed: RRule<Unvalidated> = kept.join(";").parse().map_err(|e: rrule::RRuleError| e.to_string())?;
-    if parsed.get_interval() == 0 {
-        return Err("INTERVAL out of range".to_string());
-    }
+    let rule = RepeatRule::parse(rule, frame)?;
     let exdates: HashSet<DateTime<RTz>> = ev.exdates.iter().map(|d| in_frame(d, frame)).collect();
-    // This also bounds the search for the next match before the caller can count it.
-    let mut set = parsed.build(start).map_err(|e| e.to_string())?.limit();
-    for d in &exdates {
-        set = set.exdate(*d);
-    }
     let Some(max_before) = windows.iter().map(|&(_, b)| b).max() else {
         return Ok((Vec::new(), false));
     };
-    let rule_before = until.map_or(max_before, |u| u.min(max_before));
+    let rule_before = rule.until.map_or(max_before, |u| u.min(max_before));
     // Each inverse-shifted window keeps its own quota. A long explicit PERIOD never
     // expands the rule's lookback or spends the quota needed for ordinary occurrences.
     let mut explicit_slots: Vec<_> = windows.iter().map(|&(a, b)| selection.limit(b - a)).collect();
-    let (mut dates, mut truncated) = rule_dates(set.into_iter(), windows, rule_before, selection);
+    let (mut dates, mut truncated) = rule.dates(start, windows, rule_before, selection, &exdates)?;
 
     // UNTIL limits RRULE only. Check each RDATE with its own end, including periods
     // starting before all regular windows. The final overlap check also applies overrides.

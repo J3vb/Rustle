@@ -158,7 +158,7 @@ RRULE:FREQ=DAILY;INTERVAL=999999999\nEND:VEVENT\n\
 BEGIN:VEVENT\nUID:y9999\nSUMMARY:LastDay\nDTSTART;VALUE=DATE:99991231\nEND:VEVENT");
     let (from, to) = month(2026, 12);
     let got = expand(&evs, from, to, &BRUSSELS);
-    assert_eq!(got.len(), 1, "huge INTERVAL falls back safely to the first instance");
+    assert_eq!(got.len(), 1, "only the first occurrence of this long interval falls inside the month");
     let far = expand(&evs, at(9999, 12, 1, 0, 0), at(9999, 12, 31, 23, 59), &BRUSSELS);
     assert_eq!(far.len(), 1);
 }
