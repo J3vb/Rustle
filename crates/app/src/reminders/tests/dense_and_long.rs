@@ -1,3 +1,5 @@
+//! Alarm windows for shifted recurrences and the lifetime of dismissal records.
+
 use super::*;
 
 const UTC: DisplayZone = DisplayZone::Zone(chrono_tz::UTC);
