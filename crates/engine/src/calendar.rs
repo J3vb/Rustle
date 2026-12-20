@@ -17,6 +17,7 @@ use crate::EngineError;
 use crate::backend::MailBackend;
 
 mod download;
+mod invite_target;
 
 pub(crate) use download::CalendarSnapshot;
 
@@ -702,11 +703,12 @@ pub enum AnswerWritten {
 }
 
 /// Keep the sender and identity that passed validation even after SMTP delivery.
-pub(crate) struct QueuedReply {
+pub(crate) struct QueuedReply<'a> {
     pub id: rustle_domain::OutboxId,
     pub key: String,
     pub sender: String,
     pub recovering: bool,
+    pub partial_snapshot: Option<&'a CalendarSnapshot>,
 }
 
 /// After an invitation answer went out by mail: put the same answer in the user's
@@ -736,7 +738,7 @@ pub(crate) async fn write_invite_answer_as(
     account: AccountId,
     invite: &str,
     answer: Answer,
-    reply: Option<&QueuedReply>,
+    reply: Option<&QueuedReply<'_>>,
 ) -> Result<AnswerWritten, EngineError> {
     let Some(inv) = rustle_calendar::read_invite(invite).filter(|i| i.method == rustle_calendar::Method::Request)
     else {
@@ -771,7 +773,12 @@ pub(crate) async fn write_invite_answer_as(
     // Login may await a token refresh. Claim only the latest confirmed answer
     // just before either PUT, even if a replacement is still in the Outbox.
     let claim = || match reply {
-        Some(r) => store.start_calendar_reply(account, &r.key, r.id),
+        Some(r) => {
+            if r.recovering && !store.resume_calendar_decline(r.id)? {
+                return Ok(false);
+            }
+            store.start_calendar_reply(account, &r.key, r.id)
+        }
         None => Ok(true),
     };
     let selected = me.into_iter().find(|email| {
@@ -780,20 +787,15 @@ pub(crate) async fn write_invite_answer_as(
     });
     let Some(selected) = selected else { return Ok(AnswerWritten::Skipped) };
     let me = [selected];
-    let uid = inv.event.uid.clone();
-    if let Some((calendar, url, etag, ics)) = store.event_by_uid(account, &uid)? {
-        // Another mail could reuse the id of a real meeting: only the same organizer's
-        // invitation for the same start, not older than what is stored, may change it.
+    let uid = &inv.event.uid;
+    let partial = reply.and_then(|r| r.partial_snapshot);
+    let target = match partial {
+        Some(snapshot) => invite_target::find_confirmed(store, account, snapshot, &inv.event, &organizer, &me[0])?,
+        None => store.event_by_uid(account, uid)?,
+    };
+    if let Some((calendar, url, etag, ics)) = target {
         let events = rustle_calendar::parse(&ics);
-        let stored = events.iter().find(|e| e.recurrence_id.is_none());
-        let same = stored.is_some_and(|e| {
-            e.organizer.as_ref().map(|o| o.email.trim().to_lowercase()).as_deref() == Some(organizer.as_str())
-                && e.start == inv.event.start
-                && inv.event.sequence >= e.sequence
-                // A PUT must never change scheduling for another meeting in a bundled file.
-                && events.iter().all(|other| other.uid == uid)
-        });
-        if !same {
+        if !invite_target::matches_invitation(&events, &inv.event, &organizer) {
             info!("the stored meeting with this id does not fit the invitation; calendar left alone");
             return Ok(AnswerWritten::NotMatching);
         }
@@ -828,6 +830,9 @@ pub(crate) async fn write_invite_answer_as(
         info!("answer written into the calendar");
         return Ok(AnswerWritten::Updated);
     }
+    if partial.is_some() {
+        return Ok(AnswerWritten::NotMatching);
+    }
     if answer == Answer::Decline {
         debug!("declined and not in the calendar; nothing to add");
         return Ok(AnswerWritten::Skipped);
@@ -844,7 +849,7 @@ pub(crate) async fn write_invite_answer_as(
     if !claim()? {
         return Ok(AnswerWritten::Skipped);
     }
-    let saved = match dav.put_ics(&event_url(&cal.url, &uid), &ics, None).await {
+    let saved = match dav.put_ics(&event_url(&cal.url, uid), &ics, None).await {
         Ok(s) => s,
         Err(e) => {
             if e.is_auth() {

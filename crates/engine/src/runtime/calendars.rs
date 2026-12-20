@@ -231,7 +231,7 @@ impl Engine {
         let result = if job.started {
             Err(EngineError::Invalid("Rustle closed during the calendar update. Check your calendar.".into()))
         } else if let Some(answer) = Answer::from_name(&job.answer) {
-            self.apply_calendar_reply(id, &job, answer).await
+            self.apply_calendar_reply(id, &job, answer, None).await
         } else {
             Err(EngineError::Invalid("Unknown invitation answer".into()))
         };
@@ -267,9 +267,16 @@ impl Engine {
         id: OutboxId,
         job: &CalendarReply,
         answer: Answer,
+        partial_snapshot: Option<&CalendarSnapshot>,
     ) -> Result<AnswerWritten, EngineError> {
         let cfg = &self.cfg;
-        let reply = QueuedReply { id, key: job.key.clone(), sender: job.sender.clone(), recovering: job.started };
+        let reply = QueuedReply {
+            id,
+            key: job.key.clone(),
+            sender: job.sender.clone(),
+            recovering: job.started,
+            partial_snapshot,
+        };
         crate::calendar::write_invite_answer_as(
             &cfg.store,
             cfg.backend.as_ref(),
@@ -332,18 +339,13 @@ impl Engine {
                     }
                 }
             };
-            if snapshot.report.failed > 0 {
-                let invitation = rustle_calendar::read_invite(&job.invite).ok_or_else(retry)?;
-                let target = cfg.store.event_by_uid(job.account, &invitation.event.uid)?;
-                if !target.is_some_and(|(cal, url, _, _)| snapshot.confirms_event(cal, &url)) {
-                    // A previous write might only be visible once the remaining calendars recover.
-                    return if fresh.is_some() { Ok(None) } else { Err(retry()) };
-                }
+            let partial = (snapshot.report.failed > 0).then_some(snapshot);
+            match self.apply_calendar_reply(id, &job, Answer::Decline, partial).await? {
+                // A matching meeting may only be visible once the remaining calendars recover.
+                AnswerWritten::NotMatching if partial.is_some() && fresh.is_some() => Ok(None),
+                AnswerWritten::NotMatching if partial.is_some() => Err(retry()),
+                written => Ok(Some(written)),
             }
-            if job.started && !cfg.store.resume_calendar_decline(id)? {
-                return Ok(Some(AnswerWritten::Skipped));
-            }
-            self.apply_calendar_reply(id, &job, Answer::Decline).await.map(Some)
         }
         .await;
         match result {

@@ -188,34 +188,36 @@ impl Store {
     /// The stored event file with this UID in one of the account's calendars:
     /// calendar, file address, etag and text.
     pub fn event_by_uid(&self, account: AccountId, uid: &str) -> Result<Option<(CalendarId, String, String, String)>> {
+        self.event_by_uid_where(account, uid, |_, _, _| true)
+    }
+
+    /// The first stored event file with this UID that passes a caller's snapshot and meeting checks.
+    /// The predicate runs while the store connection is held.
+    pub fn event_by_uid_where(
+        &self,
+        account: AccountId,
+        uid: &str,
+        mut eligible: impl FnMut(CalendarId, &str, &str) -> bool,
+    ) -> Result<Option<(CalendarId, String, String, String)>> {
         let uid = uid.trim();
         if uid.is_empty() || uid == MULTI_UID_SENTINEL {
             return Ok(None);
         }
         let conn = self.conn();
-        let fast = conn
-            .query_row(
-                "SELECT o.calendar_id, o.url, o.etag, o.ics FROM calendar_objects o JOIN calendars c ON c.id = o.calendar_id
-                 WHERE c.account_id = ?1 AND c.source = 'dav' AND o.uid = ?2 ORDER BY c.id, o.url LIMIT 1",
-                params![account.0, uid],
-                |r| Ok((CalendarId(r.get(0)?), r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)),
-            )
-            .optional()?;
-        if fast.is_some() {
-            return Ok(fast);
-        }
-        // Fallback only for rare DAV resources that bundle multiple distinct UIDs in one .ics file.
         let mut stmt = conn.prepare(
             "SELECT o.calendar_id, o.url, o.etag, o.ics FROM calendar_objects o JOIN calendars c ON c.id = o.calendar_id
              WHERE c.account_id = ?1 AND c.source = 'dav' AND o.uid = ?2 ORDER BY c.id, o.url",
         )?;
-        let rows = stmt.query_map(params![account.0, MULTI_UID_SENTINEL], |r| {
-            Ok((CalendarId(r.get(0)?), r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
-        })?;
-        for row in rows {
-            let row = row?;
-            if ics_has_uid(&row.3, uid) {
-                return Ok(Some(row));
+        // Normally a file holds one UID. Check bundled files only after the indexed matches.
+        for (indexed_uid, bundled) in [(uid, false), (MULTI_UID_SENTINEL, true)] {
+            let rows = stmt.query_map(params![account.0, indexed_uid], |r| {
+                Ok((CalendarId(r.get(0)?), r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
+            })?;
+            for row in rows {
+                let row = row?;
+                if (!bundled || ics_has_uid(&row.3, uid)) && eligible(row.0, &row.1, &row.3) {
+                    return Ok(Some(row));
+                }
             }
         }
         Ok(None)
