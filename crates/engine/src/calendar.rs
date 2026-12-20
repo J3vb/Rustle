@@ -672,6 +672,7 @@ pub(crate) struct QueuedReply {
     pub id: rustle_domain::OutboxId,
     pub key: String,
     pub sender: String,
+    pub recovering: bool,
 }
 
 /// After an invitation answer went out by mail: put the same answer in the user's
@@ -761,6 +762,15 @@ pub(crate) async fn write_invite_answer_as(
         if !same {
             info!("the stored meeting with this id does not fit the invitation; calendar left alone");
             return Ok(AnswerWritten::NotMatching);
+        }
+        if reply.is_some_and(|r| r.recovering)
+            && events
+                .iter()
+                .flat_map(|e| &e.attendees)
+                .filter(|a| a.who.email.eq_ignore_ascii_case(&me[0]))
+                .all(|a| a.status == answer.status())
+        {
+            return Ok(AnswerWritten::Skipped);
         }
         let Some(changed) = rustle_calendar::with_my_answer(&ics, &me, answer) else {
             info!("you are not a guest of this event; calendar left alone");

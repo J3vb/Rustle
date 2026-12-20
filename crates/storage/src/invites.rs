@@ -135,6 +135,29 @@ impl Store {
         })
     }
 
+    /// A decline can be reconsidered once a complete server read has checked
+    /// for the effects of any earlier PUT. Never reopen another answer's claim.
+    pub fn resume_calendar_decline(&self, id: OutboxId) -> Result<bool> {
+        self.durable(|conn| {
+            let changed = conn.execute(
+                "UPDATE invite_answers SET calendar_started = 0
+                 WHERE reply_id = ?1 AND answer = 'declined' AND calendar_request IS NOT NULL AND calendar_started = 1",
+                [id.0],
+            )?;
+            Ok(changed == 1)
+        })
+    }
+
+    pub fn pending_calendar_declines(&self, account: AccountId) -> Result<Vec<OutboxId>> {
+        let conn = self.conn();
+        let mut query = conn.prepare(
+            "SELECT reply_id FROM invite_answers WHERE account_id = ?1 AND answer = 'declined'
+             AND calendar_request IS NOT NULL AND calendar_started = 1 ORDER BY reply_id",
+        )?;
+        let ids = query.query_map([account.0], |r| Ok(OutboxId(r.get(0)?)))?;
+        Ok(ids.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// A newer delivered reply might have replaced this one during the PUT.
     pub fn finish_calendar_reply(&self, id: OutboxId) -> Result<bool> {
         self.durable(|conn| {
