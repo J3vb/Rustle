@@ -9,6 +9,13 @@ pub(super) struct FakeSession {
     pub(super) generation: u32,
 }
 
+async fn pause(gate: Option<CommandGate>) {
+    if let Some((arrived, resume)) = gate {
+        let _ = arrived.send(());
+        let _ = resume.await;
+    }
+}
+
 impl FakeSession {
     async fn wait_if_held(&self) {
         let gate = self.state.lock().unwrap().held_moves.clone();
@@ -195,7 +202,14 @@ impl MailSession for FakeSession {
     }
 
     async fn fetch_headers(&mut self, uids: &[u32]) -> Result<Vec<MessageHeaders>, EngineError> {
-        self.state.lock().unwrap().headers_fetched += uids.len() as u32;
+        {
+            let mut st = self.state.lock().unwrap();
+            if st.refuse_headers_for.is_some_and(|uid| uids.contains(&uid)) {
+                st.refuse_headers_for = None;
+                return Err(EngineError::Server("header query refused".into()));
+            }
+            st.headers_fetched += uids.len() as u32;
+        }
         self.with_selected(|f| uids.iter().filter_map(|u| f.messages.get(u).cloned()).collect())
     }
 
@@ -232,7 +246,10 @@ impl MailSession for FakeSession {
     }
 
     async fn select(&mut self, path: &str) -> Result<RemoteFolderStatus, EngineError> {
-        self.examine(path).await
+        let status = self.examine(path).await?;
+        let gate = self.state.lock().unwrap().held_select.take();
+        pause(gate).await;
+        Ok(status)
     }
 
     async fn fetch_raw(&mut self, uid: u32) -> Result<Option<Vec<u8>>, EngineError> {
@@ -323,11 +340,16 @@ impl MailSession for FakeSession {
     }
 
     async fn can_move_messages(&mut self) -> Result<bool, EngineError> {
+        let gate = self.state.lock().unwrap().held_capability.take();
+        pause(gate).await;
         let st = self.state.lock().unwrap();
         Ok(!st.no_move || !st.no_uidplus)
     }
 
     async fn move_messages(&mut self, uids: &[u32], dest: &str) -> Result<(), EngineError> {
+        if !self.can_move_messages().await? {
+            return Err(EngineError::Server("moving mail safely requires MOVE or UIDPLUS".into()));
+        }
         self.move_with_uids(uids, dest, &mut Vec::new()).await
     }
 
@@ -338,13 +360,15 @@ impl MailSession for FakeSession {
         copied: &mut Vec<(u32, u32)>,
     ) -> Result<(), EngineError> {
         self.wait_if_held().await;
-        self.apply_move(uids, dest, copied)?;
-        let signal = self.state.lock().unwrap().move_applied.take();
-        if let Some(signal) = signal {
-            let _ = signal.send(());
-            std::future::pending::<()>().await;
+        let result = self.apply_move(uids, dest, copied);
+        if result.is_ok() || result.as_ref().is_err_and(|e| e.connection_lost()) {
+            let signal = self.state.lock().unwrap().move_applied.take();
+            if let Some(signal) = signal {
+                let _ = signal.send(());
+                std::future::pending::<()>().await;
+            }
         }
-        Ok(())
+        result
     }
 
     async fn move_mapped(&mut self, uids: &[u32], dest: &str) -> Result<Vec<(u32, u32, u32)>, EngineError> {

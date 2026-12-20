@@ -66,6 +66,9 @@ struct State {
     /// Runs once, right after the next list of a folder's mail is made.
     after_uid_list: Option<Later>,
     before_examine: Option<Later>,
+    held_select: Option<CommandGate>,
+    held_capability: Option<CommandGate>,
+    refuse_headers_for: Option<u32>,
     /// A closed connection answers with a plain error, as a broken line can.
     quiet_death: bool,
     half_alive: bool,
@@ -176,6 +179,7 @@ struct FakeDav {
 }
 
 type Hook = Box<dyn FnOnce() + Send>;
+type CommandGate = (tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>);
 
 struct Later(Hook);
 
@@ -570,6 +574,27 @@ impl FakeBackend {
     /// Run once between choosing a folder and receiving its UIDVALIDITY.
     pub fn before_next_examine(&self, f: impl FnOnce() + Send + 'static) {
         self.state.lock().unwrap().before_examine = Some(Later(Box::new(f)));
+    }
+
+    /// Pause a successful SELECT before returning its result to the client.
+    pub fn hold_next_select(&self) -> (tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>) {
+        let (arrived, started) = tokio::sync::oneshot::channel();
+        let (accept, resume) = tokio::sync::oneshot::channel();
+        self.state.lock().unwrap().held_select = Some((arrived, resume));
+        (started, accept)
+    }
+
+    /// Pause the next CAPABILITY used to prepare a move.
+    pub fn hold_next_move_capability(&self) -> (tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>) {
+        let (arrived, started) = tokio::sync::oneshot::channel();
+        let (accept, resume) = tokio::sync::oneshot::channel();
+        self.state.lock().unwrap().held_capability = Some((arrived, resume));
+        (started, accept)
+    }
+
+    /// Refuse the next header request that contains this UID.
+    pub fn refuse_next_header_fetch_for(&self, uid: u32) {
+        self.state.lock().unwrap().refuse_headers_for = Some(uid);
     }
 
     /// Raw source of a message on the server.

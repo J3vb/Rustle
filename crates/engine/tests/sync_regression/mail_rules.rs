@@ -725,3 +725,184 @@ async fn a_count_only_sync_or_cancelled_rules_leave_deliveries_for_the_next_run(
         assert!(s.sync().await.new_mail.is_empty());
     }
 }
+
+#[test]
+fn closing_during_move_capability_preserves_the_delivery_for_restart() {
+    let s = setup();
+    s.server.without_idle(true);
+    s.server.add_folder("Work", None);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(s.sync());
+    rule(&s, RuleField::Subject, "Plan", RuleAction::Move(folder_id(&s, "Work")));
+    let uid = s.server.deliver("INBOX", "Plan", "a@example.org", 1);
+
+    let (asked, _resume) = s.server.hold_next_move_capability();
+    let engine = watching_engine(&s);
+    engine.send(Command::SyncAccount(s.account.id));
+    rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), asked).await.unwrap().unwrap() });
+    engine.shutdown();
+    assert_eq!(s.server.uids("INBOX"), [uid]);
+    assert!(s.server.uids("Work").is_empty());
+
+    s.server.deliver("INBOX", "Second", "a@example.org", 2);
+    let engine = watching_engine(&s);
+    engine.send(Command::SyncAccount(s.account.id));
+    let events = events_until(&engine, |e| matches!(e, Event::NewMail { .. }));
+    engine.shutdown();
+
+    assert_eq!(new_mail_subjects(&events), ["Second"]);
+    assert_eq!(s.server.uids("Work"), [1]);
+    assert_eq!(s.server.uids("INBOX"), [uid + 1]);
+    assert!(rt.block_on(s.sync()).new_mail.is_empty());
+}
+
+#[test]
+fn closing_after_a_rule_copy_does_not_dispatch_it_again_on_restart() {
+    let s = setup();
+    s.server.without_idle(true);
+    s.server.without_move(true);
+    s.server.add_folder("Work", None);
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(s.sync());
+    rule(&s, RuleField::Subject, "Plan", RuleAction::Move(folder_id(&s, "Work")));
+    let uid = s.server.deliver("INBOX", "Plan", "a@example.org", 1);
+
+    s.server.lose_answer_of_next_copy();
+    let applied = s.server.stall_next_move_reply();
+    let engine = watching_engine(&s);
+    engine.send(Command::SyncAccount(s.account.id));
+    rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), applied).await.unwrap().unwrap() });
+    engine.shutdown();
+    assert_eq!(s.server.uids("INBOX"), [uid]);
+    assert_eq!(s.server.uids("Work"), [1]);
+
+    s.server.deliver("INBOX", "Second", "a@example.org", 2);
+    let engine = watching_engine(&s);
+    engine.send(Command::SyncAccount(s.account.id));
+    let events = events_until(&engine, |e| matches!(e, Event::NewMail { .. }));
+    engine.shutdown();
+
+    assert_eq!(new_mail_subjects(&events), ["Second"]);
+    assert_eq!(s.server.uids("Work"), [1]);
+    assert_eq!(s.server.uids("INBOX"), [uid, uid + 1]);
+    assert!(rt.block_on(s.sync()).new_mail.is_empty());
+}
+
+#[tokio::test]
+async fn a_removed_destination_after_examine_keeps_later_rules_and_the_notice() {
+    check_late_move_refusal(false).await;
+}
+
+#[tokio::test]
+async fn missing_move_capabilities_keep_later_rules_and_the_notice() {
+    check_late_move_refusal(true).await;
+}
+
+async fn check_late_move_refusal(still_exists: bool) {
+    let s = setup();
+    s.server.add_folder("Work", None);
+    s.sync().await;
+    let work = folder_id(&s, "Work");
+    rule(&s, RuleField::Subject, "Plan", RuleAction::Move(work));
+    rule(&s, RuleField::Subject, "Plan", RuleAction::Flag);
+    let uid = s.server.deliver("INBOX", "Plan", "a@example.org", 1);
+    let arrivals = s.sync().await.new_mail;
+    let pool = s.pool();
+    let (selected, resume) = s.server.hold_next_select();
+    if still_exists {
+        s.server.without_move(true);
+        s.server.without_uidplus(true);
+    }
+    let rules = rustle_engine::rules::on_new_mail(&s.store, &pool, s.account.id, arrivals);
+    let during_select = async {
+        tokio::time::timeout(Duration::from_secs(5), selected).await.unwrap().unwrap();
+        assert!(s.store.folder(work).is_ok());
+        if !still_exists {
+            s.server.remove_folder("Work");
+            assert!(s.sync().await.folder_errors.is_empty());
+            assert!(s.store.folder(work).is_err());
+        }
+        resume.send(()).unwrap();
+    };
+    let ((notices, report), ()) = tokio::join!(rules, during_select);
+
+    assert!(report.moved.is_empty() && report.failed.is_empty() && report.retry.is_empty());
+    assert_eq!(s.server.uids("INBOX"), [uid]);
+    assert!(s.server.uids("Work").is_empty());
+    assert!(s.server.flags("INBOX", uid).unwrap().flagged);
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].subject, "Plan");
+    assert!(s.sync().await.new_mail.is_empty());
+}
+
+#[tokio::test]
+async fn a_fresh_delivery_survives_an_error_fetching_the_older_rebuild_page() {
+    let s = setup();
+    s.server.without_idle(true);
+    let oldest = s.server.deliver("INBOX", "Oldest", "a@example.org", 1);
+    s.sync().await;
+    s.store.snooze(&[s.first_inbox_message().id], 500).unwrap();
+    rule(&s, RuleField::Subject, "Invoice", RuleAction::Flag);
+    for date in 2..=2001 {
+        s.server.deliver("INBOX", "Older invoice", "b@example.org", date);
+    }
+    s.server.reset_uid_validity("INBOX");
+    s.server.refuse_next_header_fetch_for(oldest);
+    let report = s.sync().await;
+    assert_eq!(report.folder_errors.len(), 1);
+    assert_eq!(report.folder_errors[0].0, "INBOX");
+    assert_eq!(s.store.count_messages(s.inbox().id).unwrap(), 2000);
+    assert!(report.new_mail.is_empty());
+    assert!(s.store.take_due_snoozes(500).unwrap().is_empty());
+
+    let uid = s.server.deliver("INBOX", "Invoice", "a@example.org", 2002);
+    let report = s.sync().await;
+    assert!(report.folder_errors.is_empty());
+    let (notices, rules) = rustle_engine::rules::on_new_mail(&s.store, &s.pool(), s.account.id, report.new_mail).await;
+    assert_eq!(rules.acted, 1);
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].subject, "Invoice");
+    assert!(s.server.flags("INBOX", uid).unwrap().flagged);
+    assert!(!s.server.flags("INBOX", uid - 1).unwrap().flagged);
+    let due = s.store.take_due_snoozes(500).unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(s.store.message_location(due[0]).unwrap().uid, oldest);
+    assert!(s.sync().await.new_mail.is_empty());
+}
+
+#[tokio::test]
+async fn renumbering_preserves_the_notice_and_rule_exception_for_an_uncertain_return() {
+    let s = setup();
+    s.server.add_folder("Trash", Some(FolderRole::Trash));
+    s.server.add_folder("Archive", Some(FolderRole::Archive));
+    s.server.deliver_without_id("Trash", "Offer", "shop@example.org", 2);
+    s.sync().await;
+    let archive = folder_id(&s, "Archive");
+    rule(&s, RuleField::Subject, "Offer", RuleAction::Move(archive));
+    let back = s.store.list_messages(folder_id(&s, "Trash"), 1, 0).unwrap()[0].id;
+    let fresh = s.server.deliver("INBOX", "Offer today", "shop@example.org", 1);
+    s.server.lose_answer_of_next_copy();
+    assert!(s.pool().move_messages(&[back], s.inbox().id).await.unwrap_err().connection_lost());
+
+    let server = s.server.clone();
+    s.server.after_next_uid_list(move || server.reject_login(true));
+    s.server.lose_connection_on("Sent", 1);
+    let result = sync_account(&s.store, &s.server, s.creds.as_ref(), &s.account, &SyncOptions::default()).await;
+    assert!(result.unwrap_err().is_auth());
+    let returned = s.first_inbox_message();
+    assert_eq!(returned.subject, "Offer");
+    assert!(returned.message_id_header.is_none());
+
+    s.server.reject_login(false);
+    s.server.reset_uid_validity("INBOX");
+    let report = s.sync().await;
+    let restored = s.first_inbox_message();
+    assert_ne!(restored.id, returned.id);
+    let (notices, rules) = rustle_engine::rules::on_new_mail(&s.store, &s.pool(), s.account.id, report.new_mail).await;
+    assert_eq!(rules.moved.len(), 1, "only the newly delivered Offer should move");
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].message, restored.id);
+    assert_eq!(s.server.uids("INBOX"), [fresh + 1]);
+    assert_eq!(s.server.uids("Archive"), [1]);
+    assert!(s.sync().await.new_mail.is_empty());
+}
