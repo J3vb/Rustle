@@ -105,6 +105,83 @@ fn recovered_forwarded_files_still_need_the_virus_check(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+fn adding_a_file_to_an_offline_forward_keeps_the_missing_files_bytes(cx: &mut TestAppContext) {
+    use rustle_domain::{DraftContent, OutgoingAttachment};
+    use rustle_protocol::{mime::all_attachments, smtp::compose_draft};
+
+    let store = store_with_mail();
+    let account = store.list_accounts().unwrap().remove(0);
+    let mut cfg = account.config;
+    let inbox = store.list_folders(account.id).unwrap().into_iter().find(|f| f.path == "INBOX").unwrap();
+    let src = store.list_messages(inbox.id, 1, 0).unwrap()[0].id;
+    store.save_body(src, RAW_WITH_ATTACHMENT).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let note = dir.path().join("notitie.pdf");
+    let extra = dir.path().join("extra.txt");
+    std::fs::write(&note, b"immutable").unwrap();
+    std::fs::write(&extra, b"extra").unwrap();
+    let content = DraftContent {
+        kind: "forward".into(),
+        to: "anna@example.be".into(),
+        attachments_from: Some(src),
+        attachment_names: vec!["factuur.pdf".into()],
+        ..Default::default()
+    };
+    let id = store.save_draft(None, account.id, &content).unwrap();
+    let (view, rec, cx) = open_with(cx, store.clone());
+    view.update(cx, |v, cx| v.resume_draft(id, cx));
+    cx.run_until_parked();
+    compose_of(&view, cx).unwrap().update(cx, |c, cx| c.add_files([note.clone()], cx));
+    rec.take();
+    cx.simulate_keystrokes("escape");
+    let mut parts = all_attachments(RAW_WITH_ATTACHMENT);
+    parts.push(OutgoingAttachment {
+        filename: "notitie.pdf".into(),
+        mime: "application/pdf".into(),
+        data: std::fs::read(&note).unwrap(),
+    });
+    match &rec.take()[..] {
+        [Command::SaveDraftOnServer { draft, token, .. }] => {
+            let raw = compose_draft("Me", "me@example.org", draft, &parts, token).unwrap();
+            store.queue_draft_copy(account.id, token, draft, &raw).unwrap().unwrap();
+        }
+        other => panic!("{other:?}"),
+    }
+
+    std::fs::remove_file(&note).unwrap();
+    view.update(cx, |v, cx| v.resume_draft(id, cx));
+    cx.run_until_parked();
+    let editor = compose_of(&view, cx).unwrap();
+    assert!(editor.read_with(cx, |c, _| c.error.as_ref().is_some_and(|e| e.contains("notitie.pdf"))));
+    editor.update(cx, |c, cx| c.add_files([extra.clone()], cx));
+    rec.take();
+    cx.simulate_keystrokes("escape");
+    assert!(rec.take().is_empty());
+    assert!(store.server_draft_jobs(account.id).unwrap().is_empty());
+
+    cfg.imap.port += 1;
+    store.set_servers(account.id, &cfg.imap, &cfg.smtp).unwrap();
+    store.upsert_folder(account.id, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+    view.update(cx, |v, cx| v.resume_draft(id, cx));
+    cx.run_until_parked();
+    let kept = store.get_draft(id).unwrap().unwrap().content;
+    assert_eq!(store.draft_attachments(&kept.saved_attachments).unwrap(), parts);
+    assert_eq!(kept.file_tokens.len(), 1);
+    assert_eq!(store.resume_draft(id, all_attachments).unwrap().unwrap().content, kept);
+    assert!(store.local_only_drafts().unwrap().contains(&id));
+    assert!(rec.take().is_empty());
+    cx.simulate_keystrokes("ctrl-enter");
+    match &rec.take()[..] {
+        [Command::Send { draft, .. }] => {
+            assert!(draft.attachments_from.is_none());
+            assert_eq!(draft.files, [extra]);
+            assert_eq!(store.draft_attachments(&draft.saved_attachments).unwrap(), parts);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[gpui::test]
 fn reattaching_a_rewritten_file_at_the_same_path_survives_forward_recovery(cx: &mut TestAppContext) {
     use rustle_domain::{DraftContent, OutgoingAttachment, OutgoingDraft};
     use rustle_protocol::{mime::all_attachments, smtp::compose_draft};

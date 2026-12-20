@@ -20,6 +20,8 @@ pub struct ContactForm {
     pub id: Option<i64>,
     name: Entity<TextInput>,
     emails: Entity<TextInput>,
+    original_name: SharedString,
+    original_emails: SharedString,
     pub error: Option<String>,
 }
 
@@ -189,6 +191,13 @@ impl OwnContacts {
 }
 
 impl ContactsView {
+    /// Compare with the values used to fill the form without reading the store during a lock.
+    pub(crate) fn has_unsaved_contact(&self, cx: &gpui::App) -> bool {
+        let Some(form) = &self.own.form else { return false };
+        let changed = |input: &Entity<TextInput>, initial: &str| input.read(cx).text() != initial;
+        changed(&form.name, &form.original_name) || changed(&form.emails, &form.original_emails)
+    }
+
     pub(crate) fn finish_contact_first(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(form) = &mut self.own.form else { return false };
         form.error = Some("Save or cancel this contact first.".into());
@@ -214,18 +223,27 @@ impl ContactsView {
                 return cx.notify();
             }
         };
+        let original_name = SharedString::from(name);
+        let original_emails = SharedString::from(emails.join(", "));
         let name_input = cx.new(|cx| {
             let mut i = TextInput::new("Name", 1, cx);
-            i.set_text(name, cx);
+            i.set_text(original_name.clone(), cx);
             i
         });
         let emails_input = cx.new(|cx| {
             let mut i = TextInput::new("Addresses, separated by commas", 2, cx);
-            i.set_text(emails.join(", "), cx);
+            i.set_text(original_emails.clone(), cx);
             i
         });
         window.focus(&name_input.focus_handle(cx), cx);
-        self.own.form = Some(ContactForm { id, name: name_input, emails: emails_input, error: None });
+        self.own.form = Some(ContactForm {
+            id,
+            name: name_input,
+            emails: emails_input,
+            original_name,
+            original_emails,
+            error: None,
+        });
         self.own.confirm = None;
         cx.notify();
     }

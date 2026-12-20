@@ -349,9 +349,9 @@ impl MailState {
             }
         }
         self.note_problem();
-        // A sync that is still running must not hide a problem: the status bar
-        // shows that it is syncing next to the message (`syncing_accounts`).
-        if !self.syncing.is_empty() && !matches!(self.status, Status::Error(_)) {
+        // Only the main window shows sync progress. Readers need their status line
+        // for the result of an action on the open mail, including an unsubscribe.
+        if self.single.is_none() && !self.syncing.is_empty() && !matches!(self.status, Status::Error(_)) {
             self.status = Status::Syncing(self.syncing.len());
         }
     }

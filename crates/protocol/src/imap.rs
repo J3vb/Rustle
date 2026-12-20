@@ -406,16 +406,29 @@ impl ImapConnection {
         Ok(())
     }
 
-    /// Give a folder another name or place. The server moves its subfolders along.
+    /// A temporary name and its reversal must leave the subscription list alone.
     #[instrument(skip(self, from, to), fields(host = %self.host, from = %folder_label(from), to = %folder_label(to)))]
-    pub async fn rename_folder(&mut self, from: &str, to: &str) -> Result<(), ProtocolError> {
+    pub async fn rename_only(&mut self, from: &str, to: &str) -> Result<(), ProtocolError> {
         self.open = None;
         let wire_from = self.wire_mailbox(from).await.into_owned();
         let wire_to = self.wire_mailbox(to).await.into_owned();
         self.reset_budget();
         self.session.rename(&wire_from, &wire_to).await?;
+        Ok(())
+    }
+
+    /// Best effort after a confirmed deletion or a user-requested rename.
+    pub async fn unsubscribe_folder(&mut self, path: &str) {
+        let wire = self.wire_mailbox(path).await.into_owned();
         self.reset_budget();
-        let _ = self.session.unsubscribe(&wire_from).await;
+        let _ = self.session.unsubscribe(&wire).await;
+    }
+
+    /// Give a folder another name or place. The server moves its subfolders along.
+    pub async fn rename_folder(&mut self, from: &str, to: &str) -> Result<(), ProtocolError> {
+        self.rename_only(from, to).await?;
+        self.unsubscribe_folder(from).await;
+        let wire_to = self.wire_mailbox(to).await.into_owned();
         self.reset_budget();
         if let Err(e) = self.session.subscribe(&wire_to).await {
             debug!(error = %e, "could not subscribe to the renamed folder");

@@ -628,3 +628,86 @@ fn print_clips_sized_boxes_but_keeps_inline_text() {
         assert!(!printed.contains(omitted), "{printed}");
     }
 }
+
+#[test]
+fn print_clips_inline_items_only_when_the_container_makes_them_blocks() {
+    let html = r#"<style>.crop{max-height:0;overflow:hidden} .row{display:flex}</style>
+        <div style="display:flex"><span style="max-height:0;overflow:hidden">Flex teaser</span>
+        <span><span class="crop">Nested text</span></span></div>
+        <div style="display:inline-grid"><span class="crop">Grid teaser</span></div>
+        <div class="row"><i style="display:contents"><span class="crop">Wrapped teaser</span></i></div>
+        <div class="row" style="display:block"><span class="crop">Inline total</span></div>"#;
+    let (page, _) = safe_page(html);
+    let print = print_page("Test", &[], Some(&page), "");
+    assert!(print.contains("Nested text") && print.contains("Inline total"), "{print}");
+    assert!(!print.contains("teaser"), "{print}");
+}
+
+#[test]
+fn print_counts_only_child_before_pruning_and_applies_its_specificity() {
+    let html = r#"<style>div > .x:last-child{display:none}
+        div > .x:last-child:only-child{display:block}
+        div > .x:last-child{display:none}</style>
+        <div>Due <!--note--><span class="x">42</span> today</div>
+        <div><i hidden>Hidden</i><span class="x">Duplicate</span></div>"#;
+    let (page, _) = safe_page(html);
+    let print = print_page("Test", &[], Some(&page), "");
+    assert!(print.contains("Due <span>42</span> today"), "{print}");
+    assert!(!print.contains("Duplicate") && !print.contains("Hidden"), "{print}");
+}
+
+#[test]
+fn print_preserves_a_line_visible_in_bottom_padding() {
+    let html = r#"<style>.crop{height:0;overflow:hidden;padding-bottom:40px}</style>
+        <div style="height:0;overflow:hidden;padding-bottom:40px;line-height:20px">Amount due</div>
+        <div class="crop" style="padding:0 10px 40px">Invoice</div>
+        <div class="crop" style="padding:40px 10px 0">Top teaser</div>
+        <div class="crop" style="padding-bottom:0!important;padding:40px">Hidden teaser</div>"#;
+    let (page, _) = safe_page(html);
+    let print = print_page("Test", &[], Some(&page), "");
+    assert!(print.contains("Amount due") && print.contains("Invoice"), "{print}");
+    assert!(!print.contains("teaser"), "{print}");
+}
+
+#[test]
+fn print_respects_first_of_type_when_restoring_an_only_child() {
+    let html = r#"<style>div>.x:only-child{display:none}
+        div>.x:only-child:first-of-type{display:block}
+        div>.x:only-child{display:none}
+        section>.x{display:none} section>.x:first-of-type{display:block}</style>
+        <div><p class=x>Only total</p></div>
+        <section><i>Label</i><p class=x>First amount</p><p class=x>Duplicate</p></section>
+        <section><p hidden>Preview</p><p class=x>Second amount</p></section>"#;
+    let (page, _) = safe_page(html);
+    let print = print_page("Test", &[], Some(&page), "");
+    assert!(print.contains("Only total") && print.contains("First amount"), "{print}");
+    assert!(!print.contains("Duplicate") && !print.contains("Second amount"), "{print}");
+}
+
+#[test]
+fn print_omits_a_block_starting_beyond_the_bottom_padding() {
+    let html = r#"<div style="height:0;overflow:hidden;padding-bottom:1px">
+        <div style="margin-top:8px">Clipped preview</div></div>
+        <div style="height:0;overflow:hidden;padding:0 0 40px">
+        <div style="margin:8px 0">Visible total</div></div>
+        <div style="height:0;overflow:hidden;padding-bottom:40px">
+        <span style="margin-top:50px">Inline amount</span></div>"#;
+    let (page, _) = safe_page(html);
+    let print = print_page("Test", &[], Some(&page), "");
+    assert!(!print.contains("Clipped preview"), "{print}");
+    assert!(print.contains("Visible total") && print.contains("Inline amount"), "{print}");
+}
+
+#[test]
+fn crossed_out_price_does_not_cross_out_an_inline_block() {
+    let page = safe_parts(&[
+        r#"<p style="text-decoration:line-through">€90 <span style="display:inline-block">€42</span></p>"#.into(),
+        r#"<p><span style="display:inline-block">€18</span></p>"#.into(),
+    ]);
+    let print = print_page("Prices", &[], Some(&page.html), "");
+    for html in [&page.html, &print] {
+        assert!(html.contains(r#"<p style="text-decoration:line-through">€90 "#), "{html}");
+        assert!(html.contains(r#"<span style="display:inline-block">€42</span>"#), "{html}");
+        assert!(html.contains("<span>€18</span>"), "{html}");
+    }
+}

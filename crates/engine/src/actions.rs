@@ -842,33 +842,65 @@ impl SessionPool {
                 let uids: Vec<_> = group.messages.iter().map(|m| m.0).collect();
                 let _leaving = self.leaving.start(loc.folder, &uids);
                 let _hidden = self.store.hide_for_move(loc.folder, loc.uid_validity, &uids)?;
-                self.run_once(account, |s| {
-                    let (store, leaving) = (self.store.clone(), self.leaving.clone());
-                    let (group, uids, target) = (group.clone(), uids.clone(), target.clone());
-                    Box::pin(async move {
-                        match target {
-                            Target::Folder(dest) if dest.role == Some(FolderRole::Inbox) => {
-                                group.return_to_inbox(s, &store, &leaving, &dest).await
-                            }
-                            Target::Folder(dest) => {
-                                group.open_source(s, &store, Some(&dest)).await?;
-                                s.move_messages(&uids, &dest.path).await
-                            }
-                            Target::Expunge => {
-                                group.open_source(s, &store, None).await?;
-                                s.expunge_messages(&uids).await
-                            }
-                        }
-                    })
-                })
-                .await?;
-                self.store.remove_moved_uids(loc.folder, loc.uid_validity, &uids)?;
-                info!(from = %folder_label(&loc.folder_path), count = uids.len(), "messages relocated");
+                self.send_move(group, &uids, &target).await?;
             }
             Ok(account)
         }
         .instrument(span)
         .await
+    }
+
+    /// The rule selection may have gone stale while flags or an earlier batch were sent.
+    pub(crate) async fn move_for_rule(
+        &self,
+        from: &rustle_domain::Folder,
+        ids: &mut Vec<MessageId>,
+        to: FolderId,
+    ) -> Result<AccountId, EngineError> {
+        self.wait_for_flags(from.account_id).await;
+        folders::check_source(&self.store, from)?;
+        let dest = self.store.folder(to)?;
+        if dest.account_id != from.account_id {
+            return Err(EngineError::Invalid("messages can only move within one account".into()));
+        }
+        let (_hidden, messages) = self.store.claim_rule_moves(from, ids)?;
+        ids.clear();
+        ids.extend(messages.iter().map(|m| m.1));
+        if let Some(&(uid, _)) = messages.first() {
+            let (account, folder, uid_validity) = (from.account_id, from.id, from.uid_validity);
+            let source = MessageLocation { account, folder, folder_path: from.path.clone(), uid, uid_validity };
+            let uids: Vec<_> = messages.iter().map(|m| m.0).collect();
+            let _leaving = self.leaving.start(from.id, &uids);
+            self.send_move(MoveGroup { source, messages }, &uids, &Target::Folder(dest)).await?;
+        }
+        Ok(from.account_id)
+    }
+
+    async fn send_move(&self, group: MoveGroup, uids: &[u32], target: &Target) -> Result<(), EngineError> {
+        let loc = &group.source;
+        self.run_once(loc.account, |s| {
+            let (store, leaving) = (self.store.clone(), self.leaving.clone());
+            let (group, uids, target) = (group.clone(), uids.to_vec(), target.clone());
+            Box::pin(async move {
+                match target {
+                    Target::Folder(dest) if dest.role == Some(FolderRole::Inbox) => {
+                        group.return_to_inbox(s, &store, &leaving, &dest).await
+                    }
+                    Target::Folder(dest) => {
+                        group.open_source(s, &store, Some(&dest)).await?;
+                        s.move_messages(&uids, &dest.path).await
+                    }
+                    Target::Expunge => {
+                        group.open_source(s, &store, None).await?;
+                        s.expunge_messages(&uids).await
+                    }
+                }
+            })
+        })
+        .await?;
+        self.store.remove_moved_uids(loc.folder, loc.uid_validity, uids)?;
+        info!(from = %folder_label(&loc.folder_path), count = uids.len(), "messages relocated");
+        Ok(())
     }
 }
 

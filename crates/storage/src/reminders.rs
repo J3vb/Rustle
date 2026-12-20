@@ -34,13 +34,20 @@ impl Store {
 
     /// Persist the UTC deadline so a restart or clock change does not shorten a snooze.
     pub fn snooze_reminder(&self, event: &str, until_at: i64) -> Result<()> {
+        self.snooze_reminders(&[event], until_at)
+    }
+
+    /// Save a single deadline under all known identifiers of the occurrence.
+    pub fn snooze_reminders(&self, events: &[&str], until_at: i64) -> Result<()> {
         let mut conn = self.conn();
         let tx = crate::write_tx(&mut conn)?;
         tx.execute("DELETE FROM reminder_snooze WHERE until_at < ?1", params![until_at.saturating_sub(86_400)])?;
-        tx.execute(
-            "INSERT OR REPLACE INTO reminder_snooze (event, until_at) VALUES (?1, ?2)",
-            params![event, until_at],
-        )?;
+        for event in events {
+            tx.execute(
+                "INSERT OR REPLACE INTO reminder_snooze (event, until_at) VALUES (?1, ?2)",
+                params![event, until_at],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -56,6 +63,11 @@ impl Store {
     /// Older installations already recorded the local start in the key, including
     /// reminders dismissed months before the event. The UID itself can contain '|'.
     pub fn reminders_forget_before(&self, before: i64) -> Result<usize> {
+        self.reminders_forget_before_except(before, &HashSet::new())
+    }
+
+    /// Include the caller's calendar scan so long-running occurrences keep their dismissals.
+    pub fn reminders_forget_before_except(&self, before: i64, active: &HashSet<String>) -> Result<usize> {
         let mut conn = self.conn();
         let tx = crate::write_tx(&mut conn)?;
         let expired = {
@@ -68,7 +80,7 @@ impl Store {
                     let local = s.strip_suffix("#2").unwrap_or(s);
                     chrono::NaiveDateTime::parse_from_str(local, "%Y%m%dT%H%M").ok()
                 });
-                if start.is_none_or(|t| t.and_utc().timestamp() < before) {
+                if !active.contains(&key) && start.is_none_or(|t| t.and_utc().timestamp() < before) {
                     keys.push(key);
                 }
             }

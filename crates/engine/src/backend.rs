@@ -88,6 +88,11 @@ pub trait MailSession: Send {
     /// Can the server tell us about changes by itself (IMAP IDLE)?
     async fn create_folder(&mut self, path: &str) -> Result<(), EngineError>;
     async fn rename_folder(&mut self, from: &str, to: &str) -> Result<(), EngineError>;
+    /// Rename without changing subscriptions while deletion can still be rolled back.
+    async fn rename_only(&mut self, from: &str, to: &str) -> Result<(), EngineError> {
+        self.rename_folder(from, to).await
+    }
+    async fn unsubscribe_folder(&mut self, _path: &str) {}
     /// Delete a folder for good, with the mail still in it. It must not be the selected one.
     async fn delete_folder(&mut self, path: &str) -> Result<(), EngineError>;
     /// Is the connection still there? A failed folder on a live connection needs no new login.
@@ -249,6 +254,12 @@ impl MailSession for ImapConnection {
     }
     async fn rename_folder(&mut self, from: &str, to: &str) -> Result<(), EngineError> {
         Ok(ImapConnection::rename_folder(self, from, to).await?)
+    }
+    async fn rename_only(&mut self, from: &str, to: &str) -> Result<(), EngineError> {
+        Ok(ImapConnection::rename_only(self, from, to).await?)
+    }
+    async fn unsubscribe_folder(&mut self, path: &str) {
+        ImapConnection::unsubscribe_folder(self, path).await;
     }
     async fn delete_folder(&mut self, path: &str) -> Result<(), EngineError> {
         Ok(ImapConnection::delete_folder(self, path).await?)

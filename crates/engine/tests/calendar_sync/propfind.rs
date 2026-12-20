@@ -60,6 +60,16 @@ async fn incomplete_component_set_preserves_the_calendar_and_its_events() {
     check_preserved(&split).await;
 }
 
+#[tokio::test]
+async fn contradictory_resource_types_cannot_remove_an_existing_calendar() {
+    let events = r#"<c:supported-calendar-component-set><c:comp name="VEVENT"/></c:supported-calendar-component-set>"#;
+    for marker in ["<calendar/>", "<c:Calendar/>", "<collection><c:calendar/></collection>", ""] {
+        let properties = format!("<resourcetype><collection/>{marker}</resourcetype>{events}");
+        check_preserved(&properties).await;
+    }
+    check_preserved("<resourcetype><collection/><calendar/></resourcetype>").await;
+}
+
 async fn check_preserved(properties: &str) {
     let mut s = setup();
     s.account.config.imap.host = "127.0.0.1".into();

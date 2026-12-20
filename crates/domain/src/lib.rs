@@ -39,6 +39,12 @@ fn initial_selection(value: &u64) -> bool {
     *value == 0
 }
 
+/// Before per-file tokens, a whole selection and each position within it
+/// identified the original files. New picks have alphanumeric tokens instead.
+pub fn legacy_file_tokens(selection: u64, count: usize) -> Vec<String> {
+    (0..count).map(|i| format!("{selection}:{i}")).collect()
+}
+
 /// A message that is still being written, as the compose screen holds it.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -65,6 +71,9 @@ pub struct DraftContent {
     /// Changes on explicit selection, even when reattaching a file at the same path.
     #[serde(skip_serializing_if = "initial_selection")]
     pub file_selection: u64,
+    /// One identity per file, assigned on selection. Empty for unedited older drafts.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub file_tokens: Vec<String>,
     /// Bold, italic and underlined parts of the body: (start, end, marks) in
     /// bytes, marks 1 bold + 2 italic + 4 underline.
     pub marks: Vec<(usize, usize, u8)>,
@@ -779,6 +788,9 @@ pub struct OutgoingDraft {
     /// Changes on explicit selection, even when reattaching a file at the same path.
     #[serde(skip_serializing_if = "initial_selection")]
     pub file_selection: u64,
+    /// Only needed to tie a server draft snapshot to the editor's exact file picks.
+    #[serde(skip)]
+    pub file_tokens: Vec<String>,
     /// The answer to a meeting invitation, sent next to the text so the
     /// organizer's calendar program can read it.
     pub calendar: Option<CalendarPart>,

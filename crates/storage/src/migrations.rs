@@ -855,4 +855,26 @@ pub const MIGRATIONS: &[&str] = &[
         DELETE FROM draft_forward_copies WHERE draft_id = NEW.id;
     END;
     "#,
+    // 56: Keep queued meeting replies separate from delivered answers.
+    r#"
+    ALTER TABLE invite_answers ADD COLUMN reply_id INTEGER;
+
+    -- Cancelling or replacing an unsent reply reveals the last confirmed choice.
+    CREATE TABLE pending_invite_answers (
+        reply_id INTEGER PRIMARY KEY REFERENCES outbox(id) ON DELETE CASCADE,
+        account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        uid TEXT NOT NULL,
+        sequence INTEGER NOT NULL,
+        answer TEXT NOT NULL,
+        answered_at INTEGER NOT NULL,
+        UNIQUE (account_id, uid)
+    );
+
+    CREATE VIEW current_invite_answers AS
+        SELECT account_id, uid, sequence, answer, answered_at, reply_id FROM pending_invite_answers
+        UNION ALL
+        SELECT account_id, uid, sequence, answer, answered_at, reply_id FROM invite_answers AS a
+        WHERE NOT EXISTS (SELECT 1 FROM pending_invite_answers AS p
+                          WHERE p.account_id = a.account_id AND p.uid = a.uid);
+    "#,
 ];

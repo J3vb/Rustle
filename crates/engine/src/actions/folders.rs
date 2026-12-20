@@ -417,7 +417,7 @@ impl Removal {
         same_mailbox(self.source.uid_validity, s.select(path).await?.uid_validity)?;
         let uids = s.all_uids().await?;
 
-        // Even a RENAME that we undo can change the user's subscriptions.
+        // Avoid renaming at all if we already know the move cannot proceed.
         if self.trash.is_some() && !uids.is_empty() && !s.can_move_messages().await? {
             return Err(EngineError::Invalid("Moving mail to Trash safely requires MOVE or UIDPLUS.".into()));
         }
@@ -472,7 +472,7 @@ impl Removal {
         self.require_leaf(s, &self.source.path).await?;
         store.begin_folder_rename(&self.source, &self.temporary)?;
         self.renaming.store(true, Ordering::SeqCst);
-        if let Err(e) = s.rename_folder(&self.source.path, &self.temporary).await {
+        if let Err(e) = s.rename_only(&self.source.path, &self.temporary).await {
             if !e.connection_lost() {
                 self.renaming.store(false, Ordering::SeqCst);
                 store.finish_folder_rename(self.source.id, &self.temporary, false)?;
@@ -495,7 +495,15 @@ impl Removal {
             ));
         }
         self.asked.store(true, Ordering::SeqCst);
-        s.delete_folder(&self.temporary).await
+        s.delete_folder(&self.temporary).await?;
+        // Another client can reuse and subscribe to the original name during
+        // DELETE. Only clean up after a fresh LIST, never fail a confirmed deletion.
+        if let Ok(folders) = s.list_folders().await
+            && !folders.iter().any(|f| f.path == self.source.path)
+        {
+            s.unsubscribe_folder(&self.source.path).await;
+        }
+        Ok(())
     }
 }
 
@@ -585,7 +593,7 @@ async fn recover_rename(
         s.examine(inbox).await?;
         check_source(store, source)?;
         store.set_rename_deferred(source.id, temporary, false)?;
-        match s.rename_folder(temporary, &source.path).await {
+        match s.rename_only(temporary, &source.path).await {
             Ok(()) => info!(folder = %source.id, "restored interrupted folder removal"),
             Err(e) if e.connection_lost() || e.is_auth() => return Err(e),
             Err(e) => {

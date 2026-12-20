@@ -155,6 +155,32 @@ fn a_reader_unsubscribe_error_is_kept_in_the_main_notice_list(cx: &mut TestAppCo
 }
 
 #[gpui::test]
+fn a_reader_keeps_the_unsubscribe_confirmation_during_sync(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    let account = view.read_with(cx, |v, _| v.state.accounts[0].account.id);
+    let id = open_first_with_body(&view, cx, list_mail(ONE_CLICK).as_bytes());
+    double_click(cx, "message-0");
+    let mut windows = own_windows(&view, cx);
+    let (_, reader, own) = &mut windows[0];
+    click(own, "unsubscribe");
+    click(own, "unsubscribe-go");
+    assert_eq!(unsubscribes(&rec).len(), 1);
+    rec.events.try_send(Event::SyncStarted { account }).unwrap();
+    rec.events.try_send(Event::Unsubscribed { message: id, error: None }).unwrap();
+    cx.run_until_parked();
+
+    view.read_with(cx, |v, _| assert_eq!(v.state.status, Status::Syncing(1)));
+    assert!(own.debug_bounds("unsubscribe-wait").is_none());
+    assert!(own.debug_bounds("reader-status").is_some());
+    let confirmation = reader.read_with(own, |r, _| r.state.status.clone());
+    assert!(matches!(&confirmation, Status::Ok(text) if text.starts_with("Unsubscribed")));
+
+    rec.events.try_send(Event::SyncFinished { account, report: Default::default() }).unwrap();
+    cx.run_until_parked();
+    reader.read_with(own, |r, _| assert_eq!(r.state.status, confirmation));
+}
+
+#[gpui::test]
 fn retrying_unsubscribe_replaces_only_the_same_messages_failure(cx: &mut TestAppContext) {
     let (view, rec, cx) = open_with(cx, store_with_mail());
     let id = open_first_with_body(&view, cx, list_mail(ONE_CLICK).as_bytes());

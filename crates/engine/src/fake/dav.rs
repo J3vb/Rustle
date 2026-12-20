@@ -182,6 +182,9 @@ impl crate::contacts::ContactSession for FakeBackend {
             return Err(EngineError::Auth("fake address book said 403".into()));
         }
         if st.contacts.home.as_deref() != Some(home) {
+            if st.contacts.deny_old_home {
+                return Err(EngineError::Auth("403: old address book".into()));
+            }
             return Err(EngineError::Server("404: address book moved".into()));
         }
         Ok(st.contacts.cards.values().map(|c| (c.source.clone(), c.etag.clone())).collect())

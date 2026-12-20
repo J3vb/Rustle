@@ -180,6 +180,29 @@ fn an_invitation_in_a_mail_shows_a_card_and_accept_sends_the_answer(cx: &mut Tes
 }
 
 #[gpui::test]
+fn deleting_an_offline_reply_refreshes_the_open_invitation(cx: &mut TestAppContext) {
+    let store = store_with_invites();
+    let account = store.list_accounts().unwrap()[0].id;
+    let (view, rec, cx) = open_with(cx, store.clone());
+    open_first_with_body(&view, cx, &invite_mail("REQUEST", ""));
+    rec.take();
+    click(cx, "invite-accept");
+    let commands = rec.take();
+    let [Command::WriteInviteAnswer { draft, .. }] = commands.as_slice() else { panic!("no reply") };
+    let choice = rustle_storage::InviteAnswer { answer: "accepted".into(), sequence: 1, answered_at: 20 };
+    let id = store.queue_invite_answer(account, draft, MEETING, &choice).unwrap().unwrap();
+    rec.events.try_send(Event::SendQueued { account, id }).unwrap();
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("invite-accept-chosen").is_some());
+    click(cx, "outbox-button");
+    click(cx, "outbox-delete-0");
+    click(cx, "outbox-delete-0");
+    assert!(cx.debug_bounds("invite-accept").is_some());
+    assert!(cx.debug_bounds("invite-accept-chosen").is_none());
+    assert_eq!(store.invite_answer(account, MEETING).unwrap(), None);
+}
+
+#[gpui::test]
 fn a_changed_meeting_asks_again_and_cancelled_or_answer_mails_have_no_buttons(cx: &mut TestAppContext) {
     let store = store_with_invites();
     let account = store.list_accounts().unwrap()[0].id;

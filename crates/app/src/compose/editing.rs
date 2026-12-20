@@ -94,16 +94,46 @@ impl ComposeView {
         self.show_bcc || !self.bcc.read(cx).text().is_empty()
     }
 
-    /// Attach files. Folders, missing files and files already attached are skipped.
+    pub(super) fn resume_files(&mut self, files: &[PathBuf]) -> Vec<String> {
+        let mut missing_files = Vec::new();
+        for path in files {
+            match std::fs::metadata(path) {
+                Ok(meta) if meta.is_file() => self.files.push((path.clone(), Some(meta.len()))),
+                _ => {
+                    warn!("a file attached to the draft is unavailable");
+                    self.files.push((path.clone(), None));
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    missing_files.push(if name.is_empty() { "an attached file".into() } else { name });
+                }
+            }
+        }
+        missing_files
+    }
+
+    /// Initialize old selections only on edit. Opening them alone must not change
+    /// the saved JSON and invalidate an upload. Never guess at malformed tokens.
+    fn change_files(&mut self) {
+        if self.file_tokens.is_empty() {
+            self.file_tokens = rustle_domain::legacy_file_tokens(self.file_selection, self.files.len());
+        } else if self.file_tokens.len() != self.files.len() {
+            self.file_tokens = self.files.iter().map(|_| rustle_protocol::smtp::draft_token()).collect();
+        }
+        self.file_selection = self.file_selection.wrapping_add(1);
+    }
+
+    /// Attach files. Picking a path again explicitly replaces its earlier contents.
     pub fn add_files(&mut self, paths: impl IntoIterator<Item = PathBuf>, cx: &mut Context<Self>) {
         for path in paths {
             match std::fs::metadata(&path) {
                 Ok(meta) if meta.is_file() => {
-                    self.file_selection = self.file_selection.wrapping_add(1);
-                    if let Some((_, size)) = self.files.iter_mut().find(|(p, _)| *p == path) {
-                        *size = Some(meta.len());
+                    self.change_files();
+                    let token = rustle_protocol::smtp::draft_token();
+                    if let Some(i) = self.files.iter().position(|(p, _)| *p == path) {
+                        self.files[i].1 = Some(meta.len());
+                        self.file_tokens[i] = token;
                     } else {
                         self.files.push((path, Some(meta.len())));
+                        self.file_tokens.push(token);
                     }
                 }
                 Ok(_) => debug!("skipped a folder dropped on compose"),
@@ -116,8 +146,9 @@ impl ComposeView {
 
     pub fn remove_file(&mut self, ix: usize, cx: &mut Context<Self>) {
         if ix < self.files.len() {
+            self.change_files();
             self.files.remove(ix);
-            self.file_selection = self.file_selection.wrapping_add(1);
+            self.file_tokens.remove(ix);
             self.touched(cx);
         }
     }

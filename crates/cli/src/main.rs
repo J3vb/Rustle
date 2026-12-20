@@ -361,10 +361,7 @@ async fn accounts(
             println!("credentials saved to the system keychain");
         }
         AccountsCmd::Remove { id } => {
-            let id = AccountId(id);
-            let _ = store.get_account(id)?;
-            setup.secrets.delete_all(id)?;
-            store.delete_account(id)?;
+            setup.remove(AccountId(id))?;
             println!("removed");
         }
     }
@@ -474,6 +471,19 @@ mod tests {
         cli.server.reject_login(false);
         cli.run(&["signin", &id], Some("next")).await.unwrap();
         assert_eq!(saved().as_deref(), Some("next"));
+    }
+
+    #[tokio::test]
+    async fn accounts_remove_only_clears_credentials_for_an_existing_account() {
+        let cli = AccountCli::new();
+        let id = AccountId(1);
+        cli.secrets.set(id, SecretKind::Password, "old").unwrap();
+        assert!(cli.run(&["remove", "1"], None).await.is_err());
+        assert_eq!(cli.secrets.get(id, SecretKind::Password).unwrap().as_deref(), Some("old"));
+        cli.run(&["add", "--email", "me@telenet.be"], Some("new")).await.unwrap();
+        cli.run(&["remove", "1"], None).await.unwrap();
+        assert!(cli.secrets.get(id, SecretKind::Password).unwrap().is_none());
+        assert!(cli.store.list_accounts().unwrap().is_empty());
     }
 
     #[test]

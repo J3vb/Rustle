@@ -135,6 +135,7 @@ struct FakeContacts {
     /// `None`: no address book server.
     home: Option<String>,
     reject: bool,
+    deny_old_home: bool,
     /// source → contact
     cards: BTreeMap<String, RemoteContact>,
     next_etag: u32,
@@ -209,6 +210,11 @@ impl FakeBackend {
     /// Give the fake account a calendar server whose home is `home`.
     pub fn serve_contacts(&self, home: &str) {
         self.state.lock().unwrap().contacts.home = Some(home.into());
+    }
+
+    /// A moved address book denies access to its old home, but discovery still works.
+    pub fn deny_old_contact_home(&self) {
+        self.state.lock().unwrap().contacts.deny_old_home = true;
     }
 
     /// The address book refuses the login (like Gmail signed in before contacts existed).

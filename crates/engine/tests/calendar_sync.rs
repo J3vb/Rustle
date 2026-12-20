@@ -755,6 +755,22 @@ fn web_subscriptions_do_not_report_a_successful_server_sync() {
 }
 
 #[tokio::test]
+async fn an_unreadable_event_cannot_replace_the_last_good_web_calendar() {
+    use rustle_engine::webcal::{REFRESH_SECS, refresh, subscribe};
+    let s = setup();
+    let good = feed("Kerstmis");
+    s.server.serve_web(FEED, "text/calendar", &good);
+    let account = s.account.id;
+    let (id, _) = subscribe(&s.store, &s.server, account, FEED, 1000).await.unwrap();
+    let before = s.store.calendar_objects(id).unwrap();
+    let broken = String::from_utf8(good).unwrap().replace("20261225", "20260230");
+    s.server.serve_web(FEED, "text/calendar", broken.as_bytes());
+    assert!(!refresh(&s.store, &s.server, account, 1000 + REFRESH_SECS).await.unwrap());
+    assert_eq!(s.server.web_fetch_count(), 2);
+    assert_eq!(s.store.calendar_objects(id).unwrap(), before);
+}
+
+#[tokio::test]
 async fn a_web_calendar_is_added_refreshed_and_kept_apart_from_the_server() {
     use rustle_engine::webcal::{REFRESH_SECS, refresh, subscribe};
     let s = setup();

@@ -14,7 +14,6 @@ use crate::EngineError;
 struct QueuedReply {
     id: rustle_domain::OutboxId,
     key: String,
-    choice: rustle_storage::InviteAnswer,
     sender: String,
 }
 
@@ -174,7 +173,7 @@ impl Engine {
             EngineError::Invalid("another reply is being sent or you already answered a newer invitation".into())
         })?;
         let key = rustle_storage::InviteAnswer::key_for(&key, draft.from.as_ref());
-        Ok(QueuedReply { id, key, choice, sender })
+        Ok(QueuedReply { id, key, sender })
     }
 
     /// The attachment-free validation and transaction are local. Finish them in command
@@ -212,12 +211,12 @@ impl Engine {
         let result = {
             let lock = self.calendar_lock(account);
             let _guard = lock.lock().await;
-            // Another choice may have replaced this one during a slow sync.
-            // A successful send removes the outbox row, so check the saved choice.
-            match cfg.store.invite_answer(account, &reply.key) {
-                Ok(current) if current.as_ref() != Some(&reply.choice) => return,
+            // A reply may have been cancelled or superseded during sync. Even
+            // identical answers in the same second have distinct Outbox IDs.
+            match cfg.store.invite_reply_current(account, &reply.key, reply.id) {
+                Ok(false) => return,
                 Err(e) => Err(EngineError::from(e)),
-                Ok(_) => {
+                Ok(true) => {
                     crate::calendar::write_invite_answer_as(
                         &cfg.store,
                         cfg.backend.as_ref(),

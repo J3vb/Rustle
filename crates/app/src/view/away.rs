@@ -285,7 +285,7 @@ impl MailView {
                 });
             }
         }
-        let mut not_kept = self.not_kept(saved);
+        let mut not_kept = self.not_kept(saved, cx);
         if saved {
             let note = "Your password was changed. Use the new password.";
             not_kept = Some(not_kept.map_or(note.to_string(), |n| format!("{n} {note}")));
@@ -393,7 +393,7 @@ impl MailView {
 
     /// Open forms whose content a lock throws away. Security comes first, so they do not
     /// hold the lock back, but the user is told. (A mail being written is kept as a draft.)
-    fn not_kept(&self, password_saved: bool) -> Option<String> {
+    fn not_kept(&self, password_saved: bool, cx: &gpui::App) -> Option<String> {
         let mut lost = Vec::new();
         if self.event_form.is_some() {
             lost.push("the calendar event you were making or changing");
@@ -403,6 +403,9 @@ impl MailView {
         }
         if self.folder_dialog.is_some() {
             lost.push("the folder name you were typing");
+        }
+        if self.contacts.read(cx).has_unsaved_contact(cx) {
+            lost.push("unsaved contact changes");
         }
         if self.password_dialog.is_some() && !password_saved {
             lost.push("the unlock password change (the old password still works)");

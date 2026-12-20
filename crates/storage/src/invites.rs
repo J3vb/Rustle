@@ -38,12 +38,21 @@ impl Store {
         answer: &str,
         now: i64,
     ) -> Result<()> {
-        self.conn().execute(
-            "INSERT INTO invite_answers (account_id, uid, sequence, answer, answered_at) VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT (account_id, uid) DO UPDATE SET sequence = ?3, answer = ?4, answered_at = ?5
-             WHERE invite_answers.sequence <= excluded.sequence",
+        let mut conn = self.conn();
+        let tx = crate::write_tx(&mut conn)?;
+        tx.execute(
+            "INSERT INTO invite_answers (account_id, uid, sequence, answer, answered_at)
+             SELECT ?1, ?2, ?3, ?4, ?5 WHERE NOT EXISTS (
+                 SELECT 1 FROM current_invite_answers WHERE account_id = ?1 AND uid = ?2 AND sequence > ?3
+             )
+             ON CONFLICT (account_id, uid) DO UPDATE SET sequence = ?3, answer = ?4, answered_at = ?5, reply_id = NULL",
             params![account.0, uid, sequence, answer, now],
         )?;
+        tx.execute(
+            "DELETE FROM pending_invite_answers WHERE account_id = ?1 AND uid = ?2 AND sequence <= ?3",
+            params![account.0, uid, sequence],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -51,7 +60,7 @@ impl Store {
         Ok(self
             .conn()
             .query_row(
-                "SELECT answer, sequence, answered_at FROM invite_answers WHERE account_id = ?1 AND uid = ?2",
+                "SELECT answer, sequence, answered_at FROM current_invite_answers WHERE account_id = ?1 AND uid = ?2",
                 params![account.0, uid],
                 |r| Ok(InviteAnswer { answer: r.get(0)?, sequence: r.get(1)?, answered_at: r.get(2)? }),
             )

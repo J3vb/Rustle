@@ -407,6 +407,38 @@ async fn explicit_mark_read_supersedes_a_pending_wake() {
     assert!(!s.store.has_pending_wake(id).unwrap());
 }
 
+#[tokio::test]
+async fn reading_another_label_settles_an_offline_wake_and_allows_later_server_changes() {
+    for bulk in [false, true] {
+        let s = setup();
+        s.server.add_folder("All", Some(FolderRole::All));
+        let uid = s.server.deliver("INBOX", "A", "a@example.com", 100);
+        s.server.deliver("All", "A", "a@example.com", 100);
+        s.sync().await;
+        let inbox = s.first_inbox_message().id;
+        let all = s.store.list_messages(folder_id(&s, "All"), 1, 0).unwrap()[0].id;
+        s.store.snooze(&[inbox], 100).unwrap();
+        s.server.unreachable(true);
+        let due = s.store.take_due_snoozes(100).unwrap();
+        assert!(s.pool().set_flags_many(&due, unread()).await.error.is_some());
+        s.server.unreachable(false);
+
+        let pool = s.pool();
+        let flag = rustle_engine::FlagChange { flagged: Some(true), ..Default::default() };
+        pool.set_flags(all, flag).await.unwrap();
+        assert!(s.store.has_pending_wake(inbox).unwrap());
+        if bulk {
+            assert!(pool.set_flags_many(&[all], read()).await.error.is_none());
+        } else {
+            pool.set_flags(all, read()).await.unwrap();
+        }
+        assert!(s.store.message_flags(inbox).unwrap().seen);
+        assert!(!s.store.has_pending_wake(inbox).unwrap());
+        s.store.apply_unseen_and_flagged(s.inbox().id, &[uid], &[uid], i64::MAX).unwrap();
+        assert!(!s.store.message_flags(inbox).unwrap().seen);
+    }
+}
+
 /// The first change is opening the folder. Both other changes already know
 /// their UIDs, but will get a connection only after the account has moved.
 #[tokio::test(start_paused = true)]

@@ -238,6 +238,72 @@ async fn a_restored_database_can_reuse_an_account_id_without_reusing_its_passwor
 }
 
 #[tokio::test]
+async fn restored_preset_accounts_stay_hidden_until_the_verified_credential_is_saved() {
+    use rustle_accounts::{AccountsError, SecretKind, SecretStore};
+    use rustle_domain::{AccountId, AuthKind};
+    use rustle_storage::DbKey;
+
+    struct Observed<'a> {
+        reader: Store,
+        secrets: &'a MemorySecrets,
+        locked: bool,
+    }
+
+    impl SecretStore for Observed<'_> {
+        fn get(&self, id: AccountId, kind: SecretKind) -> Result<Option<String>, AccountsError> {
+            self.secrets.get(id, kind)
+        }
+
+        fn set(&self, id: AccountId, kind: SecretKind, value: &str) -> Result<(), AccountsError> {
+            assert!(self.reader.list_accounts().unwrap().is_empty(), "account visible before keyring write");
+            if self.locked {
+                return Err(AccountsError::Secret("locked".into()));
+            }
+            self.secrets.set(id, kind, value)
+        }
+
+        fn delete(&self, id: AccountId, kind: SecretKind) -> Result<(), AccountsError> {
+            self.secrets.delete(id, kind)
+        }
+    }
+
+    let cases = [
+        (Provider::Gmail, AuthKind::OAuth2),
+        (Provider::Microsoft, AuthKind::OAuth2),
+        (Provider::Gmail, AuthKind::Password),
+        (Provider::Telenet, AuthKind::Password),
+    ];
+    for (provider, auth) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = world();
+        let id = w.store.insert_account(&preset(provider, "old@example.org", "Old")).unwrap();
+        let (kind, expected) = match auth {
+            AuthKind::OAuth2 => (SecretKind::RefreshToken, "fake-refresh"),
+            AuthKind::Password => (SecretKind::Password, "new"),
+        };
+        w.secrets.set(id, kind, "old").unwrap();
+        let db = dir.path().join("restored.db");
+        let key = DbKey::generate().unwrap();
+        w.store = Store::open(&db, &key).unwrap();
+        let reader = Store::open(&db, &key).unwrap();
+        let mut observed = Observed { reader, secrets: &w.secrets, locked: true };
+        let mut cfg = preset(provider, "new@example.org", "New");
+        cfg.auth = auth;
+        let password = || (auth == AuthKind::Password).then(|| Secret::new("new"));
+        let setup = AccountSetup { secrets: &observed, ..w.setup() };
+        assert!(setup.add(cfg.clone(), password()).await.is_err());
+        assert!(observed.reader.list_accounts().unwrap().is_empty());
+        assert_eq!(w.secrets.get(id, kind).unwrap().as_deref(), Some("old"));
+
+        observed.locked = false;
+        let setup = AccountSetup { secrets: &observed, ..w.setup() };
+        assert_eq!(setup.add(cfg.clone(), password()).await.unwrap(), id);
+        assert_eq!(observed.reader.get_account(id).unwrap().config, cfg);
+        assert_eq!(w.secrets.get(id, kind).unwrap().as_deref(), Some(expected));
+    }
+}
+
+#[tokio::test]
 async fn a_failed_keyring_write_leaves_the_restored_database_and_password_unchanged() {
     use rustle_accounts::{CredentialSource, Credentials};
 

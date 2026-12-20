@@ -14,7 +14,12 @@ use markup5ever_rcdom::{NodeData, RcDom, SerializableHandle};
 
 use crate::mime::OriginalPage;
 
+mod embedded;
 mod print_rules;
+
+pub(crate) fn has_embedded_picture(parts: &[String]) -> bool {
+    embedded::has_picture(parts)
+}
 
 /// Sent with the page. Even if something slipped through the cleaning: no scripts, no
 /// frames, no forms that send, and pictures only from the app itself or from inside the page.
@@ -145,24 +150,13 @@ fn mixed_body(html: &str, view: View, page: &mut OriginalPage) -> String {
 #[derive(Default)]
 pub(crate) struct ImageInfo {
     pub hidden: std::collections::HashSet<String>,
-    /// Raster data URLs are drawn only by the original page, never fetched by the app.
+    /// An embedded candidate to check only if a readable text alternative would be lost.
     pub embedded: bool,
 }
 
 /// Inspect actual image elements, with HTML entities decoded by the same parser as the original page.
 pub(crate) fn image_info(html: &str) -> ImageInfo {
     let Some(dom) = parse_html(html) else { return ImageInfo::default() };
-    let mut images = inspect_images(&dom);
-    if images.embedded {
-        // Keep the full set of tracking pixels for the text view. Only a picture
-        // still visible after applying the sender's rules counts as an alternative.
-        print_rules::prune_screen(&dom);
-        images.embedded = inspect_images(&dom).embedded;
-    }
-    images
-}
-
-fn inspect_images(dom: &RcDom) -> ImageInfo {
     let mut found = ImageInfo::default();
     let mut todo = vec![(dom.document.clone(), false, false)];
     while let Some((node, ancestor_hidden, mut banned)) = todo.pop() {
@@ -175,19 +169,10 @@ fn inspect_images(dom: &RcDom) -> ImageInfo {
                 && let Some(src) = attrs.iter().find(|a| &*a.name.local == "src").map(|a| a.value.trim())
                 && !src.is_empty()
             {
-                let tiny = is_tiny_picture(&attrs);
-                if this_hidden || tiny {
+                if embedded::is_data_url(src) {
+                    found.embedded |= !banned;
+                } else if this_hidden || is_tiny_picture(&attrs) {
                     found.hidden.insert(src.to_string());
-                }
-                // The conservative remote-image filter can see a superseded
-                // display:none. Only the screen cascade decides embedded visibility.
-                if !banned
-                    && !tiny
-                    && src.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("data:"))
-                    && is_safe_raster_data_image(&src.to_ascii_lowercase())
-                    && src.split_once(',').is_some_and(|(_, data)| !data.trim().is_empty())
-                {
-                    found.embedded = true;
                 }
             }
         }
@@ -247,11 +232,11 @@ fn cleaned(html: &str, view: View) -> Option<(RcDom, Vec<String>)> {
     let dom = parse_html(html)?;
     let internal_pictures = view == View::Print;
     let plain = view != View::Original;
-    match view {
-        View::Original => {}
+    let resolved = match view {
+        View::Original => Default::default(),
         View::MixedScreen => print_rules::prune_screen(&dom),
         View::MixedPaper | View::Print => print_rules::prune(&dom),
-    }
+    };
     let mut pictures: Vec<String> = Vec::new();
     let mut todo = vec![(dom.document.clone(), false)];
     while let Some((node, ancestor_hidden)) = todo.pop() {
@@ -344,6 +329,16 @@ fn cleaned(html: &str, view: View) -> Option<(RcDom, Vec<String>)> {
             }
         }
         todo.extend(node.children.borrow().iter().rev().cloned().map(|c| (c, this_hidden)));
+    }
+    // Preserve crossed-out prices and their inline boundaries with fixed declarations
+    // after removing sender styles, so they cannot change another part or the header.
+    for (node, style) in resolved.formatting {
+        if let NodeData::Element { attrs, .. } = &node.data {
+            attrs.borrow_mut().push(html5ever::Attribute {
+                name: html5ever::QualName::new(None, Default::default(), "style".into()),
+                value: style.into(),
+            });
+        }
     }
     Some((dom, pictures))
 }

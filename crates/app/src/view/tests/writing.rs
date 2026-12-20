@@ -271,6 +271,41 @@ fn tab_and_enter_cannot_replace_an_address_from_another_field(cx: &mut TestAppCo
 }
 
 #[gpui::test]
+fn reply_uses_the_unicode_alias_in_to_or_cc(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let account = store.list_accounts().unwrap()[0].id;
+    let aliases = crate::compose_logic::parse_aliases("info@MÜLLER.de", "me@telenet.be").unwrap();
+    store.set_aliases(account, &aliases).unwrap();
+    let (view, _rec, cx) = open_with(cx, store);
+    cx.simulate_keystrokes("down");
+    view.update(cx, |v, cx| {
+        let id = v.state.selected().unwrap().id;
+        let raw = "From: Anna <anna@example.be>\r\nTo: info@MÜLLER.de\r\n\r\nHi";
+        v.state.store().save_body(id, raw.as_bytes()).unwrap();
+        let row = v.state.selected_message.unwrap();
+        v.state.messages[row].to[0].email = "info@MÜLLER.de".into();
+        v.start_compose(ComposeKind::Reply, cx);
+    });
+    let editor = compose_of(&view, cx).unwrap();
+    editor.read_with(cx, |c, _| assert_eq!(c.sender().unwrap().email, "info@müller.de"));
+
+    // An older alias can itself still have uppercase Unicode characters.
+    view.update(cx, |v, cx| {
+        v.close_compose(cx);
+        let id = v.state.selected().unwrap().id;
+        let alias = Address { name: None, email: "info@MÜLLER.de".into() };
+        v.state.store().set_aliases(account, &[alias]).unwrap();
+        let row = v.state.selected_message.unwrap();
+        v.state.messages[row].to[0].email = "me@telenet.be".into();
+        let raw = "From: Anna <anna@example.be>\r\nCc: Info <info@müller.de>\r\n\r\nHi";
+        v.state.store().save_body(id, raw.as_bytes()).unwrap();
+        v.start_compose(ComposeKind::ReplyAll, cx);
+    });
+    let editor = compose_of(&view, cx).unwrap();
+    editor.read_with(cx, |c, _| assert_eq!(c.sender().unwrap().email, "info@MÜLLER.de"));
+}
+
+#[gpui::test]
 fn shared_alias_uses_the_selected_account(cx: &mut TestAppContext) {
     let store = store_with_mail();
     let first = store.list_accounts().unwrap()[0].id;

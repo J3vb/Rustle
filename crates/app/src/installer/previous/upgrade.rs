@@ -161,6 +161,18 @@ fn legacy(name: &str, command: &mut Command, finishing_send: bool) {
     });
 
     wait_until_supervised(command.spawn().unwrap());
+    // Simulate another launch during the handoff. Even a background start
+    // that skips the parent lookup must not reach the free instance mutex.
+    for argc in [1, 2] {
+        let extra = crate::start_instance(
+            name,
+            argc,
+            || panic!("a second launch tried to claim the instance while the parent was closing"),
+            || panic!("a second launch reached the database"),
+        )
+        .unwrap();
+        assert!(extra.is_none());
+    }
     if let Some((engine, id, accept)) = pending {
         assert!(matches!(single::claim_named(name, false), Claim::First { .. }), "the mutex should still be free");
         single::release();
@@ -183,6 +195,7 @@ fn replacement(name: &str) {
     let server = Arc::new(FakeBackend::new());
     // The test runner needs a filter. Model the no-argument launch used by both updaters.
     let startup = crate::start_instance(
+        name,
         1,
         || {
             assert_eq!(status(PARENT.get().unwrap()), WAIT_OBJECT_0, "claimed before parent exit");
@@ -191,6 +204,7 @@ fn replacement(name: &str) {
         || {
             assert_eq!(status(PARENT.get().unwrap()), WAIT_OBJECT_0, "opened the outbox before parent exit");
             assert!(matches!(single::claim_named(name, false), Claim::Second), "claim the mutex before opening");
+            assert!(single::reserve_start(name).unwrap().is_some(), "release the guard once the mutex is held");
             let store = database();
             let account = store.list_accounts().unwrap()[0].id;
             let cfg = config(&store, account, &server);

@@ -150,8 +150,8 @@ fn folder_where(folder: FolderId, filter: &QuickFilter, args: &mut Vec<Value>) -
     }
     if filter.contacts {
         sql.push_str(
-            " AND (lower(from_email) IN (SELECT lower(email) FROM contact_emails) \
-              OR lower(from_email) IN (SELECT lower(email) FROM own_contact_emails))",
+            " AND (rustle_lower(from_email) IN (SELECT rustle_lower(email) FROM contact_emails) \
+              OR rustle_lower(from_email) IN (SELECT rustle_lower(email) FROM own_contact_emails))",
         );
     }
     for word in filter.text.split_whitespace() {
@@ -409,6 +409,24 @@ mod tests {
             .unwrap();
         let only = QuickFilter { contacts: true, ..Default::default() };
         assert_eq!(subjects(&s, f, &only, ListOrder::default()), ["Lunch?"]);
+    }
+
+    #[test]
+    fn contacts_filter_matches_unicode_senders_in_both_address_books() {
+        let (store, folder) = folder_with_mail();
+        let account = store.folder(folder).unwrap().account_id;
+        store.upsert_contact(account, "c1", "e", "Anna", &["info@MÜLLER.de".into()]).unwrap();
+        store.save_own_contact(None, "Bert", &["bert@müller.de".into()], 100).unwrap();
+        store
+            .conn()
+            .execute_batch(
+                "UPDATE messages SET from_email = 'info@MÜLLER.de' WHERE uid = 2;
+                 UPDATE messages SET from_email = 'bert@müller.de' WHERE uid = 3;
+                 UPDATE own_contact_emails SET email = 'BERT@MÜLLER.DE';",
+            )
+            .unwrap();
+        let only = QuickFilter { contacts: true, ..Default::default() };
+        assert_eq!(subjects(&store, folder, &only, ListOrder::default()), ["beta_test results", "Lunch?"]);
     }
 
     #[test]

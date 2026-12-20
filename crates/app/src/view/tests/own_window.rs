@@ -424,7 +424,14 @@ fn sending_later_after_undo_replaces_the_readers_not_sent_status(cx: &mut TestAp
     let id = store.outbox_add(account, &draft, source.as_deref()).unwrap();
     rec.events.try_send(Event::SendQueued { account, id }).unwrap();
     cx.run_until_parked();
+    click(cx, "outbox-button");
+    assert!(cx.debug_bounds("outbox-0").is_some());
     click(own, "undo-send-button");
+    assert!(own.debug_bounds("undo-send").is_none());
+    assert_eq!(store.outbox_count().unwrap(), 0);
+    assert!(cx.debug_bounds("outbox-button").is_none());
+    assert!(cx.debug_bounds("outbox-0").is_none());
+    view.read_with(cx, |v, _| assert_eq!(v.state.status, Status::Ok("Ready".into())));
     reader.read_with(own, |r, _| assert!(matches!(&r.state.status, Status::Ok(s) if s.starts_with("Not sent"))));
     click(own, "compose-later");
     click(own, "compose-later-1");
@@ -565,4 +572,38 @@ fn deleting_or_changing_a_scheduled_reply_clears_only_its_readers_status(cx: &mu
     assert!(compose_of(&view, cx).is_some());
     second.read_with(b, |r, _| assert_eq!(r.state.status, Status::Idle));
     assert!(b.debug_bounds("reader-status").is_none());
+}
+
+#[gpui::test]
+fn deleting_a_reply_in_the_outbox_retires_only_its_readers_undo_button(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let (view, rec, cx) = open_with(cx, store.clone());
+    for row in [0, 2] {
+        cache_for_reading(&view, cx, row);
+    }
+    double_click(cx, "message-0");
+    double_click(cx, "message-2");
+    let mut windows = own_windows(&view, cx);
+    for (_, _, own) in &mut windows {
+        rec.take();
+        own.simulate_keystrokes("ctrl-r");
+        own.simulate_input("Thanks!");
+        own.simulate_keystrokes("ctrl-enter");
+        let Some(Command::Send { account, draft, source }) = rec.take().pop() else { panic!("no reply") };
+        let id = store.outbox_add(account, &draft, source.as_deref()).unwrap();
+        rec.events.try_send(Event::SendQueued { account, id }).unwrap();
+        cx.run_until_parked();
+        assert!(own.debug_bounds("undo-send").is_some());
+    }
+    let [(_, _, first), (_, _, second)] = windows.as_mut_slice() else { panic!("expected two readers") };
+    click(cx, "outbox-button");
+    click(cx, "outbox-delete-0");
+    assert!(first.debug_bounds("undo-send").is_some(), "still awaiting confirmation");
+    click(cx, "outbox-delete-0");
+    assert_eq!(store.outbox_count().unwrap(), 1);
+    assert!(first.debug_bounds("undo-send").is_none());
+    assert!(second.debug_bounds("undo-send").is_some());
+    click(second, "undo-send-button");
+    assert_eq!(store.outbox_count().unwrap(), 0);
+    assert!(cx.debug_bounds("outbox-button").is_none());
 }

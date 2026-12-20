@@ -92,9 +92,11 @@ impl MailView {
             cx.background_executor().timer(QUICK_FILTER_DELAY).await;
             let Some((filter, folders, order)) = this
                 .read_with(cx, |view, _| {
-                    (view.quick_filter_round == round && view.state.search.is_none()).then(|| {
-                        (view.state.quick_filter().clone(), view.state.active_folder_ids(), view.state.list_order())
-                    })
+                    if view.quick_filter_round != round || view.state.search.is_some() {
+                        return None;
+                    }
+                    let filter = view.state.pending_quick_filter()?.clone();
+                    Some((filter, view.state.active_folder_ids(), view.state.list_order()))
                 })
                 .ok()
                 .flatten()
@@ -117,7 +119,7 @@ impl MailView {
             let _ = this.update(cx, |view, cx| {
                 if view.quick_filter_round != round
                     || view.state.search.is_some()
-                    || *view.state.quick_filter() != filter
+                    || view.state.pending_quick_filter() != Some(&filter)
                     || view.state.active_folder_ids() != folders
                     || view.state.list_order() != order
                 {

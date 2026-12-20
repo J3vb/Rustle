@@ -113,6 +113,7 @@ pub struct ComposeView {
     /// Files from disk to attach, with their size in bytes.
     files: Vec<(PathBuf, Option<u64>)>,
     file_selection: u64,
+    file_tokens: Vec<String>,
     saved_attachments: Vec<DraftAttachment>,
     saved_check: saved_forward::Check,
     pub busy: bool,
@@ -203,21 +204,11 @@ impl ComposeView {
         view.draft_id = Some(draft.id);
         view.saved_attachments = c.saved_attachments.clone();
         view.file_selection = c.file_selection;
+        view.file_tokens = c.file_tokens.clone();
         view.scheduled = c.send_at;
         view.server_token = c.server_token.clone();
         view.server_account = c.server_token.as_ref().map(|_| c.server_account.unwrap_or(draft.account));
-        let mut missing_files = Vec::new();
-        for path in &c.files {
-            match std::fs::metadata(path) {
-                Ok(meta) if meta.is_file() => view.files.push((path.clone(), Some(meta.len()))),
-                _ => {
-                    warn!("a file attached to the draft is unavailable");
-                    view.files.push((path.clone(), None));
-                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    missing_files.push(if name.is_empty() { "an attached file".into() } else { name });
-                }
-            }
-        }
+        let missing_files = view.resume_files(&c.files);
         let mut warnings = Vec::new();
         if view.missing_copies() {
             warnings.push(MISSING_COPIES.into());
@@ -291,6 +282,7 @@ impl ComposeView {
             tail,
             files: Vec::new(),
             file_selection: 0,
+            file_tokens: Vec::new(),
             saved_attachments: Vec::new(),
             saved_check: saved_forward::Check::Waiting,
             busy: false,
@@ -346,6 +338,7 @@ impl ComposeView {
             saved_attachments: self.saved_attachments.clone(),
             files: self.files.iter().map(|(p, _)| p.clone()).collect(),
             file_selection: self.file_selection,
+            file_tokens: self.file_tokens.clone(),
             marks: t.marks.to_saved(),
             from: match &self.missing_sender {
                 Some((_, address)) => address.clone(),

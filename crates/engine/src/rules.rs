@@ -80,7 +80,13 @@ fn active_rules(store: &Store, account: AccountId) -> rustle_storage::Result<Vec
 }
 
 /// Run the account's rules on a single batch of mail.
-async fn run(pool: &SessionPool, account: AccountId, rules: &[Rule], mail: &[MessageSummary]) -> RulesReport {
+async fn run(
+    pool: &SessionPool,
+    account: AccountId,
+    rules: &[Rule],
+    mail: &[MessageSummary],
+    manual: Option<&rustle_domain::Folder>,
+) -> RulesReport {
     if rules.is_empty() || mail.is_empty() {
         return RulesReport::default();
     }
@@ -135,8 +141,13 @@ async fn run(pool: &SessionPool, account: AccountId, rules: &[Rule], mail: &[Mes
             }
         }
     }
-    for (to, ids) in moves {
-        match pool.move_messages(&ids, to).await {
+    for (to, mut ids) in moves {
+        let result = match manual {
+            Some(folder) => pool.move_for_rule(folder, &mut ids, to).await,
+            None => pool.move_messages(&ids, to).await,
+        };
+        match result {
+            Ok(_) if ids.is_empty() => continue,
             Ok(_) => {
                 succeeded.extend(ids.iter().copied());
                 report.moved.extend(ids);
@@ -186,7 +197,7 @@ pub async fn on_new_mail(
         Ok(rules)
     });
     let report = match automatic {
-        Ok(rules) => run(pool, account, &rules, &mail).await,
+        Ok(rules) => run(pool, account, &rules, &mail, None).await,
         Err(e) => {
             warn!(%account, error = %e, "could not read the mail rules");
             RulesReport { error: Some(e.to_string()), ..Default::default() }
@@ -229,7 +240,7 @@ pub async fn on_folder(store: &Store, pool: &SessionPool, folder: FolderId) -> R
             }
         };
         let Some(last) = mail.last() else { break };
-        report.include(run(pool, account, &rules, &mail).await);
+        report.include(run(pool, account, &rules, &mail, Some(&f)).await);
         let Some(next) = last.uid.checked_sub(1) else { break };
         through = next;
         tokio::task::yield_now().await;

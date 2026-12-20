@@ -42,3 +42,134 @@ async fn closed_pool_refuses_checkout() {
     let err = pool.checkout(account).await.err().expect("closed pool must reject checkout");
     assert!(err.to_string().contains("closing"));
 }
+
+#[derive(Clone, Copy)]
+enum RemovalCase {
+    RefusedMove,
+    ReusedName,
+    FailedList,
+    Gone,
+}
+
+async fn remove_work(case: RemovalCase) -> Vec<String> {
+    use rustle_accounts::{MemorySecrets, OAuthClients, SecretKind, SecretStore, StoredCredentials, preset};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let (read, mut write) = socket.into_split();
+        let mut lines = BufReader::new(read).lines();
+        write.write_all(b"* OK ready\r\n").await.unwrap();
+        let mut work = "Work".to_string();
+        let mut changes = Vec::new();
+        let mut moved = false;
+        let mut deleted = false;
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let (tag, command) = line.split_once(' ').unwrap();
+            let mut words = command.split_whitespace();
+            let verb = words.next().unwrap();
+            let reply = match verb {
+                "LOGIN" | "NOOP" => format!("{tag} OK done\r\n"),
+                "CAPABILITY" => format!("* CAPABILITY IMAP4rev1 MOVE\r\n{tag} OK done\r\n"),
+                "LIST" if deleted => {
+                    changes.push(verb.to_string());
+                    match case {
+                        RemovalCase::FailedList => format!("{tag} NO list refused\r\n"),
+                        RemovalCase::ReusedName => {
+                            format!("* LIST () \"/\" INBOX\r\n* LIST () \"/\" Work\r\n{tag} OK done\r\n")
+                        }
+                        _ => format!("* LIST () \"/\" INBOX\r\n{tag} OK done\r\n"),
+                    }
+                }
+                "LIST" => format!(
+                    "* LIST () \"/\" INBOX\r\n* LIST () \"/\" Trash\r\n* LIST () \"/\" {work}\r\n{tag} OK done\r\n"
+                ),
+                "SELECT" | "EXAMINE" => {
+                    let count = u32::from(!moved);
+                    format!("* {count} EXISTS\r\n* OK [UIDVALIDITY 7] ok\r\n{tag} OK done\r\n")
+                }
+                "UID" if command == "UID SEARCH ALL" && moved => format!("* SEARCH\r\n{tag} OK done\r\n"),
+                "UID" if command == "UID SEARCH ALL" => format!("* SEARCH 1\r\n{tag} OK done\r\n"),
+                "UID" if command.starts_with("UID MOVE ") => {
+                    changes.push(command.to_string());
+                    if matches!(case, RemovalCase::RefusedMove) {
+                        format!("{tag} NO move refused\r\n")
+                    } else {
+                        moved = true;
+                        format!("{tag} OK moved\r\n")
+                    }
+                }
+                "RENAME" => {
+                    assert_eq!(words.next().unwrap().trim_matches('"'), work);
+                    work = words.next().unwrap().trim_matches('"').to_string();
+                    changes.push(verb.to_string());
+                    format!("{tag} OK done\r\n")
+                }
+                "DELETE" => {
+                    // Another session can create and subscribe to Work just
+                    // before the server confirms DELETE of its temporary name.
+                    assert_eq!(words.next().unwrap().trim_matches('"'), work);
+                    deleted = true;
+                    changes.push(verb.to_string());
+                    format!("{tag} OK done\r\n")
+                }
+                "SUBSCRIBE" | "UNSUBSCRIBE" => {
+                    let name = words.next().unwrap().trim_matches('"');
+                    let name = if name == work { "temporary" } else { name };
+                    changes.push(format!("{verb} {name}"));
+                    format!("{tag} OK done\r\n")
+                }
+                _ => format!("{tag} BAD unexpected command\r\n"),
+            };
+            write.write_all(reply.as_bytes()).await.unwrap();
+        }
+        (work, changes)
+    });
+
+    let mut cfg = preset(Provider::Telenet, "me@telenet.be", "Me");
+    cfg.imap = ServerConfig { host: "127.0.0.1".into(), port, security: rustle_domain::Security::Plain };
+    let store = Store::open_in_memory().unwrap();
+    let account = store.insert_account(&cfg).unwrap();
+    let work = store.upsert_folder(account, "Work", Some("/"), None).unwrap();
+    let trash = store.upsert_folder(account, "Trash", Some("/"), Some(FolderRole::Trash)).unwrap();
+    store.set_uid_validity(work, 7).unwrap();
+    store.set_uid_validity(trash, 7).unwrap();
+    let secrets = Arc::new(MemorySecrets::default());
+    secrets.set(account, SecretKind::Password, "pw").unwrap();
+    let creds = Arc::new(StoredCredentials::new(secrets, OAuthClients::default()));
+    let pool = SessionPool::new(store.clone(), Arc::new(crate::ImapBackend), creds);
+    let timeout = std::time::Duration::from_secs(5);
+    let result = tokio::time::timeout(timeout, pool.delete_folder(work)).await.unwrap();
+    if matches!(case, RemovalCase::RefusedMove) {
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("restored"), "{error}");
+    } else {
+        result.unwrap();
+        assert!(store.folder(work).is_err());
+    }
+    assert!(store.pending_folder_renames(account).unwrap().is_empty());
+    drop(pool);
+    let (path, changes) = tokio::time::timeout(timeout, server).await.unwrap().unwrap();
+    if matches!(case, RemovalCase::RefusedMove) {
+        assert_eq!(path, "Work");
+    }
+    changes
+}
+
+#[tokio::test]
+async fn a_refused_move_restores_the_folder_without_touching_subscriptions() {
+    let changes = remove_work(RemovalCase::RefusedMove).await;
+    assert_eq!(changes, ["RENAME", "UID MOVE 1 \"Trash\"", "RENAME"]);
+}
+
+#[tokio::test]
+async fn a_name_reused_during_delete_keeps_its_subscription() {
+    let expected = ["RENAME", "UID MOVE 1 \"Trash\"", "DELETE", "UNSUBSCRIBE temporary", "LIST"];
+    assert_eq!(remove_work(RemovalCase::ReusedName).await, expected);
+    assert_eq!(remove_work(RemovalCase::FailedList).await, expected);
+    let mut cleanup = expected.to_vec();
+    cleanup.push("UNSUBSCRIBE Work");
+    assert_eq!(remove_work(RemovalCase::Gone).await, cleanup);
+}

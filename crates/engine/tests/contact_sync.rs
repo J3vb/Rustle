@@ -98,11 +98,23 @@ async fn a_refusing_server_is_no_address_book_but_gmail_without_a_token_must_sig
 
 #[tokio::test]
 async fn a_moved_address_book_is_discovered_again() {
+    check_moved_home(false).await;
+}
+
+#[tokio::test]
+async fn a_forbidden_old_home_can_be_replaced_after_successful_discovery() {
+    check_moved_home(true).await;
+}
+
+async fn check_moved_home(forbidden: bool) {
     let s = setup();
     s.server.serve_contacts("https://dav.example.org/old/");
     s.sync_at(1000).await.unwrap();
     let new = "https://dav.example.org/new/";
     s.server.serve_contacts(new);
+    if forbidden {
+        s.server.deny_old_contact_home();
+    }
     s.server.put_contact("1", "Ann", &["ann@example.net"]);
     assert_eq!(s.sync_at(1000 + CONTACTS_EVERY_SECS).await.unwrap().unwrap().fetched, 1);
     assert_eq!(s.store.dav_endpoint(s.account.id, CARDDAV).unwrap().unwrap().url.as_deref(), Some(new));

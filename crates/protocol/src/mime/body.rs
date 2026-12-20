@@ -49,7 +49,8 @@ pub(super) fn read(msg: &Message<'_>) -> (MessageBody, Option<Vec<String>>) {
     let mut body = from_lines(lines, has_html, attachment_list(msg));
     body.invite = invite_in(msg);
     // A ticket in a data URL can coexist with a better text alternative for quoting and search.
-    (body, (has_html || embedded).then_some(page))
+    let keep_page = has_html || embedded && crate::original::has_embedded_picture(&page);
+    (body, keep_page.then_some(page))
 }
 
 #[cfg(test)]
@@ -124,9 +125,97 @@ mod tests {
     }
 
     #[test]
+    fn mixed_html_keeps_crossed_out_prices_local_to_each_part() {
+        let raw = b"Content-Type: multipart/mixed; boundary=X\r\n\r\n\
+                    --X\r\nContent-Type: text/html\r\n\r\n\
+                    <style>.price{text-decoration:line-through;color:red}</style>\
+                    <span class=price>Old 50</span>\
+                    <span style='text-decoration-line:line-through;position:fixed'>Old 45</span>\
+                    <span class=price style='text-decoration:none'>Now 40</span>\r\n\
+                    --X\r\nContent-Type: text/html\r\n\r\n<span class=price>Other 30</span>\r\n--X--\r\n";
+        let page = open_mail(raw, 0).original.unwrap();
+        let print = crate::original::print_page("Prices", &[], Some(&page.html), "");
+        for html in [&page.html, &print] {
+            for price in ["Old 50", "Old 45"] {
+                assert!(html.contains(&format!(r#"<span style="text-decoration:line-through">{price}</span>"#)));
+            }
+            assert!(html.contains("<span>Now 40</span>") && html.contains("<span>Other 30</span>"), "{html}");
+            assert!(!html.contains(".price") && !html.contains("color:red") && !html.contains("position:fixed"));
+        }
+    }
+
+    const PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACgAAAAUCAYAAAD/Rn+7AAAAMElEQVR4\
+                       nO3OsQ0AAAjDsJ7O5+UKFIYM3p1O+lnogEGDdMCgQTpg0CAdMGiQDhi8toT2yioiEGpUAAAAAElFTkSuQmCC";
+
+    fn alternative(html: &str) -> String {
+        format!(
+            "Content-Type: multipart/alternative; boundary=X\r\n\r\n\
+             --X\r\nContent-Type: text/plain\r\n\r\nRead this\r\n\
+             --X\r\nContent-Type: text/html\r\n\r\n{html}\r\n--X--\r\n"
+        )
+    }
+
+    #[test]
+    fn broken_embedded_image_leaves_the_readable_alternative_for_print() {
+        for src in [
+            "data:image/png;base64,AAAA",
+            "data:image/png;base64,not+base64!",
+            "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACgAAAAU",
+            "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACgAAAAUCAYAAAD/Rn+7AAAAMElEQVR4",
+        ] {
+            let raw = alternative(&format!("<img src='{src}'>"));
+            let opened = open_mail(raw.as_bytes(), 0);
+            let page = opened.original.as_ref().map(|p| p.html.as_str());
+            let print = crate::original::print_page("Test", &[], page, &opened.body.text);
+            assert!(page.is_none() && !opened.body.from_html, "{src}");
+            assert!(print.contains("Read this") && !print.contains(src), "{print}");
+        }
+    }
+
+    #[test]
+    fn png_with_invalid_compressed_data_keeps_the_text_alternative() {
+        // A 40x20 PNG with valid chunk checksums but a broken zlib stream in IDAT.
+        let broken = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACgAAAAUCAYAAAD/Rn+7AAAAMElEQVQA\
+                      nO3OsQ0AAAjDsJ7O5+UKFIYM3p1O+lnogEGDdMCgQTpg0CAdMGiQDhi8toT2yirOaUp6AAAAAElFTkSuQmCC";
+        let raw = alternative(&format!("<img src='{broken}'>"));
+        let opened = open_mail(raw.as_bytes(), 0);
+        assert!(opened.original.is_none());
+        assert_eq!(opened.body.text, "Read this");
+        let raw = alternative(&format!("<img src='{broken}'><img src='{PNG}'>"));
+        assert!(open_mail(raw.as_bytes(), 0).original.is_some());
+    }
+
+    #[test]
+    fn embedded_ticket_respects_minimum_dimensions() {
+        for size in ["width:1px;min-width:200px", "max-width:1px;min-width:200px", "height:1px;min-height:20px"] {
+            let html = format!("<style>.ticket{{{size}}}</style><img class=ticket src='{PNG}'>");
+            let opened = open_mail(alternative(&html).as_bytes(), 0);
+            let page = opened.original.unwrap();
+            assert!(page.html.contains(PNG) && page.pictures.is_empty(), "{size}");
+        }
+        let hidden = format!("<img style='width:1px;min-width:200px;min-width:0' src='{PNG}'>");
+        assert!(open_mail(alternative(&hidden).as_bytes(), 0).original.is_none());
+    }
+
+    #[test]
+    fn embedded_image_uses_the_winning_width_without_unblocking_tracking_pixels() {
+        for style in ["width:1px;width:200px", "width:200px!important;width:1px"] {
+            let raw = alternative(&format!("<img style='{style}' src='{PNG}'>"));
+            let opened = open_mail(raw.as_bytes(), 0);
+            let page = opened.original.unwrap();
+            assert!(page.html.contains(PNG) && page.pictures.is_empty(), "{style}");
+            assert_eq!(opened.body.text, "Read this");
+            let print = crate::original::print_page("Test", &[], Some(&page.html), &opened.body.text);
+            assert!(print.contains(PNG), "{print}");
+        }
+        let tracker = "<img style='width:1px;width:200px' src='https://tracker.example/o.gif'>";
+        let (_, pictures) = crate::original::safe_page(tracker);
+        assert!(pictures.is_empty());
+    }
+
+    #[test]
     fn embedded_ticket_keeps_the_original_and_the_readable_text_alternative() {
-        let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACgAAAAUCAYAAAD/Rn+7AAAAMElEQVR4\
-                   nO3OsQ0AAAjDsJ7O5+UKFIYM3p1O+lnogEGDdMCgQTpg0CAdMGiQDhi8toT2yioiEGpUAAAAAElFTkSuQmCC";
+        let png = PNG;
         let raw = format!(
             "MIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary=X\r\n\r\n\
              --X\r\nContent-Type: text/plain\r\n\r\nSee your ticket below\r\n\
@@ -154,16 +243,16 @@ mod tests {
         for html in [
             "<img src='data:image/svg+xml;base64,AAAA'>",
             "<img src='data:image/png;base64,'>",
-            "<img width=1 src='data:image/png;base64,AAAA'>",
-            "<img style='display:none!important;display:block' src='data:image/png;base64,AAAA'>",
-            "<div hidden><img src='data:image/png;base64,AAAA'></div>",
-            "<style>.x{display:none}</style><img class=x src='data:image/png;base64,AAAA'>",
+            "<img width=1 src='PNG'>",
+            "<img style='width:1px!important;width:200px' src='PNG'>",
+            "<img style='width:200px;width:1px' src='PNG'>",
+            "<img style='width:200px;max-width:1px' src='PNG'>",
+            "<img style='display:none!important;display:block' src='PNG'>",
+            "<div hidden><img src='PNG'></div>",
+            "<style>.x{display:none}</style><img class=x src='PNG'>",
+            "<style>.x{width:1px!important}</style><img class=x style='width:200px' src='PNG'>",
         ] {
-            let raw = format!(
-                "Content-Type: multipart/alternative; boundary=X\r\n\r\n\
-                 --X\r\nContent-Type: text/plain\r\n\r\nRead this\r\n\
-                 --X\r\nContent-Type: text/html\r\n\r\n{html}\r\n--X--\r\n"
-            );
+            let raw = alternative(&html.replace("PNG", PNG));
             let opened = open_mail(raw.as_bytes(), 0);
             assert!(opened.original.is_none(), "{html}");
             assert_eq!(opened.body.text, "Read this");

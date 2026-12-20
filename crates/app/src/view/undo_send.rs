@@ -51,7 +51,7 @@ impl MailView {
         true
     }
 
-    fn expire_undo(&mut self, id: OutboxId, cx: &mut Context<Self>) {
+    pub(super) fn expire_undo(&mut self, id: OutboxId, cx: &mut Context<Self>) {
         if let Some(undo) = self.undo_send.as_mut() {
             undo.forget(id);
             if undo.ready.is_empty() && undo.pending.is_none() {
@@ -108,7 +108,6 @@ impl MailView {
         self.take_as_draft(id, true, cx);
         if let Some(compose) = self.compose.as_deref().cloned() {
             tracing::info!(outbox = id.0, "send undone");
-            self.expire_undo(id, cx);
             // The wait was only there to undo it: sending again starts a new one.
             compose.update(cx, |c, _| c.forget_schedule());
             self.state.status = Status::Ok("Not sent. You can change it and send it again.".into());

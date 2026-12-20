@@ -236,11 +236,15 @@ pub async fn sync_contacts_at(
 
     let result = async {
         let listed = match session.contact_versions(&home).await {
-            Err(e) if cached && !oauth && !e.is_auth() => {
-                let Some(moved) = session.find_home(&start).await? else { return Err(e) };
-                if moved == home {
-                    return Err(e);
-                }
+            // A retired home may now require different access (401/403).
+            // Rediscover once via the configured server. If it cannot confirm
+            // a new home, keep the original failure and the last usable URL.
+            Err(e) if cached && !oauth => {
+                let moved = match session.find_home(&start).await {
+                    Ok(Some(url)) if url != home => url,
+                    Err(discovery) if !e.is_auth() => return Err(discovery),
+                    _ => return Err(e),
+                };
                 let versions = session.contact_versions(&moved).await?;
                 store.set_dav_endpoint(account.id, CARDDAV, Some(&moved), now)?;
                 info!("address book moved");

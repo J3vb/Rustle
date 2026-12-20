@@ -82,25 +82,19 @@ impl AccountSetup<'_> {
             if self.store.list_accounts()?.iter().any(|a| a.config.email.trim().to_lowercase() == wanted) {
                 return Err(duplicate());
             }
-            let (creds, kind, secret) = self.obtain(&cfg, password).await?;
+            let (creds, secret) = self.obtain(&cfg, password).await?;
             self.verify(&cfg, &creds).await?;
 
             attempt.commit()?;
-            let id = if cfg.provider == Provider::Custom && kind == SecretKind::Password {
-                // A restored database can reuse an id still present in the keyring.
-                // Replace its bound password before publishing the new account.
-                self.store
-                    .insert_account_once_with(&cfg, |id| password::stage(self.secrets, id, &cfg, &secret))?
-                    .ok_or_else(duplicate)?
-            } else {
-                let id = self.store.insert_account_once(&cfg)?.ok_or_else(duplicate)?;
-                if let Err(e) = self.secrets.set(id, kind, secret.expose()) {
-                    warn!(error = %e, "could not save secret; account not added");
-                    self.store.delete_account(id)?;
-                    return Err(e.into());
-                }
-                id
-            };
+            // A restored database can assign an id still present in the keyring or token cache.
+            // Replace the credential under the writer lock before publishing any account.
+            let id = self
+                .store
+                .insert_account_once_with(&cfg, |id| {
+                    self.credentials.invalidate(id);
+                    password::stage(self.secrets, id, &cfg, &secret)
+                })?
+                .ok_or_else(duplicate)?;
             info!(account = %id, "account added");
             Ok(id)
         }
@@ -185,7 +179,7 @@ impl AccountSetup<'_> {
                 cfg.smtp = smtp.clone();
             }
             validate(&cfg, password.as_ref()).map_err(EngineError::Invalid)?;
-            let (creds, kind, secret) = self.obtain(&cfg, password).await?;
+            let (creds, secret) = self.obtain(&cfg, password).await?;
             self.verify(&cfg, &creds).await?;
             let _guard = match commit_lock {
                 Some(lock) => Some(lock.lock().await),
@@ -198,18 +192,15 @@ impl AccountSetup<'_> {
             self.ensure_unchanged(existing)?;
             attempt.commit()?;
             self.credentials.invalidate(account);
-            let save = || self.secrets.set(account, kind, secret.expose()).map_err(EngineError::from);
+            let save = || password::stage(self.secrets, account, &cfg, &secret);
             if use_google {
-                self.store.enable_google_with(account, save)?;
+                self.store.enable_google_with(account, &existing.config, save)?;
                 if let Err(e) = self.secrets.delete(account, SecretKind::Password) {
                     warn!(error = %e, "could not remove the old Gmail app password");
                 }
-            } else if cfg.provider == Provider::Custom && kind == SecretKind::Password {
-                self.store.set_servers_with(account, &existing.config, &cfg.imap, &cfg.smtp, || {
-                    password::stage(self.secrets, account, &cfg, &secret)
-                })?;
             } else {
-                save()?;
+                // A credential-only sign-in also checks the row and advances its revision under the lock.
+                self.store.set_servers_with(account, &existing.config, &cfg.imap, &cfg.smtp, save)?;
             }
             if servers.is_some() || use_google {
                 // Custom host changed: forget auto-discovered DAV endpoints so they rediscover
@@ -230,11 +221,12 @@ impl AccountSetup<'_> {
 
     /// Delete the account, its mail cache and its secrets.
     pub fn remove(&self, account: AccountId) -> Result<(), EngineError> {
-        let _ = self.store.get_account(account)?;
-        // First: a token refresh still running then cannot put a secret back after the delete.
-        self.credentials.invalidate(account);
-        self.secrets.delete_all(account)?;
-        self.store.delete_account(account)?;
+        let existing = self.store.get_account(account)?;
+        self.store.delete_account_with(account, &existing.config, || {
+            // Stop a pending token refresh before touching the keyring.
+            self.credentials.invalidate(account);
+            password::stage_removal(self.secrets, account)
+        })?;
         self.credentials.invalidate(account);
         info!(%account, "account removed");
         Ok(())
@@ -244,22 +236,18 @@ impl AccountSetup<'_> {
         &self,
         cfg: &AccountConfig,
         password: Option<Secret>,
-    ) -> Result<(Credentials, SecretKind, Secret), EngineError> {
+    ) -> Result<(Credentials, Secret), EngineError> {
         match cfg.auth {
             AuthKind::Password => {
                 let pw = password.ok_or_else(|| EngineError::Invalid("Enter your password.".into()))?;
-                Ok((Credentials::Password(pw.expose().to_string()), SecretKind::Password, pw))
+                Ok((Credentials::Password(pw.expose().to_string()), pw))
             }
             AuthKind::OAuth2 => {
                 let tokens = self.authorizer.sign_in(cfg.provider, cfg.email.trim()).await?;
                 let refresh = tokens.refresh_token.clone().ok_or_else(|| {
                     EngineError::Auth("the provider did not allow offline access; try signing in again".into())
                 })?;
-                Ok((
-                    Credentials::OAuth2 { access_token: tokens.access_token.clone() },
-                    SecretKind::RefreshToken,
-                    Secret::new(refresh),
-                ))
+                Ok((Credentials::OAuth2 { access_token: tokens.access_token.clone() }, Secret::new(refresh)))
             }
         }
     }

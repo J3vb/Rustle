@@ -101,6 +101,7 @@ fn transfer_parts(
     content.attachments_from = None;
     content.saved_attachments.clear();
     content.files.clear();
+    content.file_tokens.clear();
     if count.is_none() {
         for path in &item.draft.files {
             if let Some(name) = path.file_name() {
@@ -256,7 +257,19 @@ impl Store {
     /// The mail server has the message: it leaves the outbox.
     pub fn outbox_sent(&self, id: OutboxId) -> Result<()> {
         self.durable(|conn| {
-            conn.execute("DELETE FROM outbox WHERE id = ?1", [id.0])?;
+            let tx = conn.unchecked_transaction()?;
+            tx.execute(
+                "INSERT INTO invite_answers (account_id, uid, sequence, answer, answered_at, reply_id)
+                 SELECT account_id, uid, sequence, answer, answered_at, reply_id
+                 FROM pending_invite_answers WHERE reply_id = ?1
+                 ON CONFLICT (account_id, uid) DO UPDATE SET
+                    sequence = excluded.sequence, answer = excluded.answer,
+                    answered_at = excluded.answered_at, reply_id = excluded.reply_id
+                 WHERE invite_answers.sequence <= excluded.sequence",
+                [id.0],
+            )?;
+            tx.execute("DELETE FROM outbox WHERE id = ?1", [id.0])?;
+            tx.commit()?;
             Ok(())
         })?;
         debug!(outbox = id.0, "message left the outbox");

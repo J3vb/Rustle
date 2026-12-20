@@ -542,6 +542,23 @@ fn dav_child<'a, 'input>(
     Ok(child)
 }
 
+fn ambiguous_resource_type(resource: roxmltree::Node<'_, '_>) -> bool {
+    resource.descendants().any(|n| {
+        if !n.is_element() {
+            return false;
+        }
+        let name = n.tag_name().name();
+        let expected = if name.eq_ignore_ascii_case("calendar") {
+            (CALDAV, "calendar")
+        } else if name.eq_ignore_ascii_case("addressbook") {
+            (CARDDAV, "addressbook")
+        } else {
+            return false;
+        };
+        n.parent() != Some(resource) || !n.has_tag_name(expected)
+    })
+}
+
 fn parse_rows(xml: &str, base: &Url, strict: bool) -> Result<Vec<DavResponse>, ProtocolError> {
     let opts = roxmltree::ParsingOptions { nodes_limit: MAX_DAV_XML_NODES, ..Default::default() };
     let doc = roxmltree::Document::parse_with_options(xml, opts)
@@ -582,6 +599,7 @@ fn parse_rows(xml: &str, base: &Url, strict: bool) -> Result<Vec<DavResponse>, P
         };
         let mut r = DavResponse { url, ..Default::default() };
         let mut component_sets = Vec::new();
+        let mut seen_payloads = std::collections::HashSet::new();
         for propstat in resp.children().filter(|c| is(c, DAV, "propstat")) {
             let ok = dav_child(propstat, "status", strict)?
                 .and_then(|s| s.text())
@@ -592,11 +610,28 @@ fn parse_rows(xml: &str, base: &Url, strict: bool) -> Result<Vec<DavResponse>, P
             let Some(prop) = dav_child(propstat, "prop", strict)? else { continue };
             for p in prop.children().filter(|c| c.is_element()) {
                 let text = || p.text().map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
-                match (p.tag_name().namespace(), p.tag_name().name()) {
+                let property = (p.tag_name().namespace(), p.tag_name().name());
+                // Never pair one copy's version with another copy's content,
+                // even if the server split the properties across two propstats.
+                if strict
+                    && matches!(
+                        property,
+                        (Some(DAV), "getetag") | (Some(CALDAV), "calendar-data") | (Some(CARDDAV), "address-data")
+                    )
+                    && !seen_payloads.insert(property)
+                {
+                    return Err(if r.address_data.is_some() { incomplete_book() } else { incomplete_calendar() });
+                }
+                match property {
                     (Some(DAV), "displayname") => r.display_name = text(),
                     (Some(DAV), "resourcetype") => {
                         // A second value could mask the calendar and bypass component validation.
                         if strict && r.has_resource_type {
+                            return Err(incomplete_calendar());
+                        }
+                        // A misplaced or unqualified marker cannot establish that
+                        // a calendar or address book has become an ordinary folder.
+                        if strict && ambiguous_resource_type(p) {
                             return Err(incomplete_calendar());
                         }
                         r.has_resource_type = true;
@@ -616,6 +651,12 @@ fn parse_rows(xml: &str, base: &Url, strict: bool) -> Result<Vec<DavResponse>, P
                     _ => {}
                 }
             }
+        }
+        // Some servers return an empty property on the home collection. A
+        // populated set on a non-calendar instead contradicts the type.
+        let has_components = || component_sets.iter().any(|set| set.children().any(|c| c.is_element()));
+        if strict && !r.is_calendar && has_components() {
+            return Err(incomplete_calendar());
         }
         if strict && r.is_calendar {
             r.supports_events = match component_sets.as_slice() {
@@ -644,6 +685,8 @@ mod tests {
                     <status>HTTP/1.1 200 OK</status></propstat></response>";
         let child = home.replace("/me", "/me/work/");
         let xml = |body: &str| format!(r#"<multistatus xmlns="DAV:">{body}</multistatus>"#);
+        let malformed = child.replace("<collection/>", r#"<collection/><addressbook xmlns=""/>"#);
+        assert!(collection_rows(&xml(&format!("{home}{malformed}")), &base(), incomplete_book).is_err());
         for error in [incomplete_book as fn() -> ProtocolError, incomplete_calendar] {
             assert!(collection_rows(&xml(""), &base(), error).is_err());
             assert!(collection_rows(&xml(&child), &base(), error).is_err());
@@ -797,6 +840,10 @@ mod tests {
         };
         for props in [data, version, &format!("{version}<c:address-data> </c:address-data>")] {
             assert!(batch(&response("b", props)).is_err());
+        }
+        let stale = data.replace("Ann", "Stale");
+        for ambiguous in [format!("{full}{stale}"), format!("{full}<getetag>v1</getetag>")] {
+            assert!(batch(&response("b", &ambiguous)).is_err());
         }
         assert!(batch("").is_err());
         assert!(batch(&first).is_err());

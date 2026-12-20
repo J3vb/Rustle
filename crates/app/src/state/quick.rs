@@ -13,6 +13,11 @@ impl MailState {
         &self.quick
     }
 
+    /// Paging may already have loaded the edited filter while the background query waited.
+    pub fn pending_quick_filter(&self) -> Option<&QuickFilter> {
+        self.quick_pending.then_some(&self.quick)
+    }
+
     pub fn list_order(&self) -> ListOrder {
         self.list_order
     }

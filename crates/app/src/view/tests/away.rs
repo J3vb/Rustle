@@ -147,6 +147,34 @@ fn a_lock_says_what_it_could_not_keep(cx: &mut TestAppContext) {
     assert!(seen[0].not_kept.as_deref().unwrap().contains("folder name"));
 }
 
+#[gpui::test]
+fn an_idle_lock_reports_unsaved_contact_changes_without_saving_or_exposing_them(cx: &mut TestAppContext) {
+    let (view, store, _rec, cx) = open_contacts(cx);
+    view.update(cx, |v, cx| {
+        v.settings.lock_after_minutes = 5;
+        v.away.away.probes = crate::away::Probes::NONE;
+        v.use_security(Some(security_with_password()), cx);
+    });
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let into = seen.clone();
+    cx.update(|_, cx| cx.subscribe(&view, move |_, l: &Locked, _| into.borrow_mut().push(l.clone())).detach());
+
+    click(cx, "contacts-new");
+    view.read_with(cx, |v, cx| assert!(!v.contacts.read(cx).has_unsaved_contact(cx)));
+    cx.simulate_input("Alex");
+    cx.simulate_keystrokes("tab");
+    cx.simulate_input("alex@example.org");
+    view.update(cx, |v, _| v.away.away.last_key = Instant::now() - Duration::from_secs(5 * 60 + 1));
+    cx.executor().advance_clock(CHECK_EVERY);
+    cx.run_until_parked();
+
+    let seen = seen.borrow();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].why, Why::Idle);
+    assert_eq!(seen[0].not_kept.as_deref(), Some("Not kept: unsaved contact changes."));
+    assert!(store.list_people().unwrap().iter().all(|p| p.own.is_none()));
+}
+
 /// Setting a password in Settings turns locking on at once, without a restart.
 #[gpui::test]
 fn a_password_set_later_turns_locking_on(cx: &mut TestAppContext) {

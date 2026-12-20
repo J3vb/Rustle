@@ -352,12 +352,15 @@ async fn older_batch(
     }
     let watch = opts.leaving.watch(folder.id);
     let server_uids = session.all_uids().await?;
-    let local_oldest = store.list_uids(folder.id)?.first().copied();
+    // When the whole local window has moved away, the last known UID still
+    // separates backfill from deliveries that need rules and notifications.
+    let Some(limit) = store.older_uid_limit(folder.id)? else {
+        // An upgraded cache may lack a watermark. Preserve its older count
+        // until a normal sync can rebuild the window without announcing it.
+        return Ok(OlderReport { loaded: 0, remaining: store.older_on_server(folder.id)? as usize });
+    };
     let leaving = watch.left_out();
-    let mut older: Vec<u32> = server_uids
-        .into_iter()
-        .filter(|u| local_oldest.is_none_or(|oldest| *u < oldest) && !leaving.contains(u))
-        .collect();
+    let mut older: Vec<u32> = server_uids.into_iter().filter(|u| *u <= limit && !leaving.contains(u)).collect();
     let remaining = older.len().saturating_sub(opts.initial_window);
     older.drain(..remaining);
     let loaded = if older.is_empty() {

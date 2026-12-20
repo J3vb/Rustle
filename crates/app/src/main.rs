@@ -126,6 +126,7 @@ fn main() -> Result<()> {
         (Start::Ready(Box::new(demo_setup()?), None), None)
     } else {
         let instance = start_instance(
+            single::NAME,
             std::env::args_os().len(),
             || single::claim(!autostart::started_in_background()),
             || first_start(&paths, &slot),
@@ -203,15 +204,26 @@ enum Start {
 /// Legacy updaters start their replacement without arguments, before shutdown.
 /// Wait before taking the mutex or opening the outbox, even if the mutex is free.
 fn start_instance(
+    _name: &str,
     _argc: usize,
     claim: impl FnOnce() -> Claim,
     open: impl FnOnce() -> Result<Start>,
 ) -> Result<Option<(Start, async_channel::Receiver<()>)>> {
+    // The old instance can still hold the regular mutex (0.1) or have
+    // released it before finishing a send (0.2). Serialize new launches
+    // across the entire check, including retries, until the mutex is held.
+    #[cfg(windows)]
+    let Some(starting) = single::reserve_start(_name)? else { return Ok(None) };
     #[cfg(windows)]
     if _argc == 1 && !installer::previous::wait_for_previous() {
         return Ok(None);
     }
-    match claim() {
+    let instance = claim();
+    // A second launch can now ask the first to show itself, including
+    // while a slow background start is still opening its database.
+    #[cfg(windows)]
+    drop(starting);
+    match instance {
         Claim::Second => {
             tracing::info!("Rustle already runs: asked it to show itself");
             Ok(None)

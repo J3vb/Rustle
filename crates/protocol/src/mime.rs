@@ -50,7 +50,7 @@ pub struct OriginalPage {
 }
 
 /// Per-part and total memory ceilings for decoded inline `cid:` images when opening one mail.
-const MAX_INLINE_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_INLINE_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_INLINE_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ALIASES_PER_CID: usize = 4;
 /// Previews of attached pictures for one mail: at most this many, and this many bytes together.
@@ -379,13 +379,15 @@ fn canonical_cid(src: &str) -> Option<String> {
     if !rest.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("cid:")) {
         return None;
     }
-    let decoded = percent_decode(&rest[4..]);
+    let bytes = percent_decode_bytes(&rest[4..]);
+    let decoded = String::from_utf8(bytes).unwrap_or_else(|_| rest[4..].to_string());
     let trimmed = decoded.trim();
     let inner = trimmed.strip_prefix('<').and_then(|s| s.strip_suffix('>')).unwrap_or(trimmed).trim();
     (!inner.is_empty()).then(|| inner.to_ascii_lowercase())
 }
 
-fn percent_decode(s: &str) -> String {
+/// Percent-encoded CID names and data URLs use the same byte escapes.
+pub(crate) fn percent_decode_bytes(s: &str) -> Vec<u8> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -401,7 +403,7 @@ fn percent_decode(s: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+    out
 }
 
 /// The picture sent with the message under `Content-ID: <cid>`, as (mime type, bytes).

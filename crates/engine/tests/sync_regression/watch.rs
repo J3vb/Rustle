@@ -259,6 +259,29 @@ async fn backfill_after_emptying_the_local_window_is_not_new_mail() {
 }
 
 #[tokio::test]
+async fn loading_older_after_moving_the_whole_window_leaves_deliveries_for_sync() {
+    let s = setup();
+    for date in 1..=4 {
+        s.server.deliver("INBOX", "old", "x@example.com", date);
+    }
+    let opts = SyncOptions { initial_window: 2, ..Default::default() };
+    s.sync_with(&opts).await;
+    let inbox = s.inbox().id;
+    let ids: Vec<_> = s.store.list_messages(inbox, 2, 0).unwrap().into_iter().map(|m| m.id).collect();
+    s.pool().move_messages(&ids, folder_id(&s, "Sent")).await.unwrap();
+    s.server.deliver("INBOX", "new", "x@example.com", 5);
+
+    let older = s.load_older(2).await;
+    assert_eq!((older.loaded, older.remaining), (2, 0));
+    assert_eq!(s.store.list_uids(inbox).unwrap(), [1, 2]);
+    assert_eq!(s.store.highest_seen_uid(inbox).unwrap(), Some(4));
+    let report = s.sync_with(&opts).await;
+    assert_eq!(report.new_mail.len(), 1);
+    assert_eq!(report.new_mail[0].subject, "new");
+    assert!(s.sync_with(&opts).await.new_mail.is_empty());
+}
+
+#[tokio::test]
 async fn changing_the_incoming_server_drops_only_that_mail_cache() {
     let s = setup();
     s.server.deliver("INBOX", "old", "x@example.com", 1);

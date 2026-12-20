@@ -370,7 +370,9 @@ pub fn event_json(f: &EventFields, times: bool) -> Value {
     match f.reminder {
         ReminderChoice::Keep => {}
         ReminderChoice::Off => json["isReminderOn"] = Value::Bool(false),
-        ReminderChoice::Before(minutes) | ReminderChoice::MoveDay { minutes, .. } => {
+        ReminderChoice::Before(minutes)
+        | ReminderChoice::BeforeDays { minutes, .. }
+        | ReminderChoice::MoveDay { minutes, .. } => {
             json["isReminderOn"] = Value::Bool(true);
             json["reminderMinutesBeforeStart"] = Value::from(minutes);
         }

@@ -132,16 +132,25 @@ impl Store {
         let tx = write_tx(&mut conn)?;
         let mut changed = 0;
         {
-            let mut stmt = tx.prepare(
+            const COPIES: &str = "id != ?1 AND message_id_header IS NOT NULL
+                AND message_id_header = (SELECT message_id_header FROM messages WHERE id = ?1)
+                AND folder_id IN (SELECT id FROM folders WHERE account_id =
+                    (SELECT f.account_id FROM messages m JOIN folders f ON f.id = m.folder_id WHERE m.id = ?1))";
+            let mut stmt = tx.prepare(&format!(
                 "UPDATE messages SET flags = (flags & ~?3) | ?2, flags_changed_at = unixepoch()
-                 WHERE id != ?1 AND message_id_header IS NOT NULL
-                   AND message_id_header = (SELECT message_id_header FROM messages WHERE id = ?1)
-                   AND flags != ((flags & ~?3) | ?2)
-                   AND folder_id IN (SELECT id FROM folders WHERE account_id =
-                       (SELECT f.account_id FROM messages m JOIN folders f ON f.id = m.folder_id WHERE m.id = ?1))",
-            )?;
+                 WHERE {COPIES} AND flags != ((flags & ~?3) | ?2)"
+            ))?;
+            // A confirmed Seen change also settles a wake on another label,
+            // even if that copy already shows the acknowledged read bit.
+            let mut finish = tx.prepare(&format!(
+                "DELETE FROM pending_wakes
+                 WHERE message_id IN (SELECT id FROM messages WHERE {COPIES})"
+            ))?;
             for id in ids {
                 changed += stmt.execute(params![id.0, set, clear])?;
+                if (set | clear) & 1 != 0 {
+                    finish.execute([id.0])?;
+                }
             }
         }
         tx.commit()?;

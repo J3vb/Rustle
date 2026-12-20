@@ -195,8 +195,9 @@ impl MailView {
             .then(|| {
                 message.as_ref().and_then(|m| {
                     let got = |e: &str| {
-                        m.to.iter().any(|a| a.email.eq_ignore_ascii_case(e))
-                            || thread.cc.iter().any(|c| crate::compose_logic::email_of(c).eq_ignore_ascii_case(e))
+                        let alias = e.trim().to_lowercase();
+                        m.to.iter().any(|a| a.email.trim().to_lowercase() == alias)
+                            || thread.cc.iter().any(|c| crate::compose_logic::email_of(c) == alias)
                     };
                     senders.iter().find(|s| s.account == account && s.alias && got(&s.email)).map(|s| s.email.clone())
                 })

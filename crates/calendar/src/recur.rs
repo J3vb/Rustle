@@ -9,7 +9,7 @@ use tracing::debug;
 use crate::ics::{Alarm, EventTime, VEvent};
 
 /// The time zone the calendar is shown in.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisplayZone {
     /// The computer's own zone.
     Local,

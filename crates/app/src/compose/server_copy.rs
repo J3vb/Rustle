@@ -27,6 +27,7 @@ impl ComposeView {
         draft.files = self.files.iter().map(|(p, _)| p.clone()).collect();
         draft.saved_attachments = self.saved_attachments.clone();
         draft.file_selection = self.file_selection;
+        draft.file_tokens = self.file_tokens.clone();
         draft.upload_revision = revision;
         draft.from = sender.alias_address();
         debug!(account = %sender.account, "draft goes to the server's Drafts folder");

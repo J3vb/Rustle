@@ -6024,12 +6024,15 @@ name = "rustle-protocol"
 version = "0.3.0"
 dependencies = [
  "async-imap",
+ "base64 0.22.1",
  "chrono",
  "html2text",
  "html5ever",
+ "imagesize",
  "lettre",
  "mail-parser",
  "markup5ever_rcdom",
+ "png",
  "psl",
  "reqwest",
  "roxmltree",

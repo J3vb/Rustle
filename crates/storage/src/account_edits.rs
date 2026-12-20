@@ -6,12 +6,37 @@ use tracing::info;
 
 use crate::{Result, Store, StoreError};
 
+/// The other process may have changed the connection or claimed a restored id.
+fn check_account(tx: &rusqlite::Transaction<'_>, id: AccountId, expected: &AccountConfig) -> Result<()> {
+    let current = tx
+        .query_row(
+            "SELECT id, display_name, email, provider, username, auth,
+                    imap_host, imap_port, imap_security, smtp_host, smtp_port, smtp_security
+             FROM accounts WHERE id = ?1",
+            [id.0],
+            crate::read_account_row,
+        )
+        .optional()?
+        .ok_or_else(|| StoreError::NotFound(id.to_string()))??
+        .config;
+    if current.email != expected.email
+        || current.provider != expected.provider
+        || current.username != expected.username
+        || current.auth != expected.auth
+        || current.imap != expected.imap
+        || current.smtp != expected.smtp
+    {
+        return Err(StoreError::InvalidInput("The account changed. Open it again before continuing."));
+    }
+    Ok(())
+}
+
 /// rusqlite's consuming commit rolls back on error, releasing the writer lock.
 /// Keep the transaction alive through undo if SQLite still holds that lock.
 fn commit_with_credential<E: From<StoreError>>(
     tx: rusqlite::Transaction<'_>,
     id: AccountId,
-    previous_revision: Option<i64>,
+    previous: Option<(&AccountConfig, i64)>,
     undo: impl FnOnce() -> std::result::Result<(), E>,
 ) -> std::result::Result<(), E> {
     let Err(error) = tx.execute_batch("COMMIT") else { return Ok(()) };
@@ -24,7 +49,11 @@ fn commit_with_credential<E: From<StoreError>>(
             .query_row("SELECT credential_revision FROM accounts WHERE id = ?1", [id.0], |row| row.get(0))
             .optional()
             .map_err(StoreError::from)?;
-        if current != previous_revision {
+        let changed = match previous {
+            None => current.is_some(),
+            Some((cfg, revision)) => current != Some(revision) || check_account(&tx, id, cfg).is_err(),
+        };
+        if changed {
             tracing::warn!(%id, "account changed after failed commit, keeping its current credential");
             return Err(StoreError::from(error).into());
         }
@@ -90,7 +119,7 @@ impl Store {
         expected: &AccountConfig,
         imap: &ServerConfig,
         smtp: &ServerConfig,
-        save_password: impl FnOnce() -> std::result::Result<Undo, E>,
+        save_credential: impl FnOnce() -> std::result::Result<Undo, E>,
     ) -> std::result::Result<(), E>
     where
         E: From<StoreError>,
@@ -98,25 +127,10 @@ impl Store {
     {
         let mut conn = self.conn();
         let tx = crate::write_tx(&mut conn).map_err(StoreError::from)?;
-        let current = tx
-            .query_row(
-                "SELECT id, display_name, email, provider, username, auth,
-                        imap_host, imap_port, imap_security, smtp_host, smtp_port, smtp_security
-                 FROM accounts WHERE id = ?1",
-                [id.0],
-                crate::read_account_row,
-            )
-            .optional()
-            .map_err(StoreError::from)?
-            .ok_or_else(|| StoreError::NotFound(id.to_string()))??
-            .config;
-        if current.auth != expected.auth || current.imap != expected.imap || current.smtp != expected.smtp {
-            let message = "The account changed. Open it again before signing in.";
-            return Err(StoreError::InvalidInput(message).into());
-        }
-        let changed = !current.imap.host.eq_ignore_ascii_case(&imap.host)
-            || current.imap.port != imap.port
-            || current.imap.security != imap.security;
+        check_account(&tx, id, expected)?;
+        let changed = !expected.imap.host.eq_ignore_ascii_case(&imap.host)
+            || expected.imap.port != imap.port
+            || expected.imap.security != imap.security;
         if changed && crate::sync_headers::recovering_folder(&tx, id)? {
             let message = "Sync to recover the interrupted folder change before switching IMAP servers.";
             return Err(StoreError::InvalidInput(message).into());
@@ -154,35 +168,63 @@ impl Store {
             .map_err(StoreError::from)?;
             tx.execute("DELETE FROM folders WHERE account_id = ?1", [id.0]).map_err(StoreError::from)?;
         }
-        let undo = save_password()?;
-        commit_with_credential(tx, id, Some(previous_revision), undo)?;
+        let undo = save_credential()?;
+        commit_with_credential(tx, id, Some((expected, previous_revision)), undo)?;
         info!(reset_mail_cache = changed, "servers saved");
         Ok(())
     }
 
     /// Keep a Gmail account, its cached folders and its ID when switching away from
-    /// an app password. Failed token storage rolls back the auth change.
-    pub fn enable_google_with<E: From<StoreError>>(
+    /// an app password. Failed token storage or COMMIT rolls back the change.
+    pub fn enable_google_with<E, Undo>(
         &self,
         id: AccountId,
-        save_token: impl FnOnce() -> std::result::Result<(), E>,
-    ) -> std::result::Result<(), E> {
+        expected: &AccountConfig,
+        save_token: impl FnOnce() -> std::result::Result<Undo, E>,
+    ) -> std::result::Result<(), E>
+    where
+        E: From<StoreError>,
+        Undo: FnOnce() -> std::result::Result<(), E>,
+    {
         use rustle_domain::{AuthKind, Provider};
         let mut conn = self.conn();
         let tx = crate::write_tx(&mut conn).map_err(StoreError::from)?;
-        let changed = tx
-            .execute(
+        check_account(&tx, id, expected)?;
+        let previous_revision = tx
+            .query_row(
                 "UPDATE accounts SET auth = ?2, credential_revision = credential_revision + 1
-                  WHERE id = ?1 AND provider = ?3 AND auth = ?4",
+                  WHERE id = ?1 AND provider = ?3 AND auth = ?4 RETURNING credential_revision - 1",
                 params![id.0, AuthKind::OAuth2.as_str(), Provider::Gmail.as_str(), AuthKind::Password.as_str()],
+                |row| row.get(0),
             )
-            .map_err(StoreError::from)?;
-        if changed != 1 {
-            return Err(StoreError::NotFound(id.to_string()).into());
-        }
-        save_token()?;
-        tx.commit().map_err(StoreError::from)?;
-        Ok(())
+            .optional()
+            .map_err(StoreError::from)?
+            .ok_or_else(|| StoreError::NotFound(id.to_string()))?;
+        let undo = save_token()?;
+        commit_with_credential(tx, id, Some((expected, previous_revision)), undo)
+    }
+
+    /// The DELETE must succeed under the writer lock before the keyring is touched.
+    pub fn delete_account_with<E, Undo>(
+        &self,
+        id: AccountId,
+        expected: &AccountConfig,
+        remove_secrets: impl FnOnce() -> std::result::Result<Undo, E>,
+    ) -> std::result::Result<(), E>
+    where
+        E: From<StoreError>,
+        Undo: FnOnce() -> std::result::Result<(), E>,
+    {
+        let mut conn = self.conn();
+        let tx = crate::write_tx(&mut conn).map_err(StoreError::from)?;
+        check_account(&tx, id, expected)?;
+        let previous_revision = tx
+            .query_row("DELETE FROM accounts WHERE id = ?1 RETURNING credential_revision", [id.0], |row| row.get(0))
+            .optional()
+            .map_err(StoreError::from)?
+            .ok_or_else(|| StoreError::NotFound(id.to_string()))?;
+        let undo = remove_secrets()?;
+        commit_with_credential(tx, id, Some((expected, previous_revision)), undo)
     }
 
     /// Other addresses this account can send as.
@@ -237,6 +279,67 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_google_commit_restores_the_app_password_login_and_previous_token() {
+        let store = Store::open_in_memory().unwrap();
+        let mut cfg = sample_config("me@example.org");
+        cfg.provider = rustle_domain::Provider::Gmail;
+        let id = store.insert_account(&cfg).unwrap();
+        let fail = "CREATE TABLE reject_commit (id INTEGER REFERENCES accounts(id) DEFERRABLE INITIALLY DEFERRED);
+                    CREATE TRIGGER reject_google AFTER UPDATE OF auth ON accounts BEGIN
+                        INSERT INTO reject_commit VALUES (-1);
+                    END;";
+        store.conn().execute_batch(fail).unwrap();
+        for previous in [None, Some("previous")] {
+            let token = &std::cell::Cell::new(previous);
+            let written = std::cell::Cell::new(false);
+            let result: Result<()> = store.enable_google_with(id, &cfg, || {
+                written.set(true);
+                let old = token.replace(Some("new"));
+                Ok(move || {
+                    assert_eq!(token.replace(old), Some("new"));
+                    Ok(())
+                })
+            });
+            assert!(matches!(result, Err(StoreError::Sqlite(_))));
+            assert!(written.get());
+            assert_eq!(token.get(), previous);
+            assert_eq!(store.get_account(id).unwrap().config, cfg);
+        }
+    }
+
+    #[test]
+    fn a_failed_delete_preserves_the_account_and_its_credentials() {
+        let store = Store::open_in_memory().unwrap();
+        let cfg = sample_config("me@example.org");
+        let id = store.insert_account(&cfg).unwrap();
+        let writes = &std::cell::Cell::new(0);
+        let remove = || -> Result<()> {
+            store.delete_account_with(id, &cfg, || {
+                writes.set(1);
+                Ok(|| {
+                    writes.set(2);
+                    Ok(())
+                })
+            })
+        };
+        let fail = "CREATE TRIGGER reject_delete BEFORE DELETE ON accounts BEGIN
+                        SELECT RAISE(ABORT, 'busy');
+                    END;";
+        store.conn().execute_batch(fail).unwrap();
+        assert!(matches!(remove(), Err(StoreError::Sqlite(_))));
+        assert_eq!(writes.get(), 0, "a rejected DELETE never reaches the keyring");
+        assert_eq!(store.get_account(id).unwrap().config, cfg);
+
+        let fail_later = "DROP TRIGGER reject_delete;
+                          CREATE TABLE keep_account (id INTEGER REFERENCES accounts(id) DEFERRABLE INITIALLY DEFERRED);
+                          INSERT INTO keep_account SELECT id FROM accounts;";
+        store.conn().execute_batch(fail_later).unwrap();
+        assert!(matches!(remove(), Err(StoreError::Sqlite(_))));
+        assert_eq!(writes.get(), 2, "a rejected COMMIT restores the credentials");
+        assert_eq!(store.get_account(id).unwrap().config, cfg);
+    }
+
+    #[test]
     fn a_failed_commit_keeps_the_writer_lock_through_credential_undo() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("rustle.db");
@@ -270,8 +373,20 @@ mod tests {
         });
         assert!(matches!(result, Err(StoreError::Sqlite(_))));
         assert_eq!(credential.get(), "old");
-        assert!(add_from_cli().unwrap().is_some());
+        let id = add_from_cli().unwrap().unwrap();
         assert_eq!(credential.get(), "cli");
+
+        // A busy writer must block removal before it can delete any secret.
+        let mut conn = app.conn();
+        let _writer = crate::write_tx(&mut conn).unwrap();
+        let removal: Result<()> = cli.delete_account_with(id, &cfg, || {
+            credential.set("deleted");
+            Ok(|| Ok(()))
+        });
+        let StoreError::Sqlite(error) = removal.unwrap_err() else { panic!("expected a busy database") };
+        assert_eq!(error.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy));
+        assert_eq!(credential.get(), "cli");
+        assert!(cli.get_account(id).is_ok());
     }
 
     #[test]
@@ -311,6 +426,20 @@ mod tests {
         assert!(commit_with_credential(tx, id, None, undo).is_err());
         assert_eq!(credential.get(), "cli");
 
+        // A restored database can have a different identity with the same revision.
+        let mut stale = cfg.clone();
+        stale.email = "previous@example.org".into();
+        let tx = crate::write_tx(&mut conn).unwrap();
+        tx.execute_batch("ROLLBACK").unwrap();
+        assert!(commit_with_credential(tx, id, Some((&stale, 0)), undo).is_err());
+        assert_eq!(credential.get(), "cli");
+        let result: Result<()> = cli.delete_account_with(id, &stale, || {
+            credential.set("deleted");
+            Ok(|| Ok(()))
+        });
+        assert!(matches!(result, Err(StoreError::InvalidInput(_))));
+        assert_eq!(credential.get(), "cli");
+
         // A password-only change keeps every visible field identical.
         let tx = crate::write_tx(&mut conn).unwrap();
         credential.set("app");
@@ -320,7 +449,7 @@ mod tests {
             Ok(|| Ok(()))
         });
         changed.unwrap();
-        assert!(commit_with_credential(tx, id, Some(0), undo).is_err());
+        assert!(commit_with_credential(tx, id, Some((&cfg, 0)), undo).is_err());
         assert_eq!(credential.get(), "new");
     }
 

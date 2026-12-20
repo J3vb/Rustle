@@ -46,7 +46,75 @@ fn index_replies(conn: &Connection, account: AccountId) -> Result<()> {
     Ok(())
 }
 
+/// Rustle stamps the reply before recording the choice and inserting its
+/// Outbox row. A second boundary alone is not evidence that they belong together.
+fn reply_stamp(ics: &str) -> Option<i64> {
+    if !ics.lines().any(|line| line == "PRODID:-//Rustle//Rustle//EN")
+        || !ics.lines().any(|line| line == "METHOD:REPLY")
+    {
+        return None;
+    }
+    let stamps = crate::invites::ics_values(ics, "DTSTAMP");
+    let [stamp] = stamps.as_slice() else { return None };
+    let time = chrono::NaiveDateTime::parse_from_str(stamp, "%Y%m%dT%H%M%SZ").ok()?;
+    Some(time.and_utc().timestamp())
+}
+
+/// Version 55 wrote the choice and the v2 Outbox entry together. Reassociate
+/// only a matching generated reply. Ambiguous old answers stay confirmed.
+pub(crate) fn migrate_queued_replies(tx: &Transaction<'_>) -> Result<()> {
+    let mut query = tx.prepare(
+        "SELECT id, account_id, draft, created_at, invite_key FROM outbox
+         WHERE invite_key LIKE 'v2:%' ORDER BY id DESC",
+    )?;
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        let account: i64 = row.get(1)?;
+        let json: String = row.get(2)?;
+        let created: i64 = row.get(3)?;
+        let key: String = row.get(4)?;
+        let Ok(draft) = serde_json::from_str::<OutgoingDraft>(&json) else { continue };
+        if reply_key(&draft).as_ref() != Some(&key) {
+            continue;
+        }
+        let Some(part) = &draft.calendar else { continue };
+        let ics = part.ics.replace("\r\n ", "").replace("\r\n\t", "");
+        let sequence = ics.lines().find_map(|line| line.strip_prefix("SEQUENCE:")?.parse::<u32>().ok());
+        let status = ics.lines().find_map(|line| line.strip_prefix("ATTENDEE;PARTSTAT="));
+        let (Some(sequence), Some(status)) = (sequence, status) else { continue };
+        let Some((answer, _)) = status.split_once([';', ':']) else { continue };
+        let mut uid = crate::invites::extract_ics_uid(&ics);
+        if let Some(rid) = ics.lines().find(|line| line.starts_with("RECURRENCE-ID")) {
+            uid.push('\0');
+            uid.push_str(rid);
+        }
+        let uid = InviteAnswer::key_for(&uid, draft.from.as_ref());
+        let matched = tx.execute(
+            "INSERT INTO pending_invite_answers (reply_id, account_id, uid, sequence, answer, answered_at)
+             SELECT ?1, account_id, uid, sequence, answer, answered_at FROM invite_answers
+             WHERE account_id = ?2 AND uid = ?3 AND sequence = ?4 AND answer = lower(?5)
+               AND (answered_at = ?6 OR (answered_at = ?6 - 1 AND answered_at = ?7))",
+            params![id, account, uid, sequence, answer, created, reply_stamp(&ics)],
+        )?;
+        if matched == 1 {
+            tx.execute("DELETE FROM invite_answers WHERE account_id = ?1 AND uid = ?2", params![account, uid])?;
+        }
+    }
+    Ok(())
+}
+
 impl Store {
+    /// A delayed calendar write belongs to a particular queued or delivered reply.
+    pub fn invite_reply_current(&self, account: AccountId, uid: &str, id: OutboxId) -> Result<bool> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM current_invite_answers
+                           WHERE account_id = ?1 AND uid = ?2 AND reply_id = ?3)",
+            params![account.0, uid, id.0],
+            |r| r.get(0),
+        )?)
+    }
+
     /// Replace an earlier unsent answer, including a scheduled retry. A worker
     /// that already read the old row cannot claim it after this transaction.
     /// None means SMTP has claimed the previous answer or this invitation is stale.
@@ -67,22 +135,25 @@ impl Store {
                 params![account.0, key],
                 |r| r.get(0),
             )?;
-            if sending {
+            let stale: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM current_invite_answers
+                               WHERE account_id = ?1 AND uid = ?2 AND sequence > ?3)",
+                params![account.0, uid, choice.sequence],
+                |r| r.get(0),
+            )?;
+            if sending || stale {
                 return Ok(None);
             }
             tx.execute("DELETE FROM outbox WHERE account_id = ?1 AND invite_key = ?2", params![account.0, key])?;
             let id = crate::outbox::insert_outbox(&tx, account, draft, None, &[])?;
             tx.execute("UPDATE outbox SET invite_key = ?2 WHERE id = ?1", params![id.0, key])?;
-            let remembered = tx.execute(
-                "INSERT INTO invite_answers (account_id, uid, sequence, answer, answered_at) VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT (account_id, uid) DO UPDATE SET sequence = ?3, answer = ?4, answered_at = ?5
-                 WHERE invite_answers.sequence <= excluded.sequence",
-                params![account.0, uid, choice.sequence, choice.answer, choice.answered_at],
+            tx.execute(
+                "INSERT INTO pending_invite_answers (account_id, uid, sequence, answer, answered_at, reply_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT (account_id, uid) DO UPDATE SET
+                    sequence = ?3, answer = ?4, answered_at = ?5, reply_id = ?6",
+                params![account.0, uid, choice.sequence, choice.answer, choice.answered_at, id.0],
             )?;
-            if remembered == 0 {
-                // Dropping the transaction restores any replaced reply as well.
-                return Ok(None);
-            }
             tx.commit()?;
             Ok(Some(id))
         })
@@ -104,6 +175,101 @@ mod tests {
             ..Default::default()
         };
         (draft, InviteAnswer { answer: answer.into(), sequence: 1, answered_at: 20 })
+    }
+
+    #[test]
+    fn cancelling_an_offline_reply_clears_the_answer_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mail.db");
+        let key = crate::DbKey::from_bytes([7; crate::vault::KEY_LEN]);
+        let store = Store::open(&path, &key).unwrap();
+        let account = store.insert_account(&sample_config("me@x.org")).unwrap();
+        let (draft, choice) = reply("accepted");
+        let id = store.queue_invite_answer(account, &draft, "u", &choice).unwrap().unwrap();
+        assert!(store.outbox_claim(id).unwrap());
+        assert!(store.outbox_take(id).unwrap().is_none());
+        store.outbox_failed(id, OutboxState::Waiting, "offline", 900).unwrap();
+        drop(store);
+
+        let store = Store::open(&path, &key).unwrap();
+        assert_eq!(store.invite_answer(account, "u").unwrap(), Some(choice));
+        assert!(store.invite_reply_current(account, "u", id).unwrap());
+        assert!(store.outbox_take(id).unwrap().is_some());
+        assert!(!store.invite_reply_current(account, "u", id).unwrap());
+        drop(store);
+
+        let again = Store::open(&path, &key).unwrap();
+        assert_eq!(again.invite_answer(account, "u").unwrap(), None);
+        assert!(again.outbox_list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cancelling_a_replacement_restores_the_delivered_answer_and_respects_newer_choices() {
+        let store = Store::open_in_memory().unwrap();
+        let account = store.insert_account(&sample_config("me@x.org")).unwrap();
+        let (yes, accepted) = reply("accepted");
+        let (no, declined) = reply("declined");
+        let sent = store.queue_invite_answer(account, &yes, "u", &accepted).unwrap().unwrap();
+        assert!(store.outbox_claim(sent).unwrap());
+        store.outbox_sent(sent).unwrap();
+        assert!(store.invite_reply_current(account, "u", sent).unwrap());
+
+        let old = store.queue_invite_answer(account, &yes, "u", &accepted).unwrap().unwrap();
+        assert!(!store.invite_reply_current(account, "u", sent).unwrap());
+        let next = store.queue_invite_answer(account, &no, "u", &declined).unwrap().unwrap();
+        assert!(store.outbox_take(old).unwrap().is_none());
+        assert_eq!(store.invite_answer(account, "u").unwrap(), Some(declined.clone()));
+        assert!(store.outbox_take(next).unwrap().is_some());
+        assert_eq!(store.invite_answer(account, "u").unwrap(), Some(accepted));
+        assert!(store.invite_reply_current(account, "u", sent).unwrap());
+        assert!(!store.invite_reply_current(account, "u", old).unwrap());
+
+        let last = store.queue_invite_answer(account, &no, "u", &declined).unwrap().unwrap();
+        store.set_invite_answer(account, "u", 2, "tentative", 21).unwrap();
+        assert!(store.outbox_take(last).unwrap().is_some());
+        assert_eq!(store.invite_answer(account, "u").unwrap().unwrap().answer, "tentative");
+    }
+
+    #[test]
+    fn upgrading_links_only_a_matching_unsent_reply_to_its_saved_answer() {
+        check_upgraded_reply(20, "", true);
+    }
+
+    #[test]
+    fn upgrading_a_reply_across_a_second_boundary_requires_its_matching_stamp() {
+        check_upgraded_reply(21, "DTSTAMP:19700101T000020Z\r\n", true);
+        check_upgraded_reply(21, "DTSTAMP:19700101T000021Z\r\n", false);
+        check_upgraded_reply(21, "", false);
+    }
+
+    fn check_upgraded_reply(created: i64, stamp: &str, linked: bool) {
+        let conn = Connection::open_in_memory().unwrap();
+        for sql in &crate::MIGRATIONS[..55] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 55).unwrap();
+        let account = Store::insert_account_on(&conn, &sample_config("me@x.org")).unwrap();
+        let (mut draft, _) = reply("accepted");
+        let part = draft.calendar.as_mut().unwrap();
+        part.ics = format!(
+            "BEGIN:VCALENDAR\r\nPRODID:-//Rustle//Rustle//EN\r\nMETHOD:REPLY\r\nBEGIN:VEVENT\r\n\
+             UID:u\r\n{stamp}SEQUENCE:1\r\nATTENDEE;PARTSTAT=ACCEPTED:mailto:me@x.org\r\n\
+             END:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        let key = reply_key(&draft).unwrap();
+        let id = crate::outbox::insert_outbox(&conn, account, &draft, None, &[]).unwrap();
+        conn.execute("UPDATE outbox SET invite_key = ?1, created_at = ?2", params![key, created]).unwrap();
+        conn.execute(
+            "INSERT INTO invite_answers (account_id, uid, sequence, answer, answered_at)
+             VALUES (?1, 'u', 1, 'accepted', 20), (?1, 'sent', 1, 'accepted', 20)",
+            [account.0],
+        )
+        .unwrap();
+        let store = Store::init(conn).unwrap();
+        assert_eq!(store.invite_reply_current(account, "u", id).unwrap(), linked);
+        assert!(store.outbox_take(id).unwrap().is_some());
+        assert_eq!(store.invite_answer(account, "u").unwrap().is_none(), linked);
+        assert_eq!(store.invite_answer(account, "sent").unwrap().unwrap().answer, "accepted");
     }
 
     #[test]

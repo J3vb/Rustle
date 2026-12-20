@@ -7,7 +7,7 @@ use gpui::{Context, FontWeight, Window, div, px};
 use rustle_engine::Event;
 
 use super::{MailView, Screen};
-use crate::reminders::{ACTION_DISMISS, ACTION_SNOOZE, KEEP_DONE_DAYS, Reminders, SNOOZE_MINUTES, TAG_PREFIX, find};
+use crate::reminders::{ACTION_DISMISS, ACTION_SNOOZE, Reminders, SNOOZE_MINUTES, TAG_PREFIX, find_for_plan};
 use crate::theme::{Theme, scaled};
 
 /// Lines the bar shows before "and N more".
@@ -19,10 +19,6 @@ const CHECKS_PER_PLAN: u32 = 30;
 impl MailView {
     /// Dismissals and snoozes from earlier runs. Called once at startup.
     pub(super) fn stored_reminders(store: &rustle_storage::Store) -> Reminders {
-        let now = chrono::Utc::now().timestamp();
-        if let Err(e) = store.reminders_forget_before(now - KEEP_DONE_DAYS * 86_400) {
-            tracing::warn!(error = %e, "could not tidy the dismissed reminders");
-        }
         let mut reminders = Reminders::with_done(store.reminders_done().unwrap_or_else(|e| {
             tracing::warn!(error = %e, "could not read the dismissed reminders");
             Default::default()
@@ -50,7 +46,7 @@ impl MailView {
         let now = self.reminder_time(cx);
         let zone = self.calendar.read(cx).state.zone();
         let store = self.state.store().clone();
-        let work = cx.background_spawn(async move { find(&store, &zone, now) });
+        let work = cx.background_spawn(async move { find_for_plan(&store, &zone, now, generation == 1) });
         cx.spawn(async move |this, cx| {
             let found = work.await;
             let _ = this.update(cx, |view, cx| {
@@ -134,7 +130,8 @@ impl MailView {
         let now = self.reminder_instant(cx);
         if let Some(r) = self.reminders.showing.iter().find(|r| r.event == event) {
             let until = now + chrono::Duration::minutes(SNOOZE_MINUTES);
-            if let Err(e) = self.state.store().snooze_reminder(event, until.timestamp()) {
+            let ids: Vec<_> = r.identities().collect();
+            if let Err(e) = self.state.store().snooze_reminders(&ids, until.timestamp()) {
                 tracing::error!(error = %e, "could not save the snoozed reminder");
             }
             cx.dismiss_system_notification(&r.tag()).detach();

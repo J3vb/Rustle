@@ -71,3 +71,50 @@ fn a_reply_queued_from_the_alias_updates_only_that_guest_when_both_are_invited()
     assert!(updated.contains(primary));
     assert!(updated.contains("PARTSTAT=DECLINED:mailto:other@example.org"));
 }
+
+#[test]
+fn deleting_a_queued_reply_while_sync_is_blocked_prevents_the_calendar_write() {
+    use rustle_calendar::{Answer, Person, read_invite, reply_ics};
+    use rustle_domain::{CalendarPart, OutgoingDraft};
+
+    let s = setup();
+    s.server.serve_calendars(HOME);
+    s.server.add_calendar(WORK, "Work");
+    let (started, wait) = std::sync::mpsc::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    s.server.during_calendar_list(move || {
+        started.send(()).unwrap();
+        let _ = blocked.recv_timeout(Duration::from_secs(10));
+    });
+    let handle = calendar_engine(&s);
+    let account = s.account.id;
+    handle.send(Command::SyncAccount(account));
+    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+    let invite = invite("cancelled");
+    let me = Person { name: "Me".into(), email: "me@example.org".into() };
+    let answer = Answer::Accept;
+    let ics = reply_ics(&read_invite(&invite).unwrap().event, &me, answer, chrono::Utc::now());
+    let draft = OutgoingDraft {
+        to: vec!["ann@example.org".into()],
+        calendar: Some(CalendarPart { method: "REPLY".into(), ics }),
+        send_at: Some(chrono::Utc::now().timestamp_millis() + 60_000),
+        ..Default::default()
+    };
+    handle.send(Command::WriteInviteAnswer { account, draft: Box::new(draft), invite, answer });
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    let id = rt.block_on(async {
+        let queued = async {
+            loop {
+                if let Event::SendQueued { id, .. } = handle.events.recv().await.unwrap() {
+                    break id;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), queued).await.expect("queued while sync is blocked")
+    });
+    assert!(s.store.outbox_take(id).unwrap().is_some());
+    assert_eq!(s.store.invite_answer(account, "cancelled").unwrap(), None);
+    release.send(()).unwrap();
+    handle.shutdown();
+    assert_eq!(s.server.calendar_writes(), 0);
+}

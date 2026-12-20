@@ -307,3 +307,43 @@ async fn manual_rules_skip_a_pending_move_and_still_move_the_rest_of_the_batch()
     drop(hidden);
     assert_eq!(s.first_inbox_message().uid, pending);
 }
+
+#[tokio::test]
+async fn manual_rules_claim_only_available_rows_after_waiting_for_flags() {
+    for pending in [false, true] {
+        let s = setup();
+        s.server.add_folder("Archive", Some(FolderRole::Archive));
+        let a = s.server.deliver("INBOX", "Sale A", "shop@example.org", 1);
+        s.server.deliver("INBOX", "Sale B", "shop@example.org", 2);
+        s.sync().await;
+        let inbox = s.inbox();
+        let b = s.first_inbox_message().id;
+        rule(&s, RuleField::Subject, "Sale", RuleAction::Move(folder_id(&s, "Archive")));
+
+        // Poll the rules first. They read both rows and then wait for B's flag.
+        let pool = s.pool();
+        let flag = pool.start_flags(b, rustle_engine::FlagChange { flagged: Some(true), ..Default::default() });
+        let rules = rustle_engine::rules::on_folder(&s.store, &pool, inbox.id);
+        let change = async {
+            let hidden = if pending {
+                Some(s.store.hide_for_move(inbox.id, inbox.uid_validity, &[a]).unwrap())
+            } else {
+                s.server.expunge("INBOX", a);
+                s.store.delete_uids(inbox.id, &[a]).unwrap();
+                None
+            };
+            pool.send_flags(flag).await.unwrap();
+            hidden
+        };
+        let (report, hidden) = tokio::join!(biased; rules, change);
+        let report = report.unwrap();
+        assert_eq!(report.error, None);
+        assert_eq!(report.acted, 1);
+        assert_eq!(report.moved, [b]);
+        assert_eq!(s.server.uids("Archive"), [1]);
+        assert!(s.server.flags("Archive", 1).unwrap().flagged);
+        assert_eq!(s.store.count_messages(inbox.id).unwrap(), 0);
+        drop(hidden);
+        assert_eq!(s.store.count_messages(inbox.id).unwrap(), u32::from(pending));
+    }
+}

@@ -30,6 +30,8 @@ pub struct Reminder {
     pub event: String,
     /// The matching Graph resource ID, also used before the first sync after an upgrade.
     previous_event: Option<String>,
+    /// A notification already delivered by Windows keeps its original tag across syncs.
+    live_tag: Option<String>,
     pub calendar: CalendarId,
     pub title: String,
     pub location: String,
@@ -62,6 +64,23 @@ impl Reminder {
         self.key_for(&self.event)
     }
 
+    /// Either identifier can disappear on a later Graph sync.
+    pub fn identities(&self) -> impl Iterator<Item = &str> {
+        let other = self.previous_event.as_deref().filter(|id| *id != self.event.as_str());
+        std::iter::once(self.event.as_str()).chain(other)
+    }
+
+    fn keys(&self) -> impl Iterator<Item = String> + '_ {
+        self.identities().map(move |event| self.key_for(event))
+    }
+
+    // 0.3.0 used the resource ID and neither timestamp carried an autumn-hour suffix.
+    fn legacy_key(&self) -> Option<String> {
+        let old = self.previous_event.as_deref()?;
+        let event = old.strip_suffix("#2").unwrap_or(old);
+        Some(format!("{event}|{}", self.at.format("%Y%m%dT%H%M")))
+    }
+
     fn key_for(&self, event: &str) -> String {
         // Bare Graph resource-ID keys are reserved for 0.3.0 dismissals, which
         // could refer to either pass. A new dismissal must identify the first
@@ -78,9 +97,10 @@ impl Reminder {
 
     /// Short and safe for the system: Windows limits how long a tag may be.
     pub fn tag(&self) -> String {
-        // A live Windows notification keeps its tag when Graph supplies iCalUId.
-        // The resource key includes the calendar and occurrence, just like event.
-        let identity = self.previous_event.as_ref().unwrap_or(&self.event);
+        if let Some(tag) = &self.live_tag {
+            return tag.clone();
+        }
+        let identity = &self.event;
         let hash =
             identity.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3));
         format!("{TAG_PREFIX}{hash:016x}")
@@ -179,9 +199,15 @@ fn horizon(events: &[VEvent], now: NaiveDateTime) -> NaiveDateTime {
     Duration::try_days(days).and_then(|d| now.checked_add_signed(d)).unwrap_or(NaiveDateTime::MAX)
 }
 
+#[cfg(test)]
+pub(crate) fn find(store: &Store, zone: &DisplayZone, now: NaiveDateTime) -> Vec<Reminder> {
+    find_for_plan(store, zone, now, false)
+}
+
 /// Every reminder of an event that is not over yet, earliest first.
-pub fn find(store: &Store, zone: &DisplayZone, now: NaiveDateTime) -> Vec<Reminder> {
+pub fn find_for_plan(store: &Store, zone: &DisplayZone, now: NaiveDateTime, mut tidy: bool) -> Vec<Reminder> {
     let calendars = store.all_calendars().unwrap_or_else(|e| {
+        tidy = false;
         warn!(error = %e, "could not read calendars for the reminders");
         Vec::new()
     });
@@ -193,6 +219,7 @@ pub fn find(store: &Store, zone: &DisplayZone, now: NaiveDateTime) -> Vec<Remind
         let files = match store.calendar_files(cal.id) {
             Ok(files) => files,
             Err(e) => {
+                tidy = false;
                 warn!(calendar = cal.id.0, error = %e, "could not read events for the reminders");
                 continue;
             }
@@ -219,6 +246,7 @@ pub fn find(store: &Store, zone: &DisplayZone, now: NaiveDateTime) -> Vec<Remind
                 let r = Reminder {
                     event: event.clone(),
                     previous_event: previous_event.clone(),
+                    live_tag: None,
                     calendar: cal.id,
                     title: occ.summary.clone(),
                     location: occ.location.clone(),
@@ -234,6 +262,19 @@ pub fn find(store: &Store, zone: &DisplayZone, now: NaiveDateTime) -> Vec<Remind
                     out.push(r);
                 }
             }
+        }
+    }
+    // Old keys have the start but no end. Wait for a complete scan before retiring them.
+    if tidy {
+        let instant = instant.unwrap_or_else(|| now.and_utc());
+        let before = instant - Duration::days(KEEP_DONE_DAYS);
+        let active = out
+            .iter()
+            .filter(|r| r.start.date() <= before.date_naive())
+            .flat_map(|r| r.keys().chain(r.legacy_key()))
+            .collect();
+        if let Err(e) = store.reminders_forget_before_except(before.timestamp(), &active) {
+            warn!(error = %e, "could not tidy the dismissed reminders");
         }
     }
     out.sort_by(|a, b| (a.order_at(), &a.event).cmp(&(b.order_at(), &b.event)));
@@ -252,17 +293,17 @@ pub struct Reminders {
     done: HashSet<String>,
     /// Event → the reminder time that was already on screen before a lock: it comes back
     /// on screen without a second notice.
-    quiet: HashMap<String, NaiveDateTime>,
+    quiet: HashMap<String, (NaiveDateTime, String)>,
     /// Tags of every notice shown since the start: a line can leave `showing` (its event
     /// ended, moved or was deleted) while its notice stays in the Windows notification list.
     pub notified: HashSet<String>,
 }
 
-/// What a lock keeps of the reminders: only event ids and times, never titles or places.
+/// A lock keeps only event ids, times and opaque tags, never titles or places.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KeptReminders {
     snoozed: HashMap<String, NaiveDateTime>,
-    shown: HashMap<String, NaiveDateTime>,
+    shown: HashMap<String, (NaiveDateTime, String)>,
 }
 
 impl Reminders {
@@ -282,7 +323,11 @@ impl Reminders {
     pub fn keep_over_lock(&self) -> KeptReminders {
         KeptReminders {
             snoozed: self.snoozed.clone(),
-            shown: self.showing.iter().map(|r| (r.event.clone(), r.order_at())).collect(),
+            shown: self
+                .showing
+                .iter()
+                .flat_map(|r| r.identities().map(move |id| (id.to_string(), (r.order_at(), r.tag()))))
+                .collect(),
         }
     }
 
@@ -295,36 +340,26 @@ impl Reminders {
     /// Take a fresh list from the calendar. A line on screen leaves with its
     /// event: when the event is over, was deleted or was moved.
     pub fn plan(&mut self, found: Vec<Reminder>) {
-        // A refresh can switch a Graph event from its resource id to iCalUId.
-        // Match the exact occurrence and alarm so another reminder still fires.
         for r in &found {
-            if let Some(old) = &r.previous_event {
-                // 0.3.0 used the Graph resource ID and neither timestamp carried
-                // a second-hour suffix. Offline, the UID can still be that ID.
-                let legacy_event = old.strip_suffix("#2").unwrap_or(old);
-                let legacy_key = format!("{legacy_event}|{}", r.at.format("%Y%m%dT%H%M"));
-                if self.done.contains(&r.key_for(old)) || self.done.contains(&legacy_key) {
-                    self.done.insert(r.key());
+            if let Some(legacy) = r.legacy_key() {
+                if self.done.contains(&legacy) || r.keys().any(|key| self.done.contains(&key)) {
+                    self.done.extend(r.keys());
                 }
-                if old != &r.event
-                    && let Some(until) = self.snoozed.remove(old)
-                {
-                    self.snoozed.entry(r.event.clone()).or_insert(until);
-                }
-                if old != &r.event && self.quiet.get(old) == Some(&r.order_at()) {
-                    self.quiet.remove(old);
-                    self.quiet.insert(r.event.clone(), r.order_at());
+                let until = r.identities().filter_map(|id| self.snoozed.get(id)).copied().max();
+                if let Some(until) = until {
+                    self.snoozed.extend(r.identities().map(|id| (id.to_string(), until)));
                 }
             }
         }
         self.showing.retain_mut(|shown| {
             let same = |r: &&Reminder| {
-                let upgraded = shown.previous_event.as_ref() == Some(&shown.event)
-                    && r.previous_event.as_ref() == Some(&shown.event);
-                (r.event == shown.event || upgraded) && r.at == shown.at && r.at_utc == shown.at_utc
+                let same_resource = r.previous_event.is_some() && r.previous_event == shown.previous_event;
+                (r.event == shown.event || same_resource) && r.at == shown.at && r.at_utc == shown.at_utc
             };
             let Some(updated) = found.iter().find(same) else { return false };
+            let tag = shown.tag();
             shown.clone_from(updated);
+            shown.live_tag = Some(tag);
             true
         });
         self.planned = found;
@@ -360,16 +395,30 @@ impl Reminders {
             if self.snoozed.contains_key(&r.event) {
                 continue;
             }
-            match self.showing.iter().position(|s| s.event == r.event) {
-                Some(ix) if self.showing[ix].order_at() >= r.order_at() => continue,
-                Some(ix) => self.showing[ix] = r.clone(),
-                None => self.showing.push(r.clone()),
-            }
-            if self.quiet.remove(&r.event).is_some_and(|at| at >= r.order_at()) {
+            let current = self.showing.iter().position(|s| s.event == r.event);
+            if current.is_some_and(|ix| self.showing[ix].order_at() >= r.order_at()) {
                 continue;
             }
-            self.notified.insert(r.tag());
-            fresh.push(r.clone());
+            let mut line = r.clone();
+            for id in r.identities() {
+                if let Some((at, tag)) = self.quiet.remove(id)
+                    && at == r.order_at()
+                {
+                    line.live_tag = Some(tag);
+                }
+            }
+            let silent = line.live_tag.is_some();
+            match current {
+                Some(ix) => {
+                    line.live_tag = Some(self.showing[ix].tag());
+                    self.showing[ix] = line.clone();
+                }
+                None => self.showing.push(line.clone()),
+            }
+            if !silent {
+                self.notified.insert(line.tag());
+                fresh.push(line);
+            }
         }
         fresh
     }
@@ -377,8 +426,9 @@ impl Reminders {
     /// Hide the line for a while. It comes back with a new notice.
     pub fn snooze(&mut self, event: &str, now: NaiveDateTime) {
         if let Some(ix) = self.showing.iter().position(|r| r.event == event) {
-            self.showing.remove(ix);
-            self.snoozed.insert(event.to_string(), now + Duration::minutes(SNOOZE_MINUTES));
+            let shown = self.showing.remove(ix);
+            let until = now + Duration::minutes(SNOOZE_MINUTES);
+            self.snoozed.extend(shown.identities().map(|id| (id.to_string(), until)));
         }
     }
 
@@ -392,9 +442,9 @@ impl Reminders {
             .planned
             .iter()
             .filter(|r| r.event == event && r.order_at() <= shown.order_at())
-            .map(Reminder::key)
+            .flat_map(Reminder::keys)
             .collect();
-        keys.push(shown.key());
+        keys.extend(shown.keys());
         keys.sort();
         keys.dedup();
         self.done.extend(keys.iter().cloned());
@@ -419,6 +469,8 @@ impl Reminders {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    mod graph;
 
     const BRUSSELS: DisplayZone = DisplayZone::Zone(chrono_tz::Europe::Brussels);
 
@@ -683,177 +735,26 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_visible_graph_notice_keeps_its_actions_when_sync_supplies_an_ical_uid() {
-        let (store, cal, _) = crate::calendar_state::tests::store_with_events();
-        let file = "https://graph.microsoft.com/v1.0/me/events/A+b%2Fc=";
-        let mut appointment = serde_json::json!({
-            "id": "A+b/c=", "subject": "Dentist", "isReminderOn": true, "reminderMinutesBeforeStart": 15,
-            "start": {"dateTime": "2026-12-14T09:00:00", "timeZone": "UTC"},
-            "end": {"dateTime": "2026-12-14T09:30:00", "timeZone": "UTC"}
-        });
-        let save = |event: &serde_json::Value, tag: &str| {
-            let ics = rustle_protocol::graph::event_to_ics(event).unwrap();
-            store.upsert_calendar_object(cal, file, tag, &ics).unwrap();
-        };
-        save(&appointment, "cached");
+    fn startup_keeps_a_dismissal_until_a_ninety_day_event_ends() {
+        let (store, ..) = crate::calendar_state::tests::store_with_events();
+        let start = at(14, 10, 0);
+        let end = start + Duration::days(90);
+        let end_stamp = end.format("%Y%m%dT%H%M%S").to_string();
+        add_event(&store, "trip|abroad", "Trip", "20261214T100000", &end_stamp, ALARM_15);
         let mut live = Reminders::default();
-        live.plan(find(&store, &BRUSSELS, at(14, 9, 45)));
-        let first = live.tick_at(at(14, 9, 45), Some(utc_at(14, 9, 45)));
-        assert_eq!(titles(&first), ["Dentist"]);
-        let tag = first[0].tag();
-        let mut unlocked = Reminders::default();
-        unlocked.restore(live.keep_over_lock());
-
-        appointment["iCalUId"] = "meeting@example.org".into();
-        appointment["subject"] = "Dentist upstairs".into();
-        save(&appointment, "synced");
-        for reminders in [&mut live, &mut unlocked] {
-            for minute in [46, 47] {
-                reminders.plan(find(&store, &BRUSSELS, at(14, 9, minute)));
-                assert!(reminders.tick_at(at(14, 9, minute), Some(utc_at(14, 9, minute))).is_empty());
-                assert_eq!(titles(&reminders.showing), ["Dentist upstairs"]);
-            }
-            let event = reminders.by_tag(&tag).unwrap().event.clone();
-            assert!(event.contains("|meeting@example.org|"));
-            assert_eq!(reminders.dismiss(&event), [reminders.planned[0].key()]);
-            assert!(reminders.tick(at(14, 9, 48)).is_empty());
-        }
-
-        appointment["reminderMinutesBeforeStart"] = 5.into();
-        save(&appointment, "changed");
-        live.plan(find(&store, &BRUSSELS, at(14, 9, 55)));
-        assert_eq!(titles(&live.tick(at(14, 9, 55))), ["Dentist upstairs"]);
-    }
-
-    #[test]
-    fn outlook_dismissal_survives_the_switch_to_ical_uid_but_a_new_alarm_can_ring() {
-        use rustle_protocol::graph::event_to_ics;
-        let (store, cal, _) = crate::calendar_state::tests::store_with_events();
-        let file = "https://graph.microsoft.com/v1.0/me/events/A+b%2Fc=";
-        let mut appointment = serde_json::json!({
-            "id": "A+b/c=", "subject": "Dentist", "isReminderOn": true, "reminderMinutesBeforeStart": 15,
-            "start": {"dateTime": "2026-12-14T09:00:00", "timeZone": "UTC"},
-            "end": {"dateTime": "2026-12-14T09:30:00", "timeZone": "UTC"}
-        });
-        let old = event_to_ics(&appointment).unwrap();
-        store.upsert_calendar_object(cal, file, "1", &old).unwrap();
-        let now = at(14, 9, 45);
-        let mut before = Reminders::default();
-        before.plan(find(&store, &BRUSSELS, now));
-        let event = before.tick(now)[0].event.clone();
-        let keys = before.dismiss(&event);
-        assert!(keys[0].contains("|A+b/c=|"));
-        store.reminders_mark_done(&keys, now.and_utc().timestamp()).unwrap();
-
-        appointment["iCalUId"] = "meeting@example.org".into();
-        let new = event_to_ics(&appointment).unwrap();
-        store.upsert_calendar_object(cal, file, "2", &new).unwrap();
-        let later = at(14, 10, 5);
-        let mut after = Reminders::with_done(store.reminders_done().unwrap());
-        for r in [&mut before, &mut after] {
-            r.plan(find(&store, &BRUSSELS, later));
-            assert!(r.planned[0].event.contains("|meeting@example.org|"));
-            assert!(r.tick(later).is_empty());
-        }
-        appointment["reminderMinutesBeforeStart"] = 5.into();
-        let changed = event_to_ics(&appointment).unwrap();
-        store.upsert_calendar_object(cal, file, "3", &changed).unwrap();
-        after.plan(find(&store, &BRUSSELS, later));
-        assert_eq!(titles(&after.tick(later)), vec!["Dentist"]);
-    }
-
-    #[test]
-    fn legacy_graph_dismissal_survives_the_second_autumn_hour_only_for_the_old_id() {
-        use chrono::TimeZone;
-        let (store, cal, _) = crate::calendar_state::tests::store_with_events();
-        let file = "https://graph.microsoft.com/v1.0/me/events/old";
-        let appointment = serde_json::json!({
-            "id": "old", "iCalUId": "meeting", "subject": "Late", "isReminderOn": true,
-            "reminderMinutesBeforeStart": 15,
-            "start": {"dateTime": "2026-10-25T01:30:00", "timeZone": "UTC"},
-            "end": {"dateTime": "2026-10-25T01:45:00", "timeZone": "UTC"}
-        });
-        let ics = rustle_protocol::graph::event_to_ics(&appointment).unwrap();
-        store.upsert_calendar_object(cal, file, "1", &ics).unwrap();
-        let second = Utc.with_ymd_and_hms(2026, 10, 25, 1, 15, 0).unwrap();
-        let now = BRUSSELS.show(second);
-        let found = find(&store, &BRUSSELS, now);
-        assert_eq!(found[0].key(), format!("{}|meeting|20261025T0230#2|20261025T0215#2", cal.0));
-
-        let key = |id: &str| format!("{}|{id}|20261025T0230|20261025T0215", cal.0);
-        let mut upgraded = Reminders::with_done(HashSet::from([key("old")]));
-        upgraded.plan(found.clone());
-        assert!(upgraded.tick_at(now, Some(second)).is_empty());
-
-        let mut current = Reminders::with_done(HashSet::from([key("meeting")]));
-        current.plan(found);
-        assert_eq!(titles(&current.tick_at(now, Some(second))), vec!["Late"]);
-    }
-
-    #[test]
-    fn a_cached_graph_dismissal_survives_the_second_autumn_hour_before_sync() {
-        use chrono::TimeZone;
-        let (store, cal, _) = crate::calendar_state::tests::store_with_events();
-        let file = "https://graph.microsoft.com/v1.0/me/events/old";
-        let mut appointment = serde_json::json!({
-            "id": "old", "subject": "Late", "isReminderOn": true, "reminderMinutesBeforeStart": 15,
-            "start": {"dateTime": "2026-10-25T01:30:00", "timeZone": "UTC"},
-            "end": {"dateTime": "2026-10-25T01:45:00", "timeZone": "UTC"}
-        });
-        let cached = rustle_protocol::graph::event_to_ics(&appointment).unwrap();
-        store.upsert_calendar_object(cal, file, "1", &cached).unwrap();
-        let second = Utc.with_ymd_and_hms(2026, 10, 25, 1, 15, 0).unwrap();
-        let now = BRUSSELS.show(second);
-        let key = format!("{}|old|20261025T0230|20261025T0215", cal.0);
-        store.reminders_mark_done(&[key], second.timestamp()).unwrap();
-        let mut upgraded = Reminders::with_done(store.reminders_done().unwrap());
-        upgraded.plan(find(&store, &BRUSSELS, now));
-        assert_eq!(upgraded.planned[0].key(), format!("{}|old|20261025T0230#2|20261025T0215#2", cal.0));
-        assert!(upgraded.tick_at(now, Some(second)).is_empty());
-
-        appointment["reminderMinutesBeforeStart"] = 5.into();
-        let changed = rustle_protocol::graph::event_to_ics(&appointment).unwrap();
-        store.upsert_calendar_object(cal, file, "2", &changed).unwrap();
-        let later = second + Duration::minutes(10);
-        upgraded.plan(find(&store, &BRUSSELS, BRUSSELS.show(later)));
-        assert_eq!(titles(&upgraded.tick_at(BRUSSELS.show(later), Some(later))), vec!["Late"]);
-    }
-
-    #[test]
-    fn a_changed_graph_alarm_rings_at_the_same_clock_minute_in_the_second_autumn_hour() {
-        use chrono::TimeZone;
-        let (store, cal, _) = crate::calendar_state::tests::store_with_events();
-        let file = "https://graph.microsoft.com/v1.0/me/events/old";
-        let mut appointment = serde_json::json!({
-            "id": "old", "subject": "Late", "isReminderOn": true, "reminderMinutesBeforeStart": 120,
-            "start": {"dateTime": "2026-10-25T02:30:00", "timeZone": "UTC"},
-            "end": {"dateTime": "2026-10-25T03:00:00", "timeZone": "UTC"}
-        });
-        let save = |event: &serde_json::Value, tag: &str| {
-            let ics = rustle_protocol::graph::event_to_ics(event).unwrap();
-            store.upsert_calendar_object(cal, file, tag, &ics).unwrap();
-        };
-        save(&appointment, "1");
-        let first = Utc.with_ymd_and_hms(2026, 10, 25, 0, 30, 0).unwrap();
-        let second = first + Duration::hours(1);
-        let now = BRUSSELS.show(first);
-        assert_eq!(now, BRUSSELS.show(second));
-        let mut live = Reminders::default();
-        live.plan(find(&store, &BRUSSELS, now));
-        let event = live.tick_at(now, Some(first))[0].event.clone();
+        live.plan(find(&store, &BRUSSELS, start));
+        let event = live.tick(start)[0].event.clone();
         let keys = live.dismiss(&event);
-        store.reminders_mark_done(&keys, first.timestamp()).unwrap();
-        let mut restarted = Reminders::with_done(store.reminders_done().unwrap());
-        restarted.plan(find(&store, &BRUSSELS, now));
-        assert!(restarted.tick_at(now, Some(first)).is_empty());
+        store.reminders_mark_done(&keys, start.and_utc().timestamp()).unwrap();
 
-        appointment["reminderMinutesBeforeStart"] = 60.into();
-        save(&appointment, "2");
-        for reminders in [&mut live, &mut restarted] {
-            reminders.plan(find(&store, &BRUSSELS, now));
-            assert!(reminders.tick_at(now, Some(first)).is_empty());
-            assert_eq!(titles(&reminders.tick_at(now, Some(second))), vec!["Late"]);
-        }
+        let restart = start + Duration::days(61);
+        let found = find_for_plan(&store, &BRUSSELS, restart, true);
+        assert_eq!(titles(&found), ["Trip"]);
+        let mut again = Reminders::with_done(store.reminders_done().unwrap());
+        again.plan(found);
+        assert!(again.tick(restart).is_empty());
+        assert!(find_for_plan(&store, &BRUSSELS, end, true).is_empty());
+        assert!(store.reminders_done().unwrap().is_empty());
     }
 
     #[test]
@@ -875,6 +776,7 @@ pub(crate) mod tests {
         let r = |start: NaiveDateTime, end: NaiveDateTime, all_day: bool| Reminder {
             event: "1|a|x".into(),
             previous_event: None,
+            live_tag: None,
             calendar: CalendarId(1),
             title: "  ".into(),
             location: " Room 2 ".into(),

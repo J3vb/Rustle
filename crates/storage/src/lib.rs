@@ -933,6 +933,9 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         if version == 46 {
             contacts::rebuild_scores(&tx)?;
         }
+        if version == 56 {
+            queue_invite::migrate_queued_replies(&tx)?;
+        }
         tx.pragma_update(None, "user_version", version)?;
         info!(version, "database migrated");
     }

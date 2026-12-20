@@ -61,6 +61,14 @@ impl MailView {
     }
 
     fn refresh_after_change(&mut self, changed: Option<OutboxId>, cx: &mut Context<Self>) {
+        // Undo in a reader changes the main window's Outbox without an engine event.
+        // Let the main window refresh all readers after this one's click has finished.
+        if let Some(main) = self.main.clone() {
+            cx.defer(move |cx| {
+                let _ = main.update(cx, |main, cx| main.refresh_after_change(changed, cx));
+            });
+            return;
+        }
         let items = self.state.store().outbox_list().inspect_err(|e| {
             tracing::error!(error = %e, "could not read the outbox");
         });
@@ -85,7 +93,18 @@ impl MailView {
         cx: &mut Context<Self>,
     ) {
         let check = |view: &mut Self, cx: &mut Context<Self>| {
+            if let Some(id) = changed {
+                view.expire_undo(id, cx);
+                // Deleting an unsent reply changes the invitation card without an engine event.
+                if view.invite_shown.take().is_some() {
+                    cx.notify();
+                }
+            }
             if let Some(old) = view.state.retire_schedule(items, changed) {
+                // Idle hides a reader's status bar but reads as "Starting" in the main window.
+                if !view.reader && view.state.status == Status::Idle {
+                    view.state.status = Status::Ok("Ready".into());
+                }
                 if view.before_print.as_ref() == Some(&old) {
                     view.before_print = Some(Status::Idle);
                 }

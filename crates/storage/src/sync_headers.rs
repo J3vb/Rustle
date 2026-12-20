@@ -75,6 +75,38 @@ impl Store {
         Ok(PendingMove { store: self.clone(), ids })
     }
 
+    /// A manual rule batch can wait behind other actions. Claim just the mail still
+    /// available in this Inbox, checking and hiding it under the same writer lock.
+    pub fn claim_rule_moves(
+        &self,
+        folder: &Folder,
+        ids: &[MessageId],
+    ) -> Result<(impl Drop + use<>, Vec<(u32, MessageId)>)> {
+        let mut conn = self.conn();
+        let tx = write_tx(&mut conn)?;
+        let mut messages = Vec::with_capacity(ids.len());
+        {
+            let mut available = tx.prepare(
+                "SELECT m.uid FROM messages m JOIN folders f ON m.folder_id = f.id
+                 WHERE m.id = ?1 AND f.id = ?2 AND f.uid_validity IS ?3 AND f.role = 'inbox'
+                   AND NOT EXISTS (SELECT 1 FROM pending_moves WHERE message_id = m.id)
+                   AND NOT EXISTS (SELECT 1 FROM snoozed WHERE message_id = m.id)",
+            )?;
+            let mut hide = tx.prepare("INSERT INTO pending_moves (message_id) VALUES (?1)")?;
+            for &id in ids {
+                let args = params![id.0, folder.id.0, folder.uid_validity];
+                if let Some(uid) = available.query_row(args, |r| r.get::<_, u32>(0)).optional()? {
+                    hide.execute([id.0])?;
+                    messages.push((uid, id));
+                }
+            }
+        }
+        tx.commit()?;
+        messages.sort_unstable_by_key(|m| m.0);
+        let ids = messages.iter().map(|(_, id)| id.0).collect();
+        Ok((PendingMove { store: self.clone(), ids }, messages))
+    }
+
     /// Used when reconciling the undo timer with rows already excluded from folder counts.
     pub fn visible_mail_ids(&self, folder: FolderId) -> Result<Vec<(u32, MessageId)>> {
         let conn = self.conn();
