@@ -219,7 +219,53 @@ async fn the_old_calendar_keeps_its_events_when_the_destination_report_fails() {
 }
 
 #[tokio::test]
+async fn a_broken_calendar_does_not_block_deletions_in_an_independent_calendar() {
+    const PERSONAL: &str = "https://dav.example.org/cal/me/personal/";
+    let s = setup();
+    let deleted = format!("{WORK}deleted.ics");
+    let kept = format!("{WORK}kept.ics");
+    let private = format!("{PERSONAL}private.ics");
+    let private_event = ics("private", "Private");
+    s.server.serve_calendars(HOME);
+    s.server.add_calendar(WORK, "Work");
+    s.server.add_calendar(PERSONAL, "Personal");
+    s.server.put_event(WORK, &deleted, &ics("deleted", "Deleted"));
+    s.server.put_event(WORK, &kept, &ics("kept", "Before"));
+    s.server.put_event(PERSONAL, &private, &private_event);
+    s.sync_at(1000).await.unwrap();
+    let personal = s.store.event_by_uid(s.account.id, "private").unwrap().unwrap().0;
+    let personal_tag = s.store.calendar_ctag(personal).unwrap();
+
+    let updated = ics("kept", "After");
+    s.server.delete_event(WORK, &deleted);
+    s.server.put_event(WORK, &kept, &updated);
+    s.server.put_event(PERSONAL, &private, &ics("private", "Unavailable"));
+    s.server.break_calendar(PERSONAL, true);
+    let partial = s.sync_at(1100).await.unwrap();
+    assert_eq!((partial.failed, partial.fetched, partial.removed), (1, 1, 1));
+    assert_eq!(s.work_events(), [updated]);
+    assert_eq!(s.store.calendar_objects(personal).unwrap(), [private_event]);
+    assert_eq!(s.store.calendar_ctag(personal).unwrap(), personal_tag);
+    let retry = s.sync_at(1200).await.unwrap();
+    assert_eq!((retry.failed, retry.fetched, retry.removed), (1, 0, 0));
+}
+
+#[tokio::test]
 async fn incomplete_discovery_can_refresh_a_known_calendar_without_pruning_other_homes() {
+    refresh_after_partial_discovery(false, false).await;
+}
+
+#[tokio::test]
+async fn calendar_updates_continue_when_only_discovery_requires_a_different_login() {
+    refresh_after_partial_discovery(true, false).await;
+}
+
+#[tokio::test]
+async fn calendar_sync_reports_auth_when_the_cached_home_also_rejects_the_login() {
+    refresh_after_partial_discovery(true, true).await;
+}
+
+async fn refresh_after_partial_discovery(unauthorized: bool, home_rejects: bool) {
     let mut s = setup();
     s.account.config.imap.host = "127.0.0.1".into();
     let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -236,7 +282,15 @@ async fn incomplete_discovery_can_refresh_a_known_calendar_without_pruning_other
          <response><href>/discovery/</href><propstat><prop>
           <c:calendar-home-set><href>/home/</href><href/></c:calendar-home-set>
          </prop><status>HTTP/1.1 200 OK</status></propstat></response></multistatus>"#;
-        dav::reply(&server, "PROPFIND /discovery/ ", "calendar-home-set", discovery).await;
+        if unauthorized {
+            dav::reject(&server, "PROPFIND /discovery/ ", "calendar-home-set").await;
+        } else {
+            dav::reply(&server, "PROPFIND /discovery/ ", "calendar-home-set", discovery).await;
+        }
+        if home_rejects {
+            dav::reject(&server, "PROPFIND /home/ ", "supported-calendar-component-set").await;
+            return;
+        }
         let props = r#"<resourcetype><collection/><c:calendar/></resourcetype>
           <displayname>Updated</displayname><getctag xmlns="http://calendarserver.org/ns/">c1</getctag>
           <c:supported-calendar-component-set><c:comp name="VEVENT"/></c:supported-calendar-component-set>"#;
@@ -244,6 +298,11 @@ async fn incomplete_discovery_can_refresh_a_known_calendar_without_pruning_other
     });
     let sync = sync_calendars_at(&s.store, &ImapBackend, s.creds.as_ref(), &s.account, 1100);
     let result = tokio::time::timeout(Duration::from_secs(10), sync).await.unwrap();
+    if home_rejects {
+        assert!(result.unwrap_err().is_auth());
+        replies.await.unwrap();
+        return;
+    }
     let calendars = s.store.list_calendars(account).unwrap();
     assert!(calendars.iter().any(|c| c.id == id && c.name == "Updated"));
     assert!(calendars.iter().any(|c| c.id == other));

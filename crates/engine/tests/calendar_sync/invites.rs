@@ -443,6 +443,66 @@ async fn a_decline_delivered_after_a_lost_accept_acknowledgement_updates_the_mee
 }
 
 #[tokio::test]
+async fn a_broken_calendar_does_not_block_a_mailed_decline_for_a_known_meeting() {
+    use rustle_calendar::Answer;
+    use rustle_engine::calendar::{AnswerWritten, event_url};
+
+    const PERSONAL: &str = "https://dav.example.org/cal/me/personal/";
+    for retry in [false, true] {
+        let s = setup();
+        let account = s.account.id;
+        let uid = "known";
+        let url = event_url(WORK, uid);
+        let stored = invite(uid).replace("METHOD:REQUEST\r\n", "");
+        s.server.serve_calendars(HOME);
+        s.server.add_calendar(WORK, "Work");
+        s.server.add_calendar(PERSONAL, "Personal");
+        s.server.put_event(WORK, &url, &stored);
+        s.sync_at(1000).await.unwrap();
+        s.server.put_event(PERSONAL, &format!("{PERSONAL}new.ics"), &ics("new", "Unavailable"));
+        s.server.break_calendar(PERSONAL, true);
+        if retry {
+            s.server.put_event(WORK, &url, &stored.replace("SUMMARY:Planning", "SUMMARY:Updated"));
+            s.server.break_calendar(WORK, true);
+        }
+
+        let handle = calendar_engine(&s);
+        let id = queue(&s, &handle, uid, Answer::Decline).await;
+        assert!(s.store.outbox_retry_now(id).unwrap());
+        handle.send(Command::SendOutbox);
+        if retry {
+            assert!(matches!(calendar_result(&handle).await, Event::InviteAnswerNotWritten { .. }));
+            assert_eq!(s.store.delivered_calendar_replies().unwrap(), [id]);
+            assert_eq!(s.server.calendar_writes(), 0);
+            s.server.break_calendar(WORK, false);
+            handle.send(Command::SyncAccount(account));
+        }
+
+        loop {
+            match next_event(&handle).await {
+                Event::InviteAnswerWritten { account: owner, written } => {
+                    assert_eq!((owner, written), (account, AnswerWritten::Updated));
+                    break;
+                }
+                Event::CalendarFailed { error, .. } | Event::InviteAnswerNotWritten { error, .. } => {
+                    panic!("{error}")
+                }
+                _ => {}
+            }
+        }
+        handle.shutdown();
+        let saved = s.server.event_file(WORK, &url).unwrap();
+        assert!(saved.contains("PARTSTAT=DECLINED"));
+        if retry {
+            assert!(saved.contains("SUMMARY:Updated"));
+        }
+        assert_eq!(s.server.calendar_writes(), 1);
+        assert_eq!(s.server.sent().len(), 1);
+        assert!(s.store.delivered_calendar_replies().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn a_decline_recovers_when_refresh_after_a_lost_accept_acknowledgement_also_fails() {
     use rustle_calendar::Answer;
     use rustle_engine::calendar::{AnswerWritten, event_url};

@@ -4,6 +4,14 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
 pub async fn reply(server: &TcpListener, start: &str, requested: &str, xml: &str) {
+    response(server, start, requested, "207 Multi-Status", xml).await;
+}
+
+pub async fn reject(server: &TcpListener, start: &str, requested: &str) {
+    response(server, start, requested, "401 Unauthorized", "").await;
+}
+
+async fn response(server: &TcpListener, start: &str, requested: &str, status: &str, xml: &str) {
     let (stream, _) = server.accept().await.unwrap();
     let mut request = BufReader::new(stream);
     let mut line = String::new();
@@ -27,6 +35,6 @@ pub async fn reply(server: &TcpListener, start: &str, requested: &str, xml: &str
     assert!(String::from_utf8(body).unwrap().contains(requested));
 
     let len = xml.len();
-    let reply = format!("HTTP/1.1 207 Multi-Status\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{xml}");
+    let reply = format!("HTTP/1.1 {status}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{xml}");
     request.get_mut().write_all(reply.as_bytes()).await.unwrap();
 }

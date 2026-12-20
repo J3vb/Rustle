@@ -213,6 +213,20 @@ async fn split_etags_preserve_the_suffix_and_detect_a_changed_card() {
 
 #[tokio::test]
 async fn incomplete_discovery_can_refresh_cached_contacts_without_deleting_other_books() {
+    refresh_after_partial_discovery(false, false).await;
+}
+
+#[tokio::test]
+async fn contact_updates_continue_when_only_discovery_requires_a_different_login() {
+    refresh_after_partial_discovery(true, false).await;
+}
+
+#[tokio::test]
+async fn contact_sync_reports_auth_when_the_cached_home_also_rejects_the_login() {
+    refresh_after_partial_discovery(true, true).await;
+}
+
+async fn refresh_after_partial_discovery(unauthorized: bool, home_rejects: bool) {
     let mut s = setup();
     s.account.config.imap.host = "127.0.0.1".into();
     s.account.config.auth = AuthKind::OAuth2;
@@ -230,11 +244,24 @@ async fn incomplete_discovery_can_refresh_cached_contacts_without_deleting_other
          <response><href>/discovery/</href><propstat><prop>
           <c:addressbook-home-set><href>/home/</href><href/></c:addressbook-home-set>
          </prop><status>HTTP/1.1 200 OK</status></propstat></response></multistatus>"#;
-        dav::reply(&server, "PROPFIND /discovery/ ", "addressbook-home-set", discovery).await;
+        if unauthorized {
+            dav::reject(&server, "PROPFIND /discovery/ ", "addressbook-home-set").await;
+        } else {
+            dav::reply(&server, "PROPFIND /discovery/ ", "addressbook-home-set", discovery).await;
+        }
+        if home_rejects {
+            dav::reject(&server, "PROPFIND /home/ ", "resourcetype").await;
+            return;
+        }
         serve_book(&server, BOOK, "v2", Some(NEW)).await;
     });
     let sync = sync_contacts_at(&s.store, &backend, &LoopbackLogin, &s.account, 1100);
-    let _ = tokio::time::timeout(Duration::from_secs(10), sync).await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(10), sync).await.unwrap();
+    if home_rejects {
+        assert!(result.unwrap_err().is_auth());
+        replies.await.unwrap();
+        return;
+    }
     let etags = s.store.contact_etags(id).unwrap();
     assert_eq!(etags[&source], "v2");
     assert_eq!(etags[&other], "v1");

@@ -1,7 +1,9 @@
 //! What a reader can still see once mail styles and unusable pictures are gone.
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use rustle_protocol::mime::{open_mail, parse_body};
-use rustle_protocol::original::{print_page, safe_page};
+use rustle_protocol::original::{picture_address, print_page, safe_page};
 
 fn printed(html: &str) -> String {
     let (page, _) = safe_page(html);
@@ -162,4 +164,57 @@ fn missing_cid_alt_keeps_the_price_from_becoming_an_only_child() {
     let print = print_page("Ticket", &[], Some(&page.html), &opened.body.text);
     assert!(page.html.contains(">Code 4832<") && page.html.contains(">€42<"), "{}", page.html);
     assert!(print.contains(">Code 4832<") && print.contains(">€42<") && !print.contains("€90"), "{print}");
+}
+
+#[test]
+fn print_omits_a_shifted_line_when_only_its_bottom_padding_intersects_the_clip() {
+    let print = printed(
+        r#"<div style="height:0;overflow:hidden;padding-bottom:20px">
+            <div style="height:16px;line-height:16px;padding-bottom:24px;position:relative;top:-24px">€90</div>
+            </div><p>€42</p>"#,
+    );
+    assert!(print.contains("€42") && !print.contains("€90"), "{print}");
+}
+
+fn grayscale_png(width: u32, height: u32) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, width, height);
+    encoder.set_color(png::ColorType::Grayscale);
+    encoder.set_depth(png::BitDepth::One);
+    let mut writer = encoder.write_header().unwrap();
+    writer.write_image_data(&vec![0; (width.div_ceil(8) * height) as usize]).unwrap();
+    writer.finish().unwrap();
+    bytes
+}
+
+#[test]
+fn cid_pngs_survive_the_shared_verification_limit_on_screen_and_paper() {
+    let mut raw = String::from(
+        "Content-Type: multipart/related; boundary=R\r\n\r\n\
+         --R\r\nContent-Type: text/html\r\n\r\n\
+         <p>Tickets</p><p><img src='cid:first' alt='First ticket'></p>\
+         <p><img src='cid:second' alt='Second ticket'></p>\
+         <p><img src='cid:broken' alt='Code 4832'></p>\r\n",
+    );
+    let mut broken = grayscale_png(4, 4);
+    broken.truncate(broken.len() - 12);
+    let images = [("first", grayscale_png(4000, 4000)), ("second", grayscale_png(3500, 3500)), ("broken", broken)];
+    for (cid, png) in images {
+        raw.push_str(&format!(
+            "--R\r\nContent-Type: image/png\r\nContent-ID: <{cid}>\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n{}\r\n",
+            STANDARD.encode(png)
+        ));
+    }
+    raw.push_str("--R--\r\n");
+
+    let opened = open_mail(raw.as_bytes(), 0);
+    let page = opened.original.expect("the HTML carries both tickets");
+    let print = print_page("Tickets", &[], Some(&page.html), &opened.body.text);
+    for html in [&page.html, &print] {
+        for cid in ["cid:first", "cid:second"] {
+            assert!(html.contains(&format!("src=\"{}\"", picture_address(cid))), "{html}");
+        }
+        assert!(html.contains(">Code 4832<") && !html.contains(&picture_address("cid:broken")), "{html}");
+    }
 }
