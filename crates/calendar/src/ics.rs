@@ -192,70 +192,88 @@ fn is_event_date(name: &str) -> bool {
     matches!(name.to_ascii_uppercase().as_str(), "DTSTART" | "DTEND" | "RECURRENCE-ID" | "EXDATE" | "RDATE" | "RRULE")
 }
 
+/// What a downloaded event file is worth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileCheck {
+    /// The normal reader can read every event in it.
+    Complete,
+    /// A whole calendar file, but with an event Rustle cannot read (an odd date,
+    /// repeat rule or missing UID). Asking the server again gives the same file.
+    Unreadable,
+    /// Not a whole calendar file: empty, cut off, or something else entirely.
+    /// The download may have gone wrong, so it is worth asking again.
+    Damaged,
+}
+
 /// Check a downloaded resource before replacing the cached copy. A complete
 /// calendar may include tasks or undated cancellations, but the normal reader
 /// must be able to read every other event, including individual overrides.
 pub fn complete_calendar_file(ics: &str) -> bool {
+    check_calendar_file(ics) == FileCheck::Complete
+}
+
+/// Like `complete_calendar_file`, and for a file that is not complete it tells a
+/// whole file with an unreadable event from a damaged download.
+pub fn check_calendar_file(ics: &str) -> FileCheck {
     let mut blocks: Vec<String> = Vec::new();
     let mut has_component = false;
     let mut event_count = 0;
+    let mut readable = true;
     let lines = unfold(ics);
     for line in &lines {
         let event = blocks.last().is_some_and(|kind| kind == "VEVENT");
         let Some((name, params, value)) = split_line(line) else {
             if event && line.split(';').next().is_some_and(|n| is_event_date(n.trim())) {
-                return false;
+                readable = false;
             }
             continue;
         };
         // Losing any one member of a list can restore a skipped meeting or erase an extra one.
         if event {
-            let readable = match name.as_str() {
+            readable &= match name.as_str() {
                 "DTSTART" | "DTEND" | "RECURRENCE-ID" => parse_time(value, &params).is_some(),
                 "EXDATE" => value.split(',').all(|entry| parse_time(entry, &params).is_some()),
                 "RDATE" => value.split(',').all(|entry| parse_rdate(entry, &params).is_some()),
                 "RRULE" => crate::recur::valid_downloaded_rule(value),
                 _ => true,
             };
-            if !readable {
-                return false;
-            }
         }
         match name.as_str() {
             "BEGIN" => {
                 let kind = value.trim().to_ascii_uppercase();
                 if kind.is_empty() || blocks.is_empty() != (kind == "VCALENDAR") {
-                    return false;
+                    return FileCheck::Damaged;
                 }
                 if blocks.len() == 1 && kind != "VTIMEZONE" {
                     has_component = true;
                 }
                 if kind == "VEVENT" {
                     if blocks.len() != 1 {
-                        return false;
+                        return FileCheck::Damaged;
                     }
                     event_count += 1;
                 }
                 blocks.push(kind);
             }
             "END" => {
-                let Some(kind) = blocks.pop() else { return false };
+                let Some(kind) = blocks.pop() else { return FileCheck::Damaged };
                 if !kind.eq_ignore_ascii_case(value.trim()) {
-                    return false;
+                    return FileCheck::Damaged;
                 }
             }
-            _ if blocks.is_empty() => return false,
+            _ if blocks.is_empty() => return FileCheck::Damaged,
             _ => {}
         }
     }
     if !has_component || !blocks.is_empty() {
-        return false;
+        return FileCheck::Damaged;
     }
     // Include undated components so a cancellation can be distinguished from
     // an ordinary event with an absent or invalid DTSTART.
     let events = parse_event_lines(lines, true);
-    events.len() == event_count
-        && events.iter().all(|ev| !ev.uid.trim().is_empty() && (ev.start.is_some() || ev.cancelled))
+    let all_read = events.len() == event_count
+        && events.iter().all(|ev| !ev.uid.trim().is_empty() && (ev.start.is_some() || ev.cancelled));
+    if readable && all_read { FileCheck::Complete } else { FileCheck::Unreadable }
 }
 
 /// Read every VEVENT in an `.ics` text. Broken lines are skipped, not fatal.
@@ -685,6 +703,30 @@ DTSTART;TZID=Europe/Brussels:20261214T093000\r\nDTEND;TZID=Europe/Brussels:20261
 SUMMARY:Team meeting\\, weekly\r\nLOCATION:Room 2\r\nDESCRIPTION:Line one\\nLine two that is folded\r\n  onto the next line\r\n\
 RRULE:FREQ=WEEKLY;BYDAY=MO;COUNT=4\r\nEXDATE;TZID=Europe/Brussels:20261221T093000\r\n\
 BEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Not the event text\r\nTRIGGER:-PT15M\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+
+    /// Review 22 Dec 2026 (C2): a whole file with an odd event is told apart from a
+    /// download that went wrong, so only the second is asked for again.
+    #[test]
+    fn an_unreadable_event_is_not_a_damaged_download() {
+        assert_eq!(check_calendar_file(SAMPLE), FileCheck::Complete);
+        assert!(complete_calendar_file(SAMPLE));
+        for odd in [
+            SAMPLE.replace("EXDATE;TZID=Europe/Brussels:20261221T093000", "EXDATE:"),
+            SAMPLE.replace("COUNT=4", "INTERVAL=0"),
+            SAMPLE.replace("UID:abc@example.org\r\n", ""),
+            SAMPLE.replace("20261214T103000", "20261214T1030"),
+        ] {
+            assert_eq!(check_calendar_file(&odd), FileCheck::Unreadable, "{odd}");
+            assert!(!complete_calendar_file(&odd));
+        }
+        let cut_off = &SAMPLE[..SAMPLE.len() - 30];
+        for damaged in ["", "<html>Unavailable</html>", cut_off, "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n"] {
+            assert_eq!(check_calendar_file(damaged), FileCheck::Damaged, "{damaged}");
+        }
+        // Cut off in the middle of a date: the missing end decides, not the half date.
+        let half_date = &SAMPLE[..SAMPLE.find("T103000").unwrap()];
+        assert_eq!(check_calendar_file(half_date), FileCheck::Damaged);
+    }
 
     #[test]
     fn reads_the_fields_rustle_shows() {

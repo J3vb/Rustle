@@ -16,6 +16,8 @@ use rustle_storage::Store;
 
 #[path = "calendar_sync/invites.rs"]
 mod invites;
+#[path = "calendar_sync/partial.rs"]
+mod partial;
 #[path = "calendar_sync/propfind.rs"]
 mod propfind;
 #[path = "calendar_sync/webcal_dates.rs"]
@@ -93,36 +95,6 @@ async fn a_partial_download_keeps_existing_events_and_the_last_good_ctag() {
     let report = s.sync_at(1200).await.unwrap();
     assert_eq!((report.fetched, report.removed), (1, 1));
     assert_eq!(s.work_events(), vec![ics("2", "Review")]);
-}
-
-#[tokio::test]
-async fn an_unreadable_event_keeps_the_last_good_file_and_tags_until_retry() {
-    let s = setup();
-    s.server.serve_calendars(HOME);
-    s.server.add_calendar(WORK, "Work");
-    let url = "https://dav.example.org/cal/me/work/1.ics";
-    s.server.put_event(WORK, url, &ics("1", "Standup"));
-    s.sync_at(1000).await;
-    let id = s.work_id();
-    let previous = s.store.calendar_object(id, url).unwrap().unwrap();
-    let tag = s.store.calendar_ctag(id).unwrap();
-    for body in [
-        "BEGIN:VEVENT\nUID:1\nEND:VEVENT",
-        "BEGIN:VEVENT\nDTSTART:20261214T090000Z\nEND:VEVENT",
-        "BEGIN:VEVENT\nUID:1\nBEGIN:VALARM\nDTSTART:20261214T090000Z\nEND:VALARM\nEND:VEVENT",
-        "BEGIN:VEVENT\nUID:1\nDTSTART:20260230T090000Z\nEND:VEVENT",
-        "BEGIN:VEVENT\nUID:1\nDTSTART:20261214T090000Z\nRRULE:FREQ=DAILY\nEND:VEVENT\n\
-         BEGIN:VEVENT\nUID:1\nRECURRENCE-ID:20261215T090000Z\nDTSTART:bad\nEND:VEVENT",
-    ] {
-        s.server.put_event(WORK, url, &format!("BEGIN:VCALENDAR\n{body}\nEND:VCALENDAR\n"));
-        assert_eq!(s.sync_at(1100).await.unwrap().failed, 1);
-        assert_eq!(s.store.calendar_object(id, url).unwrap().unwrap(), previous);
-        assert_eq!(s.store.calendar_ctag(id).unwrap(), tag);
-    }
-    let fixed = ics("1", "Rescheduled");
-    s.server.put_event(WORK, url, &fixed);
-    assert_eq!(s.sync_at(1200).await.unwrap().fetched, 1);
-    assert_eq!(s.work_events(), vec![fixed]);
 }
 
 #[tokio::test]

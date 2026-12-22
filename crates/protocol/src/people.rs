@@ -157,8 +157,9 @@ fn read_page(
     }
     let items = match page.get(key) {
         Some(Value::Array(items)) => items.as_slice(),
-        // Google may omit an empty repeated field. Require an explicit zero count in that case.
-        None if progress.expected == Some(0) => &[],
+        // Google leaves an empty list out, and its zero count with it: `{}` is
+        // an empty address book. A count above zero must still be met below.
+        None => &[],
         _ => return Err(incomplete()),
     };
     for person in items {
@@ -166,11 +167,9 @@ fn read_page(
         if source.trim().is_empty() || !progress.sources.insert(source.to_owned()) {
             return Err(incomplete());
         }
-        if let Some(addresses) = person.get("emailAddresses") {
-            let entries = addresses.as_array().ok_or_else(incomplete)?;
-            if entries.iter().any(|e| e.get("value").and_then(Value::as_str).is_none()) {
-                return Err(incomplete());
-            }
+        // An address entry without a value is skipped by `to_contact`; the person stays.
+        if person.get("emailAddresses").is_some_and(|addresses| !addresses.is_array()) {
+            return Err(incomplete());
         }
         if let Some(contact) = to_contact(person) {
             out.push(contact);
@@ -236,10 +235,9 @@ mod tests {
     #[test]
     fn incomplete_pages_cannot_be_used_to_remove_contacts() {
         for page in [
-            r#"{}"#,
             r#"{"connections":{}}"#,
             r#"{"connections":[{}]}"#,
-            r#"{"connections":[{"resourceName":"people/1","emailAddresses":[{}]}]}"#,
+            r#"{"connections":[{"resourceName":"people/1","emailAddresses":{}}]}"#,
             r#"{"connections":[],"nextPageToken":2}"#,
             r#"{"connections":[],"totalItems":1}"#,
             r#"{"connections":[],"totalPeople":1}"#,
@@ -253,6 +251,28 @@ mod tests {
         assert!(read_page(&empty, "connections", &mut vec![], &mut ListProgress::default()).is_ok());
     }
 
+    /// Review of 22 December 2026, C2: Google leaves an empty list and a zero
+    /// count out, so an account without contacts answers `{}`. That failed the
+    /// whole contact sync, every time.
+    #[test]
+    fn an_empty_answer_is_an_empty_list_and_an_odd_address_is_skipped() {
+        let mut out = Vec::new();
+        let empty = serde_json::json!({});
+        assert!(read_page(&empty, "otherContacts", &mut out, &mut ListProgress::default()).unwrap().is_none());
+        assert!(out.is_empty());
+
+        let odd = serde_json::json!({"connections": [
+            {"resourceName": "people/1", "emailAddresses": [{}, {"value": "ann@example.net"}]},
+            {"resourceName": "people/2", "emailAddresses": [{"type": "work"}]},
+        ]});
+        assert!(read_page(&odd, "connections", &mut out, &mut ListProgress::default()).unwrap().is_none());
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            (out[0].source.as_str(), out[0].emails.as_slice()),
+            ("people/1", &["ann@example.net".to_string()][..])
+        );
+    }
+
     #[test]
     fn totals_cover_every_page_including_people_without_addresses() {
         let first = serde_json::json!({
@@ -263,6 +283,7 @@ mod tests {
         assert_eq!(read_page(&first, "connections", &mut out, &mut progress).unwrap().as_deref(), Some("two"));
         assert!(out.is_empty());
         for last in [
+            serde_json::json!({}),
             serde_json::json!({"connections": []}),
             serde_json::json!({"connections": [{"resourceName": "people/1"}]}),
             serde_json::json!({"connections": [{"resourceName": "people/2"}], "totalItems": 1}),

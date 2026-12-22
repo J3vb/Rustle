@@ -393,19 +393,21 @@ impl DavClient {
     }
 }
 
-/// Only accept complete REPORT batches so a partial response never advances sync.
+/// The cards of one REPORT answer. A card nobody asked for, or one that came
+/// twice, refuses the whole answer. A card that did not come, or came without
+/// its text, is left out of the result. One that is not a single whole vCard
+/// comes without its text (`ics` is `None`). The caller keeps its last good
+/// copy of both, so one odd card never stops the rest of the address book.
 fn card_objects(text: &str, base: &Url, requested: &[String]) -> Result<Vec<DavObject>, ProtocolError> {
     let mut out = Vec::with_capacity(requested.len());
-    let mut missing: std::collections::HashSet<_> = requested.iter().map(String::as_str).collect();
+    let mut waiting: std::collections::HashSet<_> = requested.iter().map(String::as_str).collect();
     for r in parse_rows(text, base, Some(incomplete_book))? {
-        if !missing.remove(r.url.as_str()) {
+        if !waiting.remove(r.url.as_str()) {
             return Err(incomplete_book());
         }
-        let data = r.address_data.filter(|s| crate::contacts::single_vcard(s)).ok_or_else(incomplete_book)?;
-        out.push(DavObject { etag: r.etag.ok_or_else(incomplete_book)?, url: r.url, ics: Some(data) });
-    }
-    if !missing.is_empty() {
-        return Err(incomplete_book());
+        let Some(data) = r.address_data else { continue };
+        let etag = r.etag.ok_or_else(incomplete_book)?;
+        out.push(DavObject { etag, url: r.url, ics: Some(data).filter(|s| crate::contacts::single_vcard(s)) });
     }
     Ok(out)
 }
