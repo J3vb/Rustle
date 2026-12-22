@@ -182,6 +182,8 @@ pub struct MailState {
     /// The own HTML of the mail in `body` as a safe page (for the original look), with
     /// the pictures and pre-extracted link texts that page holds. `None` without an HTML part.
     original: Option<body::OriginalMail>,
+    /// The mail in `body` has HTML that could not be made safe, so only its text is shown.
+    original_refused: bool,
     /// The mail server checked the sender of the mail in `body` and could not confirm it.
     sender_unconfirmed: bool,
     /// The original look is in use: the pictures of the page are loaded as well.
@@ -324,6 +326,7 @@ impl MailState {
             pictures: std::collections::HashMap::new(),
             sent_pictures: std::collections::HashMap::new(),
             original: None,
+            original_refused: false,
             sender_unconfirmed: false,
             page_pictures: false,
             pictures_blocked: false,

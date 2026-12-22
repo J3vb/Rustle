@@ -67,6 +67,7 @@ impl MailState {
         self.pictures.clear();
         self.sent_pictures.clear();
         self.original = None;
+        self.original_refused = false;
         self.sender_unconfirmed = false;
         self.pictures_blocked = false;
     }
@@ -261,6 +262,11 @@ impl MailState {
         self.original.as_ref().map(|o| (*id, &o.html))
     }
 
+    /// The open mail has a page of its own that was refused as unsafe.
+    pub fn original_refused(&self, id: MessageId) -> bool {
+        self.original_refused && matches!(&self.body, BodyView::Ready(of, _) if *of == id)
+    }
+
     /// The pictures the open mail's page shows, as the mail names them.
     pub fn page_picture_names(&self) -> &[String] {
         match (&self.body, &self.original) {
@@ -433,7 +439,8 @@ impl MailState {
             .map(|(src, mime, data)| (src, picture(mime, data)))
             .chain(opened.attached.into_iter().map(|(index, mime, data)| (attachment_key(index), picture(mime, data))))
             .collect();
-        self.original = opened.original.map(|page| OriginalMail {
+        self.original_refused = opened.original.as_ref().is_some_and(|page| page.refused);
+        self.original = opened.original.filter(|page| !page.refused).map(|page| OriginalMail {
             html: page.html.into(),
             pictures: page.pictures,
             links: page.links,

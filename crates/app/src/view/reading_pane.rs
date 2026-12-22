@@ -165,6 +165,7 @@ impl MailView {
             .when(count == 1 && self.move_menu, |d| d.child(self.render_move_menu(cx)))
             .when(count == 1 && self.snooze_menu, |d| d.child(self.render_snooze_menu(cx)))
             .children(self.render_thread_note(cx))
+            .children(self.render_plain_text_note(m.id))
             .child(self.render_body(m.id, cx));
         if !self.shows_page(m.id) {
             return pane.child(head);
@@ -192,5 +193,31 @@ impl MailView {
                     .child(head.pb(px(6.))),
             )
             .child(self.render_page_slot(m.id))
+    }
+
+    /// Says why a mail the user wants to see in its original look is shown as text.
+    fn render_plain_text_note(&self, id: MessageId) -> Option<gpui::Div> {
+        if self.web_maker.is_none()
+            || self.look_of(id) != crate::settings::MailLook::Original
+            || !self.state.original_refused(id)
+        {
+            return None;
+        }
+        let note = "Shown as plain text. The original look could not be shown safely.";
+        Some(
+            div()
+                .debug_selector(|| "plain-text-note".into())
+                .flex()
+                .items_center()
+                .gap_2()
+                .px(px(12.))
+                .py_2()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(Theme::input_border())
+                .text_sm()
+                .child(div().flex_none().child(icon(Icon::Warning, 16., Theme::accent())))
+                .child(div().min_w_0().child(note)),
+        )
     }
 }

@@ -65,6 +65,8 @@ pub struct OriginalPage {
     pub pictures: Vec<String>,
     /// Pre-extracted map of normalized link URL -> shown texts (anchor text and img/area alt).
     pub links: HashMap<String, Vec<String>>,
+    /// The mail's HTML could not be made safe, so there is no page to show.
+    pub refused: bool,
 }
 
 /// Per-part and total memory ceilings for decoded inline `cid:` images when opening one mail.

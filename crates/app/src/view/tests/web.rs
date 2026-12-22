@@ -7,6 +7,7 @@ use super::*;
 use crate::settings::MailLook;
 
 mod printing;
+mod refused;
 
 /// What the web views of a test were asked to do.
 #[derive(Default)]

@@ -107,9 +107,14 @@ pub fn safe_page(html: &str) -> (String, Vec<String>) {
 /// As [`safe_page`], plus a pre-extracted map of normalized link URL -> visible texts
 /// (anchor text and descendant `<img alt>` / `<area alt>`), so link hover checks are O(1).
 pub fn safe_page_with_links(html: &str) -> (String, Vec<String>, std::collections::HashMap<String, Vec<String>>) {
-    let Some((dom, pictures)) = cleaned(html, View::Original, &rule_budget::RuleBudget::new()) else {
-        return (format!("<html><head>{}</head><body></body></html>", base()), Vec::new(), Default::default());
-    };
+    page_of(html).unwrap_or_else(|| {
+        (format!("<html><head>{}</head><body></body></html>", base()), Vec::new(), Default::default())
+    })
+}
+
+/// `None` when the HTML cannot be made safe.
+fn page_of(html: &str) -> Option<(String, Vec<String>, std::collections::HashMap<String, Vec<String>>)> {
+    let (dom, pictures) = cleaned(html, View::Original, &rule_budget::RuleBudget::new())?;
     let links = extract_links_from_dom(&dom);
     let mut out = Vec::new();
     let document: SerializableHandle = dom.document.clone().into();
@@ -123,7 +128,7 @@ pub fn safe_page_with_links(html: &str) -> (String, Vec<String>, std::collection
         Some(at) => page.insert_str(at, &base()),
         None => page = format!("<html><head>{}</head><body></body></html>", base()),
     }
-    (format!("<!DOCTYPE html>{page}"), pictures, links)
+    Some((format!("<!DOCTYPE html>{page}"), pictures, links))
 }
 
 /// The web view answers an unavailable picture with a transparent pixel, so
@@ -189,9 +194,12 @@ fn missing_alt(attrs: &mut Vec<html5ever::Attribute>, missing: &std::collections
 /// bodies, so a selector in one part can never match an element in the next.
 /// Keep one copy unless the sender asked for different content on paper.
 pub(crate) fn safe_parts(parts: &[String]) -> OriginalPage {
+    let refused = || OriginalPage { refused: true, ..Default::default() };
     if let [part] = parts {
-        let (html, pictures, links) = safe_page_with_links(part);
-        return OriginalPage { html, pictures, links };
+        return match page_of(part) {
+            Some((html, pictures, links)) => OriginalPage { html, pictures, links, refused: false },
+            None => refused(),
+        };
     }
     let media = "<style>@media screen{.rustle-paper{display:none}}@media print{.rustle-screen{display:none}}</style>";
     let html = format!("<!DOCTYPE html><html><head>{}{media}</head><body>", base());
@@ -212,12 +220,19 @@ pub(crate) fn safe_parts(parts: &[String]) -> OriginalPage {
             page.html.push_str("</section>");
         }
     }
+    if page.refused {
+        // Showing the other parts alone would drop words without saying so.
+        return refused();
+    }
     page.html.push_str("</body></html>");
     page
 }
 
 fn mixed_body(html: &str, view: View, page: &mut OriginalPage, budget: &rule_budget::RuleBudget) -> String {
-    let Some((dom, pictures)) = cleaned(html, view, budget) else { return String::new() };
+    let Some((dom, pictures)) = cleaned(html, view, budget) else {
+        page.refused = true;
+        return String::new();
+    };
     for src in pictures {
         if !page.pictures.contains(&src) {
             page.pictures.push(src);
