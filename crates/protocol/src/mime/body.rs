@@ -1,6 +1,12 @@
 //! Collect all visible body parts in mail order, choosing one representation of alternatives.
 
+use std::time::{Duration, Instant};
+
 use super::{Message, MessageBody, PartKind, attachment_list, from_lines, html_lines, invite_in, plain_lines};
+
+/// A mail can hold any number of HTML parts, each read within its own limits. When reading
+/// them has taken this long, the parts that are left are not read.
+const PARTS_TIME: Duration = Duration::from_secs(6);
 
 /// The parser already separates alternatives. Its HTML list can also contain
 /// plain paragraphs, for instance after a photo in a multipart/mixed message.
@@ -10,6 +16,7 @@ pub(super) fn read(msg: &Message<'_>) -> (MessageBody, Option<Vec<String>>) {
     let mut has_html = false;
     let mut embedded = false;
     let mut cids = Vec::new();
+    let started = Instant::now();
     if msg.html_body().any(|p| matches!(p.kind(), PartKind::Html)) {
         for part in msg.html_body() {
             match part.kind() {
@@ -18,6 +25,14 @@ pub(super) fn read(msg: &Message<'_>) -> (MessageBody, Option<Vec<String>>) {
                     if html.trim().is_empty() {
                         continue;
                     }
+                    if started.elapsed() > PARTS_TIME {
+                        tracing::warn!("reading the HTML parts of a mail took too long, the rest is left out");
+                        lines.extend(plain_lines(crate::bounded::CUT_NOTE));
+                        page.push(format!("<p>{}</p>", crate::bounded::CUT_NOTE));
+                        break;
+                    }
+                    // From here on every step gets HTML within the limits.
+                    let html = crate::bounded::tame(&html);
                     let (rendered, has_picture) = html_lines(&html);
                     embedded |= has_picture;
                     // A CID alone is only a reference. Check the actual MIME bytes
