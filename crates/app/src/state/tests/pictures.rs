@@ -310,3 +310,24 @@ fn always_show_from_a_sender_does_not_trust_a_from_line_the_server_could_not_con
     // A click still shows them for this one mail.
     assert_eq!(s.always_show_pictures_from_sender(), banner(id));
 }
+
+/// Review finding: a forged From line on a domain without a DMARC rule still got its web
+/// pictures loaded by "always show pictures from this sender".
+#[test]
+fn always_show_from_a_sender_needs_a_sender_the_server_confirmed() {
+    let open = |results: &str| {
+        let (store, _, inbox, _) = store_with_mail();
+        let (mut s, id) = open_with_pictures(&store, inbox);
+        let mut raw = format!("{results}From: A <a@b.c>\r\n").into_bytes();
+        raw.extend_from_slice(WITH_PICTURES);
+        store.save_body(id, &raw).unwrap();
+        store.allow_pictures_from("a@b.c").unwrap();
+        let cmds = s.open_selected();
+        (cmds.iter().any(|c| matches!(c, Command::FetchImages { .. })), s.pictures_blocked)
+    };
+    let from = "Authentication-Results: mx.example.org;";
+    assert_eq!(open(&format!("{from} spf=softfail; dkim=none; dmarc=none\r\n")), (false, true));
+    assert_eq!(open(&format!("{from} spf=pass smtp.mailfrom=evil.example; dmarc=none\r\n")), (false, true));
+    assert_eq!(open(&format!("{from} dkim=pass header.d=b.c; dmarc=none\r\n")), (true, false));
+    assert_eq!(open(""), (true, false), "a server that checks nothing: the list still works");
+}
