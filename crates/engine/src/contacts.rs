@@ -13,7 +13,7 @@ use rustle_protocol::contacts::{RemoteContact, parse_vcard};
 use rustle_protocol::graph::{GRAPH_BASE, GraphClient};
 use rustle_protocol::people::{PEOPLE_BASE, PeopleClient};
 use rustle_storage::Store;
-use tracing::{debug, info, instrument};
+use tracing::{debug, info, instrument, warn};
 
 use crate::EngineError;
 use crate::backend::MailBackend;
@@ -50,8 +50,23 @@ pub trait ContactSession: Send + Sync {
         Ok(versions)
     }
 
-    /// The contacts with these sources from the combined listing.
-    async fn fetch_contacts(&self, sources: &[String]) -> Result<Vec<RemoteContact>, EngineError>;
+    /// The contacts with these sources from the combined listing. One that
+    /// does not come is simply not in the answer.
+    async fn fetch_contacts(&self, sources: &[String]) -> Result<FetchedContacts, EngineError>;
+}
+
+/// What a server handed over for the contacts that were asked for.
+#[derive(Debug, Default)]
+pub struct FetchedContacts {
+    pub contacts: Vec<RemoteContact>,
+    /// Sources that came, but not as one contact Rustle can read.
+    pub unreadable: Vec<String>,
+}
+
+impl From<Vec<RemoteContact>> for FetchedContacts {
+    fn from(contacts: Vec<RemoteContact>) -> Self {
+        Self { contacts, unreadable: Vec::new() }
+    }
 }
 
 /// Where to start looking for the account's address book.
@@ -112,7 +127,7 @@ impl ContactSession for CardDavSession {
         Ok(out)
     }
 
-    async fn fetch_contacts(&self, sources: &[String]) -> Result<Vec<RemoteContact>, EngineError> {
+    async fn fetch_contacts(&self, sources: &[String]) -> Result<FetchedContacts, EngineError> {
         let mut by_book: HashMap<String, Vec<String>> = HashMap::new();
         {
             let books = self.books.lock().unwrap_or_else(PoisonError::into_inner);
@@ -122,11 +137,15 @@ impl ContactSession for CardDavSession {
                 }
             }
         }
-        let mut out = Vec::new();
+        let mut out = FetchedContacts::default();
         for (book, urls) in by_book {
             for card in self.client.fetch_cards(&book, &urls).await? {
-                let (name, emails) = card.ics.as_deref().and_then(parse_vcard).ok_or_else(incomplete)?;
-                out.push(RemoteContact { source: card.url, etag: card.etag, name, emails });
+                match card.ics.as_deref().and_then(parse_vcard) {
+                    Some((name, emails)) => {
+                        out.contacts.push(RemoteContact { source: card.url, etag: card.etag, name, emails });
+                    }
+                    None => out.unreadable.push(card.url),
+                }
             }
         }
         Ok(out)
@@ -179,9 +198,9 @@ impl ContactSession for ListedContacts {
         Ok(versions)
     }
 
-    async fn fetch_contacts(&self, sources: &[String]) -> Result<Vec<RemoteContact>, EngineError> {
+    async fn fetch_contacts(&self, sources: &[String]) -> Result<FetchedContacts, EngineError> {
         let cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
-        Ok(sources.iter().filter_map(|s| cache.get(s).cloned()).collect())
+        Ok(sources.iter().filter_map(|s| cache.get(s).cloned()).collect::<Vec<_>>().into())
     }
 }
 
@@ -189,10 +208,16 @@ impl ContactSession for ListedContacts {
 pub struct ContactReport {
     pub fetched: usize,
     pub removed: usize,
+    /// Contacts left out because Rustle cannot read them; their last good copy stays.
+    pub unreadable: usize,
+    /// Contacts the server listed but did not hand over; asked again next time.
+    pub missing: usize,
 }
 
 const FAILED: &str = "contacts_failed";
 const FAILURE_RETRY_SECS: i64 = 15 * 60;
+/// Where the start of an unbroken run of rounds with missing contacts is kept.
+const MISSING_SINCE: &str = "contacts-missing-since";
 
 /// Sync the account's contacts if it is time. `Ok(None)`: not now, or the
 /// account has no address book Rustle can reach.
@@ -332,17 +357,40 @@ async fn apply_listing(
     let mut report = ContactReport::default();
     if !changed.is_empty() {
         let fetched = session.fetch_contacts(&changed).await?;
-        let mut missing: std::collections::HashSet<_> = changed.iter().map(String::as_str).collect();
-        if fetched.iter().any(|c| !missing.remove(c.source.as_str())) || !missing.is_empty() {
+        let mut waiting: std::collections::HashSet<_> = changed.iter().map(String::as_str).collect();
+        // A contact nobody asked for, or one that came twice: this answer is about another list.
+        let mut came =
+            fetched.contacts.iter().map(|c| c.source.as_str()).chain(fetched.unreadable.iter().map(String::as_str));
+        if came.any(|source| !waiting.remove(source)) {
             return Err(incomplete());
         }
-        for c in fetched {
+        for c in fetched.contacts {
             store.upsert_contact(account.id, &c.source, &c.etag, &c.name, &c.emails)?;
             report.fetched += 1;
         }
+        // One odd contact never stops the others. It keeps its last good copy
+        // and its old version, so it is asked again next time.
+        report.unreadable = fetched.unreadable.len();
+        report.missing = waiting.len();
     }
     if !complete {
         // Retry discovery sooner. Unconfirmed removals stay visible meanwhile.
+        store.set_dav_endpoint(account.id, FAILED, None, now)?;
+        return Ok(Some(report));
+    }
+    // A server that leaves listed contacts out may be showing a list it cannot
+    // back up (an address book that moved, say). So nothing is removed until
+    // they come, or until this has gone on for a week.
+    let waited = crate::calendar::waited_long_enough(store, account.id, MISSING_SINCE, report.missing > 0, now)?;
+    if report.unreadable + report.missing > 0 {
+        warn!(
+            unreadable = report.unreadable,
+            missing = report.missing,
+            fetched = report.fetched,
+            "contacts skipped; their last good copies stay"
+        );
+    }
+    if report.missing > 0 && !waited {
         store.set_dav_endpoint(account.id, FAILED, None, now)?;
         return Ok(Some(report));
     }
@@ -366,9 +414,11 @@ mod tests {
         store.upsert_contact(id, "old", "", "Ann", &["old@example.org".into()]).unwrap();
         let session = ListedContacts::new(|| Box::pin(async { Ok(Vec::new()) }));
         let missing = vec![("unavailable".into(), "c1".into())];
-        assert!(apply_listing(&store, &account, &session, missing, 1, true).await.is_err());
+        let report = apply_listing(&store, &account, &session, missing, 1, true).await.unwrap().unwrap();
+        assert_eq!((report.missing, report.fetched, report.removed), (1, 0, 0));
         assert!(store.contact_etags(id).unwrap().contains_key("old"));
         assert!(store.dav_endpoint(id, SYNCED).unwrap().is_none());
+        assert!(store.dav_endpoint(id, FAILED).unwrap().is_some(), "tried again sooner");
 
         let contact =
             RemoteContact { source: "old".into(), emails: vec!["new@example.org".into()], ..Default::default() };

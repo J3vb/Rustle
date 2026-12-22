@@ -336,3 +336,61 @@ fn page_links_do_not_repeat_signs_or_pass_the_limit() {
     assert_eq!(signs.len(), MAX_LINK_SIGNS, "{signs:?}");
     assert_eq!(signs.iter().filter(|s| **s == ScamSign::IpLink { site: "203.0.113.1".into() }).count(), 1);
 }
+
+/// Review finding: `dmarc=none` (the domain has no DMARC rule) counted as "fine" and hid a
+/// failed SPF, so a forged From line on such a domain got no warning.
+#[test]
+fn no_dmarc_rule_does_not_clear_a_failed_spf() {
+    assert!(auth_failed("mx; spf=fail; dkim=none; dmarc=none"));
+    assert!(auth_failed("mx; dmarc=permerror; spf=fail"));
+    assert!(!auth_failed("mx; spf=fail; dkim=pass; dmarc=none"), "a DKIM pass still clears it");
+    assert!(!auth_failed("mx; spf=softfail; dkim=none; dmarc=none"), "a soft fail alone is no warning");
+    assert!(!auth_failed("mx; dmarc=bestguesspass; spf=fail"), "Microsoft's pass for a domain without a rule");
+}
+
+/// Review finding: "Always show pictures from this sender" trusted any From line the
+/// server had not outright failed. It now needs a real pass, when the server checks at all.
+#[test]
+fn a_sender_is_confirmed_by_a_pass_for_its_own_domain() {
+    let unconfirmed = |results: &str| {
+        let raw = format!(
+            "Authentication-Results: mx.example.org; {results}\r\nReceived: from relay.example by mx.example.org\r\n\
+             From: News <news@allowed.example>\r\nSubject: x\r\n\r\nHi"
+        );
+        sender_unconfirmed(raw.as_bytes())
+    };
+    for confirmed in [
+        "dmarc=pass header.from=allowed.example",
+        "dmarc=bestguesspass",
+        "dkim=pass header.d=allowed.example; spf=softfail; dmarc=none",
+        "dkim=pass header.i=@mail.allowed.example",
+        "spf=pass smtp.mailfrom=bounce@send.allowed.example; dkim=none; dmarc=none",
+    ] {
+        assert!(!unconfirmed(confirmed), "{confirmed}");
+    }
+    for forged in [
+        "spf=fail; dkim=none; dmarc=none",
+        "spf=softfail smtp.mailfrom=allowed.example; dkim=none; dmarc=none",
+        "spf=none; dkim=none; dmarc=none",
+        // A pass for the forger's own domain says nothing about allowed.example.
+        "spf=pass smtp.mailfrom=evil.example; dkim=pass header.d=evil.example; dmarc=none",
+        "dkim=pass; dmarc=none",
+        "dmarc=fail; dkim=pass header.d=allowed.example",
+        // The part before the @ is the sender's to choose. Between quotes it is not a result.
+        "dkim=pass header.i=\"x header.d=allowed.example y\"@evil.example; dmarc=none",
+        "spf=pass smtp.mailfrom=\"x smtp.mailfrom=allowed.example y\"@evil.example; dmarc=none",
+        "spf=pass smtp.mailfrom=\"smtp.mailfrom=allowed.example y\"@evil.example; dmarc=none",
+    ] {
+        assert!(unconfirmed(forged), "{forged}");
+    }
+    // A server that says nothing gives nothing to go by: the From line is all there is.
+    assert!(!sender_unconfirmed(b"Received: from x by y\r\nFrom: News <news@allowed.example>\r\n\r\nHi"));
+    assert!(!sender_unconfirmed(
+        b"Authentication-Results: mx.example.org; none\r\nFrom: <news@allowed.example>\r\n\r\nHi"
+    ));
+    let opened = crate::mime::open_mail(
+        b"Authentication-Results: mx.example.org; spf=softfail; dmarc=none\r\nFrom: <news@allowed.example>\r\n\r\nHi",
+        0,
+    );
+    assert!(opened.sender_unconfirmed && opened.body.scam.is_empty(), "no warning, only no trust for pictures");
+}

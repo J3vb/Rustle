@@ -18,6 +18,8 @@ pub mod search;
 pub mod server_drafts;
 pub mod setup;
 pub mod sync;
+#[cfg(test)]
+mod test_server;
 pub mod unsubscribe;
 pub mod update;
 pub mod watch;

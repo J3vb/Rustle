@@ -351,16 +351,40 @@ impl Engine {
             }
         }
         .await;
+        // A retry runs with every calendar sync. It must end some day, and it
+        // must not repeat the message the first failure already showed.
+        let retrying = fresh.is_some();
+        let now =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        let waited_a_week = retrying && now - job.answered_at >= crate::calendar::INCOMPLETE_HOLD_SECS;
         match result {
             Ok(Some(written)) => self.finish_calendar_reply(id).then_some(written),
+            Ok(None) if waited_a_week => {
+                warn!(account = %job.account, "calendar decline given up: the calendars stayed incomplete for a week");
+                self.finish_calendar_reply(id);
+                None
+            }
             Ok(None) => None,
+            // No retry makes a read-only calendar writable.
+            Err(error) if waited_a_week || is_read_only(&error) => {
+                warn!(account = %job.account, %error, "calendar decline given up");
+                self.finish_calendar_reply(id);
+                if !retrying {
+                    self.invite_not_written(job.account, &error).await;
+                }
+                None
+            }
             Err(error) => {
                 // Keep this confirmed choice through outages and restarts so
                 // a later calendar sync can retry it.
                 if let Err(e) = cfg.store.start_calendar_reply(job.account, &job.key, id) {
                     warn!(error = %e, "could not mark the calendar decline for retry");
                 }
-                self.invite_not_written(job.account, &error).await;
+                if retrying {
+                    warn!(account = %job.account, %error, "calendar decline not written yet; will retry");
+                } else {
+                    self.invite_not_written(job.account, &error).await;
+                }
                 None
             }
         }
@@ -397,6 +421,11 @@ const OUTLOOK_CALENDAR_EVERY: Duration = Duration::from_secs(30 * 60);
 /// cheaply whether anything changed, so they are always asked.
 pub(super) fn outlook_calendar_due(outlook: bool, last: Option<Instant>, now: Instant) -> bool {
     !outlook || last.is_none_or(|t| now.saturating_duration_since(t) >= OUTLOOK_CALENDAR_EVERY)
+}
+
+/// The server refused the change because the calendar cannot be changed at all.
+fn is_read_only(error: &EngineError) -> bool {
+    matches!(error, EngineError::Server(text) if text.contains(rustle_protocol::caldav::READ_ONLY))
 }
 
 #[cfg(test)]

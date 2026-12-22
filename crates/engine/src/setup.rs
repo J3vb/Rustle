@@ -18,6 +18,27 @@ pub use attempt::SetupAttempt;
 pub const ACCOUNT_REMOVAL_WARNING: &str =
     "Removal permanently deletes local drafts and all Outbox mail, including scheduled messages.";
 
+/// Where calendars and contacts were found for an account's servers (`dav_endpoints` kinds).
+const FOUND_ENDPOINTS: [&str; 4] = ["caldav", "carddav", "contacts_failed", "contacts-synced"];
+
+/// Does a calendar address the user typed stay when the account moves from `old` to `new`?
+///
+/// That address gets the account's password. After a move to another mail server it only
+/// stays when the new servers would trust its host anyway (the same provider under another
+/// name): the new password must not go to the old provider. Another port, security or
+/// outgoing server keeps it.
+pub fn calendar_address_stays(old: &AccountConfig, new: &AccountConfig, typed: &str) -> bool {
+    let name = |host: &str| host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if name(&old.imap.host) == name(&new.imap.host) {
+        return true;
+    }
+    let trusted = crate::calendar::trusted_hosts(&Account { id: AccountId(0), config: new.clone() });
+    reqwest::Url::parse(typed)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .is_some_and(|host| rustle_protocol::caldav::host_is_trusted(&host, &trusted))
+}
+
 pub struct AccountSetup<'a> {
     pub store: &'a Store,
     pub backend: &'a dyn MailBackend,
@@ -55,6 +76,19 @@ pub fn validate(cfg: &AccountConfig, password: Option<&Secret>) -> Result<(), St
     }
     if cfg.auth == AuthKind::Password && password.is_none_or(|p| p.expose().is_empty()) {
         return Err("Enter your password.".into());
+    }
+    // The token of a browser sign-in opens the whole Google or Microsoft account. It only
+    // goes to that company's own servers, never to a server someone typed.
+    if cfg.auth == AuthKind::OAuth2 {
+        let known = rustle_accounts::preset(cfg.provider, email, "");
+        let same = |typed: &ServerConfig, own: &ServerConfig| {
+            typed.host.trim().trim_end_matches('.').eq_ignore_ascii_case(&own.host)
+        };
+        if known.auth != AuthKind::OAuth2 || !same(&cfg.imap, &known.imap) || !same(&cfg.smtp, &known.smtp) {
+            return Err("Signing in through the browser only works with the provider's own servers \
+                        (Gmail or Outlook). For another server, use a password."
+                .into());
+        }
     }
     Ok(())
 }
@@ -203,15 +237,29 @@ impl AccountSetup<'_> {
                 }
             } else {
                 // A credential-only sign-in also checks the row and advances its revision under the lock.
-                self.store.set_servers_with(account, &existing.config, &cfg.imap, &cfg.smtp, save)?;
+                // Where calendars and contacts were found goes in the same step as the servers.
+                let typed = crate::calendar::calendar_address(self.store, account)?;
+                let typed_goes = servers.is_some()
+                    && typed.as_deref().is_some_and(|t| !calendar_address_stays(&existing.config, &cfg, t));
+                let mut forget = if servers.is_some() { FOUND_ENDPOINTS.to_vec() } else { Vec::new() };
+                if typed_goes {
+                    forget.push(crate::calendar::CALDAV_MANUAL);
+                }
+                self.store.set_servers_with(account, &existing.config, &cfg.imap, &cfg.smtp, &forget, save)?;
+                if typed_goes {
+                    // Like clearing the address by hand: its calendars go too.
+                    if let Err(e) = self.store.remove_calendars_except(account, &[]) {
+                        warn!(error = %e, "could not remove the calendars of the old calendar address");
+                    }
+                    info!("the calendar address typed for the old mail server was cleared");
+                }
+            }
+            if use_google {
+                for kind in FOUND_ENDPOINTS {
+                    let _ = self.store.forget_dav_endpoint(account, kind);
+                }
             }
             if servers.is_some() || use_google {
-                // Custom host changed: forget auto-discovered DAV endpoints so they rediscover
-                // against the new host (leaving any manual caldav address untouched).
-                let _ = self.store.forget_dav_endpoint(account, "caldav");
-                let _ = self.store.forget_dav_endpoint(account, "carddav");
-                let _ = self.store.forget_dav_endpoint(account, "contacts_failed");
-                let _ = self.store.forget_dav_endpoint(account, "contacts-synced");
                 info!("account connection changed");
             }
             self.credentials.invalidate(account);

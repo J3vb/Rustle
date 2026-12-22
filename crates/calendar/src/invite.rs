@@ -105,9 +105,28 @@ fn person_line(name: &str, extra: &str, p: &Person) -> String {
     format!("{name}{extra}{cn}:mailto:{}", email.trim())
 }
 
-/// Keep whole-series answers under the existing UID. NUL is not valid in an
-/// iCalendar UID, so an individual instance cannot collide with a series.
+/// What an answer is stored under: the meeting's UID, the day for one day of a
+/// series, and the organizer. NUL is not valid in an iCalendar UID, so the
+/// parts cannot run into each other.
+///
+/// The organizer is in the key because anyone can send an invitation with a
+/// UID they know. With a huge SEQUENCE on it, the answer to that one made
+/// Rustle refuse later answers to the real organizer as out of date.
 pub fn answer_key(event: &VEvent) -> String {
+    let key = old_answer_key(event);
+    let organizer: String = event
+        .organizer
+        .iter()
+        .flat_map(|o| o.email.trim().chars())
+        .filter(|c| !c.is_control())
+        .flat_map(char::to_lowercase)
+        .collect();
+    if organizer.is_empty() { key } else { format!("{key}\0ORGANIZER:{organizer}") }
+}
+
+/// The key of Rustle 0.3.2 and older, without the organizer. Only for showing
+/// an answer that was given back then.
+pub fn old_answer_key(event: &VEvent) -> String {
     match &event.recurrence_id {
         None => event.uid.clone(),
         Some(id) => format!("{}\0{}", event.uid, time_line("RECURRENCE-ID", id)),
@@ -171,9 +190,23 @@ ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE;CN=Jo:mailto:jo@example.org\r\nEND:VEVE
         let series = read_invite(INVITE).unwrap().event;
         let mut day = series.clone();
         day.recurrence_id = day.start.clone();
-        assert_eq!(answer_key(&series), series.uid);
+        assert_eq!(old_answer_key(&series), series.uid);
         assert_ne!(answer_key(&day), answer_key(&series));
-        assert!(answer_key(&day).ends_with("RECURRENCE-ID:20261214T090000Z"));
+        assert!(old_answer_key(&day).ends_with("RECURRENCE-ID:20261214T090000Z"));
+        assert!(answer_key(&day).starts_with(&old_answer_key(&day)));
+    }
+
+    /// Review of 22 December 2026, C11: the same UID from another organizer is another answer.
+    #[test]
+    fn the_organizer_is_part_of_the_answer_key() {
+        let real = read_invite(INVITE).unwrap().event;
+        assert_eq!(answer_key(&real), format!("{}\0ORGANIZER:ann@example.org", real.uid));
+        let forged = read_invite(&INVITE.replace("ann@example.org", "Eve@Example.NET")).unwrap().event;
+        assert_eq!(forged.uid, real.uid);
+        assert_eq!(answer_key(&forged), format!("{}\0ORGANIZER:eve@example.net", real.uid));
+        let mut nobody = real.clone();
+        nobody.organizer = None;
+        assert_eq!(answer_key(&nobody), real.uid);
     }
 
     fn now() -> DateTime<Utc> {

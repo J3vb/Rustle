@@ -90,7 +90,7 @@ Above an open mail sits one row of buttons, each with an icon, in three groups: 
 
 ## Mail rules
 
-Rules sort new mail in the Inbox by themselves. Right-click a mail and pick **Make a rule…** (the sender is filled in), or right-click an account and pick **Mail rules…**. A rule says: if the sender, the receiver or the subject has some text, then mark it read, flag it, move it to Trash or move it to a folder. Upper and lower case do not matter. Rules run top to bottom after each sync; a rule that moves a mail is the last one for that mail. Mail a rule moves away or marks read gives no new-mail notice. **Run on Inbox now** runs the rules on what is already in the Inbox. **Turn off** keeps a rule without using it. A rule that moves to a folder goes away when that folder is deleted.
+Rules sort new mail in the Inbox by themselves. Right-click a mail and pick **Make a rule…** (the sender is filled in), or right-click an account and pick **Mail rules…**. A rule says: if the sender, the receiver or the subject has some text, then mark it read, flag it, move it to Trash or move it to a folder. Upper and lower case do not matter. Rules run top to bottom after each sync; a rule that moves a mail is the last one for that mail. When a move cannot be done right now (the connection broke off, or the server said no), the mail stays in the Inbox and no later rule touches it. Rustle tries the rule again at its next looks at the Inbox, three times in all. If it still does not work, you get the normal new-mail notice for that mail. Mail a rule moves away or marks read gives no new-mail notice. **Run on Inbox now** runs the rules on what is already in the Inbox. **Turn off** keeps a rule without using it. A rule that moves to a folder goes away when that folder is deleted.
 
 If Rustle is recovering a folder after an interrupted deletion, rules targeting that folder wait until the destination is known again. When a server cannot tell a message moved back to the Inbox apart from a new delivery, Rustle skips automatic rules for both copies. You may see a notification for each. You can still run the rules manually.
 
@@ -138,9 +138,9 @@ Rustle retries a timeout during sign-in. If the connection breaks during deliver
 
 **Web calendars** (public holidays, a club's matches): click **+ Subscribe to a web calendar…** under the calendar list and paste the link (`https://…` or `webcal://…`, usually ending in `.ics`). Rustle downloads it once to check it is a calendar, then again every six hours. It is read-only: its events can be looked at but not changed, and new events never go there. Plain `http://` links are refused, because anyone on the way could change them. The **✕** next to a web calendar removes it. A web calendar is kept with a mail account; with more than one account the dialog asks which. No password is ever sent to a web calendar link.
 
-If a CalDAV server sends an appointment with a missing or unreadable start time, Rustle keeps the last good local copy of that calendar and tries again on the next sync. Other calendars can still update.
+If a calendar server sends an appointment Rustle cannot read (a missing start time, an impossible date or repeat rule), Rustle skips that one appointment and keeps its last good copy. The rest of the calendar still updates. The same goes for one unreadable event in a web calendar and one unreadable contact in an address book.
 
-**Calendars on another server than your mail** (for example iCloud): open the account (the gear next to its name), type the address in **Calendar address** and press **Save calendar address**. For iCloud that is `caldav.icloud.com`, with an app-specific password from appleid.apple.com as the account password. The address must use https, because your password goes there. Rustle looks for your calendars there at once. Empty the field and save to let Rustle find the server itself again. Gmail and Outlook calendars always come from Google and Microsoft, so those accounts have no such field.
+**Calendars on another server than your mail** (for example iCloud): open the account (the gear next to its name), type the address in **Calendar address** and press **Save calendar address**. For iCloud that is `caldav.icloud.com`, with an app-specific password from appleid.apple.com as the account password. The address must use https, because your password goes there. Rustle looks for your calendars there at once. Empty the field and save to let Rustle find the server itself again. When you move the account to the mail server of another provider, Rustle clears this address with its calendars, so your new password is not sent to the old provider: type it again if it is still right. Gmail and Outlook calendars always come from Google and Microsoft, so those accounts have no such field.
 
 ## Tasks
 
@@ -219,6 +219,7 @@ Good to know:
 
 - A mail that is plain text has no switch: there is only one way to show it.
 - The page can do nothing by itself. Scripts are taken out, it cannot load anything from the internet, and a click on a link goes to Rustle, which opens it in your browser.
+- A few rarely used parts of a web page are left out, because they can hide things from Rustle's checks: formulas written as MathML, pop-up boxes that lie on top of the page, and some very old tags.
 - Pictures from the web follow the same rule as in the clean view (see below). Tracking pixels are never loaded.
 - The page follows the text size of the window and the mail zoom (Ctrl and + / -). Your font and line spacing only count in the clean view.
 - After a click inside the page, the keys (Delete, arrows, R) work again once you click in the message list.

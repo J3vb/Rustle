@@ -2,6 +2,7 @@
 
 mod answer;
 mod bounded;
+pub mod bounded_xml;
 pub mod caldav;
 pub mod contacts;
 pub mod graph;

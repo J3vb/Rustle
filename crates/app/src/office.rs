@@ -5,7 +5,8 @@
 
 use std::io::{Cursor, Read};
 
-use roxmltree::{Document, Node, ParsingOptions};
+use roxmltree::{Document, Node};
+use rustle_protocol::bounded_xml::{self, XmlError};
 
 mod spreadsheet;
 
@@ -77,11 +78,13 @@ fn part(zip: &mut Zip, name: &str) -> Result<Option<String>, String> {
 }
 
 fn xml(text: &str) -> Result<Document<'_>, String> {
-    // roxmltree refuses DTDs, so no entity tricks (billion laughs, outside files).
-    let options = ParsingOptions { nodes_limit: MAX_NODES, ..ParsingOptions::default() };
-    Document::parse_with_options(text, options).map_err(|e| match e {
-        roxmltree::Error::NodesLimitReached => "too big for a preview".to_string(),
-        _ => "the file is damaged".to_string(),
+    // The reader refuses DTDs, so no entity tricks (billion laughs, outside files), and
+    // XML that would cost it too much memory is refused before it starts.
+    bounded_xml::read(text, MAX_NODES).map_err(|e| match e {
+        XmlError::TooCostly | XmlError::Unreadable(roxmltree::Error::NodesLimitReached) => {
+            "too big for a preview".to_string()
+        }
+        XmlError::Unreadable(_) => "the file is damaged".to_string(),
     })
 }
 
@@ -425,6 +428,23 @@ pub mod tests {
             Some("too big for a preview")
         );
         assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+    }
+
+    /// Review finding A7: 1 MB of XML with 4000 namespace prefixes in use and 60,000 small
+    /// elements that each add one took half a gigabyte to read; 8 MB ends Rustle.
+    #[test]
+    fn a_file_that_asks_for_gigabytes_of_namespace_copies_gets_no_preview() {
+        let level = |l: usize| (0..200).map(|i| format!(" xmlns:p{l}x{i}=\"u\"")).collect::<String>();
+        let open: String = (0..20).map(|l| format!("<l{}>", level(l))).collect();
+        let doc = format!(
+            "<w:document {W}><w:body>{open}{}{}</w:body></w:document>",
+            "<a xmlns:b=\"c\"/>".repeat(2000),
+            "</l>".repeat(20)
+        );
+        assert_eq!(
+            preview(&zip_of(&[("word/document.xml", &doc)]), Kind::Word).err().as_deref(),
+            Some("too big for a preview")
+        );
     }
 
     #[test]
