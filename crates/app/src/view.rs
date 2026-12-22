@@ -559,9 +559,12 @@ impl MailView {
         let (state, last_folder, can_save) = match only {
             Some(message) => (MailState::single(store.clone(), message), None, false),
             None => {
-                let (FolderPrefs { collapsed, order, last_folder, hidden }, can_save) =
+                let (FolderPrefs { collapsed, order, last_folder, hidden, colours }, can_save) =
                     FolderPrefs::load(&store, layout_file.0.as_deref());
-                (MailState::arranged(store.clone(), collapsed, order, hidden), last_folder, can_save)
+                contacts.update(cx, |c, cx| c.set_colours(colours.clone(), cx));
+                let mut state = MailState::arranged(store.clone(), collapsed, order, hidden);
+                state.colours = colours;
+                (state, last_folder, can_save)
             }
         };
         Self {

@@ -8,6 +8,7 @@ use std::cell::Cell;
 
 use gpui::{Hsla, Rems, WindowAppearance, rems, rgb};
 
+use crate::account_colour::AccountColour;
 use crate::settings::Appearance;
 
 pub struct Theme;
@@ -141,11 +142,36 @@ impl Theme {
         pick(DARK[index % DARK.len()], LIGHT[index % LIGHT.len()])
     }
 
-    /// The colour of an account in the folder list: its envelope and its name.
-    pub fn account_tint(index: usize) -> Hsla {
-        const DARK: [u32; 6] = [0xE0B44C, 0x6CA6F0, 0x5CC6B4, 0xB48CF0, 0xF28B82, 0x6CC79A];
-        const LIGHT: [u32; 6] = [0x9A7210, 0x2F68B8, 0x16806F, 0x7650C0, 0xC23B30, 0x2C8456];
-        pick(DARK[index % DARK.len()], LIGHT[index % LIGHT.len()])
+    /// The colour of a mail account: its envelope, its name and its label in All inboxes.
+    pub fn account_tint(colour: AccountColour) -> Hsla {
+        let (dark, light) = match colour {
+            AccountColour::Amber => (0xE0B44C, 0x80600C),
+            AccountColour::Orange => (0xE8914F, 0xA34E12),
+            AccountColour::Red => (0xF28B82, 0xB5332A),
+            AccountColour::Pink => (0xEE8FC0, 0xA8336F),
+            AccountColour::Purple => (0xB48CF0, 0x6C45B5),
+            AccountColour::Blue => (0x6CA6F0, 0x275CA6),
+            AccountColour::Sky => (0x64C3E8, 0x0C6685),
+            AccountColour::Teal => (0x5CC6B4, 0x0F6C5E),
+            AccountColour::Green => (0x6CC79A, 0x226E46),
+            AccountColour::Grey => (0xA9B0BB, 0x525A66),
+        };
+        pick(dark, light)
+    }
+
+    /// Soft fills in an account's colour: its name line in the folder list, the
+    /// same under the mouse, the folders below it, and its mail in All inboxes.
+    pub fn account_head(colour: AccountColour) -> Hsla {
+        Self::account_tint(colour).alpha(0.18)
+    }
+    pub fn account_head_hover(colour: AccountColour) -> Hsla {
+        Self::account_tint(colour).alpha(0.28)
+    }
+    pub fn account_block(colour: AccountColour) -> Hsla {
+        Self::account_tint(colour).alpha(0.07)
+    }
+    pub fn account_row(colour: AccountColour) -> Hsla {
+        Self::account_tint(colour).alpha(0.09)
     }
 
     /// The square with a person's initials on the contacts screen.
@@ -192,6 +218,13 @@ mod tests {
         (x.max(y) + 0.05) / (x.min(y) + 0.05)
     }
 
+    /// A see-through colour as it looks on a ground.
+    fn over(fill: Hsla, ground: Hsla) -> Hsla {
+        let (f, g) = (fill.to_rgb(), ground.to_rgb());
+        let mix = |f_: f32, g_: f32| f_ * f.a + g_ * (1. - f.a);
+        gpui::Rgba { r: mix(f.r, g.r), g: mix(f.g, g.g), b: mix(f.b, g.b), a: 1. }.into()
+    }
+
     #[test]
     fn both_looks_keep_text_readable() {
         for light in [false, true] {
@@ -205,8 +238,16 @@ mod tests {
             }
             assert!(contrast(Theme::scam_text(), Theme::scam_bg()) >= 7., "scam text, light={light}");
             assert!(contrast(Theme::error(), Theme::scam_bg()) >= 4.5, "scam title, light={light}");
-            for i in 0..6 {
-                assert!(contrast(Theme::account_tint(i), Theme::sidebar()) >= 3., "account {i}, light={light}");
+            for c in AccountColour::ALL {
+                let tint = Theme::account_tint(c);
+                let head = over(Theme::account_head(c), Theme::sidebar());
+                let row = over(Theme::account_row(c), Theme::bg());
+                let block = over(Theme::account_block(c), Theme::sidebar());
+                assert!(contrast(tint, head) >= 3., "{c:?} name, light={light}");
+                assert!(contrast(Theme::bg(), tint) >= 4.5, "{c:?} label in All inboxes, light={light}");
+                assert!(contrast(Theme::text_read(), row) >= 4.5, "{c:?} read mail, light={light}");
+                assert!(contrast(Theme::muted(), row) >= 3., "{c:?} muted on a row, light={light}");
+                assert!(contrast(Theme::text(), block) >= 7., "{c:?} folders, light={light}");
             }
         }
         set_light(false);

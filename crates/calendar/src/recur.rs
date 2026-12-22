@@ -1,6 +1,7 @@
 //! Turn events (repeating or not) into the concrete times they happen.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use chrono::{DateTime, Duration, NaiveDateTime, NaiveTime, Offset, TimeZone, Utc};
 use rrule::Tz as RTz;
@@ -10,8 +11,11 @@ use crate::ics::{Alarm, EventTime, VEvent};
 
 #[path = "recur_interval.rs"]
 mod interval;
+#[path = "recur_round.rs"]
+mod round;
 
 use interval::RepeatRule;
+use round::Round;
 
 /// The time zone the calendar is shown in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -661,9 +665,10 @@ fn expand_selected(
     selection: Selection,
 ) -> Expansion {
     let overrides = Overrides::collect(events);
+    let round = Round::new(selection);
     let mut truncated = false;
     let mut out = Vec::new();
-    for ev in events {
+    'events: for ev in events {
         if ev.cancelled {
             continue;
         }
@@ -684,7 +689,12 @@ fn expand_selected(
         let starts: Vec<DateTime<RTz>> = match (&ev.rrule, &ev.recurrence_id) {
             (Some(rule), None) => {
                 let windows = overrides.repeat_windows(frame, ev, length, (from, to), zone, selection);
-                match repeat(ev, rule, start_f, frame, &windows, &periods, selection) {
+                // The repeat library is not ours. If it trips over a rule, that event shows
+                // its first time only, and the calendar and the program go on.
+                let found =
+                    catch_unwind(AssertUnwindSafe(|| repeat(ev, rule, start_f, frame, &windows, &periods, &round)))
+                        .unwrap_or_else(|_| Err("working out the repeat rule failed".to_string()));
+                match found {
                     Ok((dates, limited)) => {
                         truncated |= limited;
                         dates
@@ -757,6 +767,14 @@ fn expand_selected(
                 shown_start >= from && shown_start < to
             };
             if overlaps {
+                let days = shown_end.max(shown_start).min(to).signed_duration_since(shown_start.max(from)).num_days();
+                let days = usize::try_from(days).unwrap_or(0) + 1;
+                let text = eff_ev.uid.len() + eff_ev.summary.len() + eff_ev.location.len() + eff_ev.description.len();
+                if !Round::take(&round.text, (text + size_of::<Occurrence>()).saturating_mul(days)) {
+                    debug!(shown = out.len(), "too much event text for one calendar view: the rest is left out");
+                    truncated = true;
+                    break 'events;
+                }
                 let repeats = ev.rrule.is_some() || !ev.rdates.is_empty();
                 let local_days = eff_ev.local_day_alarms;
                 let mut alarms: Vec<_> = eff_ev
@@ -803,8 +821,9 @@ fn repeat(
     frame: Frame,
     windows: &[(DateTime<RTz>, DateTime<RTz>)],
     periods: &HashMap<DateTime<RTz>, DateTime<RTz>>,
-    selection: Selection,
+    round: &Round,
 ) -> Result<(Vec<DateTime<RTz>>, bool), String> {
+    let selection = round.selection;
     let rule = RepeatRule::parse(rule, frame)?;
     let exdates: HashSet<DateTime<RTz>> = ev.exdates.iter().map(|d| in_frame(d, frame)).collect();
     let Some(max_before) = windows.iter().map(|&(_, b)| b).max() else {
@@ -814,11 +833,16 @@ fn repeat(
     // Each inverse-shifted window keeps its own quota. A long explicit PERIOD never
     // expands the rule's lookback or spends the quota needed for ordinary occurrences.
     let mut explicit_slots: Vec<_> = windows.iter().map(|&(a, b)| selection.limit(b - a)).collect();
-    let (mut dates, mut truncated) = rule.dates(start, windows, rule_before, selection, &exdates)?;
+    let (mut dates, mut truncated) = rule.dates(start, windows, rule_before, round, &exdates)?;
 
     // UNTIL limits RRULE only. Check each RDATE with its own end, including periods
     // starting before all regular windows. The final overlap check also applies overrides.
     for d in ev.rdates.iter().take(MAX_STEPS) {
+        // Each extra date is held against every window.
+        if !Round::take(&round.steps, windows.len()) {
+            truncated = true;
+            break;
+        }
         let dt = in_frame(d, frame);
         if exdates.contains(&dt) || dates.contains(&dt) {
             continue;
@@ -840,8 +864,9 @@ fn rule_dates(
     iter: impl Iterator<Item = DateTime<RTz>>,
     windows: &[(DateTime<RTz>, DateTime<RTz>)],
     until: DateTime<RTz>,
-    selection: Selection,
+    round: &Round,
 ) -> (BTreeSet<DateTime<RTz>>, bool) {
+    let selection = round.selection;
     let first = windows.iter().map(|&(a, _)| a).min().unwrap_or(until);
     let first_only = match windows {
         [(a, b)] if selection != Selection::Grid => Some(selection.limit(*b - *a)),
@@ -849,12 +874,16 @@ fn rule_dates(
         _ => None,
     };
     let mut candidates = Vec::new();
-    let mut truncated = false;
-    for (index, dt) in iter.take(MAX_STEPS).enumerate() {
+    // What this event may take: its own limit, or less when the calendar's is nearly used up.
+    let allowed = MAX_STEPS.min(round.steps.get());
+    let mut truncated = allowed == 0;
+    let mut taken = 0;
+    for (index, dt) in iter.take(allowed).enumerate() {
+        taken = index + 1;
         if dt > until {
             break;
         }
-        if index + 1 == MAX_STEPS && dt < until {
+        if index + 1 == allowed && dt < until {
             truncated = true;
         }
         if dt >= first {
@@ -865,6 +894,7 @@ fn rule_dates(
             candidates.push(dt);
         }
     }
+    round.steps.set(round.steps.get().saturating_sub(taken));
     candidates.sort_unstable();
     candidates.dedup();
     let mut dates = BTreeSet::new();
@@ -930,17 +960,17 @@ fn parse_until(value: &str, frame: Frame) -> Option<DateTime<RTz>> {
         Frame::Real(z) => RTz::Tz(z),
     };
     if value.len() == 8 {
-        let d = chrono::NaiveDate::parse_from_str(value, "%Y%m%d").ok()?;
+        let d = crate::ics::plain_date(value)?;
         return Some(resolve_local_in_zone(d.and_time(NaiveTime::from_hms_opt(23, 59, 59)?), rz));
     }
     if let Some(utc) = value.strip_suffix(['Z', 'z']) {
-        let t = NaiveDateTime::parse_from_str(utc, "%Y%m%dT%H%M%S").ok()?;
+        let t = crate::ics::plain_date_time(utc)?;
         return Some(match frame {
             Frame::Clock => rz.from_utc_datetime(&t),
             Frame::Real(_) => Utc.from_utc_datetime(&t).with_timezone(&rz),
         });
     }
-    let t = NaiveDateTime::parse_from_str(value, "%Y%m%dT%H%M%S").ok()?;
+    let t = crate::ics::plain_date_time(value)?;
     Some(resolve_local_in_zone(t, rz))
 }
 

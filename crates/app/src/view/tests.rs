@@ -442,6 +442,7 @@ fn asked(view: &gpui::Entity<MailView>, cx: &mut VisualTestContext) -> Option<Fo
 }
 
 mod a11y;
+mod account_colours;
 mod account_dialog;
 mod accounts;
 mod actions;

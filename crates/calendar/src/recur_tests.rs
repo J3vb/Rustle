@@ -432,7 +432,8 @@ RRULE:FREQ=MINUTELY\nRDATE:20261203T003030Z\nEND:VEVENT");
     let day = |d: u32, h: u32, m: u32| start_f + (at(2026, 12, d, h, m) - at(2026, 12, 1, 0, 0));
     let windows = [(day(1, 0, 0), day(1, 23, 59)), (day(3, 0, 0), day(3, 1, 0))];
     let rule = ev.rrule.as_deref().unwrap();
-    let (found, limited) = repeat(ev, rule, start_f, frame, &windows, &HashMap::new(), Selection::Grid).unwrap();
+    let (found, limited) =
+        repeat(ev, rule, start_f, frame, &windows, &HashMap::new(), &Round::new(Selection::Grid)).unwrap();
     assert!(limited);
     assert_eq!(found.iter().filter(|t| **t <= windows[0].1).count(), BASE_WINDOW_LIMIT);
     assert_eq!(found.iter().filter(|t| **t >= windows[1].0).count(), 62, "the later window still gets its times");

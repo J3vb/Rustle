@@ -11,6 +11,68 @@ use super::{AccountForm, FormEvent, GMAIL_APP_PASSWORDS, Mode};
 use crate::theme::{Theme, scaled};
 
 impl AccountForm {
+    /// Show the signature that is stored for this account.
+    pub fn set_signature(&mut self, text: String, cx: &mut Context<Self>) {
+        self.signature.update(cx, |a, cx| a.set_text(text, 0, cx));
+        self.signature_saved = false;
+    }
+
+    pub fn signature_text(&self, cx: &App) -> String {
+        self.signature.read(cx).text().to_string()
+    }
+
+    pub(super) fn save_signature(&mut self, cx: &mut Context<Self>) {
+        let Mode::Existing { account, .. } = self.mode else { return };
+        let text = self.signature_text(cx).trim().to_string();
+        cx.emit(FormEvent::SaveSignature { account, text });
+    }
+
+    /// The view stored the signature.
+    pub fn signature_was_saved(&mut self, cx: &mut Context<Self>) {
+        self.signature_saved = true;
+        cx.notify();
+    }
+
+    /// Show the calendar address that is stored for this account.
+    pub fn set_calendar_address(&mut self, text: String, cx: &mut Context<Self>) {
+        self.calendar_stored = text.clone();
+        self.calendar_address.update(cx, |i, cx| i.set_text(text, cx));
+        self.calendar_saved = false;
+        self.calendar_error = None;
+    }
+
+    /// Reading the stored address failed: say so and offer no Save.
+    pub fn calendar_address_unreadable(&mut self, error: String, cx: &mut Context<Self>) {
+        self.calendar_unreadable = true;
+        self.calendar_saved = false;
+        self.calendar_error = Some(error);
+        cx.notify();
+    }
+
+    pub(super) fn save_calendar_address(&mut self, cx: &mut Context<Self>) {
+        let Mode::Existing { account, .. } = self.mode else { return };
+        if self.calendar_unreadable {
+            return;
+        }
+        let text = self.calendar_address.read(cx).text().to_string();
+        cx.emit(FormEvent::SaveCalendarAddress { account, text });
+    }
+
+    /// The view stored the address (as cleaned up) or refused it.
+    pub fn calendar_address_result(&mut self, result: Result<Option<String>, String>, cx: &mut Context<Self>) {
+        match result {
+            Ok(url) => {
+                self.set_calendar_address(url.unwrap_or_default(), cx);
+                self.calendar_saved = true;
+            }
+            Err(e) => {
+                self.calendar_saved = false;
+                self.calendar_error = Some(e);
+            }
+        }
+        cx.notify();
+    }
+
     pub fn password_focus(&self, cx: &App) -> FocusHandle {
         self.password.read(cx).focus_handle(cx)
     }
@@ -162,6 +224,7 @@ impl AccountForm {
                     )
                 }),
         ));
+        body = self.render_colour(body, cx);
         if self.servers_editable() {
             body = body
                 .child(

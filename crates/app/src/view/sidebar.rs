@@ -8,6 +8,7 @@ use gpui::{Context, FontWeight, MouseButton, Render, ScrollStrategy, SharedStrin
 use rustle_domain::{AccountId, FolderId, FolderRole};
 
 use super::{DraggedMessage, MailView, MenuAbout};
+use crate::account_colour::AccountColour;
 use crate::account_form::Mode;
 use crate::compose_logic::ComposeKind;
 use crate::folder_prefs::FolderPrefs;
@@ -146,6 +147,7 @@ impl MailView {
             order: self.state.order.clone(),
             last_folder: self.last_folder.clone(),
             hidden: self.state.hidden.clone(),
+            colours: self.state.colours.clone(),
         };
         match prefs.save(self.state.store()) {
             Ok(()) => self.folder_list_save = FolderListSave::Saved,
@@ -231,8 +233,15 @@ impl MailView {
 
     /// An account keeps its colour when accounts are added, removed or put in another order.
     pub(super) fn account_tint(&self, account: AccountId) -> gpui::Hsla {
+        Theme::account_tint(self.account_colour(account))
+    }
+
+    pub(super) fn account_colour(&self, account: AccountId) -> AccountColour {
         let older = self.state.accounts.iter().filter(|t| t.account.id.0 < account.0).count();
-        Theme::account_tint(older)
+        match self.state.accounts.iter().find(|t| t.account.id == account) {
+            Some(t) => self.state.colours.of(&t.account.config.email, older),
+            None => AccountColour::standard(older),
+        }
     }
 
     /// The "All inboxes" row above the accounts: the Inbox of every account in one list.
@@ -335,7 +344,8 @@ impl MailView {
             let account_id = tree.account.id;
             let email = tree.account.config.email.as_str();
             let closed = self.state.collapsed.account_closed(email);
-            let tint = self.account_tint(account_id);
+            let colour = self.account_colour(account_id);
+            let tint = Theme::account_tint(colour);
             let syncing = self.state.is_syncing(account_id);
             col = col.child(
                 div()
@@ -351,7 +361,8 @@ impl MailView {
                     .rounded(px(5.))
                     .when(ix > 0, |d| d.mt(px(4.)))
                     .cursor_pointer()
-                    .hover(|s| s.bg(Theme::hover()))
+                    .bg(Theme::account_head(colour))
+                    .hover(|s| s.bg(Theme::account_head_hover(colour)))
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_account(account_id, cx)))
                     // An account dragged over another one: an orange line shows where it will land.
                     .drag_over::<DraggedAccount>(move |s, d, _, _| {
@@ -437,6 +448,8 @@ impl MailView {
                 continue;
             }
             let reveal = self.state.reveals_hidden(account_id);
+            // The folders sit on a faint fill of the account's colour.
+            let mut block = div().flex().flex_col().flex_none().rounded_b(px(5.)).bg(Theme::account_block(colour));
             for line in folder_lines(email, &tree.folders, &self.state.collapsed, &self.state.hidden, reveal) {
                 let f = line.folder;
                 let id = f.id;
@@ -447,7 +460,7 @@ impl MailView {
                 let (home, place) = (line.home.to_string(), line.place);
                 let dragged =
                     DraggedFolder { id, account: account_id, home: home.clone(), place, name: f.display_name().into() };
-                col = col.child(
+                block = block.child(
                     div()
                         .id(("folder", id.0 as u64))
                         .debug_selector(|| format!("folder-{}", f.path))
@@ -541,6 +554,7 @@ impl MailView {
                         }),
                 );
             }
+            col = col.child(block);
         }
         col.children(self.render_saved_searches(cx)).child(
             div()

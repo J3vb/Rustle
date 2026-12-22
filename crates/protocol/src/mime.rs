@@ -3,25 +3,40 @@
 
 use std::collections::HashMap;
 
-use html2text::config::ImageRenderMode;
-use html2text::render::RichAnnotation;
 use mail_parser::{Message, MessageParser, MessagePart, PartKind};
-use rustle_domain::{Address, AttachmentInfo, BodyImage, BodyLine, MessageBody, OutgoingAttachment, Span};
+use rustle_domain::{Address, AttachmentInfo, BodyLine, MessageBody, OutgoingAttachment};
 
 mod body;
 mod file;
+mod html;
 mod text;
 pub use file::{AttachmentSource, eml_as_text, every_file_part, shown_name};
-use text::{clean, plain_lines, push_span, strip_prefixes, tidy};
-
-/// Wide enough that html2text never wraps: the reading pane wraps to its own width.
-const NO_WRAP: usize = 4000;
+use html::html_lines;
+use text::{plain_lines, tidy};
 
 /// Parse a full message. Never fails: unreadable input gives the raw bytes as text.
 pub fn parse_body(raw: &[u8]) -> MessageBody {
-    match MessageParser::default().parse(raw) {
+    let read = || match MessageParser::default().parse(raw) {
         Some(msg) => with_header_checks(raw, &msg, body_of(&msg)),
         None => unreadable(raw),
+    };
+    guarded(raw, read, |body| body)
+}
+
+/// Shown in place of a mail that could not be read at all.
+const NOT_READ: &str = "[Rustle could not read this mail.]";
+
+/// Runs the reading of one mail. A panic in it (a library that trips over the mail) is
+/// caught here: the mail is shown as one line that says so, and the program goes on.
+fn guarded<T>(raw: &[u8], read: impl FnOnce() -> T, instead: impl FnOnce(MessageBody) -> T) -> T {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)) {
+        Ok(out) => out,
+        Err(_) => {
+            tracing::error!(bytes = raw.len(), "reading a mail failed, showing a note in its place");
+            let span = rustle_domain::Span { text: NOT_READ.to_string(), ..Default::default() };
+            let line = BodyLine { spans: vec![span], ..Default::default() };
+            instead(MessageBody { text: NOT_READ.to_string(), lines: vec![line], ..Default::default() })
+        }
     }
 }
 
@@ -60,6 +75,10 @@ const MAX_PREVIEW_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 /// Everything the reading pane needs from a message, with one pass over it.
 /// Attached pictures over `preview_limit` bytes are left out.
 pub fn open_mail(raw: &[u8], preview_limit: usize) -> OpenedMail {
+    guarded(raw, || opened(raw, preview_limit), |body| OpenedMail { body, ..OpenedMail::default() })
+}
+
+fn opened(raw: &[u8], preview_limit: usize) -> OpenedMail {
     let Some(msg) = MessageParser::default().parse(raw) else {
         return OpenedMail { body: unreadable(raw), ..OpenedMail::default() };
     };
@@ -307,85 +326,6 @@ fn attachment_list(msg: &Message<'_>) -> Vec<AttachmentInfo> {
         .collect()
 }
 
-/// Stands in for a picture without alt text, so it still reaches us.
-const NO_ALT: &str = "\u{FFFC}";
-
-fn html_lines(html: &str) -> (Vec<BodyLine>, bool) {
-    let images = crate::original::image_info(html);
-    // "1 | Soup | €4.50" in three table cells reads as one line, not three.
-    let joined = crate::rows::join_short_rows(html);
-    let html = match &joined {
-        Some((with_rows, rows)) => {
-            tracing::debug!(rows, "short table rows put on one line");
-            with_rows.as_str()
-        }
-        None => html,
-    };
-    let lines = html2text::config::rich()
-        .use_doc_css()
-        .empty_img_mode(ImageRenderMode::Replace(NO_ALT))
-        .raw_mode(true)
-        .no_link_wrapping()
-        .link_footnotes(false)
-        .lines_from_read(html.as_bytes(), NO_WRAP);
-    let lines = match lines {
-        Ok(l) => l,
-        Err(e) => {
-            tracing::warn!(error = %e, "could not convert HTML, showing it as text");
-            return (plain_lines(html), images.embedded);
-        }
-    };
-    let mut out = Vec::new();
-    for line in &lines {
-        let mut spans: Vec<Span> = Vec::new();
-        let mut quote_of_line = None;
-        for ts in line.tagged_strings() {
-            let link = ts.tag.iter().find_map(|a| match a {
-                RichAnnotation::Link(u) => Some(u.clone()).filter(|u| is_web_link(u)),
-                _ => None,
-            });
-            let image = ts.tag.iter().find_map(|a| match a {
-                RichAnnotation::Image(src) => Some(src.trim().to_string()),
-                _ => None,
-            });
-            if let Some(src) = image {
-                // A picture ends the text before it and gets a line of its own.
-                if !spans.is_empty() {
-                    let l = strip_prefixes(std::mem::take(&mut spans));
-                    quote_of_line.get_or_insert(l.quote);
-                    out.push(l);
-                }
-                if is_shown_image(&src) && !images.hidden.contains(&src) {
-                    let alt = clean(&ts.s).replace(NO_ALT, "").trim().to_string();
-                    out.push(BodyLine {
-                        quote: quote_of_line.unwrap_or(0),
-                        image: Some(BodyImage { src, alt, link }),
-                        ..Default::default()
-                    });
-                }
-                continue;
-            }
-            let text = clean(&ts.s).replace(NO_ALT, "");
-            if text.is_empty() {
-                continue;
-            }
-            push_span(
-                &mut spans,
-                Span {
-                    text,
-                    bold: ts.tag.iter().any(|a| matches!(a, RichAnnotation::Strong)),
-                    italic: ts.tag.iter().any(|a| matches!(a, RichAnnotation::Emphasis)),
-                    link,
-                },
-            );
-        }
-        if !spans.is_empty() || quote_of_line.is_none() {
-            out.push(strip_prefixes(spans));
-        }
-    }
-    (out, images.embedded)
-}
-
 fn is_shown_image(src: &str) -> bool {
     let s = src.to_ascii_lowercase();
     s.starts_with("cid:") || s.starts_with("https://") || s.starts_with("http://")
@@ -543,6 +483,18 @@ pub fn thread_info(raw: &[u8]) -> ThreadInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review 22 Dec 2026 (A1): a panic while reading a mail ended the whole program,
+    /// and did so again at every start. Now that one mail shows a note in its place.
+    #[test]
+    fn a_panic_while_reading_a_mail_becomes_a_note_in_that_mail() {
+        let body = guarded(b"raw", || -> MessageBody { panic!("a library tripped over the mail") }, |body| body);
+        assert_eq!(body.text, NOT_READ);
+        assert_eq!(body.lines.len(), 1);
+        assert_eq!(body.lines[0].spans[0].text, NOT_READ);
+        let fine = guarded(b"raw", || 7, |_| 0);
+        assert_eq!(fine, 7, "a mail that reads fine is passed on as it is");
+    }
 
     #[test]
     fn a_mail_file_reads_as_text() {
@@ -716,7 +668,7 @@ Content-Type: multipart/mixed; boundary=\"XX\"\r\n\r\n\
         std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)).unwrap()
     }
 
-    fn images(b: &MessageBody) -> Vec<&BodyImage> {
+    fn images(b: &MessageBody) -> Vec<&rustle_domain::BodyImage> {
         b.lines.iter().filter_map(|l| l.image.as_ref()).collect()
     }
 
