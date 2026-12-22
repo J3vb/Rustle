@@ -80,6 +80,8 @@ pub struct EventForm {
     pub error: Option<String>,
     confirm_delete: bool,
     focus: FocusHandle,
+    /// The keyboard was moved here for this wait. Once is enough: a question on top keeps it.
+    keys_moved: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -157,6 +159,7 @@ impl EventForm {
             error: None,
             confirm_delete: false,
             focus: cx.focus_handle(),
+            keys_moved: false,
             _subs: subs,
         }
     }
@@ -488,11 +491,12 @@ impl EventForm {
 impl Render for EventForm {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let heading: SharedString = if self.is_new() { "New event".into() } else { "Edit event".into() };
-        if self.busy && !self.focus.is_focused(window) {
+        if self.busy && !self.keys_moved {
             window.focus(&self.focus, cx);
         } else if !self.busy && self.focus.is_focused(window) {
             window.focus(&self.first_field(cx), cx);
         }
+        self.keys_moved = self.busy;
         let body = self.render_body(cx);
         let mut buttons =
             div().flex().items_center().gap_2().px(px(20.)).py(px(14.)).border_t_1().border_color(Theme::border());

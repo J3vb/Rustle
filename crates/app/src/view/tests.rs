@@ -118,6 +118,13 @@ fn center(cx: &mut VisualTestContext, selector: &'static str) -> gpui::Point<gpu
 
 fn open_calendar(cx: &mut TestAppContext) -> (gpui::Entity<MailView>, crate::link::Recorder, &mut VisualTestContext) {
     let (store, ..) = crate::calendar_state::tests::store_with_events();
+    open_calendar_of(cx, store)
+}
+
+fn open_calendar_of(
+    cx: &mut TestAppContext,
+    store: Store,
+) -> (gpui::Entity<MailView>, crate::link::Recorder, &mut VisualTestContext) {
     let (view, rec, cx) = open_with(cx, store);
     cx.update(|_, cx| cx.bind_keys(crate::calendar_view::key_bindings()));
     let calendar = view.read_with(cx, |v, _| v.calendar.clone());

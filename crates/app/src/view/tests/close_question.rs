@@ -58,6 +58,49 @@ fn over_contacts_and_a_dialog_escape_closes_only_the_question(cx: &mut TestAppCo
     assert!(view.read_with(cx, |v, _| v.settings_view.is_none()), "and the next Escape is for the dialog");
 }
 
+/// A dialog that waits for the server took the keyboard back in every frame, so Escape closed
+/// the dialog and left the question.
+#[gpui::test]
+fn over_a_dialog_that_waits_escape_closes_only_the_question(cx: &mut TestAppContext) {
+    let (store, ..) = crate::calendar_state::tests::store_with_events();
+    queue_later(&store);
+    let (view, rec, cx) = open_calendar_of(cx, store);
+    click(cx, "new-event");
+    cx.simulate_input("Lunch");
+    cx.simulate_keystrokes("enter");
+    assert!(cx.debug_bounds("event-busy").is_some());
+    asked_to_close(&view, cx);
+    cx.simulate_keystrokes("escape");
+    assert!(cx.debug_bounds("close-question").is_none());
+    let form = event_form_of(&view, cx).expect("the event is still there");
+
+    // The answer comes back while the question is up: the fields have the keyboard after it.
+    asked_to_close(&view, cx);
+    let request = form.read_with(cx, |f, _| f.request.unwrap());
+    rec.events.try_send(Event::EventFailed { error: "server said 500".into(), needs_sign_in: false, request }).unwrap();
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("close-question").is_some());
+    cx.simulate_keystrokes("escape");
+    assert!(cx.debug_bounds("close-question").is_none());
+    cx.simulate_input("!");
+    assert_eq!(form.read_with(cx, |f, cx| f.values(cx).title), "Lunch!");
+    cx.simulate_keystrokes("escape");
+    assert!(event_form_of(&view, cx).is_none(), "and the next Escape is for the dialog");
+
+    click(cx, "calendar-subscribe");
+    let web = view.read_with(cx, |v, _| v.web_form.as_deref().cloned()).expect("dialog open");
+    web.update(cx, |f, cx| {
+        f.set_link("webcal://holidays.example.org/be.ics", cx);
+        f.subscribe(cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("webcal-busy").is_some());
+    asked_to_close(&view, cx);
+    cx.simulate_keystrokes("escape");
+    assert!(cx.debug_bounds("close-question").is_none());
+    assert!(view.read_with(cx, |v, _| v.web_form.is_some()), "the web calendar dialog is still open");
+}
+
 #[gpui::test]
 fn a_mail_notice_leaves_the_question_alone(cx: &mut TestAppContext) {
     let store = store_with_mail();

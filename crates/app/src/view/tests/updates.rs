@@ -378,8 +378,10 @@ fn a_restart_that_is_called_off_is_not_left_waiting(cx: &mut TestAppContext) {
     });
     assert!(!crate::installer::restart_is_pending(), "a later quit must not start Rustle again");
 
-    // A newer version comes out before the restart: that one is put in place, not the old one.
+    // The message is discarded, and a newer version comes out before the restart: that one
+    // is put in place, not the old one.
     view.update(cx, |v, cx| {
+        v.compose = None;
         v.state.update = Update::Ready { version: "0.9.1".into(), path: "newer.exe".into() };
         v.installing.replace = Some(|_, version| {
             assert_eq!(version, "0.9.1");

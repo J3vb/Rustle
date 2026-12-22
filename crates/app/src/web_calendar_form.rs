@@ -27,6 +27,8 @@ pub struct WebCalendarForm {
     pub request: Option<u64>,
     pub error: Option<String>,
     focus: FocusHandle,
+    /// The keyboard was moved here for this wait. Once is enough: a question on top keeps it.
+    keys_moved: bool,
     _sub: gpui::Subscription,
 }
 
@@ -47,6 +49,7 @@ impl WebCalendarForm {
             request: None,
             error: None,
             focus: cx.focus_handle(),
+            keys_moved: false,
             _sub: sub,
         }
     }
@@ -166,11 +169,12 @@ impl WebCalendarForm {
 
 impl Render for WebCalendarForm {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.busy && !self.focus.is_focused(window) {
+        if self.busy && !self.keys_moved {
             window.focus(&self.focus, cx);
         } else if !self.busy && self.focus.is_focused(window) {
             window.focus(&self.first_field(cx), cx);
         }
+        self.keys_moved = self.busy;
         let body = self.render_body(cx);
         let close = if self.busy { "Close" } else { "Cancel" };
         let mut buttons = div()
