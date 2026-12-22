@@ -56,6 +56,19 @@ pub fn validate(cfg: &AccountConfig, password: Option<&Secret>) -> Result<(), St
     if cfg.auth == AuthKind::Password && password.is_none_or(|p| p.expose().is_empty()) {
         return Err("Enter your password.".into());
     }
+    // The token of a browser sign-in opens the whole Google or Microsoft account. It only
+    // goes to that company's own servers, never to a server someone typed.
+    if cfg.auth == AuthKind::OAuth2 {
+        let known = rustle_accounts::preset(cfg.provider, email, "");
+        let same = |typed: &ServerConfig, own: &ServerConfig| {
+            typed.host.trim().trim_end_matches('.').eq_ignore_ascii_case(&own.host)
+        };
+        if known.auth != AuthKind::OAuth2 || !same(&cfg.imap, &known.imap) || !same(&cfg.smtp, &known.smtp) {
+            return Err("Signing in through the browser only works with the provider's own servers \
+                        (Gmail or Outlook). For another server, use a password."
+                .into());
+        }
+    }
     Ok(())
 }
 
