@@ -131,3 +131,104 @@ fn the_release_packaging_step_copies_complete_license_texts_and_rejects_empty_fi
     fs::write(root.join(sources[1]), "").unwrap();
     assert!(!package().status.success());
 }
+
+/// The lines of one job of the release workflow.
+fn job<'a>(name: &str) -> Vec<&'a str> {
+    block(RELEASE, &format!("{name}:"))
+}
+
+/// The shell script of the step called `name`.
+fn script(job: &[&str], name: &str) -> String {
+    let start = job.iter().position(|line| *line == format!("- name: {name}")).unwrap_or_else(|| panic!("{name}"));
+    let step: Vec<&str> = job[start + 1..].iter().copied().take_while(|line| !line.starts_with("- ")).collect();
+    let run = step.iter().position(|line| *line == "run: |").unwrap_or_else(|| panic!("{name} has no script"));
+    step[run + 1..].join("\n")
+}
+
+fn bash(dir: &Path, script: &str, env: &[(&str, &str)]) -> bool {
+    Command::new("bash")
+        .current_dir(dir)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .envs(env.iter().copied())
+        .args(["-e", "-c", script])
+        .output()
+        .unwrap()
+        .status
+        .success()
+}
+
+/// Review finding B10: a job of the same run could swap the signer that runs next to the
+/// release key, or the exe that gets signed. Their hashes travel as job outputs instead.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_sign_job_checks_what_it_runs_and_signs_before_the_key_is_there() {
+    for maker in ["build", "signer"] {
+        let lines = job(maker);
+        assert!(lines.contains(&"sha256: ${{ steps.checksum.outputs.sha256 }}"), "{maker} passes no hash on");
+        assert!(lines.contains(&"id: checksum"), "{maker}");
+    }
+    let sign = job("sign");
+    let check = sign.iter().position(|l| l.contains("are the files their jobs built")).expect("the check");
+    let key = sign.iter().position(|l| l.contains("secrets.RUSTLE_UPDATE_KEY")).expect("the key");
+    assert!(check < key, "the files are checked before the step that gets the key");
+    assert!(sign.contains(&"SIGNER_SHA256: ${{ needs.signer.outputs.sha256 }}"));
+    assert!(sign.contains(&"EXE_SHA256: ${{ needs.build.outputs.sha256 }}"));
+    assert!(job("publish").contains(&"EXE_SHA256: ${{ needs.build.outputs.sha256 }}"));
+
+    // Rehearse the check itself.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("rustle-release-sign"), b"signer").unwrap();
+    fs::write(root.join("rustle.exe"), b"exe").unwrap();
+    let hash = |file: &str| {
+        let out = Command::new("sha256sum").current_dir(root).arg(file).output().unwrap();
+        String::from_utf8(out.stdout).unwrap().split(' ').next().unwrap().to_string()
+    };
+    let (signer, exe) = (hash("rustle-release-sign"), hash("rustle.exe"));
+    let check = script(&sign, "The signer and rustle.exe are the files their jobs built");
+    assert!(bash(root, &check, &[("SIGNER_SHA256", &signer), ("EXE_SHA256", &exe)]));
+    assert!(!bash(root, &check, &[("SIGNER_SHA256", ""), ("EXE_SHA256", &exe)]), "a missing hash stops it");
+    fs::write(root.join("rustle-release-sign"), b"another program").unwrap();
+    assert!(!bash(root, &check, &[("SIGNER_SHA256", &signer), ("EXE_SHA256", &exe)]), "a swapped signer");
+    fs::write(root.join("rustle-release-sign"), b"signer").unwrap();
+    fs::write(root.join("rustle.exe"), b"another exe").unwrap();
+    assert!(!bash(root, &check, &[("SIGNER_SHA256", &signer), ("EXE_SHA256", &exe)]), "a swapped exe");
+}
+
+/// Review finding B10: a tag on a commit that never reached main was built, signed and
+/// offered to every user.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_tag_on_a_commit_outside_main_is_not_released() {
+    let build = job("build");
+    assert!(build.contains(&"fetch-depth: 0"), "the check needs the history of main");
+    let check = build.iter().position(|l| l.contains("must point at a commit on main")).expect("the check");
+    let compile = build.iter().position(|l| l.contains("cargo test")).expect("the tests");
+    assert!(check < compile, "nothing of the tagged commit runs before the check");
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let git = |args: &str| {
+        let out = Command::new("git")
+            .current_dir(root)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.org", "-c", "commit.gpgsign=false"])
+            .args(args.split_ascii_whitespace())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    git("init -q -b main");
+    git("commit -q --allow-empty -m first");
+    git("commit -q --allow-empty -m second");
+    let on_main = git("rev-parse HEAD~1");
+    git("update-ref refs/remotes/origin/main HEAD");
+    git("checkout -q -b side");
+    git("commit -q --allow-empty -m elsewhere");
+    let outside = git("rev-parse HEAD");
+
+    let check = script(&build, "The tag must point at a commit on main");
+    assert!(bash(root, &check, &[("GITHUB_SHA", &on_main), ("GITHUB_REF_NAME", "v9.9.9")]));
+    assert!(!bash(root, &check, &[("GITHUB_SHA", &outside), ("GITHUB_REF_NAME", "v9.9.9")]));
+}

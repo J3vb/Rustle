@@ -13,6 +13,8 @@
    git push origin v0.4.0
    ```
 
+The tag must point at a commit that is on `main`: the workflow stops for any other commit, before it builds or signs anything.
+
 The **Release** workflow builds `rustle.exe` on Windows, runs the tests, signs it, and publishes a GitHub Release with `rustle.exe`, `rustle.exe.minisig` (the signature) and `rustle.exe.sha256` (for copies from before signing). It also publishes `Rustle-LICENSE.txt`, `AtkinsonHyperlegible-LICENSE.txt` and `OpenDyslexic-LICENSE.txt` as separate downloads. The Windows test archive includes these three files alongside the executables. It stops if the tag doesn't match `Cargo.toml`. No Gmail or Outlook sign-in ids go in: every user brings their own ([oauth-setup.md](oauth-setup.md)).
 
 The standalone executable includes Rustle’s MIT license and both bundled fonts’ SIL Open Font License texts, including their copyright notices. Check **Settings → About → Show licenses** offline in the release build.
@@ -24,6 +26,7 @@ Updates are signed with [minisign](https://jedisct1.github.io/minisign/). The ke
 - The public half is in `crates/engine/update-key.pub` and is built into every `rustle.exe`. It is an SLH-DSA key (minisign2 format) with key id `C54DD826B738FCA8`.
 - The secret half is the repository secret `RUSTLE_UPDATE_KEY` (the whole `minisign.key` file). Set it from the file so both lines arrive: `Get-Content minisign.key -Raw | gh secret set RUSTLE_UPDATE_KEY --repo J3vb/Rustle` (PowerShell). The signer also takes it when the newline was lost on the way. Only the sign job of the Release workflow can read it. Keep an offline copy; never commit it.
 - The sign job compiles nothing. It runs `rustle-release-sign` (`crates/release-sign`, which depends on `minisign` alone), built in a separate job that never sees the key. So no build script or code of the app's many dependencies runs next to the key.
+- Files go from job to job as artifacts. The jobs that build the signer and `rustle.exe` also pass on their SHA-256 as a job output, which another job of the run cannot change. The sign job checks both files against it before the step that gets the key, and the publish job checks `rustle.exe` once more.
 - The signer uses the trusted comment `rustle <version>` and checks its signature with `update-key.pub`, so a wrong secret stops the release before anything is published. A job without the key then checks it again with the app's own code (`check_release` example).
 - To replace the key: make a new pair and put the new public half in `update-key.pub`. That one version must be signed with the **old** key, which the workflow refuses (its checks use `update-key.pub`), so sign it by hand: `minisign -S -s old.key -t "rustle <version>" -m rustle.exe`, and add `rustle.exe.minisig` to the release yourself. Only then change the secret. Copies that never got that version can no longer update by themselves.
 
