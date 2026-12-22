@@ -691,6 +691,7 @@ fn expand_selected(
                     }
                     Err(e) => {
                         debug!(uid = %ev.uid, error = %e, "repeat rule not understood; showing the first time only");
+                        truncated = true;
                         vec![start_f]
                     }
                 }

@@ -649,3 +649,17 @@ fn the_agenda_keeps_the_tail_of_a_range_override_after_fall_back() {
     let agenda = expand_day(&events, last.end.date(), &BRUSSELS);
     assert_eq!(agenda.occurrences.as_slice(), std::slice::from_ref(last));
 }
+
+/// Review of 22 December 2026, D12: a rule Rustle cannot work out showed only
+/// the first date, and nothing said that the later ones were missing.
+#[test]
+fn a_rule_that_is_not_understood_reports_that_dates_are_missing() {
+    for rule in ["FREQ=WEEKLY;BYDAY=XX", "FREQ=MONTHLY;BYMONTHDAY=99"] {
+        let events = cal(&format!("BEGIN:VEVENT\nUID:odd\nDTSTART:20261205T100000Z\nRRULE:{rule}\nEND:VEVENT"));
+        let (from, to) = month(2026, 12);
+        let found = expand_with_status(&events, from, to, &DisplayZone::Zone(chrono_tz::UTC));
+        assert_eq!(found.occurrences.len(), 1, "{rule}");
+        assert_eq!(found.occurrences[0].start, at(2026, 12, 5, 10, 0), "{rule}");
+        assert!(found.truncated, "{rule}");
+    }
+}
