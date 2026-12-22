@@ -359,3 +359,46 @@ async fn a_server_change_binds_the_password_and_later_password_edits_to_those_se
     w.setup().remove(id).unwrap();
     assert!(w.secrets.get(id, SecretKind::ServerPassword).unwrap().is_none());
 }
+
+/// Review finding B3: a calendar address typed for the old provider kept getting the
+/// account's password, also the new one, after the account moved to another provider.
+#[tokio::test]
+async fn a_typed_calendar_address_does_not_follow_the_account_to_another_provider() {
+    use rustle_domain::{Security, ServerConfig};
+    use rustle_engine::calendar::{calendar_address, set_calendar_address, trusted_hosts_with};
+    use rustle_protocol::caldav::host_is_trusted;
+
+    let server = |host: &str, port| ServerConfig { host: host.into(), port, security: Security::Tls };
+    // New IMAP server, new SMTP server, and whether the typed address stays.
+    let moves = [
+        (server("imap.example.net", 993), server("smtp.example.net", 465), false),
+        // The same provider under another name already trusts that host.
+        (server("mail.example.org", 993), server("mail.example.org", 465), true),
+        // Another port or another outgoing server is still the same mailbox.
+        (server("imap.example.org", 994), server("smtp.example.net", 465), true),
+    ];
+    for (imap, smtp, stays) in moves {
+        let w = world();
+        let mut own = preset(Provider::Custom, "me@example.org", "Me");
+        own.imap = server("imap.example.org", 993);
+        own.smtp = server("smtp.example.org", 465);
+        let id = w.setup().add(own, Some(Secret::new("old-pw"))).await.unwrap();
+        set_calendar_address(&w.store, id, "https://dav.example.org/").unwrap();
+        w.store.upsert_calendar(id, "https://dav.example.org/cal/work/", "Work", None).unwrap();
+
+        // A move that fails changes nothing.
+        w.server.reject_login(true);
+        assert!(w.setup().sign_in(id, Some(Secret::new("new-pw")), Some((imap.clone(), smtp.clone()))).await.is_err());
+        assert!(calendar_address(&w.store, id).unwrap().is_some());
+        w.server.reject_login(false);
+
+        w.setup().sign_in(id, Some(Secret::new("new-pw")), Some((imap.clone(), smtp))).await.unwrap();
+        let account = w.store.get_account(id).unwrap();
+        let address = calendar_address(&w.store, id).unwrap();
+        assert_eq!(address.is_some(), stays, "{}", imap.host);
+        // The hosts the next calendar sync may show the new password to.
+        let trusted = trusted_hosts_with(&account, address.as_deref());
+        assert_eq!(host_is_trusted("dav.example.org", &trusted), stays, "{}", imap.host);
+        assert_eq!(w.store.list_calendars(id).unwrap().len(), usize::from(stays), "{}", imap.host);
+    }
+}

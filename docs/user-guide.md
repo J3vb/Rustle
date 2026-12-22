@@ -136,7 +136,7 @@ Rustle retries a timeout during sign-in. If the connection breaks during deliver
 
 If a CalDAV server sends an appointment with a missing or unreadable start time, Rustle keeps the last good local copy of that calendar and tries again on the next sync. Other calendars can still update.
 
-**Calendars on another server than your mail** (for example iCloud): open the account (the gear next to its name), type the address in **Calendar address** and press **Save calendar address**. For iCloud that is `caldav.icloud.com`, with an app-specific password from appleid.apple.com as the account password. The address must use https, because your password goes there. Rustle looks for your calendars there at once. Empty the field and save to let Rustle find the server itself again. Gmail and Outlook calendars always come from Google and Microsoft, so those accounts have no such field.
+**Calendars on another server than your mail** (for example iCloud): open the account (the gear next to its name), type the address in **Calendar address** and press **Save calendar address**. For iCloud that is `caldav.icloud.com`, with an app-specific password from appleid.apple.com as the account password. The address must use https, because your password goes there. Rustle looks for your calendars there at once. Empty the field and save to let Rustle find the server itself again. When you move the account to the mail server of another provider, Rustle clears this address with its calendars, so your new password is not sent to the old provider: type it again if it is still right. Gmail and Outlook calendars always come from Google and Microsoft, so those accounts have no such field.
 
 ## Tasks
 

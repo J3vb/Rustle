@@ -148,18 +148,21 @@ impl Store {
 
     /// Move an account to other servers. The engine calls this only after a sign-in there worked.
     pub fn set_servers(&self, id: AccountId, imap: &ServerConfig, smtp: &ServerConfig) -> Result<()> {
-        self.set_servers_with(id, &self.get_account(id)?.config, imap, smtp, || Ok(|| Ok(())))
+        self.set_servers_with(id, &self.get_account(id)?.config, imap, smtp, &[], || Ok(|| Ok(())))
     }
 
     /// Check the settings used for sign-in under the database writer lock, even across processes.
     /// The credential callback must not re-enter the store.
     /// The vault write returns its undo operation. Keep the writer lock through compensation.
+    /// `forget_endpoints` names the calendar and contacts addresses (`dav_endpoints` kinds) that
+    /// belonged to the old servers: they go in the same step, so none is ever used with the new login.
     pub fn set_servers_with<E, Undo>(
         &self,
         id: AccountId,
         expected: &AccountConfig,
         imap: &ServerConfig,
         smtp: &ServerConfig,
+        forget_endpoints: &[&str],
         save_credential: impl FnOnce() -> std::result::Result<Undo, E>,
     ) -> std::result::Result<(), E>
     where
@@ -169,6 +172,10 @@ impl Store {
         let mut conn = self.conn();
         let tx = crate::write_tx(&mut conn).map_err(StoreError::from)?;
         check_account(&tx, id, expected)?;
+        for kind in forget_endpoints {
+            tx.execute("DELETE FROM dav_endpoints WHERE account_id = ?1 AND kind = ?2", params![id.0, kind])
+                .map_err(StoreError::from)?;
+        }
         let changed = !expected.imap.host.eq_ignore_ascii_case(&imap.host)
             || expected.imap.port != imap.port
             || expected.imap.security != imap.security;

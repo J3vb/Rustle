@@ -91,6 +91,31 @@ fn changed_servers_go_along_with_the_sign_in(cx: &mut TestAppContext) {
     }
 }
 
+/// Review finding B3: the warning says when the typed calendar address is cleared by the move.
+#[gpui::test]
+fn the_server_change_warning_says_when_the_calendar_address_goes(cx: &mut TestAppContext) {
+    let store = store_with_own_servers();
+    let account = store.list_accounts().unwrap()[0].id;
+    rustle_engine::calendar::set_calendar_address(&store, account, "https://dav.example.org/").unwrap();
+    let (view, rec, cx) = open_with(cx, store);
+    for (host, goes) in [("mail.example.org", false), ("imap.example.net", true)] {
+        open_account_dialog(cx);
+        let form = view.read_with(cx, |v, _| v.form.as_deref().cloned()).expect("dialog open");
+        form.update(cx, |f, cx| {
+            f.set_password_for_test("pw", cx);
+            f.set_servers_for_test(host, "993", host, "465", cx);
+        });
+        cx.simulate_keystrokes("enter");
+        assert!(rec.take().is_empty(), "the warning comes first");
+        form.read_with(cx, |f, _| {
+            let warning = f.error.as_deref().unwrap();
+            assert_eq!(warning.contains("calendar address"), goes, "{host}: {warning}");
+        });
+        view.update(cx, |v, cx| v.close_form(cx));
+        cx.run_until_parked();
+    }
+}
+
 #[gpui::test]
 fn removing_an_account_warns_about_local_mail_before_sending_the_command(cx: &mut TestAppContext) {
     use rustle_accounts::{FakeAuthorizer, SecretKind, SecretStore};
