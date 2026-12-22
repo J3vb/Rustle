@@ -250,11 +250,10 @@ pub fn shown_sites(text: &str) -> Vec<String> {
 /// "https://bank.be/login", "bank.com"). `None` for ordinary words like "Click".
 pub fn shown_site(text: &str) -> Option<String> {
     let clean: String = text.chars().filter(|c| !is_invisible(*c)).collect();
-    let mut t = clean
-        .trim()
-        .trim_matches(['"', '\'', '“', '”', '‘', '’', '«', '»'])
-        .trim_start_matches(['(', '<', '[', '→', '•', '|', '-', '–', '—'])
-        .trim_end_matches(['.', ',', ';', ':', '!', '?', ')', '>', ']', '"', '\'', '“', '”', '‘', '’', '«', '»']);
+    // A name starts and ends with a letter or a digit. A `*`, an arrow or a quote around it
+    // is still that name to the reader; `@bol.com` and `#bol.com` are something else.
+    let around = |c: char| !c.is_alphanumeric() && !matches!(c, '@' | '#');
+    let mut t = clean.trim_start_matches(around).trim_end_matches(around);
     if t.is_empty() || t.chars().any(char::is_whitespace) {
         return None;
     }
@@ -466,6 +465,13 @@ mod tests {
         assert_eq!(shown_site("\"paypal.com\"").as_deref(), Some("paypal.com"));
         assert_eq!(shown_site("[bank.be]").as_deref(), Some("bank.be"));
         assert_eq!(shown_site("me@paypal.com"), None);
+        for marked in ["*www.bank.be*", "➤www.bank.be", "=> www.bank.be…", "~https://www.bank.be/login~", "🔒bank.be"]
+        {
+            assert!(!check("https://evil.example/", &shown(&[marked])).is_fine(), "{marked}");
+        }
+        for other in ["#bol.com", "...", "->", "3.50*"] {
+            assert!(check("https://evil.example/", &shown(&[other])).is_fine(), "{other}");
+        }
         let c = check("https://evil.example/", &shown(&["https://paypal.com/verify?email=me@x.com"]));
         assert!(c.concerns.iter().any(|x| matches!(x, Concern::Mismatch { .. })), "{c:?}");
         let dup = check(

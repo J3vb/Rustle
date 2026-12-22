@@ -1,11 +1,9 @@
 //! The mail's own styles (a `<style>` sheet or a `style` attribute), with everything taken
 //! out that loads something from the internet or lays the mail over the rest of the page.
 //!
-//! The text is first read the way a browser reads CSS ([`normalize_css_for_scan`]): comments
-//! out, `\` escapes turned into the characters they stand for. What a browser reads as text
-//! inside a string or inside an address stays as it was written. The two must agree: where
-//! this reader thinks it is inside a string and the browser does not, an escaped `u\72l(`
-//! stays hidden from the checks below and the browser still loads its address.
+//! The sheet is split into pieces the way a browser does it ([`reader`]), each piece is
+//! looked at once, and it is written again in a way that can be read in one way only. So
+//! what is checked here is what the browser sees.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -13,6 +11,10 @@ use std::rc::Rc;
 use markup5ever_rcdom::{Handle, Node, NodeData};
 
 use super::is_safe_raster_data_image;
+
+mod reader;
+
+use reader::{Piece, Reader};
 
 /// Clean the sheet of a `<style>` element. A browser takes all the text directly inside
 /// the element as one sheet, so pieces that a comment or a tag split up (which can happen
@@ -29,447 +31,264 @@ pub(super) fn clean_sheet(style: &Handle) {
     if css.is_empty() {
         return;
     }
-    let text = Node::new(NodeData::Text { contents: RefCell::new(clean_style(&css, true).into()) });
+    let text = Node::new(NodeData::Text { contents: RefCell::new(clean_style(&css).into()) });
     text.parent.set(Some(Rc::downgrade(style)));
     children.push(text);
 }
 
-/// The name that is being read (`url`, `background`, ...), to know a real `url(` from a
-/// longer name that ends in the same letters. Only short names matter, so it stops growing.
-#[derive(Default)]
-struct Name {
-    text: String,
-}
-
-impl Name {
-    fn push(&mut self, c: char) {
-        if self.text.len() < 8 {
-            self.text.push(c.to_ascii_lowercase());
-        }
-    }
-
-    /// A character that is part of the name but can never spell `url`.
-    fn spoil(&mut self) {
-        self.push('\u{1}');
-    }
-
-    fn is_url(&self) -> bool {
-        self.text == "url"
-    }
-}
-
-fn is_name_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '-' | '_') || !c.is_ascii()
-}
-
-/// Strip CSS `/* ... */` comments and decode simple `\` escapes so obfuscated
-/// `@import`, `url(...)`, and `image-set(...)` cannot evade filtering.
+/// The style text as the browser reads it, for checks that look for words in it: comments
+/// out, and escapes turned into the letters they stand for.
 pub(super) fn normalize_css_for_scan(css: &str) -> String {
+    let mut reader = Reader::new(css);
     let mut out = String::with_capacity(css.len());
-    let bytes = css.as_bytes();
-    let mut i = 0;
-    let mut quote: Option<u8> = None;
-    let mut name = Name::default();
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == b'\\' && i + 1 < bytes.len() {
-                if bytes[i + 1] == b'\r' && bytes.get(i + 2) == Some(&b'\n') {
-                    out.push_str("\\\r\n");
-                    i += 3;
-                    continue;
-                }
-                let next = css[i + 1..].chars().next().unwrap_or(' ');
-                out.push('\\');
-                out.push(next);
-                i += 1 + next.len_utf8();
-                continue;
-            }
-            // Per CSS Syntax Level 3 §4.3.4, an unescaped newline ends a string as <bad-string-token>.
-            if matches!(b, b'\n' | b'\r' | 0x0C) || b == q {
-                quote = None;
-            }
-            let Some(ch) = css[i..].chars().next() else { break };
-            out.push(ch);
-            i += ch.len_utf8();
-            continue;
-        }
-        if b == b'"' || b == b'\'' {
-            quote = Some(b);
-            name = Name::default();
-            out.push(b as char);
-            i += 1;
-            continue;
-        }
-        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-            name = Name::default();
-            out.push(' ');
-            continue;
-        }
-        if b == b'\\' && i + 1 < bytes.len() {
-            let (ch, next_i) = decode_css_escape(css, i);
-            // Never decode HTML-significant characters (<, >, /, &) so serialized <style> cannot break out.
-            if let Some(ch) = ch
-                && !matches!(ch, '"' | '\'' | '\\' | '(' | ')' | '<' | '>' | '/' | '&')
-            {
-                name.push(ch);
-                out.push(ch);
-                i = next_i;
-                continue;
-            }
-            // Kept as written, whole: an escaped quote or slash is part of a name, and must
-            // not start a string or a comment here when it does not in the browser.
-            let end = next_i.max(i + 1);
-            name.spoil();
-            out.push_str(&css[i..end]);
-            // The space that ends an escape in digits. Without it the next decoded character
-            // can become its last digit: `\7\35 rl(` came out as `\75rl(`, which is `url(`.
-            if bytes[i + 1].is_ascii_hexdigit() && !bytes[end - 1].is_ascii_whitespace() {
-                out.push(' ');
-            }
-            i = end;
-            continue;
-        }
-        if b == b'(' && name.is_url() {
-            name = Name::default();
-            out.push('(');
-            i += 1;
-            let after_space = bytes[i..].iter().position(|c| !c.is_ascii_whitespace()).map_or(bytes.len(), |n| i + n);
-            if !matches!(bytes.get(after_space), Some(b'"' | b'\'')) {
-                // An address without quotes runs to the first `)`. A quote or a `/*` in it is a
-                // plain character to the browser, not the start of a string or a comment.
-                while i < bytes.len() && bytes[i] != b')' {
-                    let escaped = usize::from(bytes[i] == b'\\' && i + 1 < bytes.len());
-                    let Some(ch) = css[i + escaped..].chars().next() else { break };
-                    let end = i + escaped + ch.len_utf8();
-                    out.push_str(&css[i..end]);
-                    i = end;
-                }
-            }
-            continue;
-        }
-        let Some(ch) = css[i..].chars().next() else { break };
-        if is_name_char(ch) {
-            name.push(ch);
-        } else {
-            name = Name::default();
-            // `#url(` and `@url(` are a colour and a rule name, not an address.
-            if matches!(ch, '#' | '@') {
-                name.spoil();
-            }
-        }
-        out.push(ch);
-        i += ch.len_utf8();
+    while let Some(piece) = reader.read() {
+        if piece == Piece::Comment { out.push(' ') } else { reader.write(piece, &mut out) }
     }
     out
 }
 
-fn decode_css_escape(css: &str, backslash_pos: usize) -> (Option<char>, usize) {
-    let bytes = css.as_bytes();
-    let Some(&next) = bytes.get(backslash_pos + 1) else { return (None, bytes.len()) };
-    if next.is_ascii_hexdigit() {
-        let mut hex_end = backslash_pos + 1;
-        while hex_end < bytes.len() && hex_end < backslash_pos + 7 && bytes[hex_end].is_ascii_hexdigit() {
-            hex_end += 1;
-        }
-        let mut after = hex_end;
-        if bytes.get(after).is_some_and(u8::is_ascii_whitespace) {
-            after += 1;
-        }
-        let ch = u32::from_str_radix(&css[backslash_pos + 1..hex_end], 16)
-            .ok()
-            .and_then(char::from_u32)
-            .filter(|c| !c.is_control());
-        return (ch, after);
+/// The names in every `attr(...)` of a cleaned sheet, in lower case: the page can print the
+/// attributes with these names.
+pub(super) fn attributes_named(css: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    if !css.to_ascii_lowercase().contains("attr(") {
+        return names;
     }
-    if next == b'\n' || next == b'\r' {
-        return (None, backslash_pos + 1);
+    let mut reader = Reader::new(css);
+    let mut inside = false;
+    while let Some(piece) = reader.read() {
+        match piece {
+            Piece::Function => inside = reader.says("attr"),
+            Piece::Mark(b')') => inside = false,
+            Piece::Name if inside => names.push(reader.said.to_ascii_lowercase()),
+            _ => {}
+        }
     }
-    let ch = css[backslash_pos + 1..].chars().next();
-    let len = ch.map_or(0, char::len_utf8);
-    (ch.filter(|c| !c.is_control()), backslash_pos + 1 + len)
+    names
 }
 
-fn unescape_css_value(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            let (ch, next_i) = decode_css_escape(s, i);
-            if let Some(ch) = ch {
-                out.push(ch);
-            }
-            i = next_i;
-            continue;
-        }
-        let Some(ch) = s[i..].chars().next() else { break };
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
+/// A declaration whose value has to be looked at as a whole.
+#[derive(Clone, Copy, PartialEq)]
+enum Watched {
+    Position,
+    Content,
 }
 
-pub(super) fn clean_style(css: &str, for_style_tag: bool) -> String {
-    let css = normalize_css_for_scan(css);
-    let lower = css.to_ascii_lowercase();
-    let mut out = String::with_capacity(css.len());
-    // What is written out, safe to stand inside a <style> element.
-    let keep = |out: &mut String, text: &str| {
-        for ch in text.chars() {
-            if for_style_tag && ch == '<' {
-                out.push_str("\\3c ");
-            } else {
-                out.push(ch);
-            }
-        }
+struct Cleaner<'a> {
+    reader: Reader<'a>,
+    out: String,
+    /// The closing bracket of every block we are in.
+    open: Vec<u8>,
+    /// How many of those are a `]`, and how many a `)`.
+    square: usize,
+    round: usize,
+    /// The declaration we are in, where it starts in `out`, and whether its `:` was read.
+    watched: Option<(Watched, usize, bool)>,
+    /// `position:` has a value that is not known to be harmless.
+    lifts: bool,
+    /// The strings of `content:` together. A page can print one word in pieces.
+    printed: String,
+    /// In `@namespace "...";`.
+    namespace: bool,
+    /// In `@import "...";`, which is written as a rule that does nothing.
+    importing: bool,
+    /// The last thing written is the `none` for something that was taken out.
+    taken_out: bool,
+}
+
+pub(super) fn clean_style(css: &str) -> String {
+    let mut cleaner = Cleaner {
+        reader: Reader::new(css),
+        out: String::with_capacity(css.len()),
+        open: Vec::new(),
+        square: 0,
+        round: 0,
+        watched: None,
+        lifts: false,
+        printed: String::new(),
+        namespace: false,
+        importing: false,
+        taken_out: false,
     };
-    let mut i = 0;
-    // Up to here a `content:` was read already, and a string.
-    let (mut content_read, mut string_read) = (0, 0);
-    // In `[href="..."]` or `@namespace "..."`: a string there is not shown on the page.
-    let mut not_shown = false;
-    while i < css.len() {
-        if i >= string_read {
-            match css.as_bytes()[i] {
-                b'\\' => {
-                    let next = css[i + 1..].chars().next().map_or(0, char::len_utf8);
-                    keep(&mut out, &css[i..i + 1 + next]);
-                    i += 1 + next;
-                    continue;
+    while let Some(piece) = cleaner.reader.read() {
+        cleaner.take(piece);
+    }
+    cleaner.end_declaration();
+    cleaner.out
+}
+
+impl Cleaner<'_> {
+    /// Where declarations and rules stand: not inside `(...)` or `[...]`, however deep.
+    fn at_statement(&self) -> bool {
+        self.square + self.round == 0
+    }
+
+    fn write(&mut self, piece: Piece) {
+        self.reader.write(piece, &mut self.out);
+    }
+
+    fn take(&mut self, piece: Piece) {
+        // Never `none` and the next word as one word.
+        if std::mem::take(&mut self.taken_out)
+            && !matches!(piece, Piece::White | Piece::Comment | Piece::Text | Piece::BrokenText | Piece::Mark(_))
+        {
+            self.out.push(' ');
+        }
+        self.watch(piece);
+        match piece {
+            Piece::BrokenAddress => self.take_out(),
+            Piece::Address => {
+                let target = self.reader.said.trim();
+                let start: String = target.chars().take(32).collect::<String>().to_ascii_lowercase();
+                if target.starts_with('#') || is_safe_raster_data_image(&start) {
+                    self.write(piece);
+                } else {
+                    self.take_out();
                 }
-                b'[' => not_shown = true,
-                b']' | b';' | b'{' | b'}' => not_shown = false,
-                b'@' if lower[i..].starts_with("@namespace") => not_shown = true,
-                b'"' | b'\'' => {
-                    string_read = string_end(&css, i);
-                    if !not_shown && names_a_site(&unescape_css_value(&css[i + 1..string_read])) {
-                        out.push_str("\"\"");
-                        i = string_read;
-                        continue;
-                    }
+            }
+            // An address can also be a plain string in these.
+            Piece::Function
+                if ["url", "src", "image"].iter().any(|name| self.reader.says(name)) || self.is_image_set() =>
+            {
+                self.open(b')');
+                self.skip();
+                self.take_out();
+            }
+            // An unknown rule ends where the browser ends an `@import`, and does nothing.
+            Piece::At if self.reader.says("import") => {
+                self.importing = true;
+                self.out.push_str("@blocked");
+            }
+            Piece::At => {
+                self.namespace = self.reader.says("namespace");
+                self.write(piece);
+            }
+            Piece::Text => {
+                // A string in `[href="..."]` or `@namespace "..."` is not shown on the page.
+                let shown = self.square == 0 && !self.namespace;
+                if self.importing || (shown && names_a_site(&self.reader.said)) {
+                    self.out.push_str("\"\"");
+                } else {
+                    self.write(piece);
+                }
+            }
+            // Not right in front of what follows it: `</style` would end the sheet.
+            Piece::Mark(b'<') => self.out.push_str(if self.reader.next_is(b"= \t\r\n\x0C") { "<" } else { "< " }),
+            _ => {
+                self.write(piece);
+                self.brackets(piece);
+            }
+        }
+    }
+
+    fn take_out(&mut self) {
+        self.out.push_str("none");
+        self.taken_out = true;
+    }
+
+    fn is_image_set(&self) -> bool {
+        self.reader.said.to_ascii_lowercase().ends_with("image-set")
+    }
+
+    fn open(&mut self, closing: u8) {
+        self.open.push(closing);
+        self.square += usize::from(closing == b']');
+        self.round += usize::from(closing == b')');
+    }
+
+    /// Keep count of the blocks. A closing bracket that fits none is an ordinary character.
+    fn brackets(&mut self, piece: Piece) {
+        match piece {
+            Piece::Function | Piece::Mark(b'(') => self.open(b')'),
+            Piece::Mark(b'[') => self.open(b']'),
+            Piece::Mark(b'{') => self.open(b'}'),
+            Piece::Mark(b) if self.open.last() == Some(&b) => {
+                self.open.pop();
+                self.square -= usize::from(b == b']');
+                self.round -= usize::from(b == b')');
+            }
+            _ => {}
+        }
+    }
+
+    /// Leave out the rest of the `(...)` that was just opened.
+    fn skip(&mut self) {
+        let around = self.open.len() - 1;
+        while self.open.len() > around {
+            let Some(piece) = self.reader.read() else { return };
+            self.brackets(piece);
+        }
+    }
+
+    /// Follow the declarations `position: ...` and `content: ...`.
+    fn watch(&mut self, piece: Piece) {
+        if self.at_statement() {
+            match piece {
+                Piece::Mark(b';') => {
+                    (self.namespace, self.importing) = (false, false);
+                    return self.end_declaration();
+                }
+                Piece::Mark(b'}') if !self.open.is_empty() => {
+                    (self.namespace, self.importing) = (false, false);
+                    return self.end_declaration();
+                }
+                // It was a selector: `content:hover {`.
+                Piece::Mark(b'{') => {
+                    (self.namespace, self.importing) = (false, false);
+                    self.watched = None;
+                    return;
                 }
                 _ => {}
             }
         }
-        if lower[i..].starts_with("@import") {
-            let end = lower[i..].find([';', '\n']).map_or(css.len(), |n| i + n + 1);
-            out.push_str("/* blocked */");
-            i = end;
-            continue;
-        }
-        if lower[i..].starts_with("image-set(") || lower[i..].starts_with("-webkit-image-set(") {
-            let fn_len = if lower[i..].starts_with("image-set(") { 10 } else { 18 };
-            let rest = i + fn_len;
-            out.push_str("none");
-            i = find_css_paren(&css[rest..]).map_or(css.len(), |close| rest + close + 1);
-            continue;
-        }
-        if lower[i..].starts_with("url(") {
-            let rest = i + 4;
-            // An address that is never closed takes the rest of the sheet with it.
-            let Some(close) = url_end(&css[rest..]) else {
-                out.push_str("none");
-                break;
-            };
-            let inner = css[rest..rest + close].trim();
-            let unquoted = inner
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .or_else(|| inner.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
-                .unwrap_or(inner);
-            let target = unescape_css_value(unquoted);
-            let target = target.trim();
-            let target_lower = target.to_ascii_lowercase();
-            let end = rest + close + 1;
-            if target.starts_with('#') || is_safe_raster_data_image(&target_lower) {
-                // Kept whole and not looked at again: nothing inside an address is CSS.
-                keep(&mut out, &css[i..end]);
-            } else {
-                out.push_str("none");
+        match (self.watched, piece) {
+            (_, Piece::White | Piece::Comment) => {}
+            (Some((what, from, false)), Piece::Mark(b':')) => {
+                self.watched = Some((what, from, true));
+                self.lifts = false;
+                self.printed.clear();
             }
-            i = end;
-            continue;
-        }
-        let at_name_start =
-            !out.as_bytes().last().is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_');
-        if at_name_start
-            && lower[i..].starts_with("position")
-            && let Some(end) = match_fixed_position(&lower[i..])
-        {
-            out.push_str("position: relative");
-            i += end;
-            continue;
-        }
-        if at_name_start
-            && i >= content_read
-            && lower[i..].starts_with("content")
-            && let Some((end, printed)) = printed_text(&css[i..])
-        {
-            if names_a_site(&printed) {
-                out.push_str("content:none");
-                i += end;
-                continue;
+            (Some((Watched::Content, _, true)), Piece::Text) => self.printed.push_str(&self.reader.said),
+            (Some((Watched::Position, _, true)), _) => self.lifts |= !self.stays_in_place(piece),
+            (Some((Watched::Content, _, true)), _) => {}
+            _ => {
+                let what = match piece {
+                    Piece::Name if self.reader.says("position") => Some(Watched::Position),
+                    Piece::Name if self.reader.says("content") => Some(Watched::Content),
+                    _ => None,
+                };
+                self.watched = what.filter(|_| self.at_statement()).map(|what| (what, self.out.len(), false));
             }
-            content_read = i + end;
         }
-        let Some(ch) = css[i..].chars().next() else { break };
-        if for_style_tag && ch == '<' {
-            out.push_str("\\3c ");
-        } else {
-            out.push(ch);
-        }
-        i += ch.len_utf8();
     }
-    out
-}
 
-/// Where the address of a `url(` ends, counted from just after the `(`. Without quotes that
-/// is the first `)`, whatever stands before it. With quotes it is the `)` after the string.
-fn url_end(s: &str) -> Option<usize> {
-    if s.trim_start().starts_with(['"', '\'']) {
-        return find_css_paren(s);
-    }
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' => i += 2,
-            b')' => return Some(i),
-            _ => i += 1,
+    /// A value of `position` that keeps the element in the mail. Everything else goes, also
+    /// what gets its value from elsewhere (`var(--x)`).
+    fn stays_in_place(&self, piece: Piece) -> bool {
+        const KNOWN: [&str; 9] =
+            ["static", "relative", "absolute", "inherit", "initial", "unset", "revert", "revert-layer", "important"];
+        match piece {
+            Piece::Name => KNOWN.iter().any(|word| self.reader.says(word)),
+            _ => piece == Piece::Mark(b'!'),
         }
     }
-    None
+
+    fn end_declaration(&mut self) {
+        let instead = match self.watched.take() {
+            Some((Watched::Position, from, true)) if self.lifts => (from, "position: relative"),
+            Some((Watched::Content, from, true)) if names_a_site(&self.printed) => (from, "content:none"),
+            _ => return,
+        };
+        self.out.truncate(instead.0);
+        self.out.push_str(instead.1);
+    }
 }
 
 /// Text printed by a style sheet (`content: "www.bank.be"`) is in no text node, so the check
-/// that a link's text and its address name the same site would never see it.
+/// that a link's text and its address name the same site would never see it. This is a help
+/// and no wall: a mail can always show an address as a picture.
 fn names_a_site(printed: &str) -> bool {
     !crate::safelink::shown_sites(printed).is_empty()
-}
-
-/// Where the string that starts at `from` ends, after its closing quote or before the line
-/// break that cuts it off.
-fn string_end(css: &str, from: usize) -> usize {
-    let bytes = css.as_bytes();
-    let mut i = from + 1;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\\' => i += 1,
-            b'\n' | b'\r' | 0x0C => return i,
-            b if b == bytes[from] => return i + 1,
-            _ => {}
-        }
-        i += 1;
-    }
-    bytes.len()
-}
-
-/// For a `content: ...` declaration at the start of `css`: where it ends, and the text of
-/// its strings together. A page can print one word in pieces (`"www.ba" "nk.be"`).
-fn printed_text(css: &str) -> Option<(usize, String)> {
-    let bytes = css.as_bytes();
-    let mut i = "content".len();
-    while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
-        i += 1;
-    }
-    if bytes.get(i) != Some(&b':') {
-        return None;
-    }
-    i += 1;
-    let mut printed = String::new();
-    let mut quote: Option<(u8, usize)> = None;
-    let mut depth = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some((q, from)) = quote {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if b == q {
-                printed.push_str(&unescape_css_value(&css[from..i]));
-            }
-            if matches!(b, b'\n' | b'\r' | 0x0C) || b == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'"' | b'\'' => quote = Some((b, i + 1)),
-            b'(' => depth += 1,
-            b')' => depth = depth.saturating_sub(1),
-            // A `{` means it was no declaration but a selector: `content:hover{`.
-            b';' | b'{' | b'}' if depth == 0 => break,
-            _ => {}
-        }
-        i += 1;
-    }
-    Some((i.min(bytes.len()), printed))
-}
-
-/// Matches `position\s*:\s*(fixed|sticky)` at the start of `lower` and returns its byte length.
-fn match_fixed_position(lower: &str) -> Option<usize> {
-    let bytes = lower.as_bytes();
-    let mut j = "position".len();
-    while bytes.get(j).is_some_and(u8::is_ascii_whitespace) {
-        j += 1;
-    }
-    if bytes.get(j) != Some(&b':') {
-        return None;
-    }
-    j += 1;
-    while bytes.get(j).is_some_and(u8::is_ascii_whitespace) {
-        j += 1;
-    }
-    let val_len = if lower[j..].starts_with("fixed") {
-        5
-    } else if lower[j..].starts_with("sticky") {
-        6
-    } else {
-        return None;
-    };
-    let end = j + val_len;
-    if bytes.get(end).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_') {
-        return None;
-    }
-    Some(end)
-}
-
-fn find_css_paren(s: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let mut quote = None;
-    let mut depth = 0usize;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if matches!(b, b'\n' | b'\r' | 0x0C) || b == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'\'' | b'"' => quote = Some(b),
-            b'(' => depth += 1,
-            b')' if depth > 0 => depth -= 1,
-            b')' => return Some(i),
-            _ => {}
-        }
-        i += 1;
-    }
-    None
 }
 
 #[cfg(test)]
@@ -480,12 +299,12 @@ mod tests {
     fn a_quote_in_an_address_without_quotes_does_not_start_a_string() {
         // To the browser `url(#a'` ends at the first `)`. Read as a string start, the `'` hid
         // the escaped `u\72l(` after it.
-        let css = clean_style("a{background:url(#a');background:u\\72l(http://evil.example/x)}", true);
+        let css = clean_style("a{background:url(#a');background:u\\72l(http://evil.example/x)}");
         assert!(!css.contains("evil.example"), "{css}");
-        let css = clean_style("a{background:url(#a\"/*);background:U\\52 L( http://evil.example/x )}", true);
+        let css = clean_style("a{background:url(#a\"/*);background:U\\52 L( http://evil.example/x )}");
         assert!(!css.contains("evil.example"), "{css}");
         // A comment inside such an address is not a comment either.
-        let css = clean_style("a{background:url(#a/*);background:url(http://evil.example/x);x:url(*/#b)}", true);
+        let css = clean_style("a{background:url(#a/*);background:url(http://evil.example/x);x:url(*/#b)}");
         assert!(!css.contains("evil.example"), "{css}");
     }
 
@@ -494,41 +313,42 @@ mod tests {
         // `xurl(`, `#url(` and `\28 url(` are not addresses: the quote in them does start a string,
         // and the string ends before the real, escaped `url(`.
         for start in ["xurl(", "#url(", "@url(", "\\28 url(", "-url("] {
-            let css = clean_style(&format!("a{{b:{start}' ) ' );background:u\\72l(http://evil.example/x)}}"), true);
+            let css = clean_style(&format!("a{{b:{start}' ) ' );background:u\\72l(http://evil.example/x)}}"));
             assert!(!css.contains("evil.example"), "{start}: {css}");
         }
     }
 
     #[test]
     fn safe_addresses_are_kept_and_the_rest_of_the_sheet_is_still_cleaned() {
-        let css = clean_style("a{fill:url(#grad);background:url( 'data:image/png;base64,AAAA' )}b{top:0}", true);
+        let css = clean_style("a{fill:url(#grad);background:url( 'data:image/png;base64,AAAA' )}b{top:0}");
         assert_eq!(css, "a{fill:url(#grad);background:url( 'data:image/png;base64,AAAA' )}b{top:0}");
-        let css = clean_style("a{fill:url(#a<b);background:url(https://evil.example/x)}", true);
-        assert_eq!(css, "a{fill:url(#a\\3c b);background:none}");
+        let css = clean_style("a{fill:url(#a<b);background:url(https://evil.example/x)}");
+        assert_eq!(css, "a{fill:url(\"#a\\3c b\");background:none}");
         // Never closed: the browser reads the rest of the sheet as part of the address.
-        assert_eq!(clean_style("a{fill:url(#grad;color:red}", true), "a{fill:none");
+        assert_eq!(clean_style("a{fill:url(#grad;color:red}"), "a{fill:url(\"#grad;color:red}\")");
     }
 
     #[test]
     fn many_addresses_do_not_make_the_cleaning_slow() {
         let started = std::time::Instant::now();
-        let css = clean_style(&"url(#".repeat(200_000), true);
+        let css = clean_style(&"url(#".repeat(200_000));
         assert_eq!(css, "none");
-        let css = clean_style(&format!("{})", "a:url(#x);".repeat(200_000)), true);
+        let css = clean_style(&format!("{})", "a:url(#x);".repeat(200_000)));
         assert!(css.starts_with("a:url(#x);a:url(#x);"));
         assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
     }
 
     #[test]
     fn a_style_sheet_cannot_print_a_web_address_on_the_page() {
-        let css = clean_style(".x::before{content:\"www.bank.be\"} .y{color:red}", true);
+        let css = clean_style(".x::before{content:\"www.bank.be\"} .y{color:red}");
         assert_eq!(css, ".x::before{content:none} .y{color:red}");
         // In pieces, with an escape, and after a picture.
-        let css = clean_style(".x::before{ CONTENT : url(#a) 'www.ba' \"nk\\2e be\" ; top:0}", true);
+        let css = clean_style(".x::before{ CONTENT : url(#a) 'www.ba' \"nk\\2e be\" ; top:0}");
         assert_eq!(css, ".x::before{ content:none; top:0}");
         // Ordinary printed text stays, and so do other properties with `content` in their name.
-        let plain = ".a::after{content:\" (\" attr(href) \")\"} .b{content:\"\\2022\";align-content:center;content-visibility:auto}";
-        assert_eq!(clean_style(plain, true), plain);
+        let plain =
+            ".a::after{content:\" (\" attr(href) \")\"} .b{content:\"•\";align-content:center;content-visibility:auto}";
+        assert_eq!(clean_style(plain), plain);
     }
 
     #[test]
@@ -544,15 +364,14 @@ mod tests {
             "a{x:\\\";--x:'www.bank.be'}",
             "content:is('x/'){content:'www.bank.be'}",
         ] {
-            for whole_sheet in [true, false] {
-                let clean = clean_style(css, whole_sheet);
-                assert!(!clean.contains("bank"), "{css}: {clean}");
-            }
+            let clean = clean_style(css);
+            assert!(!clean.contains("bank"), "{css}: {clean}");
         }
         // A string that is not shown stays, and so does one that names no site.
         let plain = "@namespace \"http://www.w3.org/1999/xhtml\"; a[href='https://www.bank.be/x']{color:red} \
                      p{font-family:\"Segoe UI\";quotes:'\\201c ' '\\201d '} .sm\\:w{top:0}";
-        assert_eq!(clean_style(plain, true), plain.replace("\\:", ":"));
+        let written = plain.replace("'\\201c '", "\"“\"").replace("'\\201d '", "\"”\"").replace("\\:", "\\3a ");
+        assert_eq!(clean_style(plain), written);
     }
 
     #[test]
@@ -561,19 +380,129 @@ mod tests {
         for css in
             ["a{background:\\7\\35 rl(http://evil.example/x)}", "a{background:\\0\\37 5 rl(http://evil.example/x)}"]
         {
-            let clean = clean_style(css, true);
+            let clean = clean_style(css);
             let read = clean.replace(' ', "");
             assert!(!clean.contains("\\75") && !clean.contains("\\075"), "{css}: {clean} {read}");
         }
-        assert_eq!(clean_style("a\\22\\35 b{top:0}", true), "a\\22 5b{top:0}");
+        assert_eq!(clean_style("a\\22\\35 b{top:0}"), "a\\22 5b{top:0}");
     }
 
     #[test]
     fn a_word_that_is_said_a_hundred_thousand_times_is_read_once() {
         let started = std::time::Instant::now();
         for word in ["content:", "content:(", "content:'", "content:\"a.b\" ", "[content:"] {
-            clean_style(&word.repeat(100_000), true);
+            clean_style(&word.repeat(100_000));
         }
         assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_sheet_that_can_be_read_in_two_ways_is_read_as_the_browser_does() {
+        // Each of these hid the end from the check: the browser reads it, this did not.
+        // (Second review round, 22 December 2026; each was tried in Chromium.)
+        let hidden = [
+            // A `url(` inside a string.
+            "a{x:'url(#';END}",
+            "a{x:'url(#';END;y:')'}",
+            // The line break after an escape belongs to the escape, and `\\` joins two lines.
+            "a{x:'\\41\n';END;y:'z'}",
+            "a{x:'\\\r\n';END;y:'z'}",
+            // A comment that is none, and one that only looks like one.
+            "a{x:/\\*;END;y:*/}",
+            "a{x:\\/*;END;y:*/}",
+            // A `\\` at the end of a line is no escape.
+            "a{x:\\\u{c}url(#a');END;y:'z'}",
+            // The `<!--` of old mail is no part of the name after it.
+            "x:<!--url(#');END;y:')'",
+            "a{x:-->url(#');END;y:')'}",
+            // An address that is no address after a unit, and one that is after a point.
+            "a{x:5url(')');END}",
+            "a{x:5.url(#');END;y:')'}",
+            // `content:` that ends where a quote in an address or an escape seems to go on.
+            "a{content:url(#a')}b{END}",
+            "a{content:\\'}b{END}",
+            "a{--y:'content:(';}b{END}",
+        ];
+        let ends = [
+            "background:url(http://evil.example/x)",
+            "background:u\\72l(http://evil.example/x)",
+            "position:fixed",
+            "p\\6fsition:fixed",
+            "position:/**/FIXED",
+            "position:var(--x);--x:fixed",
+            "content:'www.evil.example'",
+            "content:'www\\2e\nevil.example'",
+            "content:'www.evil.\\\nexample'",
+            "content:'www.evil.ex' 'ample'",
+        ];
+        for css in hidden.iter().flat_map(|css| ends.map(|end| css.replace("END", end))) {
+            let clean = clean_style(&css);
+            assert!(!clean.contains("evil"), "{css}\n{clean}");
+            for fixed in ["position:fixed", "FIXED", "var("] {
+                assert!(!clean.contains(fixed), "{css}\n{clean}");
+            }
+            assert_eq!(clean_style(&clean), clean, "clean the second time too");
+        }
+    }
+
+    #[test]
+    fn what_a_style_sheet_says_stays_the_same() {
+        for (css, clean) in [
+            // Old mail: the sheet stands in an HTML comment.
+            ("<!-- p{top:0} -->", "  p{top:0}  "),
+            ("p{max-width:9px\\9}", "p{max-width:9px\\9 }"),
+            ("p{width:5\\65 3}", "p{width:5\\65 3}"),
+            (".\\31 a,.\\-1,#\\31 {top:0}", ".\\31 a,.\\2d 1,#1{top:0}"),
+            ("p{position : absolute!important;color:#FFF}", "p{position : absolute!important;color:#FFF}"),
+            ("p{position:sticky}position:hover{top:-.5em}", "p{position: relative}position:hover{top:-.5em}"),
+            ("@import 'x' screen;p{top:0}", "@blocked \"\" screen;p{top:0}"),
+            ("a{@import 'x'}p{top:0}", "a{@blocked \"\"}p{top:0}"),
+            ("a{@import 'x'}p{font:'x'}", "a{@blocked \"\"}p{font:'x'}"),
+            ("p/* x */.a /* y */{top:0}", "p/**/.a /**/{top:0}"),
+            ("@media (width<=9px){p{top:0}}", "@media (width<=9px){p{top:0}}"),
+            ("a</style>{top:0}", "a< /style>{top:0}"),
+            ("@media (width<9px){p{top:0}}", "@media (width< 9px){p{top:0}}"),
+            ("p{background:image-set('http://x/a' 1x,(b)) red}", "p{background:none red}"),
+            ("p{background:url('http://x/a' b) red}", "p{background:none red}"),
+            ("p{x:url(//x)url(#a'b)url(#a)5}", "p{x:none none url(#a)5}"),
+            ("p{font:\"a\nb\";top:0}", "p{font:\"\"\nb\";top:0}\""),
+            ("p{top:calc(1px + (2px", "p{top:calc(1px + (2px"),
+            // An escaped `*` or `<` starts nothing: what follows is a string.
+            ("a{x:/\\*'*/;top:0;y:'z}", "a{x:/\\2a '*/;top:0;y:'z}"),
+            ("a{x:\\<url(#a');top:0;y:'z}", "a{x:\\3c url(#a');top:0;y:'z}"),
+            ("a’b{top:0}", "a\\2019 b{top:0}"),
+            ("", ""),
+        ] {
+            assert_eq!(clean_style(css), clean, "{css}");
+        }
+        assert_eq!(
+            attributes_named("a{content:ATTR(data-é string,'x') attr( Data-B )}"),
+            ["data-é", "string", "data-b"]
+        );
+    }
+
+    #[test]
+    fn what_is_written_reads_the_same_the_second_time() {
+        // Random sheets, the same ones on every run. When the second reading finds something
+        // else, the first one was not what the browser gets to see.
+        let pieces: Vec<&str> =
+            "a{ } ; : x: ' \" ( ) [ ] url( u\\72l( URL( #a \\ \n \\\n /* */ / * \\* \\' \\( \\< < <!-- --> \
+             \\-- - 5 . e3 % + @ # \\41 \\2e\n position:fixed p\\6fsition position fixed content: 'www.evil.example' \
+             www.evil. example var(--x) --x: image-set( @import @media !important , background: \\0 ’ é \u{c}"
+                .split(' ')
+                .chain([" ", "\\41 ", "url(http://evil.example/x)"])
+                .collect();
+        let mut seed = 0x2545_f491u32;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as usize % n
+        };
+        for _ in 0..50_000 {
+            let css: String = (0..3 + next(14)).map(|_| pieces[next(pieces.len())]).collect();
+            let clean = clean_style(&css);
+            assert_eq!(clean_style(&clean), clean, "{css:?}");
+        }
     }
 }

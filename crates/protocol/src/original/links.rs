@@ -7,6 +7,7 @@
 //! keeping only the sites it names, which is all the check looks at.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasher;
 
 use markup5ever_rcdom::{Handle, NodeData, RcDom};
 
@@ -18,11 +19,28 @@ const MAX_TEXT_BYTES: usize = 64 * 1024;
 const MAX_KEPT_SITES: usize = 16;
 /// Of a site's name this much is kept, from its end. No real name is longer.
 const MAX_SITE_NAME: usize = 253;
-/// Links that share a text each get a copy. When the copies would take more than this,
-/// each gets only the first two sites the text names.
-const MAX_SHARED_BYTES: usize = 1024 * 1024;
+/// The texts of all links of a mail together may take this. After that a link gets only the
+/// first two sites its text names. A long newsletter shows a few hundred kilobytes.
+const MAX_ALL_TEXTS: usize = 8 * 1024 * 1024;
+/// What is left of a site's name then. Its end says whose site it is.
+const SHORT_SITE_NAME: usize = 64;
+/// A text in a link in a link is read once more for each link around it. After this much of
+/// that, a link inside a link shares the text of the one around it.
+const MAX_READ_AGAIN: usize = 16 * 1024 * 1024;
 /// The end of a text that has no white space yet: the next piece may finish its last word.
 const MAX_WORD_END: usize = 512;
+/// What the texts of the links of one mail may still take. A mail can have many parts.
+pub(super) struct Room {
+    texts: usize,
+    read_again: usize,
+}
+
+impl Default for Room {
+    fn default() -> Self {
+        Self { texts: MAX_ALL_TEXTS, read_again: MAX_READ_AGAIN }
+    }
+}
+
 /// Links inside links that each get their own text. One more level deep, a link shares
 /// the text of the link around it: more text than its own, never less.
 const MAX_OPEN_LINKS: usize = 32;
@@ -37,7 +55,7 @@ pub fn normalized_link_key(url: &str) -> Option<String> {
 /// "https://bank.be/" that a click hands over.
 pub fn link_texts(page: &str, url: &str) -> Vec<String> {
     let Some(wanted) = normalized_link_key(url) else { return Vec::new() };
-    extract_links_from_dom(&crate::bounded::dom(page)).remove(&wanted).unwrap_or_default()
+    extract_links_from_dom(&crate::bounded::dom(page), &mut Room::default()).remove(&wanted).unwrap_or_default()
 }
 
 /// The text gathered for one link so far.
@@ -66,7 +84,7 @@ impl Shown {
 
     /// Keeps the sites the text names, and the word it ends in when that is not finished.
     fn shorten(&mut self) {
-        let mut short = self.sites(MAX_KEPT_SITES);
+        let mut short = self.sites(MAX_KEPT_SITES, MAX_SITE_NAME);
         let last_word = self.0.rsplit(char::is_whitespace).next().unwrap_or_default();
         let last_word: String = last_word.chars().filter(|c| !safelink::is_invisible(*c)).collect();
         let mut from = last_word.len().saturating_sub(MAX_WORD_END);
@@ -77,16 +95,16 @@ impl Shown {
         self.0 = short;
     }
 
-    /// The first `most` different sites the text names.
-    fn sites(&self, most: usize) -> String {
+    /// The first `most` different sites the text names, `longest` bytes of each.
+    fn sites(&self, most: usize, longest: usize) -> String {
         let sites = safelink::distinct_sites(safelink::shown_sites(&self.0).into_iter());
         let end_of = |site: &str| {
-            let mut from = site.len().saturating_sub(MAX_SITE_NAME);
+            let mut from = site.len().saturating_sub(longest);
             while !site.is_char_boundary(from) {
                 from += 1;
             }
-            // The cut can fall in front of a `-` or an `xn--`: with a letter first it is a name.
-            if from == 0 { site.to_string() } else { format!("x{}", &site[from..]) }
+            // The cut can fall in front of a `-` or in an `xn--`: with an `a` first it is a name.
+            if from == 0 { site.to_string() } else { format!("a{}", &site[from..]) }
         };
         // With `https://` in front a site is read as a site again, whatever its ending.
         sites.iter().take(most).map(|site| format!("https://{} ", end_of(site))).collect()
@@ -108,10 +126,12 @@ enum Step {
 /// Every link of the page (`<a href>`, `<area href>`) by its normalized address, with the
 /// texts the page shows for it: its own text, alt texts of pictures in it, labels of
 /// buttons in it, and attributes that the mail's style sheet prints (`content: attr(..)`).
-pub(super) fn extract_links_from_dom(dom: &RcDom) -> HashMap<String, Vec<String>> {
+pub(super) fn extract_links_from_dom(dom: &RcDom, room: &mut Room) -> HashMap<String, Vec<String>> {
     let printed = printed_attributes(dom);
     let mut found: HashMap<String, Vec<String>> = HashMap::new();
-    let mut seen: HashSet<(String, String)> = HashSet::new();
+    // Which address has which text already, as one number: the texts themselves are in `found`.
+    let mut seen: HashSet<u64> = HashSet::new();
+    let hasher = std::hash::RandomState::new();
     let mut open: Vec<Open> = Vec::new();
     let mut todo = vec![Step::Enter(dom.document.clone())];
     while let Some(step) = todo.pop() {
@@ -121,16 +141,19 @@ pub(super) fn extract_links_from_dom(dom: &RcDom) -> HashMap<String, Vec<String>
                 let Some(done) = open.pop() else { continue };
                 // A link inside a link: its text is part of the outer link too.
                 if let Some(outer) = open.last_mut() {
+                    room.read_again = room.read_again.saturating_sub(done.shown.0.len());
                     outer.shown.add(&done.shown.0);
                 }
                 let mut text = done.shown.0.split_whitespace().collect::<Vec<_>>().join(" ");
-                if done.keys.len() > 1 && text.len().saturating_mul(done.keys.len()) > MAX_SHARED_BYTES {
-                    text = done.shown.sites(2).trim_end().to_string();
+                match room.texts.checked_sub(text.len().saturating_mul(done.keys.len())) {
+                    Some(left) => room.texts = left,
+                    None => text = done.shown.sites(2, SHORT_SITE_NAME).trim_end().to_string(),
                 }
                 for key in done.keys {
-                    let list = found.entry(key.clone()).or_default();
+                    let new = seen.insert(hasher.hash_one((&key, &text)));
+                    let list = found.entry(key).or_default();
                     // A link with no text (a picture button) is kept too: the scam check needs it.
-                    if !text.is_empty() && seen.insert((key, text.clone())) {
+                    if !text.is_empty() && new {
                         list.push(text.clone());
                     }
                 }
@@ -149,7 +172,7 @@ pub(super) fn extract_links_from_dom(dom: &RcDom) -> HashMap<String, Vec<String>
                 if matches!(tag, "a" | "area")
                     && let Some(key) = link_key(&attrs)
                 {
-                    let full = open.len() >= MAX_OPEN_LINKS;
+                    let full = open.len() >= MAX_OPEN_LINKS || room.read_again == 0;
                     match open.last_mut() {
                         Some(inner) if full => inner.keys.push(key),
                         _ => {
@@ -186,26 +209,22 @@ fn link_key(attrs: &[html5ever::Attribute]) -> Option<String> {
     normalized_link_key(href.value.trim())
 }
 
-/// The attributes whose value the mail's style sheets can print on the page
+/// The attributes whose value the mail's styles can print on the page
 /// (`content: attr(data-x)`), in lower case. The page then shows text that is in no text
 /// node, so these values count as text of the link they stand in.
 fn printed_attributes(dom: &RcDom) -> HashSet<String> {
     let mut names = HashSet::new();
     let mut todo = vec![dom.document.clone()];
     while let Some(node) = todo.pop() {
-        if matches!(&node.data, NodeData::Element { name, .. } if &*name.local == "style") {
-            for child in node.children.borrow().iter() {
-                let NodeData::Text { contents } = &child.data else { continue };
-                let css = contents.borrow().to_ascii_lowercase();
-                for after in css.split("attr(").skip(1) {
-                    let name: String = after
-                        .trim_start()
-                        .chars()
-                        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-                        .collect();
-                    if !name.is_empty() {
-                        names.insert(name);
-                    }
+        if let NodeData::Element { name, attrs, .. } = &node.data {
+            // A `style` attribute can hand the text to a sheet (`--x: attr(data-x)`).
+            for style in attrs.borrow().iter().filter(|a| &*a.name.local == "style") {
+                names.extend(super::css::attributes_named(&style.value));
+            }
+            if &*name.local == "style" {
+                for child in node.children.borrow().iter() {
+                    let NodeData::Text { contents } = &child.data else { continue };
+                    names.extend(super::css::attributes_named(&contents.borrow()));
                 }
             }
         }
@@ -219,7 +238,7 @@ mod tests {
     use super::*;
 
     fn links(html: &str) -> HashMap<String, Vec<String>> {
-        extract_links_from_dom(&crate::bounded::dom(html))
+        extract_links_from_dom(&crate::bounded::dom(html), &mut Room::default())
     }
 
     fn warns(html: &str, url: &str) -> bool {
@@ -252,7 +271,7 @@ mod tests {
     #[test]
     fn a_very_long_site_name_is_cut_and_still_counts() {
         let filler = "word ".repeat(30_000);
-        for cut in ["", "-", "xn--", "a-xn--", "."] {
+        for cut in ["", "-", "n--", "xn--", "a-xn--", "."] {
             // The cut falls right before `cut`, for each length of what stands behind it.
             let end = format!("{}.bank.be", "a".repeat(MAX_SITE_NAME - ".bank.be".len() - cut.len()));
             let html =
@@ -308,5 +327,42 @@ mod tests {
         let html = "<a href=\"https://shop.example/\">Shop</a><a href=\"https://shop.example/\">Shop</a>\
                     <a href=\"https://shop.example/\"><img src=\"cid:x\" alt=\"Logo\"></a><a href=\"https://shop.example/\"></a>";
         assert_eq!(links(html)["https://shop.example/"], ["Shop", "Logo"]);
+    }
+
+    #[test]
+    fn links_in_links_do_not_copy_a_text_without_end() {
+        // Each group is one link with 6 KB of text and 180 links in it, which all show that text.
+        // 3 MB of such a mail took 600 MB.
+        let mut html = String::new();
+        for n in 0..MAX_OPEN_LINKS - 1 {
+            html.push_str(&format!("<a href=\"https://around{n}.example/\"><table><tr><td>"));
+        }
+        for group in 0..60 {
+            html.push_str(&format!("<a href=\"https://a{group}.example/\"><table><tr><td>www.bank.be"));
+            html.push_str(&" word".repeat(1_200));
+            for n in 0..180 {
+                html.push_str(&format!("<a href=\"https://a{group}.example/{n}\"><table><tr><td></table></a>"));
+            }
+            html.push_str("</table></a>");
+        }
+        let found = links(&html);
+        let bytes: usize = found.values().flatten().map(String::len).sum();
+        assert!(bytes < 2 * MAX_ALL_TEXTS, "{bytes} bytes of text for {} of mail", html.len());
+        for url in
+            ["https://around0.example/", "https://a0.example/7", "https://a59.example/", "https://a59.example/179"]
+        {
+            assert!(!safelink::check(url, &found[url]).is_fine(), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_long_text_in_links_in_links_is_not_read_without_end() {
+        let started = std::time::Instant::now();
+        let around: String =
+            (0..MAX_OPEN_LINKS).map(|n| format!("<a href=\"https://around{n}.example/\"><table><tr><td>")).collect();
+        let group = format!("{around}www.bank.be{}{}", " word".repeat(12_000), "</table></a>".repeat(MAX_OPEN_LINKS));
+        let found = links(&group.repeat(60));
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+        assert!(!safelink::check("https://around9.example/", &found["https://around9.example/"]).is_fine());
     }
 }

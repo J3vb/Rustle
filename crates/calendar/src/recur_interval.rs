@@ -14,6 +14,26 @@ const CHECKED_INTERVAL_THRESHOLD: i64 = 10_000;
 /// second asks for 31 million times before the first one comes out.
 const MAX_TIMES_A_STEP: usize = 100_000;
 
+/// For each day it looks at, the library tries every second or minute of the rule until one
+/// has the hour, minute and second that the rule names. With days that never come it looks
+/// at a hundred thousand of them in one go, and nothing can stop it: up to 9 seconds. Every
+/// five minutes is 288 steps.
+const MAX_STEPS_A_DAY: u32 = 300;
+
+fn steps_a_day(freq: Frequency, interval: i32) -> u32 {
+    let day: u32 = match freq {
+        Frequency::Secondly => 86_400,
+        Frequency::Minutely => 1_440,
+        _ => return 1,
+    };
+    // The same time of day comes back after this many steps.
+    let (mut a, mut b) = (day, interval.unsigned_abs());
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    day / a
+}
+
 pub(super) struct RepeatRule {
     parsed: RRule<Unvalidated>,
     pub(super) until: Option<DateTime<RTz>>,
@@ -32,6 +52,7 @@ impl RepeatRule {
         let mut simple = true;
         let mut kept = Vec::new();
         let mut times_a_day = 1usize;
+        let (mut names_times, mut names_days) = (false, false);
         for part in rule.split(';').filter(|part| !part.is_empty()) {
             let Some((key, value)) = part.split_once('=') else {
                 kept.push(part);
@@ -58,6 +79,9 @@ impl RepeatRule {
                 key => {
                     if matches!(key, "BYHOUR" | "BYMINUTE" | "BYSECOND") {
                         times_a_day = times_a_day.saturating_mul(value.split(',').count());
+                        names_times = true;
+                    } else {
+                        names_days = true;
                     }
                     simple = false;
                     kept.push(part);
@@ -73,6 +97,9 @@ impl RepeatRule {
         };
         if times_a_day.saturating_mul(days) > MAX_TIMES_A_STEP {
             return Err("more times in one step than a calendar can show".to_string());
+        }
+        if names_times && names_days && steps_a_day(parsed.get_freq(), interval) > MAX_STEPS_A_DAY {
+            return Err("too many steps for each day it looks at".to_string());
         }
         Ok(Self { parsed, until, interval: i64::from(interval), simple })
     }

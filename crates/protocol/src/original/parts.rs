@@ -95,6 +95,7 @@ struct Known {
     pictures: HashSet<String>,
     /// A link's address with a text shown for it.
     texts: HashSet<(String, String)>,
+    room: super::links::Room,
 }
 
 fn mixed_body(
@@ -113,7 +114,7 @@ fn mixed_body(
             page.pictures.push(src);
         }
     }
-    for (url, texts) in extract_links_from_dom(&dom) {
+    for (url, texts) in extract_links_from_dom(&dom, &mut known.room) {
         let names = page.links.entry(url.clone()).or_default();
         for text in texts {
             if known.texts.insert((url.clone(), text.clone())) {

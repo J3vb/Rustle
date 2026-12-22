@@ -68,6 +68,8 @@ pub(super) fn mask_values(css: &str) -> String {
     let mut depth = 0;
     while let Some(c) = chars.next() {
         if c == '\\' {
+            // An escape is digits and one space here: that is how the reader above writes it.
+            chars = chars.as_str().trim_start_matches(|c: char| c.is_ascii_hexdigit()).chars();
             let _ = chars.next();
             result.push('?');
         } else if let Some(q) = quote {

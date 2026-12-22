@@ -146,6 +146,34 @@ fn rules_for_a_date_that_hardly_or_never_comes_do_not_freeze_the_window() {
 }
 
 #[test]
+fn a_rule_that_tries_every_second_of_days_that_never_come_shows_the_first_time() {
+    // One such search took the repeat library 9 seconds, and no limit gets in between.
+    for rule in [
+        "FREQ=SECONDLY;INTERVAL=59;BYMONTH=2;BYMONTHDAY=30;BYHOUR=23;BYMINUTE=59;BYSECOND=59",
+        "FREQ=MINUTELY;INTERVAL=7;BYMONTH=2;BYMONTHDAY=30;BYHOUR=23;BYMINUTE=59",
+    ] {
+        let events = parse(&calendar(&event("a", &format!("DTSTART:20261201T235959Z\r\nRRULE:{rule}\r\n"))));
+        let (from, to) = december();
+        let start = Instant::now();
+        let found = expand_with_status(&events, from, to, &BRUSSELS);
+        assert!(start.elapsed() < Wait::from_secs(2), "{rule} took {:?}", start.elapsed());
+        assert_eq!((found.occurrences.len(), found.truncated), (1, true), "{rule}");
+    }
+    // Rules that people could make keep working.
+    for (rule, count) in [
+        ("FREQ=MINUTELY;INTERVAL=20;BYHOUR=9,10;COUNT=12", 12),
+        ("FREQ=MINUTELY;INTERVAL=1;BYHOUR=9;COUNT=30", 30),
+        ("FREQ=HOURLY;BYHOUR=9,17;BYDAY=TU", 5 * 2),
+    ] {
+        let events = parse(&calendar(&event("a", &format!("DTSTART:20261201T090000Z\r\nRRULE:{rule}\r\n"))));
+        let (from, _) = december();
+        let to = NaiveDate::from_ymd_opt(2027, 1, 5).and_then(|d| d.and_hms_opt(0, 0, 0)).expect("a date");
+        let found = expand_with_status(&events, from, to, &BRUSSELS);
+        assert_eq!((found.occurrences.len(), found.truncated), (count, false), "{rule}");
+    }
+}
+
+#[test]
 fn a_rule_that_ended_does_not_use_up_the_calendar() {
     // Forty rules that are finished, and one that goes on. A finished one costs what it yields.
     let done = "DTSTART:20200101T090000Z\r\nRRULE:FREQ=DAILY;COUNT=10\r\nEXDATE:20200103T090000Z\r\n";

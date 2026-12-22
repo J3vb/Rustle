@@ -123,7 +123,7 @@ pub fn safe_page_with_links(html: &str) -> (String, Vec<String>, HashMap<String,
 /// `None` when the HTML cannot be made safe.
 fn page_of(html: &str) -> Option<OriginalPage> {
     let (dom, pictures) = cleaned(html, View::Original, &rule_budget::RuleBudget::new())?;
-    let links = extract_links_from_dom(&dom);
+    let links = extract_links_from_dom(&dom, &mut Default::default());
     let mut out = Vec::new();
     let document: SerializableHandle = dom.document.clone().into();
     let opts = SerializeOpts { scripting_enabled: false, ..Default::default() };
@@ -372,7 +372,7 @@ fn cleaned_once(html: &str, view: View, budget: &rule_budget::RuleBudget) -> (Rc
             if !plain {
                 for a in attrs.iter_mut() {
                     if str::eq_ignore_ascii_case(&a.name.local, "style") {
-                        let cleaned_css = clean_style(&a.value, false);
+                        let cleaned_css = clean_style(&a.value);
                         if cleaned_css.as_str() != &*a.value {
                             a.value = cleaned_css.into();
                         }
