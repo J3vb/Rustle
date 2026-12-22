@@ -352,6 +352,32 @@ fn migrate_legacy_profile_with(
     Ok(migrated)
 }
 
+/// Review finding B4: the profile is behind an unlock password, while a keyring service it used
+/// before still holds a key without one that opens its database. Migration leaves old services
+/// as they are (the unscoped one can belong to the default profile), so this only reports it.
+fn unprotected_copy_with(
+    scoped: &dyn rustle_storage::KeySlot,
+    legacy_slots: &[&dyn rustle_storage::KeySlot],
+    mut opens: impl FnMut(&rustle_storage::DbKey) -> rustle_storage::encrypt::KeyProbe,
+) -> Result<bool, String> {
+    use rustle_storage::{Lock, Vault, encrypt::KeyProbe};
+    if !matches!(Vault::new(scoped).lock(), Ok(Lock::Password)) {
+        return Ok(false);
+    }
+    for legacy in legacy_slots {
+        let Some(raw) = legacy.load()?.map(zeroize::Zeroizing::new) else {
+            continue;
+        };
+        let probe = ReadOnlySlot(&raw);
+        if let Ok(Some(key)) = Vault::new(&probe).open_without_password()
+            && matches!(opens(&key), KeyProbe::Opens)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The database key's slot in Windows Credential Manager (`rustle` / `database-key`, or
 /// `rustle-<hash>` when `RUSTLE_HOME` is set).
 #[derive(Default)]
@@ -389,14 +415,28 @@ impl KeyringKeySlot {
             legacy_backing.iter().map(|(slot, sec)| LegacyCandidate { slot, secrets: sec }).collect();
         let migrated =
             migrate_legacy_profile_with(&scoped_slot, secrets, &candidates, accounts, already_migrated, |key| {
-                self.db_path
-                    .as_deref()
-                    .map_or(rustle_storage::encrypt::KeyProbe::WrongKey, |p| rustle_storage::encrypt::probe_key(p, key))
+                self.probe(key)
             })?;
         if !already_migrated {
             store.set_ui_state(LEGACY_KEYRING_MIGRATED_KEY, &scoped_service).map_err(|e| e.to_string())?;
         }
+        let legacy_slots: Vec<&dyn rustle_storage::KeySlot> =
+            legacy_backing.iter().map(|(slot, _)| slot as &dyn rustle_storage::KeySlot).collect();
+        match unprotected_copy_with(&scoped_slot, &legacy_slots, |key| self.probe(key)) {
+            Ok(true) => tracing::warn!(
+                "an older copy of this profile's database key is in Credential Manager without a password: \
+                 the unlock password does not protect this profile (SECURITY.md says what to do)"
+            ),
+            Ok(false) => {}
+            Err(e) => tracing::debug!(error = %e, "could not look for an older copy of the database key"),
+        }
         Ok(migrated)
+    }
+
+    fn probe(&self, key: &rustle_storage::DbKey) -> rustle_storage::encrypt::KeyProbe {
+        self.db_path
+            .as_deref()
+            .map_or(rustle_storage::encrypt::KeyProbe::WrongKey, |p| rustle_storage::encrypt::probe_key(p, key))
     }
 }
 
@@ -408,11 +448,7 @@ impl rustle_storage::KeySlot for KeyringKeySlot {
         let legacy_refs: Vec<&dyn rustle_storage::KeySlot> =
             legacy_slots.iter().map(|s| s as &dyn rustle_storage::KeySlot).collect();
         let encrypted = self.db_path.as_deref().is_some_and(rustle_storage::encrypt::is_encrypted_database);
-        load_key_with_legacy(&scoped, &legacy_refs, encrypted, |key| {
-            self.db_path
-                .as_deref()
-                .map_or(rustle_storage::encrypt::KeyProbe::WrongKey, |p| rustle_storage::encrypt::probe_key(p, key))
-        })
+        load_key_with_legacy(&scoped, &legacy_refs, encrypted, |key| self.probe(key))
     }
 
     fn save(&self, value: &str) -> Result<(), String> {
@@ -657,5 +693,37 @@ mod tests {
         assert!(!moved);
         assert_eq!(scoped_secrets.get(AccountId(1), SecretKind::RefreshToken).unwrap(), None);
         assert_eq!(scoped_secrets.get(AccountId(1), SecretKind::Password).unwrap().as_deref(), Some("work-pw"));
+    }
+
+    /// Review finding B4: a `RUSTLE_HOME` profile from 0.1 or 0.2 keeps its key in the old
+    /// service, where an unlock password set later does not reach it.
+    #[test]
+    fn an_old_key_copy_next_to_an_unlock_password_is_noticed() {
+        use rustle_storage::encrypt::probe_key;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("rustle.db");
+        let legacy_slot = MemorySlot::default();
+        let key = Vault::new(&legacy_slot).open_without_password().unwrap().unwrap();
+        let _store = Store::open(&db, &key).unwrap();
+        // 0.3 copied the key to the profile's own service and left the old one alone.
+        let scoped_slot = MemorySlot::default();
+        rustle_storage::KeySlot::save(&scoped_slot, &legacy_slot.raw().unwrap()).unwrap();
+        let slots: [&dyn rustle_storage::KeySlot; 1] = [&legacy_slot];
+        let noticed = |scoped: &MemorySlot, slots: &[&dyn rustle_storage::KeySlot]| {
+            unprotected_copy_with(scoped, slots, |k| probe_key(&db, k)).unwrap()
+        };
+
+        assert!(!noticed(&scoped_slot, &slots), "without an unlock password there is no promise to break");
+        let password = format!("{:?}-made-up", std::time::Instant::now());
+        Vault::new(&scoped_slot).set_password(&key, &password).unwrap();
+        assert!(noticed(&scoped_slot, &slots), "the old copy still opens the database without the password");
+
+        assert!(!noticed(&scoped_slot, &[]), "no older service, nothing to find");
+        let other_slot = MemorySlot::default();
+        Vault::new(&other_slot).open_without_password().unwrap().unwrap();
+        assert!(!noticed(&scoped_slot, &[&other_slot]), "another profile's key is not a copy of this one");
+        let sealed_slot = MemorySlot::default();
+        Vault::new(&sealed_slot).set_password(&key, &password).unwrap();
+        assert!(!noticed(&scoped_slot, &[&sealed_slot]), "an old copy behind a password is fine");
     }
 }

@@ -242,7 +242,7 @@ impl MailView {
         }
     }
 
-    /// "Save as .eml…": the whole mail as one file, which other mail programs open too.
+    /// "Save to file": the whole mail as one `.eml` file, which other mail programs open too.
     pub(super) fn save_eml(&mut self, id: MessageId, cx: &mut Context<Self>) {
         match self.state.store().has_body(id) {
             Ok(true) => {}

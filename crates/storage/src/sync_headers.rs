@@ -144,24 +144,34 @@ impl Store {
         Ok(())
     }
 
-    /// Hide only the selected UIDs in this generation. Dropping the guard restores
-    /// any rows still present, also on cancellation or after a failed first batch.
-    pub fn hide_for_move(&self, folder: FolderId, validity: Option<u32>, uids: &[u32]) -> Result<impl Drop + use<>> {
+    /// Hide only the selected UIDs in this generation, and say which ones were hidden
+    /// here. A mail that is gone, or that another move or delete already holds, is
+    /// left out: it belongs to that one. Dropping the guard restores the rows hidden
+    /// here that are still present, also on cancellation or after a failed first batch.
+    pub fn hide_for_move(
+        &self,
+        folder: FolderId,
+        validity: Option<u32>,
+        uids: &[u32],
+    ) -> Result<(impl Drop + use<>, Vec<u32>)> {
         let mut conn = self.conn();
         let tx = write_tx(&mut conn)?;
-        let mut ids = Vec::with_capacity(uids.len());
+        let (mut ids, mut hidden) = (Vec::with_capacity(uids.len()), Vec::with_capacity(uids.len()));
         {
             let mut hide = tx.prepare(
-                "INSERT INTO pending_moves (message_id)
+                "INSERT OR IGNORE INTO pending_moves (message_id)
                  SELECT m.id FROM messages m JOIN folders f ON m.folder_id = f.id
                  WHERE f.id = ?1 AND m.uid = ?2 AND f.uid_validity IS ?3 RETURNING message_id",
             )?;
-            for uid in uids {
-                ids.push(hide.query_row(params![folder.0, uid, validity], |r| r.get(0))?);
+            for &uid in uids {
+                if let Some(id) = hide.query_row(params![folder.0, uid, validity], |r| r.get(0)).optional()? {
+                    ids.push(id);
+                    hidden.push(uid);
+                }
             }
         }
         tx.commit()?;
-        Ok(PendingMove { store: self.clone(), ids })
+        Ok((PendingMove { store: self.clone(), ids }, hidden))
     }
 
     /// A manual rule batch can wait behind other actions. Claim just the mail still

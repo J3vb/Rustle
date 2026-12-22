@@ -137,6 +137,23 @@ impl Store {
         Ok(())
     }
 
+    /// Put deliveries back in the queue, so their rule runs again at the next look at
+    /// the Inbox. A mail that is gone meanwhile is left out.
+    pub fn requeue_inbox_arrivals(&self, ids: impl IntoIterator<Item = MessageId>) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = write_tx(&mut conn)?;
+        {
+            let mut queue = tx.prepare(
+                "INSERT OR IGNORE INTO pending_inbox_arrivals (message_id) SELECT id FROM messages WHERE id = ?1",
+            )?;
+            for id in ids {
+                queue.execute([id.0])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Manual rules walk the visible mail in descending UID order. An offset would
     /// skip rows after an earlier batch moved mail out of this folder.
     pub fn rule_batch(&self, folder: &Folder, through: u32, limit: u32) -> Result<Vec<MessageSummary>> {

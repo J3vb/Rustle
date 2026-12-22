@@ -51,6 +51,24 @@ fn auth_results_are_read_as_written() {
 }
 
 #[test]
+fn microsofts_results_without_a_server_name_are_read_whole() {
+    // Outlook.com and Microsoft 365 leave out the server's name, so SPF comes first.
+    let headers = "Authentication-Results: spf=fail (sender IP is 203.0.113.9)\r\n smtp.mailfrom=bank.example; dkim=none (message not signed)\r\n header.d=none;dmarc=none action=none header.from=bank.example;compauth=fail reason=001\r\nFrom: <alerts@bank.example>";
+    assert!(auth_failed("spf=fail (sender IP is 203.0.113.9) smtp.mailfrom=bank.example; dkim=none"));
+    assert!(!auth_failed("spf=pass smtp.mailfrom=bank.example; dkim=none"));
+    assert!(!auth_failed("spf=fail smtp.mailfrom=list.example; dkim=pass header.d=bank.example"));
+    let raw = mail(headers, "<p>Hi</p>");
+    assert_eq!(parse_body(&raw).scam, vec![ScamSign::SenderNotVerified { domain: "bank.example".into() }]);
+}
+
+#[test]
+fn a_domain_without_dmarc_is_still_checked_by_spf() {
+    assert!(auth_failed("mx; spf=fail smtp.mailfrom=x.example; dkim=none; dmarc=none header.from=x.example"));
+    assert!(!auth_failed("mx; spf=pass; dkim=none; dmarc=none"));
+    assert!(!auth_failed("mx; spf=fail; dkim=pass header.i=@x.example; dmarc=none"));
+}
+
+#[test]
 fn a_name_that_shows_another_address_is_named() {
     assert_eq!(name_shows_other("service@bank.example", "evil.example").as_deref(), Some("service@bank.example"));
     assert_eq!(name_shows_other("Bank (www.bank.example)", "evil.example").as_deref(), Some("www.bank.example"));
@@ -344,4 +362,86 @@ fn decoy_links_in_front_do_not_hide_the_one_that_lies() {
     let raw = mail("From: a@news.example", &html);
     let signs = parse_body(&raw).scam;
     assert!(signs.iter().any(|sign| format!("{sign:?}").contains("evil.example")), "{signs:?}");
+}
+
+/// Review finding: `dmarc=none` (the domain has no DMARC rule) counted as "fine" and hid a
+/// failed SPF, so a forged From line on such a domain got no warning.
+#[test]
+fn no_dmarc_rule_does_not_clear_a_failed_spf() {
+    assert!(auth_failed("mx; spf=fail; dkim=none; dmarc=none"));
+    assert!(auth_failed("mx; dmarc=permerror; spf=fail"));
+    assert!(!auth_failed("mx; spf=fail; dkim=pass; dmarc=none"), "a DKIM pass still clears it");
+    assert!(!auth_failed("mx; spf=softfail; dkim=none; dmarc=none"), "a soft fail alone is no warning");
+    assert!(!auth_failed("mx; dmarc=bestguesspass; spf=fail"), "Microsoft's pass for a domain without a rule");
+}
+
+/// Review finding: "Always show pictures from this sender" trusted any From line the
+/// server had not outright failed. It now needs a real pass, when the server checks at all.
+#[test]
+fn a_sender_is_confirmed_by_a_pass_for_its_own_domain() {
+    let unconfirmed = |results: &str| {
+        let raw = format!(
+            "Authentication-Results: mx.example.org; {results}\r\nReceived: from relay.example by mx.example.org\r\n\
+             From: News <news@allowed.example>\r\nSubject: x\r\n\r\nHi"
+        );
+        sender_unconfirmed(raw.as_bytes())
+    };
+    for confirmed in [
+        "dmarc=pass header.from=allowed.example",
+        "dmarc=bestguesspass",
+        "dkim=pass header.d=allowed.example; spf=softfail; dmarc=none",
+        "dkim=pass header.i=@mail.allowed.example",
+        "spf=pass smtp.mailfrom=bounce@send.allowed.example; dkim=none; dmarc=none",
+    ] {
+        assert!(!unconfirmed(confirmed), "{confirmed}");
+    }
+    for forged in [
+        "spf=fail; dkim=none; dmarc=none",
+        "spf=softfail smtp.mailfrom=allowed.example; dkim=none; dmarc=none",
+        "spf=none; dkim=none; dmarc=none",
+        // A pass for the forger's own domain says nothing about allowed.example.
+        "spf=pass smtp.mailfrom=evil.example; dkim=pass header.d=evil.example; dmarc=none",
+        "dkim=pass; dmarc=none",
+        "dmarc=fail; dkim=pass header.d=allowed.example",
+        // The part before the @ is the sender's to choose. Between quotes it is not a result.
+        "dkim=pass header.i=\"x header.d=allowed.example y\"@evil.example; dmarc=none",
+        "spf=pass smtp.mailfrom=\"x smtp.mailfrom=allowed.example y\"@evil.example; dmarc=none",
+        "spf=pass smtp.mailfrom=\"smtp.mailfrom=allowed.example y\"@evil.example; dmarc=none",
+    ] {
+        assert!(unconfirmed(forged), "{forged}");
+    }
+    // A server that says nothing gives nothing to go by: the From line is all there is.
+    assert!(!sender_unconfirmed(b"Received: from x by y\r\nFrom: News <news@allowed.example>\r\n\r\nHi"));
+    assert!(!sender_unconfirmed(
+        b"Authentication-Results: mx.example.org; none\r\nFrom: <news@allowed.example>\r\n\r\nHi"
+    ));
+    let opened = crate::mime::open_mail(
+        b"Authentication-Results: mx.example.org; spf=softfail; dmarc=none\r\nFrom: <news@allowed.example>\r\n\r\nHi",
+        0,
+    );
+    assert!(opened.sender_unconfirmed && opened.body.scam.is_empty(), "no warning, only no trust for pictures");
+}
+
+#[test]
+fn a_company_name_on_a_free_mail_address_is_named_with_its_link() {
+    let raw = mail(
+        "Authentication-Results: smtp.free.example; auth=pass (plain)\r\nFrom: LastPass <someone@free.example>",
+        r#"<p>MFA settings modified</p><p><a href="https://account.unrelated.example/login?x">See details</a></p>"#,
+    );
+    let signs = parse_body(&raw).scam;
+    assert_eq!(
+        signs,
+        vec![
+            ScamSign::NameClaimsBrand { brand: "LastPass".into(), real: "someone@free.example".into() },
+            ScamSign::LinkOutsideBrand { brand: "LastPass".into(), site: "account.unrelated.example".into() },
+        ]
+    );
+    assert_eq!(signs[0].explain(), "The sender calls itself LastPass, but the mail comes from someone@free.example.");
+    assert_eq!(signs[1].explain(), "A link goes to account.unrelated.example, which is not LastPass.");
+}
+
+#[test]
+fn a_companys_own_mail_may_link_anywhere() {
+    let raw = mail("From: LastPass <news@lastpass.com>", r#"<p><a href="https://partner.example/">Read more</a></p>"#);
+    assert_eq!(parse_body(&raw).scam, vec![]);
 }

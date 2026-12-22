@@ -11,13 +11,19 @@ use markup5ever_rcdom::{NodeData, RcDom, SerializableHandle};
 
 use crate::mime::OriginalPage;
 
+mod css;
 mod embedded;
+mod links;
 mod parts;
 mod print_media;
 mod print_rules;
 mod rule_budget;
+mod stable;
 
+use css::{clean_style, normalize_css_for_scan};
 pub(crate) use embedded::{readable_cids, unusable_cids};
+use links::extract_links_from_dom;
+pub use links::{link_texts, normalized_link_key};
 pub(crate) use parts::safe_parts;
 
 /// Keep an image-only ticket. If it cannot be verified on paper, isolate the
@@ -58,7 +64,12 @@ fn base() -> String {
     )
 }
 
-/// Elements that are taken out with everything in them.
+/// Elements that are taken out with everything in them: what runs or loads something, and
+/// what the web view reads in a way of its own. Text in `<xmp>`, `<noembed>`, `<noframes>`
+/// and `<plaintext>` is written out as it is, and inside `<math>` it becomes real tags.
+/// A `<dialog>` lies on top of the page, and a `<template>` can give the page a second,
+/// hidden tree. (`<noscript>` stays: the web view has scripts off, like the reading here,
+/// so both read what is in it as ordinary tags.)
 fn is_banned(tag: &str, in_svg: bool) -> bool {
     let tag = tag.to_ascii_lowercase();
     matches!(
@@ -80,6 +91,13 @@ fn is_banned(tag: &str, in_svg: bool) -> bool {
             | "animatetransform"
             | "mpath"
             | "foreignobject"
+            | "math"
+            | "xmp"
+            | "noembed"
+            | "noframes"
+            | "plaintext"
+            | "dialog"
+            | "template"
     ) || (in_svg && tag == "title")
 }
 
@@ -249,8 +267,30 @@ fn parse_html(html: &str) -> Option<RcDom> {
     Some(crate::bounded::dom(html))
 }
 
+/// The cleaned tree of `html` and the pictures it asks for. Only a tree that the web view
+/// will read back the same way is handed out ([`stable`]). When it would not, the mail is
+/// first written out the way the HTML reader sees it, so what was hidden in it becomes
+/// real tags for the cleaner too, and cleaned again from there.
 fn cleaned(html: &str, view: View, budget: &rule_budget::RuleBudget) -> Option<(RcDom, Vec<String>)> {
-    let dom = parse_html(html)?;
+    let mut html = std::borrow::Cow::Borrowed(html);
+    let started = std::time::Instant::now();
+    for _ in 0..stable::ROUNDS {
+        let (dom, pictures) = cleaned_once(&html, view, budget);
+        if stable::reads_back(&dom) {
+            return Some((dom, pictures));
+        }
+        if started.elapsed() > stable::TIME {
+            break;
+        }
+        tracing::info!("mail HTML reads differently once written out: cleaned again from what was written");
+        html = std::borrow::Cow::Owned(stable::written_out(&html)?);
+    }
+    tracing::warn!("mail HTML keeps reading differently each time it is written out: not shown");
+    None
+}
+
+fn cleaned_once(html: &str, view: View, budget: &rule_budget::RuleBudget) -> (RcDom, Vec<String>) {
+    let dom = stable::read(html);
     let internal_pictures = view == View::Print;
     let plain = view != View::Original;
     let resolved = match view {
@@ -308,6 +348,9 @@ fn cleaned(html: &str, view: View, budget: &rule_budget::RuleBudget) -> Option<(
                     || key == "background"
                     || (tag == "form" && key == "action")
                     || key == "ping"
+                    // Without a script these still open a box on top of the page.
+                    || key.starts_with("popover")
+                    || matches!(key.as_str(), "command" | "commandfor" | "interestfor")
                     // The mail's own hover text: the web view draws it as a second box on top
                     // of ours with the link's address, and it can say anything about a link.
                     || key == "title"
@@ -327,15 +370,7 @@ fn cleaned(html: &str, view: View, budget: &rule_budget::RuleBudget) -> Option<(
                 }
             }
             if tag == "style" && !plain {
-                for child in node.children.borrow().iter() {
-                    if let NodeData::Text { contents } = &child.data {
-                        let mut text = contents.borrow_mut();
-                        let cleaned_css = clean_style(&text, true);
-                        if cleaned_css.as_str() != &**text {
-                            *text = cleaned_css.into();
-                        }
-                    }
-                }
+                css::clean_sheet(&node);
             }
             if matches!(tag.as_str(), "img" | "input" | "source" | "video" | "audio" | "track" | "image") {
                 for a in attrs.iter_mut().filter(|a| matches!(&*a.name.local, "src" | "poster")) {
@@ -380,7 +415,8 @@ fn cleaned(html: &str, view: View, budget: &rule_budget::RuleBudget) -> Option<(
             });
         }
     }
-    Some((dom, pictures))
+    stable::with_body(&dom);
+    (dom, pictures)
 }
 
 /// Same list as the web view's `safe_image_mime` (icons are refused there, so they go here too).
@@ -388,240 +424,6 @@ fn is_safe_raster_data_image(lower: &str) -> bool {
     ["data:image/png", "data:image/jpeg", "data:image/jpg", "data:image/gif", "data:image/webp", "data:image/bmp"]
         .iter()
         .any(|prefix| lower.strip_prefix(prefix).is_some_and(|rest| rest.starts_with([';', ','])))
-}
-
-/// Strip CSS `/* ... */` comments and decode simple `\` escapes so obfuscated
-/// `@import`, `url(...)`, and `image-set(...)` cannot evade filtering.
-fn normalize_css_for_scan(css: &str) -> String {
-    let mut out = String::with_capacity(css.len());
-    let bytes = css.as_bytes();
-    let mut i = 0;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == b'\\' && i + 1 < bytes.len() {
-                if bytes[i + 1] == b'\r' && bytes.get(i + 2) == Some(&b'\n') {
-                    out.push_str("\\\r\n");
-                    i += 3;
-                    continue;
-                }
-                let next = css[i + 1..].chars().next().unwrap_or(' ');
-                out.push('\\');
-                out.push(next);
-                i += 1 + next.len_utf8();
-                continue;
-            }
-            // Per CSS Syntax Level 3 §4.3.4, an unescaped newline ends a string as <bad-string-token>.
-            if matches!(b, b'\n' | b'\r' | 0x0C) || b == q {
-                quote = None;
-            }
-            let Some(ch) = css[i..].chars().next() else { break };
-            out.push(ch);
-            i += ch.len_utf8();
-            continue;
-        }
-        if b == b'"' || b == b'\'' {
-            quote = Some(b);
-            out.push(b as char);
-            i += 1;
-            continue;
-        }
-        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-            out.push(' ');
-            continue;
-        }
-        if b == b'\\' && i + 1 < bytes.len() {
-            let (ch, next_i) = decode_css_escape(css, i);
-            // Never decode HTML-significant characters (<, >, /, &) so serialized <style> cannot break out.
-            if let Some(ch) = ch
-                && !matches!(ch, '"' | '\'' | '\\' | '(' | ')' | '<' | '>' | '/' | '&')
-            {
-                out.push(ch);
-                i = next_i;
-                continue;
-            }
-            // Kept as written, whole: an escaped quote or slash is part of a name, and must
-            // not start a string or a comment here when it does not in the browser.
-            let end = next_i.max(i + 1);
-            out.push_str(&css[i..end]);
-            i = end;
-            continue;
-        }
-        let Some(ch) = css[i..].chars().next() else { break };
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-fn decode_css_escape(css: &str, backslash_pos: usize) -> (Option<char>, usize) {
-    let bytes = css.as_bytes();
-    let Some(&next) = bytes.get(backslash_pos + 1) else { return (None, bytes.len()) };
-    if next.is_ascii_hexdigit() {
-        let mut hex_end = backslash_pos + 1;
-        while hex_end < bytes.len() && hex_end < backslash_pos + 7 && bytes[hex_end].is_ascii_hexdigit() {
-            hex_end += 1;
-        }
-        let mut after = hex_end;
-        if bytes.get(after).is_some_and(u8::is_ascii_whitespace) {
-            after += 1;
-        }
-        let ch = u32::from_str_radix(&css[backslash_pos + 1..hex_end], 16)
-            .ok()
-            .and_then(char::from_u32)
-            .filter(|c| !c.is_control());
-        return (ch, after);
-    }
-    if next == b'\n' || next == b'\r' {
-        return (None, backslash_pos + 1);
-    }
-    let ch = css[backslash_pos + 1..].chars().next();
-    let len = ch.map_or(0, char::len_utf8);
-    (ch.filter(|c| !c.is_control()), backslash_pos + 1 + len)
-}
-
-fn unescape_css_value(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            let (ch, next_i) = decode_css_escape(s, i);
-            if let Some(ch) = ch {
-                out.push(ch);
-            }
-            i = next_i;
-            continue;
-        }
-        let Some(ch) = s[i..].chars().next() else { break };
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-fn clean_style(css: &str, for_style_tag: bool) -> String {
-    let css = normalize_css_for_scan(css);
-    let lower = css.to_ascii_lowercase();
-    let mut out = String::with_capacity(css.len());
-    let mut i = 0;
-    while i < css.len() {
-        if lower[i..].starts_with("@import") {
-            let end = lower[i..].find([';', '\n']).map_or(css.len(), |n| i + n + 1);
-            out.push_str("/* blocked */");
-            i = end;
-            continue;
-        }
-        if lower[i..].starts_with("image-set(") || lower[i..].starts_with("-webkit-image-set(") {
-            let fn_len = if lower[i..].starts_with("image-set(") { 10 } else { 18 };
-            let rest = i + fn_len;
-            out.push_str("none");
-            i = find_css_paren(&css[rest..]).map_or(css.len(), |close| rest + close + 1);
-            continue;
-        }
-        if lower[i..].starts_with("url(") {
-            let rest = i + 4;
-            let close = find_css_paren(&css[rest..]);
-            let inner = match close {
-                Some(end) => css[rest..rest + end].trim(),
-                None => css[rest..].trim(),
-            };
-            let unquoted = inner
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .or_else(|| inner.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
-                .unwrap_or(inner);
-            let target = unescape_css_value(unquoted);
-            let target = target.trim();
-            let target_lower = target.to_ascii_lowercase();
-            let safe = target.starts_with('#') || is_safe_raster_data_image(&target_lower);
-            if !safe {
-                out.push_str("none");
-                i = close.map_or(css.len(), |end| rest + end + 1);
-                continue;
-            }
-        }
-        if lower[i..].starts_with("position")
-            && !out.as_bytes().last().is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
-            && let Some(end) = match_fixed_position(&lower[i..])
-        {
-            out.push_str("position: relative");
-            i += end;
-            continue;
-        }
-        let Some(ch) = css[i..].chars().next() else { break };
-        if for_style_tag && ch == '<' {
-            out.push_str("\\3c ");
-        } else {
-            out.push(ch);
-        }
-        i += ch.len_utf8();
-    }
-    out
-}
-
-/// Matches `position\s*:\s*(fixed|sticky)` at the start of `lower` and returns its byte length.
-fn match_fixed_position(lower: &str) -> Option<usize> {
-    let bytes = lower.as_bytes();
-    let mut j = "position".len();
-    while bytes.get(j).is_some_and(u8::is_ascii_whitespace) {
-        j += 1;
-    }
-    if bytes.get(j) != Some(&b':') {
-        return None;
-    }
-    j += 1;
-    while bytes.get(j).is_some_and(u8::is_ascii_whitespace) {
-        j += 1;
-    }
-    let val_len = if lower[j..].starts_with("fixed") {
-        5
-    } else if lower[j..].starts_with("sticky") {
-        6
-    } else {
-        return None;
-    };
-    let end = j + val_len;
-    if bytes.get(end).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_') {
-        return None;
-    }
-    Some(end)
-}
-
-fn find_css_paren(s: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let mut quote = None;
-    let mut depth = 0usize;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if matches!(b, b'\n' | b'\r' | 0x0C) || b == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'\'' | b'"' => quote = Some(b),
-            b'(' => depth += 1,
-            b')' if depth > 0 => depth -= 1,
-            b')' => return Some(i),
-            _ => {}
-        }
-        i += 1;
-    }
-    None
 }
 
 /// What is inside the `<body>` of a cleaned document, as HTML.
@@ -773,92 +575,6 @@ pub fn link_to_open(url: &str) -> Option<&str> {
     let u = url.trim();
     let lower = u.to_ascii_lowercase();
     (lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")).then_some(u)
-}
-
-/// Normalized form of a link URL so `"HTTPS://Bank.be"` and `"https://bank.be/"` match.
-pub fn normalized_link_key(url: &str) -> Option<String> {
-    url::Url::parse(url.trim()).ok().map(|u| u.to_string())
-}
-
-/// The texts the page shows for links to `url`, for the safe-links check. The address is
-/// compared the way a browser reads it, so "HTTPS://Bank.be" in the page matches the
-/// "https://bank.be/" that a click hands over.
-pub fn link_texts(page: &str, url: &str) -> Vec<String> {
-    let Some(wanted) = normalized_link_key(url) else { return Vec::new() };
-    extract_links_from_dom(&crate::bounded::dom(page)).remove(&wanted).unwrap_or_default()
-}
-
-/// Maximum nodes and bytes inspected per anchor so hostile deep trees cannot stack-overflow or stall.
-const MAX_LINK_TEXT_NODES: usize = 20_000;
-const MAX_LINK_TEXT_BYTES: usize = 64 * 1024;
-
-fn extract_links_from_dom(dom: &RcDom) -> std::collections::HashMap<String, Vec<String>> {
-    let mut found: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
-    let mut todo = vec![dom.document.clone()];
-    while let Some(node) = todo.pop() {
-        if let NodeData::Element { name, attrs, .. } = &node.data
-            && matches!(&*name.local, "a" | "area")
-        {
-            let (href, alt) = {
-                let attrs = attrs.borrow();
-                // The plain `href` wins over `xlink:href`, as in the browser.
-                let href = attrs
-                    .iter()
-                    .filter(|a| &*a.name.local == "href")
-                    .min_by_key(|a| !a.name.ns.is_empty())
-                    .map(|a| a.value.trim().to_string());
-                let alt = attrs.iter().find(|a| &*a.name.local == "alt").map(|a| a.value.to_string());
-                (href, alt)
-            };
-            if let Some(key) = href.and_then(|h| normalized_link_key(&h)) {
-                let mut raw_text = String::new();
-                if &*name.local == "area" {
-                    if let Some(alt) = alt {
-                        raw_text.push_str(&alt);
-                    }
-                } else {
-                    text_of_iterative(&node, &mut raw_text);
-                }
-                let text = raw_text.split_whitespace().collect::<Vec<_>>().join(" ");
-                // A link with no text (a picture button) is kept too: the scam check needs it.
-                let list = found.entry(key).or_default();
-                if !text.is_empty() && !list.contains(&text) {
-                    list.push(text);
-                }
-            }
-        }
-        todo.extend(node.children.borrow().iter().rev().cloned());
-    }
-    found
-}
-
-fn text_of_iterative(root: &markup5ever_rcdom::Handle, out: &mut String) {
-    let mut stack: Vec<markup5ever_rcdom::Handle> = root.children.borrow().iter().rev().cloned().collect();
-    let mut visited = 0usize;
-    while let Some(node) = stack.pop() {
-        visited += 1;
-        if visited > MAX_LINK_TEXT_NODES || out.len() >= MAX_LINK_TEXT_BYTES {
-            break;
-        }
-        match &node.data {
-            NodeData::Text { contents } => out.push_str(&contents.borrow()),
-            NodeData::Element { name, attrs, .. } => {
-                if &*name.local == "img"
-                    && let Some(alt) =
-                        attrs.borrow().iter().find(|a| &*a.name.local == "alt").map(|a| a.value.to_string())
-                    && !alt.trim().is_empty()
-                {
-                    if !out.is_empty() && !out.ends_with(char::is_whitespace) {
-                        out.push(' ');
-                    }
-                    out.push_str(&alt);
-                    out.push(' ');
-                }
-                stack.extend(node.children.borrow().iter().rev().cloned());
-            }
-            _ => {}
-        }
-    }
 }
 
 /// Printing: only the paper look, and the header of the mail above it.

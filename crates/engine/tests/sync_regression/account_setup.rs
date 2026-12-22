@@ -104,6 +104,38 @@ fn validate_rules() {
     }
 }
 
+/// Review finding: `rustle-cli accounts add --email me@gmail.com --imap-host mail.example.org`
+/// signed in with Google and then sent the token to the typed server.
+#[tokio::test]
+async fn a_browser_sign_in_token_only_goes_to_the_providers_own_servers() {
+    let w = world();
+    for provider in [Provider::Gmail, Provider::Microsoft] {
+        let own = preset(provider, "me@gmail.com", "Me");
+        assert!(validate(&own, None).is_ok());
+        let mut upper = own.clone();
+        upper.imap.host = format!(" {}. ", own.imap.host.to_uppercase());
+        upper.smtp.port = 465;
+        assert!(validate(&upper, None).is_ok(), "the same server written another way, on another port");
+        type Change = fn(&mut rustle_domain::AccountConfig);
+        let changes: [Change; 2] =
+            [|c| c.imap.host = "mail.example.org".into(), |c| c.smtp.host = "imap.gmail.com.example.org".into()];
+        for change in changes {
+            let mut typed = own.clone();
+            change(&mut typed);
+            assert!(validate(&typed, None).unwrap_err().contains("own servers"));
+            let err = w.setup().add(typed, None).await.unwrap_err();
+            assert!(err.to_string().contains("own servers"), "{err}");
+        }
+    }
+    let mut custom = preset(Provider::Custom, "me@example.org", "Me");
+    custom.imap.host = "imap.example.org".into();
+    custom.smtp.host = "smtp.example.org".into();
+    custom.auth = rustle_domain::AuthKind::OAuth2;
+    assert!(validate(&custom, None).unwrap_err().contains("own servers"));
+    assert_eq!(w.server.connect_count(), 0, "nothing went over the network");
+    assert!(w.store.list_accounts().unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn oauth_account_stores_refresh_token() {
     let w = world();

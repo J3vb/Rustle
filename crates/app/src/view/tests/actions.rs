@@ -3,7 +3,12 @@
 use super::*;
 use crate::view::actions::Shape;
 
-const ALL: [&str; 11] = [
+/// A window wide enough for every word, also on Windows, where the row has one button
+/// more (Read aloud) than on Linux.
+const WIDE: i32 = 2400;
+
+const ALL: [&str; 12] = [
+    "save-file",
     "reply",
     "reply-all",
     "forward",
@@ -31,6 +36,7 @@ fn open_at(cx: &mut TestAppContext, width: f32) -> (Entity<MailView>, crate::lin
 
 fn with_words(cx: &mut VisualTestContext) -> Vec<&'static str> {
     let words = [
+        "save-file-words",
         "reply-words",
         "reply-all-words",
         "forward-words",
@@ -66,10 +72,10 @@ fn assert_one_line(cx: &mut VisualTestContext, row: &'static str, buttons: &[&'s
 /// so they don't overflow to a new line if you squeeze down the window."
 #[gpui::test]
 fn in_a_wide_window_every_button_shows_its_icon_and_its_words(cx: &mut TestAppContext) {
-    let (view, _rec, cx) = open_at(cx, 2000.);
+    let (view, _rec, cx) = open_at(cx, WIDE as f32);
     view.read_with(cx, |v, _| assert_eq!(v.action_shape, Shape::Words(3)));
     assert_eq!(drawn(cx, &ALL), ALL);
-    assert_eq!(with_words(cx).len(), 11);
+    assert_eq!(with_words(cx).len(), 12);
     assert!(cx.debug_bounds("more-actions").is_none());
     assert_one_line(cx, "message-actions", &ALL);
 
@@ -87,9 +93,9 @@ fn in_a_wide_window_every_button_shows_its_icon_and_its_words(cx: &mut TestAppCo
 
 #[gpui::test]
 fn in_a_narrower_window_the_words_go_group_by_group_and_nothing_wraps(cx: &mut TestAppContext) {
-    let (view, _rec, cx) = open_at(cx, 2000.);
+    let (view, _rec, cx) = open_at(cx, WIDE as f32);
     let mut seen = vec![Shape::Words(3)];
-    for width in (700..=2000).rev().step_by(20) {
+    for width in (700..=WIDE).rev().step_by(20) {
         cx.simulate_resize(gpui::size(px(width as f32), px(700.)));
         cx.run_until_parked();
         let shape = view.read_with(cx, |v, _| v.action_shape);
@@ -102,8 +108,8 @@ fn in_a_narrower_window_the_words_go_group_by_group_and_nothing_wraps(cx: &mut T
                 let words = with_words(cx);
                 let expected: &[&str] = match worded {
                     3 => &ALL,
-                    2 => &["reply", "reply-all", "forward", "archive", "spam", "snooze", "move", "delete"],
-                    1 => &["reply", "reply-all", "forward"],
+                    2 => &["save-file", "reply", "reply-all", "forward", "archive", "spam", "snooze", "move", "delete"],
+                    1 => &["save-file", "reply", "reply-all", "forward"],
                     _ => &[],
                 };
                 assert_eq!(words.len(), expected.len(), "at {width}: {words:?}");
@@ -112,7 +118,11 @@ fn in_a_narrower_window_the_words_go_group_by_group_and_nothing_wraps(cx: &mut T
                 }
             }
             Shape::Folded => {
-                assert_one_line(cx, "message-actions", &["reply", "reply-all", "forward", "delete", "more-actions"]);
+                assert_one_line(
+                    cx,
+                    "message-actions",
+                    &["save-file", "reply", "reply-all", "forward", "delete", "more-actions"],
+                );
                 assert!(with_words(cx).is_empty());
                 assert!(
                     drawn(cx, &["toggle-read", "toggle-flag", "copy-text", "archive", "spam", "snooze", "move"])
@@ -177,7 +187,7 @@ fn copy_text_is_in_the_menu_of_an_open_mail(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn the_buttons_do_what_they_did_before(cx: &mut TestAppContext) {
-    let (view, rec, cx) = open_at(cx, 2000.);
+    let (view, rec, cx) = open_at(cx, WIDE as f32);
     let id = view.read_with(cx, |v, _| v.state.selected().unwrap().id);
 
     click(cx, "toggle-flag");
@@ -202,7 +212,7 @@ fn the_buttons_do_what_they_did_before(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn several_selected_mails_get_the_same_row_without_reply(cx: &mut TestAppContext) {
-    let (view, _rec, cx) = open_at(cx, 2000.);
+    let (view, _rec, cx) = open_at(cx, WIDE as f32);
     let third = center(cx, "message-2");
     cx.simulate_click(third, Modifiers::shift());
     cx.run_until_parked();
@@ -220,9 +230,9 @@ fn several_selected_mails_get_the_same_row_without_reply(cx: &mut TestAppContext
 
 #[gpui::test]
 fn bigger_text_folds_the_row_sooner(cx: &mut TestAppContext) {
-    let (view, _rec, cx) = open_at(cx, 2000.);
+    let (view, _rec, cx) = open_at(cx, WIDE as f32);
     let width_where_words_end = |cx: &mut VisualTestContext| {
-        (700..=2000)
+        (700..=WIDE)
             .rev()
             .step_by(20)
             .find(|width| {
@@ -252,7 +262,7 @@ fn in_a_tiny_window_the_folded_row_wraps_and_no_button_is_out_of_reach(cx: &mut 
     let row = cx.debug_bounds("message-actions").expect("row drawn");
     assert!(f32::from(row.size.width) < 179., "the pane is narrower than the folded row: {row:?}");
     let mut tops = Vec::new();
-    for name in ["reply", "reply-all", "forward", "delete", "more-actions"] {
+    for name in ["save-file", "reply", "reply-all", "forward", "delete", "more-actions"] {
         let b = cx.debug_bounds(name).unwrap_or_else(|| panic!("{name} not drawn"));
         assert!(b.left() >= row.left() && b.right() <= row.right(), "{name} is whole: {b:?} in {row:?}");
         assert!(b.right() <= pane.right());
@@ -319,13 +329,13 @@ fn a_click_takes_the_tip_away(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_row_is_not_built_when_it_is_not_on_screen(cx: &mut TestAppContext) {
     let (view, _rec, cx) = open_at(cx, 1400.);
-    assert_eq!(view.read_with(cx, |v, _| v.action_row.len()), 3);
+    assert_eq!(view.read_with(cx, |v, _| v.action_row.len()), 4);
     cx.simulate_keystrokes("ctrl-2");
     cx.run_until_parked();
     assert!(view.read_with(cx, |v, _| v.action_row.is_empty()), "nothing to build on the calendar screen");
     cx.simulate_keystrokes("ctrl-1");
     cx.run_until_parked();
-    assert_eq!(view.read_with(cx, |v, _| v.action_row.len()), 3);
+    assert_eq!(view.read_with(cx, |v, _| v.action_row.len()), 4);
 }
 
 /// Review: a button that went away under the mouse kept its tip for when it came back.
@@ -385,14 +395,14 @@ fn coming_back_to_a_button_starts_the_wait_again(cx: &mut TestAppContext) {
 /// mail changes, and that wider word must not cost the row its words.
 #[gpui::test]
 fn a_word_that_changes_does_not_change_the_row(cx: &mut TestAppContext) {
-    let (view, _rec, cx) = open_at(cx, 2000.);
+    let (view, _rec, cx) = open_at(cx, WIDE as f32);
     let shape_at = |cx: &mut VisualTestContext, width: i32| {
         cx.simulate_resize(gpui::size(px(width as f32), px(700.)));
         cx.run_until_parked();
         view.read_with(cx, |v, _| v.action_shape)
     };
     // The narrowest window where all the words still show.
-    let mut width = 2000;
+    let mut width = WIDE;
     while shape_at(cx, width - 20) == Shape::Words(3) {
         width -= 20;
     }

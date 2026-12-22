@@ -308,6 +308,9 @@ impl MailSession for FakeSession {
     }
 
     async fn append(&mut self, path: &str, raw: &[u8], flags: &[&str]) -> Result<(), EngineError> {
+        if std::mem::take(&mut self.state.lock().unwrap().stall_append) {
+            std::future::pending::<()>().await;
+        }
         let mut st = self.state.lock().unwrap();
         if st.fail_actions {
             return Err(st.failure("simulated append failure"));

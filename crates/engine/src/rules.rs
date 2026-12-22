@@ -2,7 +2,9 @@
 //! each sync, and on a whole folder when the user asks. The work on the server goes
 //! through the [`SessionPool`], like the user's own clicks.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::PoisonError;
+use std::time::Duration;
 
 use rustle_domain::{
     AccountId, Folder, FolderId, FolderRole, MessageId, MessageSummary, NewMail, Rule, RuleAction, actions_for,
@@ -14,6 +16,41 @@ use crate::actions::{FlagChange, RuleMove, SessionPool, UIDS_PER_COMMAND};
 
 /// Keep only a batch of message summaries in memory while running manual rules.
 const RULE_BATCH: u32 = 500;
+
+/// How often a rule tries to move a new mail before the mail gets its notice instead.
+const RULE_TRIES: u8 = 3;
+
+/// A rule that could not move a mail leaves it alone for this long. The look at the
+/// Inbox that follows a failure would otherwise use up every try within a second.
+const RULE_RETRY_PAUSE: Duration = Duration::from_secs(60);
+
+/// New mail whose rule could not move it yet, and when that was last tried. Kept in
+/// memory only: after a restart the mail is still queued and gets its tries again.
+#[derive(Default)]
+pub(crate) struct RuleRetries(std::sync::Mutex<HashMap<MessageId, (u8, tokio::time::Instant)>>);
+
+impl RuleRetries {
+    /// Count a failed try. True while the rule gets another one later.
+    fn try_later(&self, id: MessageId) -> bool {
+        let mut tries = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = tries.entry(id).or_insert((0, tokio::time::Instant::now()));
+        *entry = (entry.0 + 1, tokio::time::Instant::now());
+        let again = entry.0 < RULE_TRIES;
+        if !again {
+            tries.remove(&id);
+        }
+        again
+    }
+
+    fn resting(&self, id: MessageId) -> bool {
+        let tries = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        tries.get(&id).is_some_and(|(_, at)| at.elapsed() < RULE_RETRY_PAUSE)
+    }
+
+    fn forget(&self, id: MessageId) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+    }
+}
 
 /// What the rules did.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -28,8 +65,11 @@ pub struct RulesReport {
     pub refresh: Vec<FolderId>,
     /// Mail whose move failed and needs another look.
     pub failed: Vec<MessageId>,
-    /// Failed moves with a definite reply, safe to reconsider during the next rules pass.
+    /// Failed moves that are safe to try again: nothing was sent, or the server said no.
+    /// For new mail: only those that still have a try left.
     pub retry: Vec<MessageId>,
+    /// New mail left in the queue of arrivals: its rule runs again at a later look.
+    pub waiting: Vec<MessageId>,
     /// First server error while applying the rules, if any.
     pub error: Option<String>,
 }
@@ -41,6 +81,7 @@ impl RulesReport {
         self.read.extend(batch.read);
         self.failed.extend(batch.failed);
         self.retry.extend(batch.retry);
+        self.waiting.extend(batch.waiting);
         for folder in batch.refresh {
             self.look_again(folder);
         }
@@ -54,12 +95,19 @@ impl RulesReport {
         }
     }
 
+    /// A MOVE went out. Only a clear no from the server makes another one safe.
     fn move_failed(&mut self, to: FolderId, ids: Vec<MessageId>, error: &crate::EngineError) {
         if error.move_may_have_applied() {
             self.look_again(to);
         } else {
             self.retry.extend(ids.iter().copied());
         }
+        self.failed.extend(ids);
+    }
+
+    /// Nothing went to the server for this mail, so its rule can run again later.
+    fn not_sent(&mut self, ids: Vec<MessageId>) {
+        self.retry.extend(ids.iter().copied());
         self.failed.extend(ids);
     }
 
@@ -125,6 +173,8 @@ async fn run(pool: &SessionPool, inbox: &Folder, active: &ActiveRules, mail: &[M
     let mut rules = active.rules.clone();
     let mut pending: Vec<_> = mail.iter().collect();
     let (mut tried_read, mut tried_flag) = (HashSet::new(), HashSet::new());
+    // Destinations a move failed for in this run. They get no second command.
+    let mut blocked = HashSet::new();
     // Each further pass removes at least one unavailable destination. Only
     // unattempted moves can continue, without repeating earlier flag changes.
     while !pending.is_empty() {
@@ -179,37 +229,53 @@ async fn run(pool: &SessionPool, inbox: &Folder, active: &ActiveRules, mail: &[M
         let mut remaining = HashSet::new();
         for (to, mut matches) in moves {
             let Some(&generation) = active.destinations.get(&to) else { continue };
+            if blocked.contains(&to) {
+                report.not_sent(matches.iter().map(|m| m.1).collect());
+                continue;
+            }
             matches.sort_unstable_by_key(|m| m.0);
             let mut batches = matches.chunks(UIDS_PER_COMMAND);
             while let Some(batch) = batches.next() {
                 let mut ids = batch.iter().map(|m| m.1).collect();
+                // Earlier batches succeeded. No MOVE was sent for any later batch.
+                let mut later = || batches.by_ref().flatten().map(|m| m.1).collect::<Vec<_>>();
                 let error = match pool.move_for_rule(inbox, &mut ids, to, generation).await {
-                    Ok(RuleMove::Applied) => {
+                    RuleMove::Applied => {
                         succeeded.extend(ids.iter().copied());
                         report.moved_to(to, ids);
                         continue;
                     }
-                    Ok(RuleMove::Unavailable(e)) => {
+                    // The rule is off for this run. Later rules still see its mail.
+                    RuleMove::Unavailable(e) => {
+                        rules.retain(|rule| rule.action != RuleAction::Move(to));
                         remaining.extend(ids);
+                        remaining.extend(later());
                         e
                     }
-                    Err(e) => {
+                    // The rule keeps its mail. A rule that moves is the last one for
+                    // that mail, also when the move has to wait: no later rule takes it.
+                    RuleMove::NotSent(e) => {
+                        report.not_sent(ids);
+                        report.not_sent(later());
+                        blocked.insert(to);
+                        e
+                    }
+                    RuleMove::Failed(e) => {
                         report.move_failed(to, ids, &e);
-                        failed = true;
+                        report.not_sent(later());
+                        blocked.insert(to);
                         e
                     }
                 };
                 warn!(%account, folder = %to, %error, "a rule could not move mail");
                 report.error.get_or_insert_with(|| error.to_string());
-                // Earlier batches succeeded. No MOVE was sent for any later batch.
-                rules.retain(|rule| rule.action != RuleAction::Move(to));
-                remaining.extend(batches.flatten().map(|m| m.1));
                 break;
             }
         }
         pending.retain(|m| remaining.contains(&m.id));
     }
     report.acted = succeeded.len();
+    let failed = failed || !blocked.is_empty();
     if failed {
         // A server error can leave part of the batch changed. Look again.
         for m in mail {
@@ -233,6 +299,10 @@ pub async fn on_new_mail(
 
 /// A watch can include a definite refusal in its next round. Once the round
 /// limit is reached, still claim and acknowledge the remaining notices once.
+///
+/// A mail whose move can safely be tried again stays queued, without a notice: the rule
+/// runs on it again at a later look at the Inbox, [`RULE_TRIES`] times in all. After the
+/// last try the mail is still unread in the Inbox, and gets its notice like other mail.
 pub(crate) async fn on_arrivals(
     store: &Store,
     pool: &SessionPool,
@@ -251,6 +321,9 @@ pub(crate) async fn on_arrivals(
             return (Vec::new(), RulesReport { error: Some(e.to_string()), ..Default::default() });
         }
     };
+    // A rule failed on this mail a moment ago. It rests: no work, no notice, still queued.
+    let mut waiting: HashSet<MessageId> =
+        (new.iter().map(|n| n.message)).filter(|id| !retries.contains(id) && pool.rule_retries.resting(*id)).collect();
     // A sync can merge arrivals from several folders. Keep each selection
     // with its Inbox so both automatic and manual rules claim the same way.
     let automatic = active_rules(store, account).and_then(|active| {
@@ -258,7 +331,8 @@ pub(crate) async fn on_arrivals(
         if apply_rules && !active.rules.is_empty() {
             let ambiguous = store.ambiguous_returns(account)?;
             for n in &new {
-                if !ambiguous.contains(&n.message)
+                if !waiting.contains(&n.message)
+                    && !ambiguous.contains(&n.message)
                     && let Ok(Some(m)) = store.message_summary(n.message)
                     && m.folder_id == n.folder
                 {
@@ -286,17 +360,34 @@ pub(crate) async fn on_arrivals(
             return (Vec::new(), report);
         }
     }
-    if let Err(e) = store.finish_inbox_arrivals(new.iter().map(|n| n.message)) {
+    // After its last try a mail is no longer the rule's: it is news like other mail.
+    let (again, gave_up): (Vec<_>, Vec<_>) =
+        std::mem::take(&mut report.retry).into_iter().partition(|id| pool.rule_retries.try_later(*id));
+    waiting.extend(again.iter().copied());
+    report.retry = again;
+    let (wait, done): (Vec<_>, Vec<_>) = new.iter().map(|n| n.message).partition(|id| waiting.contains(id));
+    for id in &done {
+        pool.rule_retries.forget(*id);
+    }
+    // A sent MOVE took its mail off the queue, also when the server then said no.
+    let settled = store.requeue_inbox_arrivals(wait.iter().copied()).and_then(|()| store.finish_inbox_arrivals(done));
+    if let Err(e) = settled {
         warn!(%account, error = %e, "could not acknowledge rule deliveries");
         report.error.get_or_insert_with(|| e.to_string());
     }
-    // A row skipped by the claim can already be gone or moving elsewhere.
+    if !wait.is_empty() || !gave_up.is_empty() {
+        info!(%account, waiting = wait.len(), gave_up = gave_up.len(), "rule moves that could not be done");
+    }
+    report.waiting = wait;
+    // A row skipped by the claim can already be gone or moving elsewhere. So can a mail
+    // whose MOVE got no answer: the look at its folders shows where it is, without a notice.
     let keep = new
         .into_iter()
         .filter(|n| {
             !report.moved.contains(&n.message)
                 && !report.read.contains(&n.message)
-                && !report.failed.contains(&n.message)
+                && !waiting.contains(&n.message)
+                && (!report.failed.contains(&n.message) || gave_up.contains(&n.message))
                 && store.visible_unread_arrival(account, n).unwrap_or(false)
         })
         .collect();

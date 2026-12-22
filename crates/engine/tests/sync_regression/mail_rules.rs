@@ -1,9 +1,9 @@
 //! Mail rules run by the engine on new mail and on command (see `engine/src/rules.rs`).
 
 use super::*;
-use rustle_domain::{Rule, RuleAction, RuleField};
+use rustle_domain::{FolderId, Rule, RuleAction, RuleField};
 
-fn rule(s: &Setup, field: RuleField, contains: &str, action: RuleAction) {
+pub(crate) fn rule(s: &Setup, field: RuleField, contains: &str, action: RuleAction) {
     s.store
         .save_rule(&Rule { id: None, account: s.account.id, field, contains: contains.into(), action, enabled: true })
         .unwrap();
@@ -494,23 +494,22 @@ async fn a_rule_waiting_for_flags_cannot_follow_a_replaced_destination() {
     assert!(s.server.uids("Work").is_empty());
 }
 
+/// The destination is no longer the folder the rule was made for: the rule counts as
+/// switched off. (A server that only refuses to open the folder is another case: see
+/// `rule_retries.rs`.)
 #[tokio::test]
-async fn a_failed_destination_check_keeps_later_rules_and_the_unread_notice() {
-    for changed in [true, false] {
+async fn a_replaced_destination_keeps_later_rules_and_the_unread_notice() {
+    for action in [RuleAction::Trash, RuleAction::Move(FolderId(0))] {
         let s = setup();
         s.server.add_folder("Trash", Some(FolderRole::Trash));
         s.sync().await;
         let account = s.account.id;
         let pool = s.pool();
         let inbox = s.inbox().id;
-        let action = if changed { RuleAction::Trash } else { RuleAction::Move(folder_id(&s, "Trash")) };
+        let action = if action == RuleAction::Trash { action } else { RuleAction::Move(folder_id(&s, "Trash")) };
         rule(&s, RuleField::Subject, "offer", action);
         rule(&s, RuleField::Subject, "offer", RuleAction::Flag);
-        if changed {
-            s.server.reset_uid_validity("Trash");
-        } else {
-            s.server.fail_folder(Some("Trash"));
-        }
+        s.server.reset_uid_validity("Trash");
         let uid = s.server.deliver("INBOX", "Offer", "shop@example.org", 1);
         let batch = pool.refresh_folders(account, &[inbox], &SyncOptions::default()).await.unwrap();
         assert_eq!(batch.new_mail.len(), 1);
@@ -521,6 +520,7 @@ async fn a_failed_destination_check_keeps_later_rules_and_the_unread_notice() {
         assert_eq!(notices.len(), 1);
         assert_eq!(notices[0].message, s.first_inbox_message().id);
         assert!(s.server.flags("INBOX", uid).unwrap().flagged);
+        assert!(s.sync().await.new_mail.is_empty());
     }
 }
 
@@ -568,6 +568,9 @@ async fn every_delivery_after_an_empty_sync_runs_rules_even_beyond_the_initial_w
     assert!(s.sync_with(&opts).await.new_mail.is_empty());
 }
 
+/// After 500 mails moved, the destination is replaced (the rule is off, and later rules
+/// see the last mail) or the server refuses to open it (the rule keeps the last mail
+/// for another try: no later rule, and no notice yet).
 #[tokio::test]
 async fn a_failed_second_destination_check_keeps_rules_and_notice_for_the_unsent_mail() {
     for changed in [true, false] {
@@ -604,12 +607,21 @@ async fn a_failed_second_destination_check_keeps_rules_and_notice_for_the_unsent
         let (notices, report) = rules.await;
         assert_eq!(s.server.uids("Work").len(), 500);
         assert_eq!(s.server.uids("INBOX"), [last]);
-        assert!(s.server.flags("INBOX", last).unwrap().flagged);
-        assert_eq!(notices.len(), 1);
-        assert_eq!(notices[0].subject, "Offer 501");
         assert_eq!(report.moved.len(), 500);
-        assert!(report.failed.is_empty() && report.retry.is_empty());
-        assert!(s.sync().await.new_mail.is_empty());
+        if changed {
+            assert!(s.server.flags("INBOX", last).unwrap().flagged);
+            assert_eq!(notices.len(), 1);
+            assert_eq!(notices[0].subject, "Offer 501");
+            assert!(report.failed.is_empty() && report.retry.is_empty());
+            assert!(s.sync().await.new_mail.is_empty());
+        } else {
+            let unsent = s.first_inbox_message().id;
+            assert!(!s.server.flags("INBOX", last).unwrap().flagged, "the move rule is still the last one");
+            assert!(notices.is_empty(), "{notices:?}");
+            assert_eq!((report.failed, report.retry), (vec![unsent], vec![unsent]));
+            let queued: Vec<_> = s.sync().await.new_mail.into_iter().map(|n| n.message).collect();
+            assert_eq!(queued, [unsent], "it waits for another try");
+        }
     }
 }
 

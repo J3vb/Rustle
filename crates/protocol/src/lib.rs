@@ -2,6 +2,8 @@
 
 mod answer;
 mod bounded;
+pub mod bounded_xml;
+mod brands;
 pub mod caldav;
 pub mod contacts;
 pub mod graph;

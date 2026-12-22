@@ -6,6 +6,8 @@
 //! Signs about the sender:
 //! - the receiving server says DMARC failed, or SPF failed and no DKIM signature passed;
 //! - the sender's name shows another mail address or site than the real address;
+//! - the sender's name is a well-known company and the address is not that company's
+//!   (see `brands.rs`); then the first link that does not go to the company is named too;
 //! - the sender's site name uses look-alike letters from other alphabets.
 //!
 //! Signs about links come from [`crate::safelink::check`]: a link that shows one site and
@@ -38,24 +40,21 @@ pub(crate) fn signs_with(
     body: &MessageBody,
 ) -> Vec<ScamSign> {
     let mut out = Vec::new();
+    let mut claim = None;
     if let Some(from) = from {
         let domain = domain_of(&from.email);
         if !domain.is_empty() {
             let ascii_domain = ascii_domain_of(&domain);
-            // Fields above the first Received are all the receiving server's own: every mail
-            // server stamps a Received (RFC 5321 §4.4) above what the sender wrote. Fields
-            // below one may hold a copy the sender wrote.
-            let name = "Authentication-Results";
-            let has_received = fields
-                .iter()
-                .any(|f| f.split_once(':').is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case("Received")));
-            let all_ours = has_received && !crate::headers::fields_before_received(fields, name).is_empty();
-            let auth_headers = crate::headers::fields_in_first_hop(fields, name);
-            if auth_failed_any(&auth_headers, Some(&ascii_domain), all_ours) {
+            if sender_results(fields, &ascii_domain).failed() {
                 out.push(ScamSign::SenderNotVerified { domain: domain.clone() });
             }
             if let Some(shown) = from.name.as_deref().and_then(|name| name_shows_other(name, &ascii_domain)) {
                 out.push(ScamSign::NameShowsOther { shown, real: from.email.to_lowercase() });
+            } else if let Some(found) =
+                from.name.as_deref().and_then(|name| crate::brands::false_claim(name, &ascii_domain))
+            {
+                out.push(ScamSign::NameClaimsBrand { brand: found.name.clone(), real: from.email.to_lowercase() });
+                claim = Some((found, ascii_domain.clone()));
             }
             if is_look_alike(&domain) {
                 out.push(ScamSign::LookAlikeSender { domain });
@@ -63,6 +62,11 @@ pub(crate) fn signs_with(
         }
     }
     out.extend(link_signs(body));
+    if let Some((claim, sender)) = claim
+        && let Some(site) = link_outside(body, &claim, &sender)
+    {
+        out.push(ScamSign::LinkOutsideBrand { brand: claim.name, site });
+    }
     if !out.is_empty() {
         // Kinds only: the addresses can be personal.
         tracing::info!(signs = ?out.iter().map(ScamSign::kind).collect::<Vec<_>>(), "mail looks like a scam");
@@ -73,6 +77,19 @@ pub(crate) fn signs_with(
 /// The part after the `@`, lower case, without a trailing dot.
 fn domain_of(email: &str) -> String {
     email.rsplit_once('@').map(|(_, d)| d.trim().trim_end_matches('.').to_lowercase()).unwrap_or_default()
+}
+
+/// The site of the first link that goes neither to the claimed company nor to the sender.
+fn link_outside(body: &MessageBody, claim: &crate::brands::Claim, sender: &str) -> Option<String> {
+    body.lines
+        .iter()
+        .flat_map(|line| {
+            let in_text = line.spans.iter().filter_map(|span| span.link.as_deref());
+            in_text.chain(line.image.as_ref().and_then(|image| image.link.as_deref()))
+        })
+        .take(MAX_LINKS)
+        .map(|url| safelink::check(url, &[]).site)
+        .find(|site| !site.is_empty() && !claim.owns(site) && !safelink::same_site(site, sender))
 }
 
 /// Punycode form of an IDN domain so it matches what `safelink::shown_site` returns.
@@ -89,81 +106,186 @@ fn ascii_domain_of(domain: &str) -> String {
 /// True when the receiving server's `Authentication-Results` field(s) say the sender failed:
 /// `dmarc=fail`, or `spf=fail` with no aligned `dkim=pass`.
 pub fn auth_failed(value: &str) -> bool {
-    auth_failed_any(&[value.to_string()], None, true)
+    auth_results(&[value.to_string()], None, true).failed()
 }
 
-fn auth_failed_any(headers: &[String], from_domain: Option<&str>, all_ours: bool) -> bool {
-    let mut dmarc: Option<String> = None;
-    let mut spf: Option<String> = None;
-    let mut dkim_pass = false;
+/// True when the receiving server checked who sent this mail and nothing it found confirms
+/// the address on the From line: no DMARC pass, and no DKIM or SPF pass for the sender's
+/// own domain. "Always show pictures from this sender" trusts the From line, which a forger
+/// can write too, so it does not count for such a mail. False when the server says nothing
+/// at all: then there is nothing to go by.
+pub fn sender_unconfirmed(raw: &[u8]) -> bool {
+    let fields = crate::headers::top_fields(raw);
+    let Some(from) = crate::headers::parse(raw).from else { return false };
+    let domain = domain_of(&from.email);
+    if domain.is_empty() {
+        return false;
+    }
+    let results = sender_results(&fields, &ascii_domain_of(&domain));
+    results.given && !results.confirmed()
+}
+
+/// What the receiving server found out about the sender of a mail from `domain`.
+fn sender_results(fields: &[String], domain: &str) -> AuthResults {
+    // Fields above the first Received are all the receiving server's own: every mail
+    // server stamps a Received (RFC 5321 §4.4) above what the sender wrote. Fields
+    // below one may hold a copy the sender wrote.
+    let name = "Authentication-Results";
+    let has_received =
+        fields.iter().any(|f| f.split_once(':').is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case("Received")));
+    let all_ours = has_received && !crate::headers::fields_before_received(fields, name).is_empty();
+    let auth_headers = crate::headers::fields_in_first_hop(fields, name);
+    auth_results(&auth_headers, Some(domain), all_ours)
+}
+
+/// The receiving server's answers about one mail.
+#[derive(Default)]
+struct AuthResults {
+    /// The server gave at least one answer.
+    given: bool,
+    dmarc: Option<String>,
+    spf: Option<String>,
+    /// DKIM passed for the sender's own domain.
+    dkim_pass: bool,
+    /// SPF passed, and the server that sent the mail belongs to the sender's own domain.
+    spf_pass: bool,
+}
+
+impl AuthResults {
+    fn dmarc_passed(&self) -> bool {
+        // Microsoft writes `bestguesspass` for a domain without a DMARC rule whose mail would pass one.
+        matches!(self.dmarc.as_deref(), Some("pass" | "bestguesspass"))
+    }
+
+    fn failed(&self) -> bool {
+        match self.dmarc.as_deref() {
+            Some("fail") => true,
+            _ if self.dmarc_passed() => false,
+            // `dmarc=none` only says the domain has no DMARC rule. It does not clear a failed SPF.
+            _ => self.spf.as_deref() == Some("fail") && !self.dkim_pass,
+        }
+    }
+
+    fn confirmed(&self) -> bool {
+        !self.failed() && (self.dmarc_passed() || self.dkim_pass || self.spf_pass)
+    }
+}
+
+fn auth_results(headers: &[String], from_domain: Option<&str>, all_ours: bool) -> AuthResults {
+    let mut found = AuthResults::default();
     // Only the receiving server's own results count: a field a sender put in the mail
     // names another server (RFC 8601 §5). A sender can also copy the receiving server's
     // name, so unless all fields are the server's own, only the topmost one can say
     // "pass"; a field further down with the same name can only add a failure.
     let server_of = |value: &str| {
-        auth_results_parts(value)
+        let parts = auth_results_parts(value);
+        if starts_with_a_result(&parts) {
+            return String::new();
+        }
+        parts
             .first()
             .and_then(|id| id.split_whitespace().next())
             .map(|id| id.trim_end_matches('.').to_ascii_lowercase())
             .unwrap_or_default()
     };
+    // A pass that does not say for which domain cannot vouch for the sender.
+    let aligned = |named: Option<String>| match (from_domain, named) {
+        (Some(from), Some(domain)) => safelink::same_site(&ascii_domain_of(&domain), from),
+        (Some(_), None) => false,
+        (None, _) => true,
+    };
     let ours = headers.first().map(|v| server_of(v)).unwrap_or_default();
     for (n, value) in headers.iter().filter(|v| server_of(v) == ours).enumerate() {
         let trusted = all_ours || n == 0;
-        for part in auth_results_parts(value).into_iter().skip(1) {
+        let parts = auth_results_parts(value);
+        let server_names = usize::from(!starts_with_a_result(&parts));
+        for part in parts.into_iter().skip(server_names) {
             let Some((method, rest)) = part.trim().split_once('=') else { continue };
             let method = method.trim().split('/').next().unwrap_or_default().trim().to_ascii_lowercase();
             let result = rest.split_whitespace().next().unwrap_or_default().to_ascii_lowercase();
             let failed = result == "fail";
+            found.given |= matches!(method.as_str(), "dmarc" | "spf" | "dkim");
             match method.as_str() {
                 // A failure always counts; otherwise the first trusted answer stands.
-                "dmarc" if failed || (trusted && dmarc.is_none()) => dmarc = Some(result),
-                "spf" if failed || (trusted && spf.is_none()) => spf = Some(result),
+                "dmarc" if failed || (trusted && found.dmarc.is_none()) => found.dmarc = Some(result),
+                "spf" if failed || (trusted && found.spf.is_none()) => {
+                    found.spf_pass = result == "pass" && aligned(clause_domain(rest, &["smtp.mailfrom"]));
+                    found.spf = Some(result);
+                }
                 "dkim" if trusted && result == "pass" => {
-                    // A pass that does not say for which domain cannot vouch for the sender.
-                    let aligned = match (from_domain, dkim_clause_domain(rest)) {
-                        (Some(from), Some(dkim_dom)) => safelink::same_site(&ascii_domain_of(&dkim_dom), from),
-                        (Some(_), None) => false,
-                        (None, _) => true,
-                    };
-                    dkim_pass |= aligned;
+                    found.dkim_pass |= aligned(clause_domain(rest, &["header.d", "header.i"]));
                 }
                 _ => {}
             }
         }
     }
-    match dmarc.as_deref() {
-        Some("fail") => true,
-        Some(_) => false,
-        None => spf.as_deref() == Some("fail") && !dkim_pass,
-    }
+    found
 }
 
-/// Extract the signing domain from `header.d=...` or `header.i=...` inside a `dkim=pass ...` clause.
-fn dkim_clause_domain(rest: &str) -> Option<String> {
-    let mut header_i: Option<String> = None;
-    // `header.d = example.org` is allowed too (RFC 8601 lets space sit around `=`).
-    let mut joined = String::with_capacity(rest.len());
-    for word in rest.split_whitespace() {
-        if !(joined.is_empty() || joined.ends_with('=') || word.starts_with('=')) {
-            joined.push(' ');
+/// Outlook.com and Microsoft 365 leave the server's name out and begin with SPF.
+fn starts_with_a_result(parts: &[String]) -> bool {
+    parts.first().is_some_and(|first| first.trim_start().to_ascii_lowercase().starts_with("spf="))
+}
+
+/// The domain a result clause names: `header.d=...` or `header.i=...` inside `dkim=pass ...`,
+/// `smtp.mailfrom=...` inside `spf=pass ...`. The first of `keys` wins when both are there.
+fn clause_domain(rest: &str, keys: &[&str]) -> Option<String> {
+    let mut found: Vec<Option<String>> = vec![None; keys.len()];
+    for word in clause_words(rest).iter().skip(1) {
+        let Some((k, v)) = word.split_once('=') else { continue };
+        let Some(at) = keys.iter().position(|key| k.eq_ignore_ascii_case(key)) else { continue };
+        // A full address names its domain after the last `@`.
+        let domain = v.rsplit_once('@').map_or(v, |(_, d)| d);
+        let domain = domain.trim_matches(['"', '\'', '<', '>']).trim_end_matches('.');
+        if !domain.is_empty() && found[at].is_none() {
+            found[at] = Some(domain.to_ascii_lowercase());
         }
-        joined.push_str(word);
     }
-    for token in joined.split_whitespace().skip(1) {
-        let Some((k, v)) = token.split_once('=') else { continue };
-        let v = v.trim_matches(['"', '\'', '<', '>']).trim_end_matches('.');
-        if k.eq_ignore_ascii_case("header.d") && !v.is_empty() {
-            return Some(v.to_ascii_lowercase());
+    found.into_iter().flatten().next()
+}
+
+/// The words of a result clause. `header.d = example.org` is one word (RFC 8601 lets space
+/// sit around `=`). White space inside a quoted string does not end a word: the name
+/// before the `@` of an address is the sender's to choose, and between quotes it could
+/// otherwise pose as a `header.d=` or `smtp.mailfrom=` of its own.
+fn clause_words(rest: &str) -> Vec<String> {
+    let mut words: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let (mut in_quotes, mut escaped) = (false, false);
+    for c in rest.chars() {
+        if escaped {
+            escaped = false;
+            cur.push(c);
+            continue;
         }
-        if k.eq_ignore_ascii_case("header.i") {
-            let dom = v.rsplit_once('@').map_or(v, |(_, d)| d);
-            if !dom.is_empty() {
-                header_i = Some(dom.to_ascii_lowercase());
+        match c {
+            '\\' if in_quotes => {
+                escaped = true;
+                cur.push(c);
             }
+            '"' => {
+                in_quotes = !in_quotes;
+                cur.push(c);
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if !cur.is_empty() {
+                    words.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(c),
         }
     }
-    header_i
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    let mut joined: Vec<String> = Vec::new();
+    for word in words {
+        match joined.last_mut() {
+            Some(last) if last.ends_with('=') || word.starts_with('=') => last.push_str(&word),
+            _ => joined.push(word),
+        }
+    }
+    joined
 }
 
 /// Split an RFC 8601 `Authentication-Results` header on top-level `;`, skipping RFC 5322
@@ -358,6 +480,7 @@ fn is_link_sign(sign: &ScamSign) -> bool {
             | ScamSign::HiddenSiteLink { .. }
             | ScamSign::IpLink { .. }
             | ScamSign::LookAlikeLink { .. }
+            | ScamSign::LinkOutsideBrand { .. }
     )
 }
 

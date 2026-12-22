@@ -231,8 +231,11 @@ fn only_a_complete_non_event_set_excludes_the_calendar() {
     assert_eq!(calendar_with(&mixed).unwrap().len(), 1);
 }
 
+/// Changed on purpose after the review of 22 December 2026 (C2): a card that
+/// did not come, or is not one whole vCard, used to refuse the whole batch,
+/// and with it the whole contact sync. Now only that card is left out.
 #[test]
-fn a_card_batch_requires_one_version_and_nonempty_data_per_requested_url() {
+fn a_card_batch_takes_what_is_whole_and_refuses_what_contradicts_itself() {
     let base = base();
     let urls = [base.join("a.vcf").unwrap().to_string(), base.join("b.vcf").unwrap().to_string()];
     let response = |name: &str, props: &str| {
@@ -249,9 +252,12 @@ fn a_card_batch_requires_one_version_and_nonempty_data_per_requested_url() {
         let xml = format!(r#"<multistatus xmlns="DAV:" xmlns:c="{CARDDAV}">{first}{second}</multistatus>"#);
         card_objects(&xml, &base, &urls)
     };
-    for props in [data, version, &format!("{version}<c:address-data> </c:address-data>")] {
-        assert!(batch(&response("b", props)).is_err());
-    }
+    assert!(batch(&response("b", data)).is_err(), "a card without a version cannot be stored");
+    let cards = batch(&response("b", version)).unwrap();
+    assert_eq!(cards.len(), 1, "a card without its text is left out");
+    assert!(cards[0].url.ends_with("a.vcf"));
+    let cards = batch(&response("b", &format!("{version}<c:address-data> </c:address-data>"))).unwrap();
+    assert!(cards.len() == 2 && cards[1].ics.is_none(), "an empty text is not a card");
     let nested = format!("<getetag>v<part/>2</getetag>{data}");
     assert!(batch(&response("b", &nested)).is_err());
     let stale = data.replace("Ann", "Stale");
@@ -259,9 +265,11 @@ fn a_card_batch_requires_one_version_and_nonempty_data_per_requested_url() {
         assert!(batch(&response("b", &ambiguous)).is_err());
     }
     let two = data.replace("END:VCARD", "END:VCARD&#10;<!-- split -->BEGIN:VCARD&#10;FN:New&#10;END:VCARD");
-    assert!(batch(&response("b", &format!("{version}{two}"))).is_err());
-    assert!(batch("").is_err());
-    assert!(batch(&first).is_err());
+    let cards = batch(&response("b", &format!("{version}{two}"))).unwrap();
+    assert_eq!(cards.len(), 2);
+    assert!(cards[0].ics.is_some() && cards[1].ics.is_none(), "two cards in one are handed over without text");
+    assert_eq!(batch("").unwrap().len(), 1, "a card that did not come is left out");
+    assert!(batch(&first).is_err(), "the same card twice");
     assert!(batch(&response("other", &full)).is_err());
     let cards = batch(&response("b", &full)).unwrap();
     assert_eq!(cards.len(), 2);

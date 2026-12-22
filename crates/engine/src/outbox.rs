@@ -101,9 +101,11 @@ impl Engine {
                 }
                 self.send_from_outbox(item, &delivered).await;
             }
-            let wait = match store.outbox_next_due() {
-                Ok(Some(at)) => Duration::from_millis((at - now_ms()).clamp(20, 3_600_000) as u64),
-                _ => Duration::from_secs(3600),
+            self.save_waiting_copies().await;
+            let next = [store.outbox_next_due(), store.sent_copy_next_due()].into_iter().filter_map(|n| n.ok()?).min();
+            let wait = match next {
+                Some(at) => Duration::from_millis((at - now_ms()).clamp(20, 3_600_000) as u64),
+                None => Duration::from_secs(3600),
             };
             tokio::select! {
                 _ = self.outbox_wake.notified() => {}
@@ -130,11 +132,18 @@ impl Engine {
         // mail that went out looking unsent, to be sent a second time.
         let reply = item.draft.calendar.as_ref().is_some_and(|part| part.method == "REPLY");
         let mut recorded = false;
-        let gone_out = || {
-            if let Err(e) = store.outbox_sent(id) {
-                error!(error = %e, "sent, but the message could not be taken out of the outbox");
-            } else {
+        let gone_out = |copy: Option<&[u8]>| match store.outbox_sent_keeping(id, copy).or_else(|e| {
+            // No room for the copy must not leave a mail that went out looking unsent.
+            warn!(error = %e, "could not write down the copy for Sent");
+            store.outbox_sent(id).map(|()| None)
+        }) {
+            Ok(waiting) => {
                 recorded = true;
+                waiting
+            }
+            Err(e) => {
+                error!(error = %e, "sent, but the message could not be taken out of the outbox");
+                None
             }
         };
         let sent = async {
@@ -187,9 +196,58 @@ impl Engine {
         }
     }
 
+    /// Copies of sent mail that did not get into Sent: closed or locked meanwhile, or the
+    /// server said no or could not be reached.
+    async fn save_waiting_copies(self: &Arc<Self>) {
+        let store = &self.cfg.store;
+        let due = match store.sent_copies_due(now_ms()) {
+            Ok(due) => due,
+            Err(e) => return error!(error = %e, "could not read the copies waiting for Sent"),
+        };
+        for id in due {
+            let _busy = self.outbox_busy.lock().await;
+            if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            let copy = match store.sent_copy(id) {
+                Ok(Some(copy)) => copy,
+                Ok(None) => continue,
+                Err(e) => {
+                    error!(error = %e, "could not read a copy waiting for Sent");
+                    continue;
+                }
+            };
+            let account = copy.account;
+            let noted = match self.pool.save_sent_copy(&copy).await {
+                Ok(()) => {
+                    info!(%account, "the copy of a sent mail is in Sent now");
+                    let sent = self.folder_with_role(account, FolderRole::Sent);
+                    self.clone().spawn_refresh(account, sent.into_iter().collect());
+                    store.sent_copy_done(id)
+                }
+                Err(e) if no_copy_ever(&e, now_ms() / 1000 - copy.created_at) => {
+                    warn!(%account, error = %e, "giving up on the copy in Sent");
+                    store.sent_copy_done(id)
+                }
+                Err(e) => {
+                    let (refused, wait) = after_failed_copy(&e, copy.refused);
+                    warn!(%account, error = %e, retry_in = ?wait, "could not save a copy in Sent");
+                    store.sent_copy_failed(id, refused, now_ms() + wait.as_millis() as i64)
+                }
+            };
+            if let Err(e) = noted {
+                error!(error = %e, "could not update a copy waiting for Sent");
+                return;
+            }
+        }
+    }
+
     /// The account's server answered (or was signed in to again): send its waiting mail now.
     pub(crate) fn hurry_outbox(&self, account: rustle_domain::AccountId, signed_in: bool) {
-        match self.cfg.store.outbox_hurry(account, signed_in) {
+        let store = &self.cfg.store;
+        let waiting =
+            store.outbox_hurry(account, signed_in).and_then(|mail| Ok(mail + store.sent_copies_hurry(account)?));
+        match waiting {
             Ok(0) => {}
             Ok(n) => {
                 debug!(%account, messages = n, "outbox woken");
@@ -200,9 +258,43 @@ impl Engine {
     }
 }
 
+/// The server answered and said no, rather than not being reached.
+fn said_no(e: &EngineError) -> bool {
+    matches!(e, EngineError::Server(_) | EngineError::NotUnderstood(_) | EngineError::Invalid(_))
+}
+
+/// After a copy did not get into Sent: did the server refuse it, and how long to wait.
+/// Every refusal waits longer, as each try sends the whole mail again.
+pub(crate) fn after_failed_copy(e: &EngineError, refused_before: u32) -> (bool, Duration) {
+    if !said_no(e) {
+        return (false, Duration::from_secs(900));
+    }
+    let secs = [30, 300, 1_800, 7_200, 21_600];
+    (true, Duration::from_secs(secs[(refused_before as usize).min(secs.len() - 1)]))
+}
+
+/// A copy the server keeps saying no to is let go after a week. One that could not be
+/// delivered to the server at all is kept.
+fn no_copy_ever(e: &EngineError, age_secs: i64) -> bool {
+    said_no(e) && age_secs > 7 * 86_400
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_copy_is_only_given_up_after_a_week_of_refusals() {
+        let week = 7 * 86_400;
+        let no = EngineError::Server("over quota".into());
+        assert!(!no_copy_ever(&no, week - 60));
+        assert!(no_copy_ever(&no, week + 60));
+        assert!(!no_copy_ever(&EngineError::Lost("gone".into()), 10 * week));
+        assert!(!no_copy_ever(&EngineError::Auth("535".into()), 10 * week));
+        assert_eq!(after_failed_copy(&no, 0), (true, Duration::from_secs(30)));
+        assert_eq!(after_failed_copy(&no, 20), (true, Duration::from_secs(21_600)));
+        assert_eq!(after_failed_copy(&EngineError::Lost("gone".into()), 20), (false, Duration::from_secs(900)));
+    }
 
     #[test]
     fn the_pause_between_tries_grows_and_then_stays() {

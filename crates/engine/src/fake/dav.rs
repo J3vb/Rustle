@@ -7,6 +7,7 @@ use rustle_protocol::contacts::RemoteContact;
 use super::{FakeBackend, FakeDav};
 use crate::EngineError;
 use crate::calendar::DavSession;
+use crate::contacts::FetchedContacts;
 
 impl FakeBackend {
     fn dav_state<T>(&self, f: impl FnOnce(&mut FakeDav) -> Result<T, EngineError>) -> Result<T, EngineError> {
@@ -15,6 +16,45 @@ impl FakeBackend {
             return Err(EngineError::Auth("fake calendar server said 403".into()));
         }
         f(&mut st.dav)
+    }
+}
+
+impl FakeBackend {
+    /// Saving or deleting events is refused the way a read-only calendar refuses it.
+    pub fn make_calendars_read_only(&self, read_only: bool) {
+        self.state.lock().unwrap().dav.read_only = read_only;
+    }
+
+    /// This contact stays listed, but a download leaves it out (or not any more).
+    pub fn withhold_contact(&self, source: &str, withhold: bool) {
+        let mut st = self.state.lock().unwrap();
+        if withhold {
+            st.contacts.withheld.insert(source.into())
+        } else {
+            st.contacts.withheld.remove(source)
+        };
+    }
+
+    /// This contact comes as something Rustle cannot read (or as a contact again).
+    pub fn spoil_contact(&self, source: &str, spoil: bool) {
+        let mut st = self.state.lock().unwrap();
+        if spoil {
+            st.contacts.spoiled.insert(source.into())
+        } else {
+            st.contacts.spoiled.remove(source)
+        };
+    }
+}
+
+impl FakeDav {
+    fn check_writes(&self) -> Result<(), EngineError> {
+        if self.read_only {
+            return Err(EngineError::Server(rustle_protocol::caldav::READ_ONLY.into()));
+        }
+        if self.fail_writes {
+            return Err(EngineError::Server("fake calendar server said 500".into()));
+        }
+        Ok(())
     }
 }
 
@@ -84,6 +124,7 @@ impl DavSession for FakeBackend {
             let cal = d.calendars.get(calendar).cloned().ok_or_else(|| EngineError::Server("404".into()))?;
             let out: Vec<DavObject> = urls
                 .iter()
+                .filter(|u| !d.withheld.contains(*u))
                 .filter_map(|u| {
                     cal.events.get(u).map(|(etag, ics)| DavObject {
                         url: u.clone(),
@@ -105,9 +146,7 @@ impl DavSession for FakeBackend {
         change_times: bool,
     ) -> Result<DavObject, EngineError> {
         self.dav_state(|d| {
-            if d.fail_writes {
-                return Err(EngineError::Server("fake calendar server said 500".into()));
-            }
+            d.check_writes()?;
             let now = chrono::Utc::now();
             let cal = d.calendars.get_mut(calendar).ok_or_else(|| EngineError::Server("404".into()))?;
             let (url, ics) = match existing {
@@ -141,9 +180,7 @@ impl DavSession for FakeBackend {
 
     async fn put_ics(&self, url: &str, ics: &str, etag: Option<&str>) -> Result<DavObject, EngineError> {
         let saved = self.dav_state(|d| {
-            if d.fail_writes {
-                return Err(EngineError::Server("fake calendar server said 500".into()));
-            }
+            d.check_writes()?;
             let current =
                 d.calendars.iter().find_map(|(c, cal)| cal.events.get(url).map(|(e, _)| (c.clone(), e.clone())));
             let calendar = match (current, etag) {
@@ -175,9 +212,7 @@ impl DavSession for FakeBackend {
 
     async fn remove_event(&self, url: &str, etag: &str) -> Result<(), EngineError> {
         self.dav_state(|d| {
-            if d.fail_writes {
-                return Err(EngineError::Server("fake calendar server said 500".into()));
-            }
+            d.check_writes()?;
             if d.calendars.values().any(|c| c.events.get(url).is_some_and(|(current, _)| current != etag)) {
                 return Err(EngineError::Server("this event was changed somewhere else".into()));
             }
@@ -236,10 +271,15 @@ impl crate::contacts::ContactSession for FakeBackend {
             .collect())
     }
 
-    async fn fetch_contacts(&self, sources: &[String]) -> Result<Vec<RemoteContact>, EngineError> {
+    async fn fetch_contacts(&self, sources: &[String]) -> Result<FetchedContacts, EngineError> {
         let mut st = self.state.lock().unwrap();
-        let out: Vec<RemoteContact> = sources.iter().filter_map(|s| st.contacts.cards.get(s).cloned()).collect();
-        st.contacts.fetched += out.len() as u32;
-        Ok(out)
+        let book = &st.contacts;
+        let asked = || sources.iter().filter(|s| !book.withheld.contains(*s));
+        let contacts: Vec<RemoteContact> =
+            asked().filter(|s| !book.spoiled.contains(*s)).filter_map(|s| book.cards.get(s).cloned()).collect();
+        let unreadable =
+            asked().filter(|s| book.spoiled.contains(*s) && book.cards.contains_key(*s)).cloned().collect();
+        st.contacts.fetched += contacts.len() as u32;
+        Ok(FetchedContacts { contacts, unreadable })
     }
 }

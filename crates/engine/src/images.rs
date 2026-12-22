@@ -32,6 +32,9 @@ fn build_client(local_ok: bool) -> Result<reqwest::Client, EngineError> {
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .user_agent("Mozilla/5.0 (compatible; Rustle mail client)")
+        // A picture's address often carries the reader's tracking id. It is not told to the
+        // server that a redirect points to.
+        .referer(false)
         .redirect(reqwest::redirect::Policy::custom(move |attempt| {
             if attempt.previous().len() >= MAX_REDIRECTS {
                 attempt.error("too many redirects")
@@ -255,6 +258,23 @@ mod tests {
 
         let err = download_up_to(&local, &format!("{base}/missing"), 1_000).await.unwrap_err();
         assert!(err.to_string().contains("404"), "{err}");
+    }
+
+    /// Review finding: the comment said "no referrer", but after a redirect the next server
+    /// was told the address the request came from.
+    #[tokio::test]
+    async fn a_redirect_does_not_pass_on_the_pictures_address() {
+        let (base, mut requests) = crate::test_server::redirecting("picture").await;
+        let (_, data) =
+            download_up_to(&build_client(true).unwrap(), &format!("{base}/from/p.png?reader=id-4711"), 1_000)
+                .await
+                .unwrap();
+        assert_eq!(data, b"picture");
+        let first = requests.recv().await.unwrap();
+        let second = requests.recv().await.unwrap();
+        assert!(first.starts_with("GET /from/p.png?reader=id-4711 "), "{first}");
+        assert!(second.starts_with("GET /to "), "{second}");
+        assert!(!second.to_ascii_lowercase().contains("referer") && !second.contains("id-4711"), "{second}");
     }
 
     fn png(width: u32, height: u32) -> Vec<u8> {

@@ -5,9 +5,8 @@ use std::time::Duration;
 use rustle_accounts::{AccountsError, CredentialSource, Credentials};
 use rustle_domain::{AccountId, AuthKind};
 use rustle_engine::calendar::DavSession;
-use rustle_engine::contacts::{ContactReport, ContactSession};
+use rustle_engine::contacts::{ContactReport, ContactSession, FetchedContacts};
 use rustle_engine::{EngineError, ImapBackend, MailBackend, MailSession};
-use rustle_protocol::contacts::RemoteContact;
 use rustle_protocol::smtp::OutgoingMessage;
 use tokio::net::TcpListener;
 
@@ -85,7 +84,7 @@ impl ContactSession for LoopbackContacts {
         self.inner.contact_versions_for_homes(homes).await
     }
 
-    async fn fetch_contacts(&self, sources: &[String]) -> Result<Vec<RemoteContact>, EngineError> {
+    async fn fetch_contacts(&self, sources: &[String]) -> Result<FetchedContacts, EngineError> {
         self.inner.fetch_contacts(sources).await
     }
 }
@@ -183,10 +182,32 @@ async fn conflicting_resource_type_statuses_preserve_stored_contacts() {
     check_retry(&format!("{denied}{folder}"), None).await;
 }
 
+/// Changed on purpose after the review of 22 December 2026 (C2): this card
+/// used to fail the whole contact sync, every time. Now only the card is
+/// skipped: it keeps its old version and text, and is asked again.
 #[tokio::test]
 async fn two_cards_in_one_property_do_not_advance_the_etag() {
+    let mut s = setup();
+    s.account.config.imap.host = "127.0.0.1".into();
+    s.account.config.auth = AuthKind::OAuth2;
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let home = format!("http://{}/home/", server.local_addr().unwrap());
+    let source = format!("{home}book/1.vcf");
+    let id = s.account.id;
+    s.store.set_dav_endpoint(id, CARDDAV, Some(&home), 1000).unwrap();
+    s.store.upsert_contact(id, &source, "v1", "Test", &["old@example.org".into()]).unwrap();
+    let previous = s.store.contact_etags(id).unwrap();
+
     let old = NEW.replace("new@example.org", "old@example.org");
-    check_retry(BOOK, Some(&format!("{old}{NEW}"))).await;
+    let report = sync(&s, &server, 1100, BOOK, "v2", Some(&format!("{old}{NEW}"))).await.unwrap().unwrap();
+    assert_eq!((report.fetched, report.removed, report.unreadable, report.missing), (0, 0, 1, 0));
+    assert_eq!(s.store.contact_etags(id).unwrap(), previous);
+    assert_eq!(s.suggested("test"), vec!["old@example.org"]);
+
+    let retry = sync(&s, &server, 1100 + CONTACTS_EVERY_SECS, BOOK, "v2", Some(NEW)).await.unwrap().unwrap();
+    assert_eq!((retry.fetched, retry.removed, retry.unreadable), (1, 0, 0));
+    assert_eq!(s.store.contact_etags(id).unwrap()[&source], "v2");
+    assert_eq!(s.suggested("test"), vec!["new@example.org"]);
 }
 
 #[tokio::test]

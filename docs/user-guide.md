@@ -52,7 +52,7 @@ In the window: click folders and messages, drag the thin lines between panes to 
 | A or E | archive the selected messages: they go to the account's Archive folder (Gmail: All Mail). Also the **Archive** button. |
 | M | move the selected messages to another folder (Esc closes the list). You can also drag them onto a folder. |
 | B | snooze the selected messages: they come back later (see Snooze). Also the **Snooze** button. |
-| Ctrl+E (or /) | search all mail. Every word must match the start of a word; `from:`, `to:` and `subject:` narrow a word to that field. Filters: `has:attachment`, `is:unread`, `is:read`, `is:flagged` (or `is:starred`), `tag:work` (a colour tag), `in:Jobs` (mail in a folder of that name), `after:2026-12-01` and `before:2026-12-31` (also `1-12-2026`, or counted back: `after:today`, `after:yesterday`, `after:7d` for the last 7 days). A filter works on its own too: `has:attachment is:unread`. Results come a moment after you stop typing. Enter or ↓ goes to the results at once, Esc clears. |
+| Ctrl+E (or /) | search all mail. Every word must match the start of a word; `from:`, `to:` and `subject:` narrow a word to that field. Filters: `has:attachment`, `is:unread`, `is:read`, `is:flagged` (or `is:starred`), `tag:work` (a colour tag), `in:Jobs` (mail in a folder of that name), `after:2026-12-01` and `before:2026-12-31` (also `1-12-2026`, or counted back: `after:today`, `after:yesterday`, `after:7d` for the last 7 days). A filter works on its own too: `has:attachment is:unread`. Results come a moment after you stop typing. Enter or ↓ goes to the results at once. Esc clears, and so does the × at the right end of the box, which keeps you in the box. |
 | Ctrl+1 / Ctrl+2 / Ctrl+3 | the Mail, Calendar and Contacts screen |
 | Ctrl+, | settings |
 | Ctrl+` | show or hide the activity log |
@@ -90,7 +90,7 @@ Above an open mail sits one row of buttons, each with an icon, in three groups: 
 
 ## Mail rules
 
-Rules sort new mail in the Inbox by themselves. Right-click a mail and pick **Make a rule…** (the sender is filled in), or right-click an account and pick **Mail rules…**. A rule says: if the sender, the receiver or the subject has some text, then mark it read, flag it, move it to Trash or move it to a folder. Upper and lower case do not matter. Rules run top to bottom after each sync; a rule that moves a mail is the last one for that mail. Mail a rule moves away or marks read gives no new-mail notice. **Run on Inbox now** runs the rules on what is already in the Inbox. **Turn off** keeps a rule without using it. A rule that moves to a folder goes away when that folder is deleted.
+Rules sort new mail in the Inbox by themselves. Right-click a mail and pick **Make a rule…** (the sender is filled in), or right-click an account and pick **Mail rules…**. A rule says: if the sender, the receiver or the subject has some text, then mark it read, flag it, move it to Trash or move it to a folder. Upper and lower case do not matter. Rules run top to bottom after each sync; a rule that moves a mail is the last one for that mail. When a move cannot be done right now (the connection broke off, or the server said no), the mail stays in the Inbox and no later rule touches it. Rustle tries the rule again at its next looks at the Inbox, three times in all. If it still does not work, you get the normal new-mail notice for that mail. Mail a rule moves away or marks read gives no new-mail notice. **Run on Inbox now** runs the rules on what is already in the Inbox. **Turn off** keeps a rule without using it. A rule that moves to a folder goes away when that folder is deleted.
 
 If Rustle is recovering a folder after an interrupted deletion, rules targeting that folder wait until the destination is known again. When a server cannot tell a message moved back to the Inbox apart from a new delivery, Rustle skips automatic rules for both copies. You may see a notification for each. You can still run the rules manually.
 
@@ -134,9 +134,9 @@ Rustle retries a timeout during sign-in. If the connection breaks during deliver
 
 **Web calendars** (public holidays, a club's matches): click **+ Subscribe to a web calendar…** under the calendar list and paste the link (`https://…` or `webcal://…`, usually ending in `.ics`). Rustle downloads it once to check it is a calendar, then again every six hours. It is read-only: its events can be looked at but not changed, and new events never go there. Plain `http://` links are refused, because anyone on the way could change them. The **✕** next to a web calendar removes it. A web calendar is kept with a mail account; with more than one account the dialog asks which. No password is ever sent to a web calendar link.
 
-If a CalDAV server sends an appointment with a missing or unreadable start time, Rustle keeps the last good local copy of that calendar and tries again on the next sync. Other calendars can still update.
+If a calendar server sends an appointment Rustle cannot read (a missing start time, an impossible date or repeat rule), Rustle skips that one appointment and keeps its last good copy. The rest of the calendar still updates. The same goes for one unreadable event in a web calendar and one unreadable contact in an address book.
 
-**Calendars on another server than your mail** (for example iCloud): open the account (the gear next to its name), type the address in **Calendar address** and press **Save calendar address**. For iCloud that is `caldav.icloud.com`, with an app-specific password from appleid.apple.com as the account password. The address must use https, because your password goes there. Rustle looks for your calendars there at once. Empty the field and save to let Rustle find the server itself again. Gmail and Outlook calendars always come from Google and Microsoft, so those accounts have no such field.
+**Calendars on another server than your mail** (for example iCloud): open the account (the gear next to its name), type the address in **Calendar address** and press **Save calendar address**. For iCloud that is `caldav.icloud.com`, with an app-specific password from appleid.apple.com as the account password. The address must use https, because your password goes there. Rustle looks for your calendars there at once. Empty the field and save to let Rustle find the server itself again. When you move the account to the mail server of another provider, Rustle clears this address with its calendars, so your new password is not sent to the old provider: type it again if it is still right. Gmail and Outlook calendars always come from Google and Microsoft, so those accounts have no such field.
 
 ## Tasks
 
@@ -201,7 +201,7 @@ Forgot to attach? When your text says "attached", "bijlage", "pièce jointe" or 
 
 ## Mail as a file
 
-Right-click a mail and pick **Save as .eml…** to keep it as one file that other mail programs open too. **View source** (Ctrl+U) preserves the downloaded text and its line endings. Large messages open in pages of up to 2 MiB. Use Previous or Next, or Ctrl+Page Up and Ctrl+Page Down. On pages marked as using byte escapes, invalid UTF-8 bytes and zero bytes appear as `\xNN` and literal backslashes are doubled. For the complete original bytes, use **Save as .eml…**.
+Press **Save to file** at the left of the buttons above a mail, or right-click the mail and pick **Save to file…**, to keep it as one `.eml` file that other mail programs open too. **View source** (Ctrl+U) preserves the downloaded text and its line endings. Large messages open in pages of up to 2 MiB. Use Previous or Next, or Ctrl+Page Up and Ctrl+Page Down. On pages marked as using byte escapes, invalid UTF-8 bytes and zero bytes appear as `\xNN` and literal backslashes are doubled. For the complete original bytes, use **Save to file**.
 
 To read an `.eml` file, press Ctrl+O or drop the file on Rustle's window: it opens as plain text in its own window, with who sent it, when, its attachments and its text. Nothing in the file is run or loaded from the web, and it is not added to a folder. Esc closes these windows. The mail must have been opened once so Rustle has downloaded it.
 
@@ -215,6 +215,7 @@ Good to know:
 
 - A mail that is plain text has no switch: there is only one way to show it.
 - The page can do nothing by itself. Scripts are taken out, it cannot load anything from the internet, and a click on a link goes to Rustle, which opens it in your browser.
+- A few rarely used parts of a web page are left out, because they can hide things from Rustle's checks: formulas written as MathML, pop-up boxes that lie on top of the page, and some very old tags.
 - Pictures from the web follow the same rule as in the clean view (see below). Tracking pixels are never loaded.
 - The page follows the text size of the window and the mail zoom (Ctrl and + / -). Your font and line spacing only count in the clean view.
 - After a click inside the page, the keys (Delete, arrows, R) work again once you click in the message list.
@@ -231,6 +232,7 @@ When you open a mail, Rustle looks for the signs of a scam (phishing), the way T
 
 - Your mail server could not confirm the mail really comes from the sender's address (it failed the DMARC check, or SPF failed and no DKIM signature passed).
 - The sender's name shows another address or site than where the mail comes from ("service@bank.example" sent from evil.example).
+- The sender calls itself a well-known company (LastPass, PayPal, bpost, a bank) but the address is not that company's. A link that goes somewhere else is then listed too. Rustle knows a fixed list of companies.
 - The sender's address, or a link, uses letters from other alphabets that look like ours.
 - A link shows one site and goes to another, hides its real site behind an `@`, or goes to a bare number (IP address). Addresses on your own network (a router, a NAS) do not count.
 

@@ -147,18 +147,33 @@ impl AccountForm {
     }
 
     pub(super) fn warn_about_reset(&mut self, servers: (ServerConfig, ServerConfig), cx: &mut Context<Self>) {
+        let calendar = if self.calendar_address_goes(&servers, cx) {
+            " The calendar address you typed belongs to the previous server: it is cleared with its calendars, \
+             so your new password is not sent there. Type it again if it is still right."
+        } else {
+            ""
+        };
         self.show_error(
             format!(
                 "Changing IMAP to {}:{} clears cached mail and permanently removes local snoozes. \
                  Rustle will download mail again and pause move rules until you choose their destinations. \
                  Queued drafts stay local. Reopening and closing a draft uploads it to the new server. \
-                 Copies on the previous server may remain there.",
+                 Copies on the previous server may remain there.{calendar}",
                 servers.0.host, servers.0.port
             ),
             cx,
         );
         self.confirm_remove = false;
         self.confirm_reset = Some(servers);
+    }
+
+    /// Will the engine clear the typed calendar address when the account moves to `servers`?
+    fn calendar_address_goes(&self, servers: &(ServerConfig, ServerConfig), cx: &mut Context<Self>) -> bool {
+        let Some(current) = &self.current else { return false };
+        let typed = rustle_engine::calendar::check_calendar_address(self.calendar_address.read(cx).text());
+        let Ok(Some(typed)) = typed else { return false };
+        let new = AccountConfig { imap: servers.0.clone(), smtp: servers.1.clone(), ..current.clone() };
+        !rustle_engine::setup::calendar_address_stays(current, &new, &typed)
     }
 
     pub(super) fn save_name(&mut self, cx: &mut Context<Self>) {
