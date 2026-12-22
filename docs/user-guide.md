@@ -232,6 +232,7 @@ When you open a mail, Rustle looks for the signs of a scam (phishing), the way T
 
 - Your mail server could not confirm the mail really comes from the sender's address (it failed the DMARC check, or SPF failed and no DKIM signature passed).
 - The sender's name shows another address or site than where the mail comes from ("service@bank.example" sent from evil.example).
+- The sender calls itself a well-known company (LastPass, PayPal, bpost, a bank) but the address is not that company's. A link that goes somewhere else is then listed too. Rustle knows a fixed list of companies.
 - The sender's address, or a link, uses letters from other alphabets that look like ours.
 - A link shows one site and goes to another, hides its real site behind an `@`, or goes to a bare number (IP address). Addresses on your own network (a router, a NAS) do not count.
 
