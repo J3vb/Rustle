@@ -543,7 +543,7 @@ fn engine_saves_an_event_then_syncs_the_calendar() {
         answer: rustle_calendar::Answer::Accept,
     });
     assert!(matches!(next(), Event::SendFailed { kept: rustle_engine::Kept::No, .. }));
-    assert!(s.store.invite_answer(s.account.id, "no-recipient").unwrap().is_none());
+    assert!(s.store.invite_answer(s.account.id, &answer_key("no-recipient")).unwrap().is_none());
     assert_eq!(s.server.calendar_writes(), writes);
     handle.shutdown();
 }
@@ -591,7 +591,7 @@ fn closing_during_calendar_sync_keeps_the_last_reply_in_the_outbox() {
         };
         tokio::time::timeout(Duration::from_secs(5), queued).await.expect("queued while sync is blocked");
     });
-    assert_eq!(s.store.invite_answer(account, "while-syncing").unwrap().unwrap().answer, "declined");
+    assert_eq!(s.store.invite_answer(account, &answer_key("while-syncing")).unwrap().unwrap().answer, "declined");
     release.send(()).unwrap();
     handle.shutdown();
     let waiting = s.store.outbox_list().unwrap();
@@ -607,6 +607,11 @@ fn invite(uid: &str) -> String {
          ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:me@example.org\r\n\
          BEGIN:VALARM\r\nACTION:EMAIL\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
     )
+}
+
+/// What the answer to `invite(uid)` is stored under.
+fn answer_key(uid: &str) -> String {
+    rustle_calendar::answer_key(&rustle_calendar::read_invite(&invite(uid)).unwrap().event)
 }
 
 #[tokio::test]

@@ -12,6 +12,6 @@ pub use ics::{
     Alarm, Attendee, EventTime, FileCheck, IcsDuration, PartStat, Person, VEvent, check_calendar_file,
     complete_calendar_file, name_and_value, parse, unfold_lines,
 };
-pub use invite::{Answer, Invite, Method, answer_key, read_invite, reply_ics};
+pub use invite::{Answer, Invite, Method, answer_key, old_answer_key, read_invite, reply_ics};
 pub use recur::{DisplayZone, Expansion, Occurrence, expand, expand_day, expand_for_reminders, expand_with_status};
 pub use write::{EventFields, ReminderChoice, When, new_event_ics, update_event_ics, update_exception_ics};

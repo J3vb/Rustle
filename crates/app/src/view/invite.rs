@@ -132,9 +132,12 @@ impl MailView {
         let (answered, pending) = account
             .and_then(|a| {
                 let alias = self.invited_alias(id, a, &card).ok()?;
-                let uid = rustle_calendar::answer_key(&card.event);
-                let key = rustle_storage::InviteAnswer::key_for(&uid, alias.as_ref());
-                let (saved, pending) = store.invite_answer_status(a.id, &key).ok()??;
+                // An answer from before the organizer became part of the key is still shown.
+                let keys = [rustle_calendar::answer_key(&card.event), rustle_calendar::old_answer_key(&card.event)];
+                let (saved, pending) = keys.iter().find_map(|uid| {
+                    let key = rustle_storage::InviteAnswer::key_for(uid, alias.as_ref());
+                    store.invite_answer_status(a.id, &key).ok().flatten()
+                })?;
                 Some((Some((Answer::from_name(&saved.answer)?, saved.sequence)), pending))
             })
             .unwrap_or_default();
