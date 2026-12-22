@@ -205,7 +205,7 @@ Forgot to attach? When your text says "attached", "bijlage", "pièce jointe" or 
 
 ## Mail as a file
 
-Right-click a mail and pick **Save as .eml…** to keep it as one file that other mail programs open too. **View source** (Ctrl+U) preserves the downloaded text and its line endings. Large messages open in pages of up to 2 MiB. Use Previous or Next, or Ctrl+Page Up and Ctrl+Page Down. On pages marked as using byte escapes, invalid UTF-8 bytes and zero bytes appear as `\xNN` and literal backslashes are doubled. For the complete original bytes, use **Save as .eml…**.
+Press **Save to file** at the left of the buttons above a mail, or right-click the mail and pick **Save to file…**, to keep it as one `.eml` file that other mail programs open too. **View source** (Ctrl+U) preserves the downloaded text and its line endings. Large messages open in pages of up to 2 MiB. Use Previous or Next, or Ctrl+Page Up and Ctrl+Page Down. On pages marked as using byte escapes, invalid UTF-8 bytes and zero bytes appear as `\xNN` and literal backslashes are doubled. For the complete original bytes, use **Save to file**.
 
 To read an `.eml` file, press Ctrl+O or drop the file on Rustle's window: it opens as plain text in its own window, with who sent it, when, its attachments and its text. Nothing in the file is run or loaded from the web, and it is not added to a folder. Esc closes these windows. The mail must have been opened once so Rustle has downloaded it.
 
@@ -237,6 +237,7 @@ When you open a mail, Rustle looks for the signs of a scam (phishing), the way T
 
 - Your mail server could not confirm the mail really comes from the sender's address (it failed the DMARC check, or SPF failed and no DKIM signature passed).
 - The sender's name shows another address or site than where the mail comes from ("service@bank.example" sent from evil.example).
+- The sender calls itself a well-known company (LastPass, PayPal, bpost, a bank) but the address is not that company's. A link that goes somewhere else is then listed too. Rustle knows a fixed list of companies.
 - The sender's address, or a link, uses letters from other alphabets that look like ours.
 - A link shows one site and goes to another, hides its real site behind an `@`, or goes to a bare number (IP address). Addresses on your own network (a router, a NAS) do not count.
 

@@ -538,3 +538,146 @@ async fn an_append_that_lost_its_acknowledgement_is_never_replayed() {
     assert_eq!(s.server.sent().len(), 2);
     assert_eq!(s.server.uids("Sent").len(), 2);
 }
+
+/// The copies of sent mail that are not in Sent yet.
+fn waiting_copies(s: &Setup) -> usize {
+    s.store.sent_copies_due(i64::MAX).unwrap().len()
+}
+
+fn until(what: &str, done: impl Fn() -> bool) {
+    for _ in 0..500 {
+        if done() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("{what} did not happen");
+}
+
+/// Review D2: Rustle closed (or locked) while the copy went to Sent. The mail was sent,
+/// but was nowhere to be found, and nothing tried again.
+#[test]
+fn a_copy_cut_off_by_closing_reaches_sent_at_the_next_start() {
+    let s = synced();
+    s.server.stall_next_append();
+    let engine = || {
+        Engine::start(EngineConfig {
+            store: s.store.clone(),
+            backend: Arc::new(s.server.clone()),
+            credentials: s.creds.clone(),
+            secrets: Arc::new(MemorySecrets::default()),
+            authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
+            sync_interval: None,
+            sync_options: SyncOptions::default(),
+            updates: None,
+            outbox: rustle_engine::OutboxOptions { finish_on_close: Duration::from_millis(50), ..Default::default() },
+            watch: None,
+        })
+    };
+    let handle = engine();
+    let mut bcc = draft("anna@example.be");
+    bcc.bcc = vec!["boss@example.com".into()];
+    handle.send(Command::Send { account: s.account.id, draft: bcc, source: None });
+    until("the mail going out", || s.server.sent().len() == 1);
+    until("it leaving the outbox", || s.store.outbox_list().unwrap().is_empty());
+    handle.shutdown();
+    assert!(s.server.uids("Sent").is_empty());
+    assert_eq!(waiting_copies(&s), 1, "written down, so closing cannot lose it");
+
+    let handle = engine();
+    until("the copy reaching Sent", || waiting_copies(&s) == 0);
+    handle.shutdown();
+    let copies = s.server.uids("Sent");
+    assert_eq!(copies.len(), 1);
+    let copy = String::from_utf8_lossy(&s.server.raw("Sent", copies[0]).unwrap()).into_owned();
+    assert!(copy.contains("Bcc: boss@example.com"), "{copy}");
+    assert_eq!(s.server.sent().len(), 1, "the mail itself is not sent again");
+}
+
+/// Review D2: a server that could not take the copy was never asked again.
+#[test]
+fn a_copy_the_server_would_not_take_is_tried_again() {
+    let s = synced();
+    s.server.fail_actions(true);
+    let handle = outbox_engine(&s, 60_000);
+    handle.send(Command::Send { account: s.account.id, draft: draft("anna@example.be"), source: None });
+    let events = wait_for(&handle, |e| matches!(e, Event::MessageSent { .. }));
+    assert!(matches!(events.last(), Some(Event::MessageSent { copy_failed: true, .. })), "{events:?}");
+    assert_eq!(waiting_copies(&s), 1);
+
+    s.server.fail_actions(false);
+    handle.send(Command::SyncAccount(s.account.id));
+    until("the copy reaching Sent", || waiting_copies(&s) == 0);
+    handle.shutdown();
+    assert_eq!(s.server.uids("Sent").len(), 1);
+}
+
+/// The server had the copy but its answer got lost: looking first keeps it single.
+#[test]
+fn a_copy_that_did_arrive_is_not_put_in_sent_twice() {
+    let s = synced();
+    s.server.lose_answer_of_next_append();
+    let handle = outbox_engine(&s, 60_000);
+    handle.send(Command::Send { account: s.account.id, draft: draft("anna@example.be"), source: None });
+    wait_for(&handle, |e| matches!(e, Event::MessageSent { .. }));
+    assert_eq!(waiting_copies(&s), 1);
+    handle.send(Command::SyncAccount(s.account.id));
+    until("the waiting copy being settled", || waiting_copies(&s) == 0);
+    handle.shutdown();
+    assert_eq!(s.server.uids("Sent").len(), 1);
+}
+
+/// Review E2: no test sent a mail with the Undo wait (the app's default) through the
+/// real send code.
+#[test]
+fn mail_with_an_undo_wait_goes_out_after_it() {
+    let s = synced();
+    let handle = outbox_engine(&s, 60_000);
+    let mut mail = draft("anna@example.be");
+    mail.undo_delay = true;
+    mail.send_at = Some(chrono::Utc::now().timestamp_millis() + 600);
+    handle.send(Command::Send { account: s.account.id, draft: mail, source: None });
+    wait_for(&handle, |e| matches!(e, Event::SendQueued { .. }));
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(s.server.sent().is_empty(), "still waiting for Undo");
+    wait_for(&handle, |e| matches!(e, Event::MessageSent { .. }));
+    assert_eq!(s.server.sent().len(), 1);
+    assert!(s.store.outbox_list().unwrap().is_empty());
+    handle.shutdown();
+}
+
+/// Review D4: closing right after Send sent the mail and left the same text in Drafts.
+#[test]
+fn a_draft_whose_mail_was_sent_is_gone_at_the_next_start() {
+    use rustle_domain::DraftContent;
+    let s = synced();
+    let written = DraftContent { to: "anna@example.be".into(), body: "Hi there".into(), ..Default::default() };
+    let gone = s.store.save_draft(None, s.account.id, &written).unwrap();
+    let changed = s.store.save_draft(None, s.account.id, &written).unwrap();
+    let handle = outbox_engine(&s, 60_000);
+    for id in [gone, changed] {
+        let mut mail = draft("anna@example.be");
+        mail.local_draft = Some(id);
+        let source = Some(Box::new(written.clone()));
+        handle.send(Command::Send { account: s.account.id, draft: mail, source });
+    }
+    until("both going out", || s.server.sent().len() == 2);
+    // The window never heard of it. One of the two was typed in after Send.
+    let later = DraftContent { body: "Hi there, and one more thing".into(), ..written };
+    s.store.save_draft(Some(changed), s.account.id, &later).unwrap();
+    handle.shutdown();
+    assert_eq!(s.store.list_drafts().unwrap().len(), 2);
+
+    outbox_engine(&s, 60_000).shutdown();
+    let left: Vec<_> = s.store.list_drafts().unwrap().into_iter().map(|d| d.id).collect();
+    assert_eq!(left, [changed], "only the one with newer words stays");
+}
+
+/// Review C12: the saved password belonged to other servers, the message said to sign
+/// in again, and nothing offered to.
+#[test]
+fn servers_that_changed_ask_for_a_new_sign_in() {
+    let e = rustle_engine::EngineError::Accounts(rustle_accounts::AccountsError::ServersChanged);
+    assert!(e.needs_sign_in());
+    assert_eq!(e.to_string(), "The saved servers changed. Please sign in again.");
+}

@@ -55,6 +55,14 @@ pub enum Icon {
     Warning,
     /// An arrow down onto a line: download, update.
     Download,
+    ArrowUp,
+    ArrowDown,
+    /// Angle brackets: the source of a mail.
+    Code,
+    /// A funnel: mail rules.
+    Rule,
+    Eye,
+    EyeOff,
 }
 
 macro_rules! drawing {
@@ -195,6 +203,18 @@ impl Icon {
                 r#"<path d="M10.3 3.9L2.4 18a2 2 0 0 0 1.7 3h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4"/><path d="M12 17v.5"/>"#
             ),
             Icon::Download => drawing!("2", r#"<path d="M12 4v11"/><path d="M7 10.5l5 5 5-5"/><path d="M5 20h14"/>"#),
+            Icon::ArrowUp => drawing!("1.7", r#"<path d="M12 19V5"/><path d="M6 11l6-6 6 6"/>"#),
+            Icon::ArrowDown => drawing!("1.7", r#"<path d="M12 5v14"/><path d="M6 13l6 6 6-6"/>"#),
+            Icon::Code => drawing!("1.7", r#"<path d="M8 7l-5 5 5 5"/><path d="M16 7l5 5-5 5"/>"#),
+            Icon::Rule => drawing!("1.7", r#"<path d="M4 5h16l-6 7v6l-4 2v-8z"/>"#),
+            Icon::Eye => drawing!(
+                "1.7",
+                r#"<path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="3"/>"#
+            ),
+            Icon::EyeOff => drawing!(
+                "1.7",
+                r#"<path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><path d="M4 4l16 16"/>"#
+            ),
         }
     }
 
@@ -242,7 +262,7 @@ pub fn chevron(open: bool, color: Hsla) -> Svg {
 mod tests {
     use super::*;
 
-    const ALL: [Icon; 44] = [
+    const ALL: [Icon; 50] = [
         Icon::Chevron,
         Icon::Envelope,
         Icon::Inbox,
@@ -287,6 +307,12 @@ mod tests {
         Icon::Globe,
         Icon::Warning,
         Icon::Download,
+        Icon::ArrowUp,
+        Icon::ArrowDown,
+        Icon::Code,
+        Icon::Rule,
+        Icon::Eye,
+        Icon::EyeOff,
     ];
 
     #[test]

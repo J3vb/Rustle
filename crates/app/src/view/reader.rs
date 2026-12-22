@@ -75,6 +75,8 @@ impl MailView {
         }
         view.send_all(cmds);
         view.main = Some(main);
+        // However the window closes, its Undo buttons stay reachable.
+        cx.on_release(|view, cx| view.hand_over_undo(cx)).detach();
         view
     }
 

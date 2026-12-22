@@ -144,6 +144,10 @@ impl Engine {
     pub fn start(cfg: EngineConfig) -> EngineHandle {
         let (cmd_tx, cmd_rx) = async_channel::unbounded();
         let (ev_tx, ev_rx) = async_channel::unbounded();
+        // Before the windows read the drafts: mail that was sent as Rustle closed left its draft.
+        if let Err(e) = cfg.store.drop_sent_drafts() {
+            warn!(error = %e, "could not remove the drafts of sent mail");
+        }
         let thread = std::thread::Builder::new()
             .name("rustle-engine".into())
             .spawn(move || {

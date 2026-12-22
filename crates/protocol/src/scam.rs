@@ -6,6 +6,8 @@
 //! Signs about the sender:
 //! - the receiving server says DMARC failed, or SPF failed and no DKIM signature passed;
 //! - the sender's name shows another mail address or site than the real address;
+//! - the sender's name is a well-known company and the address is not that company's
+//!   (see `brands.rs`); then the first link that does not go to the company is named too;
 //! - the sender's site name uses look-alike letters from other alphabets.
 //!
 //! Signs about links come from [`crate::safelink::check`]: a link that shows one site and
@@ -37,6 +39,7 @@ pub(crate) fn signs_with(
     body: &MessageBody,
 ) -> Vec<ScamSign> {
     let mut out = Vec::new();
+    let mut claim = None;
     if let Some(from) = from {
         let domain = domain_of(&from.email);
         if !domain.is_empty() {
@@ -46,6 +49,11 @@ pub(crate) fn signs_with(
             }
             if let Some(shown) = from.name.as_deref().and_then(|name| name_shows_other(name, &ascii_domain)) {
                 out.push(ScamSign::NameShowsOther { shown, real: from.email.to_lowercase() });
+            } else if let Some(found) =
+                from.name.as_deref().and_then(|name| crate::brands::false_claim(name, &ascii_domain))
+            {
+                out.push(ScamSign::NameClaimsBrand { brand: found.name.clone(), real: from.email.to_lowercase() });
+                claim = Some((found, ascii_domain.clone()));
             }
             if is_look_alike(&domain) {
                 out.push(ScamSign::LookAlikeSender { domain });
@@ -53,6 +61,11 @@ pub(crate) fn signs_with(
         }
     }
     out.extend(link_signs(body));
+    if let Some((claim, sender)) = claim
+        && let Some(site) = link_outside(body, &claim, &sender)
+    {
+        out.push(ScamSign::LinkOutsideBrand { brand: claim.name, site });
+    }
     if !out.is_empty() {
         // Kinds only: the addresses can be personal.
         tracing::info!(signs = ?out.iter().map(ScamSign::kind).collect::<Vec<_>>(), "mail looks like a scam");
@@ -63,6 +76,19 @@ pub(crate) fn signs_with(
 /// The part after the `@`, lower case, without a trailing dot.
 fn domain_of(email: &str) -> String {
     email.rsplit_once('@').map(|(_, d)| d.trim().trim_end_matches('.').to_lowercase()).unwrap_or_default()
+}
+
+/// The site of the first link that goes neither to the claimed company nor to the sender.
+fn link_outside(body: &MessageBody, claim: &crate::brands::Claim, sender: &str) -> Option<String> {
+    body.lines
+        .iter()
+        .flat_map(|line| {
+            let in_text = line.spans.iter().filter_map(|span| span.link.as_deref());
+            in_text.chain(line.image.as_ref().and_then(|image| image.link.as_deref()))
+        })
+        .take(MAX_LINKS)
+        .map(|url| safelink::check(url, &[]).site)
+        .find(|site| !site.is_empty() && !claim.owns(site) && !safelink::same_site(site, sender))
 }
 
 /// Punycode form of an IDN domain so it matches what `safelink::shown_site` returns.
@@ -151,7 +177,11 @@ fn auth_results(headers: &[String], from_domain: Option<&str>, all_ours: bool) -
     // name, so unless all fields are the server's own, only the topmost one can say
     // "pass"; a field further down with the same name can only add a failure.
     let server_of = |value: &str| {
-        auth_results_parts(value)
+        let parts = auth_results_parts(value);
+        if starts_with_a_result(&parts) {
+            return String::new();
+        }
+        parts
             .first()
             .and_then(|id| id.split_whitespace().next())
             .map(|id| id.trim_end_matches('.').to_ascii_lowercase())
@@ -166,7 +196,9 @@ fn auth_results(headers: &[String], from_domain: Option<&str>, all_ours: bool) -
     let ours = headers.first().map(|v| server_of(v)).unwrap_or_default();
     for (n, value) in headers.iter().filter(|v| server_of(v) == ours).enumerate() {
         let trusted = all_ours || n == 0;
-        for part in auth_results_parts(value).into_iter().skip(1) {
+        let parts = auth_results_parts(value);
+        let server_names = usize::from(!starts_with_a_result(&parts));
+        for part in parts.into_iter().skip(server_names) {
             let Some((method, rest)) = part.trim().split_once('=') else { continue };
             let method = method.trim().split('/').next().unwrap_or_default().trim().to_ascii_lowercase();
             let result = rest.split_whitespace().next().unwrap_or_default().to_ascii_lowercase();
@@ -187,6 +219,11 @@ fn auth_results(headers: &[String], from_domain: Option<&str>, all_ours: bool) -
         }
     }
     found
+}
+
+/// Outlook.com and Microsoft 365 leave the server's name out and begin with SPF.
+fn starts_with_a_result(parts: &[String]) -> bool {
+    parts.first().is_some_and(|first| first.trim_start().to_ascii_lowercase().starts_with("spf="))
 }
 
 /// The domain a result clause names: `header.d=...` or `header.i=...` inside `dkim=pass ...`,
@@ -442,6 +479,7 @@ fn is_link_sign(sign: &ScamSign) -> bool {
             | ScamSign::HiddenSiteLink { .. }
             | ScamSign::IpLink { .. }
             | ScamSign::LookAlikeLink { .. }
+            | ScamSign::LinkOutsideBrand { .. }
     )
 }
 

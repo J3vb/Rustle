@@ -246,3 +246,42 @@ fn a_folder_picker_cannot_move_a_new_selection(cx: &mut TestAppContext) {
     }
     assert!(moves_and_deletes(&rec).is_empty());
 }
+
+/// Jeroen picked look D: an icon on every line, lines between the groups, the keys on the right.
+#[gpui::test]
+fn a_message_menu_has_icons_keys_and_lines_between_its_groups(cx: &mut TestAppContext) {
+    let (store, ..) = store_with_archive_and_junk();
+    let (_view, _rec, cx) = open_with(cx, store);
+    right_click(cx, "message-0");
+    // The last line of a group and the first of the next have the dividing line between them.
+    let gap = |cx: &mut VisualTestContext, above: &'static str, below: &'static str| {
+        cx.debug_bounds(below).unwrap().top() - cx.debug_bounds(above).unwrap().bottom()
+    };
+    assert_eq!(gap(cx, "menu-reply", "menu-reply-all"), px(0.));
+    for (above, below) in
+        [("menu-forward", "menu-read"), ("menu-snooze", "menu-archive"), ("menu-delete", "menu-save-eml")]
+    {
+        assert!(gap(cx, above, below) >= px(9.), "no line between {above} and {below}");
+    }
+    let lines = ["menu-reply", "menu-read", "menu-archive", "menu-delete", "menu-save-eml", "menu-view-source"];
+    for line in lines {
+        let icon: &'static str = Box::leak(format!("{line}-icon").into_boxed_str());
+        assert!(cx.debug_bounds(icon).is_some(), "{line} has no icon");
+    }
+    assert_eq!(
+        drawn(cx, &["menu-reply-key", "menu-delete-key", "menu-view-source-key", "menu-save-eml-key"]),
+        ["menu-reply-key", "menu-delete-key", "menu-view-source-key"]
+    );
+}
+
+#[gpui::test]
+fn folder_and_account_menus_have_icons_too(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let acc = store.list_accounts().unwrap()[0].id;
+    let (_view, _rec, cx) = open_with(cx, store);
+    right_click(cx, "folder-Archive/2026");
+    assert_eq!(drawn(cx, &["menu-new-folder-icon", "menu-delete-folder-icon"]).len(), 2);
+    cx.simulate_keystrokes("escape");
+    right_click(cx, Box::leak(format!("account-{}", acc.0).into_boxed_str()));
+    assert_eq!(drawn(cx, &["menu-new-folder-icon", "menu-sync-icon", "menu-account-icon"]).len(), 3);
+}

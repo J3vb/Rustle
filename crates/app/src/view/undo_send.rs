@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use gpui::prelude::*;
-use gpui::{Context, div, px};
+use gpui::{App, Context, div, px};
 use rustle_domain::{AccountId, OutboxId, OutboxState};
 use rustle_engine::{Command, Event};
 
@@ -62,6 +62,40 @@ impl MailView {
         }
     }
 
+    /// A one-mail window is gone: the Undo buttons it still had move to the main window.
+    pub(super) fn hand_over_undo(&mut self, cx: &mut App) {
+        let (Some(main), Some(undo)) = (self.main.clone(), self.undo_send.take()) else { return };
+        if undo.ready.is_empty() {
+            return;
+        }
+        // The window can be closing from inside the main window's own update.
+        cx.defer(move |cx| {
+            let _ = main.update(cx, |main, cx| main.take_over_undo(undo.ready, cx));
+        });
+    }
+
+    fn take_over_undo(&mut self, handed: Vec<(OutboxId, String)>, cx: &mut Context<Self>) {
+        for (id, name) in handed {
+            let Some(item) = self.state.store().outbox_get(id).ok().flatten() else { continue };
+            if item.state != OutboxState::Waiting || item.send_at <= chrono::Utc::now().timestamp_millis() {
+                continue;
+            }
+            self.undo_send.get_or_insert_default().ready.push((id, name));
+            self.expire_undo_at(id, item.send_at, cx);
+        }
+        cx.notify();
+    }
+
+    /// Takes the Undo button away when the message goes out (`until`, Unix milliseconds).
+    fn expire_undo_at(&mut self, id: OutboxId, until: i64, cx: &mut Context<Self>) {
+        let left = until.saturating_sub(chrono::Utc::now().timestamp_millis()).max(0) as u64;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(left)).await;
+            let _ = this.update(cx, |v, cx| v.expire_undo(id, cx));
+        })
+        .detach();
+    }
+
     pub(super) fn undo_send_sees(&mut self, event: &Event, cx: &mut Context<Self>) {
         let Some(undo) = self.undo_send.as_mut() else { return };
         let Some((owner, _, _)) = undo.pending.as_ref() else { return };
@@ -83,13 +117,7 @@ impl MailView {
                 if !self.reader {
                     self.state.status = self.state.queued_status(*id, "Sending…");
                 }
-                let left = until.saturating_sub(chrono::Utc::now().timestamp_millis()).max(0) as u64;
-                let id = *id;
-                cx.spawn(async move |this, cx| {
-                    cx.background_executor().timer(Duration::from_millis(left)).await;
-                    let _ = this.update(cx, |v, cx| v.expire_undo(id, cx));
-                })
-                .detach();
+                self.expire_undo_at(*id, until, cx);
                 cx.notify();
             }
             // It did not pass the checks: the compose screen is still open.

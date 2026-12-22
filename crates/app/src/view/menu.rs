@@ -1,5 +1,6 @@
 //! Right-click menus and the move menu.
 
+use super::menu_look::{Look, menu_line};
 use super::*;
 
 /// A right-click menu: where it opened and what it is about.
@@ -95,30 +96,19 @@ impl MailView {
     pub(super) fn menu_items(&self, about: MenuAbout) -> Vec<(MenuItem, &'static str, &'static str)> {
         let mut items = Vec::new();
         match about {
+            // In groups: `menu_look` draws a line where the group changes.
             MenuAbout::Messages => {
-                if self.state.selection_len() == 1 {
+                let one = self.state.selection_len() == 1;
+                if one {
                     items.push((MenuItem::Reply, "menu-reply", "Reply"));
                     items.push((MenuItem::ReplyAll, "menu-reply-all", "Reply all"));
                     items.push((MenuItem::Forward, "menu-forward", "Forward"));
-                    if !self.reader {
-                        items.push((MenuItem::OpenWindow, "menu-open-window", "Open in its own window"));
-                    }
-                    items.push((MenuItem::SaveEml, "menu-save-eml", "Save as .eml…"));
-                    items.push((MenuItem::ViewSource, "menu-view-source", "View source"));
-                    if let Some(b) = self.print_button() {
-                        items.push((MenuItem::Print, "menu-print", b.label));
-                    }
-                    if let Some(b) = self.read_aloud_button() {
-                        items.push((MenuItem::ReadAloud, "menu-read-aloud", b.label));
-                    }
                 }
                 let all_read = self.state.selection_all(|m| m.flags.seen);
                 let all_flagged = self.state.selection_all(|m| m.flags.flagged);
                 items.push((MenuItem::ToggleRead, "menu-read", if all_read { "Mark unread" } else { "Mark read" }));
                 items.push((MenuItem::ToggleFlag, "menu-flag", if all_flagged { "Unflag" } else { "Flag" }));
-                if self.state.selection_len() == 1 && matches!(self.state.body, BodyView::Ready(..)) {
-                    items.push((MenuItem::CopyText, "menu-copy-text", "Copy text"));
-                }
+                items.push((MenuItem::Snooze, "menu-snooze", "Snooze…"));
                 if self.state.archive_target().is_some() {
                     items.push((MenuItem::Archive, "menu-archive", "Archive"));
                 }
@@ -127,9 +117,24 @@ impl MailView {
                     Some(SpamAction::NotSpam(_)) => items.push((MenuItem::Spam, "menu-spam", "Not spam")),
                     None => {}
                 }
-                items.push((MenuItem::Snooze, "menu-snooze", "Snooze…"));
                 items.push((MenuItem::Move, "menu-move", "Move to…"));
                 items.push((MenuItem::Delete, "menu-delete", "Delete"));
+                if one {
+                    items.push((MenuItem::SaveEml, "menu-save-eml", "Save to file…"));
+                    if let Some(b) = self.print_button() {
+                        items.push((MenuItem::Print, "menu-print", b.label));
+                    }
+                    if matches!(self.state.body, BodyView::Ready(..)) {
+                        items.push((MenuItem::CopyText, "menu-copy-text", "Copy text"));
+                    }
+                    if !self.reader {
+                        items.push((MenuItem::OpenWindow, "menu-open-window", "Open in its own window"));
+                    }
+                    if let Some(b) = self.read_aloud_button() {
+                        items.push((MenuItem::ReadAloud, "menu-read-aloud", b.label));
+                    }
+                    items.push((MenuItem::ViewSource, "menu-view-source", "View source"));
+                }
                 items.extend(self.make_rule_item());
             }
             MenuAbout::Folder(id) => {
@@ -259,7 +264,7 @@ impl MailView {
             .occlude()
             .flex()
             .flex_col()
-            .min_w(scaled(190.))
+            .min_w(scaled(if menu.about == MenuAbout::Columns { 190. } else { 240. }))
             .p_1()
             .rounded(px(4.))
             .border_1()
@@ -267,7 +272,12 @@ impl MailView {
             .bg(Theme::bar())
             .shadow_lg()
             .text_sm();
+        let mut group = None;
         for (item, name, text) in self.menu_items(menu.about) {
+            let look = Look::of(item, text);
+            if group.replace(look.group).is_some_and(|before| before != look.group) {
+                list = list.child(menu_line());
+            }
             // A line that switches something on and off has a check mark in front.
             let mark = match item {
                 MenuItem::ToggleColumn(column) => Some(self.layout.columns.shows(column)),
@@ -280,23 +290,45 @@ impl MailView {
                     .flex()
                     .flex_none()
                     .items_center()
+                    .gap(scaled(9.))
                     .h(scaled(26.))
                     .px_2()
                     .rounded(px(3.))
                     .cursor_pointer()
-                    .text_color(Theme::text())
+                    .whitespace_nowrap()
+                    .text_color(if look.danger { Theme::error() } else { Theme::text() })
                     .hover(|s| s.bg(Theme::hover()))
                     .when_some(mark, |d, on| {
                         d.child(
                             div()
                                 .debug_selector(move || format!("{name}-{}", if on { "on" } else { "off" }))
                                 .flex_none()
-                                .w(scaled(18.))
+                                .w(scaled(9.))
                                 .text_color(Theme::accent())
                                 .child(if on { "✓" } else { "" }),
                         )
                     })
-                    .child(text)
+                    .when_some(look.icon, |d, (drawing, color)| {
+                        d.child(
+                            div()
+                                .debug_selector(move || format!("{name}-icon"))
+                                .flex_none()
+                                .child(icon(drawing, 15., color)),
+                        )
+                    })
+                    .child(div().flex_1().child(text))
+                    .when(!look.key.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .debug_selector(move || format!("{name}-key"))
+                                .flex_none()
+                                .pl(scaled(9.))
+                                .text_xs()
+                                .font_family(Theme::mono_family())
+                                .text_color(Theme::muted())
+                                .child(look.key),
+                        )
+                    })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if this.menu == Some(menu) {
                             this.run_menu_item(item, window, cx);

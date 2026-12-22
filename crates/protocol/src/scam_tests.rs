@@ -51,6 +51,24 @@ fn auth_results_are_read_as_written() {
 }
 
 #[test]
+fn microsofts_results_without_a_server_name_are_read_whole() {
+    // Outlook.com and Microsoft 365 leave out the server's name, so SPF comes first.
+    let headers = "Authentication-Results: spf=fail (sender IP is 203.0.113.9)\r\n smtp.mailfrom=bank.example; dkim=none (message not signed)\r\n header.d=none;dmarc=none action=none header.from=bank.example;compauth=fail reason=001\r\nFrom: <alerts@bank.example>";
+    assert!(auth_failed("spf=fail (sender IP is 203.0.113.9) smtp.mailfrom=bank.example; dkim=none"));
+    assert!(!auth_failed("spf=pass smtp.mailfrom=bank.example; dkim=none"));
+    assert!(!auth_failed("spf=fail smtp.mailfrom=list.example; dkim=pass header.d=bank.example"));
+    let raw = mail(headers, "<p>Hi</p>");
+    assert_eq!(parse_body(&raw).scam, vec![ScamSign::SenderNotVerified { domain: "bank.example".into() }]);
+}
+
+#[test]
+fn a_domain_without_dmarc_is_still_checked_by_spf() {
+    assert!(auth_failed("mx; spf=fail smtp.mailfrom=x.example; dkim=none; dmarc=none header.from=x.example"));
+    assert!(!auth_failed("mx; spf=pass; dkim=none; dmarc=none"));
+    assert!(!auth_failed("mx; spf=fail; dkim=pass header.i=@x.example; dmarc=none"));
+}
+
+#[test]
 fn a_name_that_shows_another_address_is_named() {
     assert_eq!(name_shows_other("service@bank.example", "evil.example").as_deref(), Some("service@bank.example"));
     assert_eq!(name_shows_other("Bank (www.bank.example)", "evil.example").as_deref(), Some("www.bank.example"));
@@ -393,4 +411,28 @@ fn a_sender_is_confirmed_by_a_pass_for_its_own_domain() {
         0,
     );
     assert!(opened.sender_unconfirmed && opened.body.scam.is_empty(), "no warning, only no trust for pictures");
+}
+
+#[test]
+fn a_company_name_on_a_free_mail_address_is_named_with_its_link() {
+    let raw = mail(
+        "Authentication-Results: smtp.free.example; auth=pass (plain)\r\nFrom: LastPass <someone@free.example>",
+        r#"<p>MFA settings modified</p><p><a href="https://account.unrelated.example/login?x">See details</a></p>"#,
+    );
+    let signs = parse_body(&raw).scam;
+    assert_eq!(
+        signs,
+        vec![
+            ScamSign::NameClaimsBrand { brand: "LastPass".into(), real: "someone@free.example".into() },
+            ScamSign::LinkOutsideBrand { brand: "LastPass".into(), site: "account.unrelated.example".into() },
+        ]
+    );
+    assert_eq!(signs[0].explain(), "The sender calls itself LastPass, but the mail comes from someone@free.example.");
+    assert_eq!(signs[1].explain(), "A link goes to account.unrelated.example, which is not LastPass.");
+}
+
+#[test]
+fn a_companys_own_mail_may_link_anywhere() {
+    let raw = mail("From: LastPass <news@lastpass.com>", r#"<p><a href="https://partner.example/">Read more</a></p>"#);
+    assert_eq!(parse_body(&raw).scam, vec![]);
 }

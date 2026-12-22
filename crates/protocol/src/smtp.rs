@@ -7,7 +7,7 @@ use lettre::message::{
 };
 use lettre::transport::smtp::authentication::{Credentials as SmtpCreds, Mechanism};
 use lettre::transport::smtp::client::{AsyncSmtpConnection, TlsParameters};
-use lettre::transport::smtp::extension::ClientId;
+use lettre::transport::smtp::extension::{ClientId, Extension};
 use lettre::transport::smtp::response::{Category, Detail, Severity};
 use rustle_accounts::Credentials;
 use rustle_domain::{OutgoingAttachment, OutgoingDraft, Security, ServerConfig};
@@ -352,6 +352,13 @@ fn is_smtp_auth_error(e: &lettre::transport::smtp::Error) -> bool {
 
 const SMTP_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const SMTP_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+/// The slowest upload that is still given the time to finish (128 kbit/s).
+const SMTP_SLOWEST_BYTES_PER_SECOND: u64 = 16 * 1024;
+
+/// How long handing over a message of this size may take: a big one on a slow line gets more.
+fn delivery_limit(bytes: usize) -> std::time::Duration {
+    SMTP_SEND_TIMEOUT + std::time::Duration::from_secs(bytes as u64 / SMTP_SLOWEST_BYTES_PER_SECOND)
+}
 
 fn send_error(e: lettre::transport::smtp::Error, delivery_started: bool) -> ProtocolError {
     if is_smtp_auth_error(&e) {
@@ -410,13 +417,20 @@ pub async fn send(
         .map_err(|e| send_error(e, false))?;
     // Once delivery starts, silence is ambiguous. Only an explicit refusal
     // or a local validation error gives us permission to try again.
-    let bytes = message.formatted();
-    if tokio::time::Instant::now() >= deadline {
-        return Err(ProtocolError::Timeout(SMTP_SEND_TIMEOUT.as_secs()));
+    // A server without SMTPUTF8 can never take such an address: trying again will not help.
+    let envelope = message.envelope();
+    let plain = envelope.from().into_iter().chain(envelope.to()).all(|a| AsRef::<str>::as_ref(a).is_ascii());
+    if !plain && !conn.server_info().supports_feature(Extension::SmtpUtfEight) {
+        finish(conn);
+        return Err(ProtocolError::Rejected(
+            "it cannot send to or from an address with accents or other special letters".into(),
+        ));
     }
-    let resp = tokio::time::timeout_at(deadline, conn.send(message.envelope(), &bytes))
+    let bytes = message.formatted();
+    let limit = delivery_limit(bytes.len());
+    let resp = tokio::time::timeout(limit, conn.send(envelope, &bytes))
         .await
-        .map_err(|_| ProtocolError::SendUncertain(format!("timed out after {}s", SMTP_SEND_TIMEOUT.as_secs())))?
+        .map_err(|_| ProtocolError::SendUncertain(format!("timed out after {}s", limit.as_secs())))?
         .map_err(|e| send_error(e, true))?;
     finish(conn);
     info!(code = %resp.code(), "message sent");
@@ -454,6 +468,15 @@ mod tests {
 
     /// A tiny SMTP server that accepts the whole message but never confirms delivery.
     async fn unconfirmed_server(stall: bool) -> u16 {
+        fake_server(stall.then_some(SMTP_SEND_TIMEOUT + std::time::Duration::from_secs(1)), false).await
+    }
+
+    /// One that takes `wait` after the mail and then says it has it.
+    async fn slow_to_confirm(wait: std::time::Duration) -> u16 {
+        fake_server(Some(wait), true).await
+    }
+
+    async fn fake_server(wait: Option<std::time::Duration>, confirm: bool) -> u16 {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -466,9 +489,12 @@ mod tests {
             while let Ok(Some(line)) = lines.next_line().await {
                 let reply: &[u8] = if in_data {
                     if line == "." {
-                        if stall {
+                        if let Some(wait) = wait {
                             tokio::time::pause();
-                            tokio::time::sleep(SMTP_SEND_TIMEOUT + std::time::Duration::from_secs(1)).await;
+                            tokio::time::sleep(wait).await;
+                        }
+                        if confirm {
+                            let _ = write.write_all(b"250 queued\r\n").await;
                         }
                         return;
                     }
@@ -547,6 +573,34 @@ mod tests {
         tokio::time::advance(SMTP_SEND_TIMEOUT).await;
         let err = task.await.unwrap().unwrap_err();
         assert!(matches!(err, ProtocolError::Timeout(180)), "{err:?}");
+    }
+
+    /// Review D6: a mail with an accent in an address was tried again for ever.
+    #[tokio::test]
+    async fn an_address_the_server_cannot_take_is_refused_for_good() {
+        let port = unconfirmed_server(false).await;
+        let server = ServerConfig { host: "127.0.0.1".into(), port, security: Security::Plain };
+        let mail =
+            build(&Draft { from: "me@example.com", to: &["jos\u{e9}@example.com"], subject: "Hi", body: "Hello" })
+                .unwrap();
+        let err = send(&server, "me", &Credentials::Password("pw".into()), mail).await.unwrap_err();
+        assert!(matches!(err, ProtocolError::Rejected(ref msg) if msg.contains("accents")), "{err:?}");
+    }
+
+    /// Review D6: with one fixed limit a big mail on a slow line could never go out.
+    #[tokio::test]
+    async fn a_big_mail_gets_longer_to_go_out() {
+        assert_eq!(delivery_limit(2_000), SMTP_SEND_TIMEOUT);
+        // 25 MB at 1 Mbit/s takes about 200 seconds.
+        assert!(delivery_limit(25 * 1024 * 1024).as_secs() > 1_000);
+
+        // The server answers five minutes after it has the whole mail.
+        let port = slow_to_confirm(std::time::Duration::from_secs(300)).await;
+        let server = ServerConfig { host: "127.0.0.1".into(), port, security: Security::Plain };
+        let body = "A line of a long mail.\n".repeat(150_000);
+        let mail =
+            build(&Draft { from: "me@example.com", to: &["a@example.com"], subject: "Hi", body: &body }).unwrap();
+        send(&server, "me", &Credentials::Password("pw".into()), mail).await.unwrap();
     }
 
     #[test]

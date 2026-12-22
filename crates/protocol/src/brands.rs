@@ -1,0 +1,185 @@
+//! Names that scam mail often borrows: a sender calling itself "LastPass" or "bpost
+//! Service" from an address that is not that company's.
+
+use crate::safelink;
+
+/// Each company with the sites its own mail comes from. Names are lower case without
+/// spaces or signs.
+const BRANDS: &[(&[&str], &[&str])] = &[
+    (&["lastpass"], &["lastpass.com", "logmein.com", "goto.com"]),
+    (&["bitwarden"], &["bitwarden.com"]),
+    (&["1password"], &["1password.com", "1password.eu"]),
+    (&["paypal"], &["paypal.com", "paypal.be", "paypal.nl", "paypal.fr", "paypal.de", "paypal.co.uk"]),
+    (
+        &["microsoft", "microsoft365", "office365"],
+        &["microsoft.com", "microsoftonline.com", "office.com", "microsoftemail.com"],
+    ),
+    (&["apple", "appleid", "icloud"], &["apple.com"]),
+    (&["google"], &["google.com"]),
+    (
+        &["amazon", "amazonprime"],
+        &["amazon.com", "amazon.com.be", "amazon.nl", "amazon.de", "amazon.fr", "amazon.co.uk"],
+    ),
+    (&["netflix"], &["netflix.com"]),
+    (&["facebook", "meta"], &["facebook.com", "facebookmail.com", "meta.com"]),
+    (&["instagram"], &["instagram.com"]),
+    (&["linkedin"], &["linkedin.com"]),
+    (&["dropbox"], &["dropbox.com", "dropboxmail.com"]),
+    (&["docusign"], &["docusign.com", "docusign.net"]),
+    (&["coinbase"], &["coinbase.com"]),
+    (&["binance"], &["binance.com"]),
+    (
+        &["dhl", "dhlexpress", "dhlparcel"],
+        &["dhl.com", "dhl.be", "dhl.nl", "dhl.de", "dhlparcel.be", "dhlparcel.nl", "dhlecommerce.nl"],
+    ),
+    (&["bpost"], &["bpost.be", "bpost.group"]),
+    (&["postnl"], &["postnl.nl", "postnl.be", "postnl.com"]),
+    (&["fedex"], &["fedex.com"]),
+    (&["kbc"], &["kbc.be", "kbc.com", "kbcbrussels.be"]),
+    (&["belfius"], &["belfius.be"]),
+    (&["argenta"], &["argenta.be"]),
+    (&["bnpparibasfortis"], &["bnpparibasfortis.be", "bnpparibasfortis.com"]),
+    (&["itsme"], &["itsme.be", "itsme-id.com"]),
+    (&["proximus"], &["proximus.be", "proximus.com"]),
+    (&["telenet"], &["telenet.be"]),
+];
+
+/// Words a company adds to its sender name. A name with any other word ("Apple Janssens",
+/// "Google Developers Gent") is not taken as the company itself.
+const COMPANY_WORDS: &[&str] = &[
+    "the",
+    "team",
+    "support",
+    "security",
+    "secure",
+    "service",
+    "services",
+    "account",
+    "accounts",
+    "alert",
+    "alerts",
+    "notification",
+    "notifications",
+    "notice",
+    "billing",
+    "payment",
+    "payments",
+    "no",
+    "not",
+    "reply",
+    "noreply",
+    "donotreply",
+    "customer",
+    "care",
+    "help",
+    "helpdesk",
+    "center",
+    "centre",
+    "info",
+    "mail",
+    "online",
+    "id",
+    "klantendienst",
+    "klantenservice",
+    "beveiliging",
+    "veiligheid",
+    "client",
+    "clientele",
+    "clientèle",
+    "sécurité",
+];
+
+/// Services that give people a private forwarding address and keep the company's name.
+const RELAYS: &[&str] = &["privaterelay.appleid.com", "mozmail.com", "duck.com"];
+
+/// A company a sender's name claims to be while the address is not one of its own.
+pub(crate) struct Claim {
+    /// The company as the sender wrote it, without the extra words.
+    pub name: String,
+    sites: &'static [&'static str],
+}
+
+impl Claim {
+    /// True when `site` belongs to the company.
+    pub fn owns(&self, site: &str) -> bool {
+        self.sites.iter().any(|own| safelink::same_site(own, site))
+    }
+}
+
+/// The company the sender's name claims, when the mail comes from somewhere else.
+pub(crate) fn false_claim(name: &str, domain: &str) -> Option<Claim> {
+    if RELAYS.iter().any(|relay| domain.eq_ignore_ascii_case(relay)) {
+        return None;
+    }
+    let clean: String = name.chars().filter(|c| !safelink::is_invisible(*c)).collect();
+    let words: Vec<&str> = clean.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let own: Vec<&str> =
+        words.iter().copied().filter(|w| !COMPANY_WORDS.contains(&w.to_lowercase().as_str())).collect();
+    let joined: String = own.concat().to_lowercase().chars().map(plain_letter).collect();
+    let (_, sites) = BRANDS.iter().find(|(names, _)| names.contains(&joined.as_str()))?;
+    let claim = Claim { name: own.join(" "), sites };
+    (!claim.owns(domain)).then_some(claim)
+}
+
+/// Cyrillic and Greek letters that look like ours, as ours.
+fn plain_letter(c: char) -> char {
+    match c {
+        'а' | 'α' => 'a',
+        'е' => 'e',
+        'о' | 'ο' => 'o',
+        'р' | 'ρ' => 'p',
+        'с' => 'c',
+        'у' => 'y',
+        'х' => 'x',
+        'і' | 'ι' => 'i',
+        'ѕ' => 's',
+        'ӏ' => 'l',
+        'к' | 'κ' => 'k',
+        _ => c,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn claimed(name: &str, domain: &str) -> Option<String> {
+        false_claim(name, domain).map(|c| c.name)
+    }
+
+    #[test]
+    fn a_company_name_from_another_address_is_a_false_claim() {
+        for (name, want) in [
+            ("LastPass", "LastPass"),
+            ("LastPass●●●", "LastPass"),
+            ("The Last Pass Team", "Last Pass"),
+            ("Last\u{200B}Pass Security", "LastPass"),
+            ("PayPal - Service", "PayPal"),
+            ("bpost klantendienst", "bpost"),
+            ("BNP Paribas Fortis", "BNP Paribas Fortis"),
+        ] {
+            assert_eq!(claimed(name, "free.example").as_deref(), Some(want), "{name}");
+        }
+        // Cyrillic а in "PayPal".
+        assert!(claimed("P\u{430}yPal", "free.example").is_some());
+    }
+
+    #[test]
+    fn the_companys_own_mail_and_ordinary_names_are_left_alone() {
+        for (name, domain) in [
+            ("LastPass", "lastpass.com"),
+            ("Apple", "email.apple.com"),
+            ("Amazon", "amazon.com.be"),
+            ("Instagram", "mail.instagram.com"),
+            ("Apple Janssens", "gmail.com"),
+            ("Google Developers Gent", "gmail.com"),
+            ("Microsoft Outlook", "contoso.example"),
+            ("Jan de Vries", "telenet.be"),
+            ("Support", "example.org"),
+            ("LastPass", "privaterelay.appleid.com"),
+            ("", "free.example"),
+        ] {
+            assert_eq!(claimed(name, domain), None, "{name} from {domain}");
+        }
+    }
+}

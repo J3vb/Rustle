@@ -77,6 +77,7 @@ struct State {
     lose_delete_answer: bool,
     disconnect_after_rename: Option<bool>,
     lose_append_answer: bool,
+    stall_append: bool,
     lose_copy_answer: bool,
     move_applied: Option<tokio::sync::oneshot::Sender<()>>,
     arrives_after_copy: Option<(String, String)>,
@@ -698,6 +699,11 @@ impl FakeBackend {
 
     pub fn lose_answer_of_next_append(&self) {
         self.state.lock().unwrap().lose_append_answer = true;
+    }
+
+    /// The next APPEND never gets an answer and puts nothing in the folder.
+    pub fn stall_next_append(&self) {
+        self.state.lock().unwrap().stall_append = true;
     }
 
     /// Signal that MOVE took effect, then leave the command waiting for its reply.
