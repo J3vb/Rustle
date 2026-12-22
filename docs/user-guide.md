@@ -201,7 +201,7 @@ Forgot to attach? When your text says "attached", "bijlage", "pièce jointe" or 
 
 ## Mail as a file
 
-Right-click a mail and pick **Save as .eml…** to keep it as one file that other mail programs open too. **View source** (Ctrl+U) preserves the downloaded text and its line endings. Large messages open in pages of up to 2 MiB. Use Previous or Next, or Ctrl+Page Up and Ctrl+Page Down. On pages marked as using byte escapes, invalid UTF-8 bytes and zero bytes appear as `\xNN` and literal backslashes are doubled. For the complete original bytes, use **Save as .eml…**.
+Press **Save to file** at the left of the buttons above a mail, or right-click the mail and pick **Save to file…**, to keep it as one `.eml` file that other mail programs open too. **View source** (Ctrl+U) preserves the downloaded text and its line endings. Large messages open in pages of up to 2 MiB. Use Previous or Next, or Ctrl+Page Up and Ctrl+Page Down. On pages marked as using byte escapes, invalid UTF-8 bytes and zero bytes appear as `\xNN` and literal backslashes are doubled. For the complete original bytes, use **Save to file**.
 
 To read an `.eml` file, press Ctrl+O or drop the file on Rustle's window: it opens as plain text in its own window, with who sent it, when, its attachments and its text. Nothing in the file is run or loaded from the web, and it is not added to a folder. Esc closes these windows. The mail must have been opened once so Rustle has downloaded it.
 

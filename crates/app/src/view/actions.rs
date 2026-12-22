@@ -23,6 +23,8 @@ const PANE_PAD: f32 = 28.;
 /// What a button of the row does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Act {
+    /// The open mail as a file on disk.
+    SaveFile,
     Reply,
     ReplyAll,
     Forward,
@@ -175,6 +177,11 @@ impl MailView {
         let flagged = self.state.selection_all(|m| m.flags.flagged);
         let mut groups = Vec::new();
         if !several {
+            // First in the row, on its own, so it is easy to find.
+            groups.push(Group {
+                keeps_words: 0,
+                buttons: vec![Button::new(Act::SaveFile, "save-file", Icon::Download, "Save to file", "").main()],
+            });
             groups.push(Group {
                 keeps_words: 0,
                 buttons: vec![
@@ -314,6 +321,11 @@ impl MailView {
         // The tip is in the way of what the click opens; it comes back at the next visit.
         self.forget_tip();
         match act {
+            Act::SaveFile => {
+                if let Some(id) = self.state.selected().map(|m| m.id) {
+                    self.save_eml(id, cx);
+                }
+            }
             Act::Reply => self.start_compose(ComposeKind::Reply, cx),
             Act::ReplyAll => self.start_compose(ComposeKind::ReplyAll, cx),
             Act::Forward => self.start_compose(ComposeKind::Forward, cx),
