@@ -184,6 +184,8 @@ pub struct MailState {
     /// The own HTML of the mail in `body` as a safe page (for the original look), with
     /// the pictures and pre-extracted link texts that page holds. `None` without an HTML part.
     original: Option<body::OriginalMail>,
+    /// The mail in `body` has HTML that could not be made safe, so only its text is shown.
+    original_refused: bool,
     /// The mail server checked the sender of the mail in `body` and could not confirm it.
     sender_unconfirmed: bool,
     /// The original look is in use: the pictures of the page are loaded as well.
@@ -219,6 +221,10 @@ pub struct MailState {
     syncing: HashSet<AccountId>,
     /// Recent problems, so one is not lost when the status line moves on.
     pub notices: crate::notices::Notices,
+    /// The "Rule did not run" card on screen: the account and what to say.
+    rule_card: Option<(AccountId, String)>,
+    /// Rule troubles already told since Rustle started. The next mail hits the same one.
+    rules_told: HashSet<(AccountId, rustle_engine::RuleTrouble)>,
     /// How many messages the list may hold right now. Grows a page at a time.
     limit: u32,
     /// The store holds more messages for this list than `limit` let in.
@@ -327,6 +333,7 @@ impl MailState {
             pictures: std::collections::HashMap::new(),
             sent_pictures: std::collections::HashMap::new(),
             original: None,
+            original_refused: false,
             sender_unconfirmed: false,
             page_pictures: false,
             pictures_blocked: false,
@@ -345,6 +352,8 @@ impl MailState {
             pending: Vec::new(),
             syncing: HashSet::new(),
             notices: Default::default(),
+            rule_card: None,
+            rules_told: HashSet::new(),
             limit: MESSAGE_PAGE,
             has_more: false,
             older_on_server: 0,

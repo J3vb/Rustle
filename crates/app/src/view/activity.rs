@@ -195,6 +195,8 @@ impl MailView {
     fn restart_into(&mut self, exe: std::path::PathBuf, version: String, cx: &mut Context<Self>) {
         self.updating = true;
         crate::installer::schedule_restart(exe, version);
+        // Waiting mail goes out right after the restart.
+        self.close_without_asking();
         self.quit_app(cx);
     }
 

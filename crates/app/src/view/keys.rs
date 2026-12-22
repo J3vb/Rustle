@@ -33,6 +33,7 @@ pub(super) const WHAT_KEYS_DO: &[(&str, &str)] = &[
     ("UndoDelete", "bring back what you just deleted (5 seconds)"),
     ("AnswerDeleteYes", "question before a delete for good: yes, delete"),
     ("AnswerDeleteNo", "question before a delete for good: no, keep it"),
+    ("KeepRustleOpen", "question before closing with mail waiting: keep it open"),
     ("ArchiveMessage", "archive"),
     ("OpenMoveMenu", "move to a folder"),
     ("OpenSnoozeMenu", "snooze: hide until later"),

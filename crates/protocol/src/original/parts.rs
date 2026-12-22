@@ -3,7 +3,7 @@
 use html5ever::serialize::{SerializeOpts, serialize};
 use markup5ever_rcdom::{Handle, NodeData, RcDom, SerializableHandle};
 
-use super::{OriginalPage, View, base, body_html, cleaned, extract_links_from_dom, rule_budget, safe_page_with_links};
+use super::{OriginalPage, View, base, body_html, cleaned, extract_links_from_dom, page_of, rule_budget};
 
 /// A text part of the mail, as `mime/body.rs` wraps it: no tags, so no CSS either.
 fn is_plain(part: &str) -> bool {
@@ -18,7 +18,8 @@ fn styled_with_text(parts: &[String]) -> Option<OriginalPage> {
     if html.next().is_some() {
         return None;
     }
-    let (page, pictures, links) = safe_page_with_links(styled);
+    // A refused part goes the long way round below, which refuses the whole mail.
+    let OriginalPage { html: page, pictures, links, .. } = page_of(styled)?;
     // The cleaned page parses back to the same tree, so the text goes in as elements:
     // nothing left open in the mail can swallow it.
     let dom = crate::bounded::dom(&page);
@@ -36,7 +37,7 @@ fn styled_with_text(parts: &[String]) -> Option<OriginalPage> {
     let opts = SerializeOpts { scripting_enabled: false, ..Default::default() };
     serialize(&mut out, &document, opts).ok()?;
     let html = format!("<!DOCTYPE html>{}", String::from_utf8(out).ok()?);
-    Some(OriginalPage { html, pictures, links })
+    Some(OriginalPage { html, pictures, links, refused: false })
 }
 
 fn child(node: &Handle, tag: &str) -> Option<Handle> {
@@ -51,9 +52,9 @@ fn child(node: &Handle, tag: &str) -> Option<Handle> {
 /// bodies, so a selector in one part can never match an element in the next.
 /// Keep one copy unless the sender asked for different content on paper.
 pub(crate) fn safe_parts(parts: &[String]) -> OriginalPage {
+    let refused = || OriginalPage { refused: true, ..Default::default() };
     if let [part] = parts {
-        let (html, pictures, links) = safe_page_with_links(part);
-        return OriginalPage { html, pictures, links };
+        return page_of(part).unwrap_or_else(refused);
     }
     if let Some(page) = styled_with_text(parts) {
         return page;
@@ -77,12 +78,19 @@ pub(crate) fn safe_parts(parts: &[String]) -> OriginalPage {
             page.html.push_str("</section>");
         }
     }
+    if page.refused {
+        // Showing the other parts alone would drop words without saying so.
+        return refused();
+    }
     page.html.push_str("</body></html>");
     page
 }
 
 fn mixed_body(html: &str, view: View, page: &mut OriginalPage, budget: &rule_budget::RuleBudget) -> String {
-    let Some((dom, pictures)) = cleaned(html, view, budget) else { return String::new() };
+    let Some((dom, pictures)) = cleaned(html, view, budget) else {
+        page.refused = true;
+        return String::new();
+    };
     for src in pictures {
         if !page.pictures.contains(&src) {
             page.pictures.push(src);

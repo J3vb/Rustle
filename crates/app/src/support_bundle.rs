@@ -56,6 +56,33 @@ pub fn with_zip_ending(path: PathBuf) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// Open a folder in the file manager.
+pub fn open_folder(dir: &Path) -> std::io::Result<()> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    let _starting = crate::spawn::lock();
+    #[cfg(windows)]
+    {
+        std::process::Command::new(explorer()).arg(dir).spawn()?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        open::that_detached(dir)
+    }
+}
+
+/// Explorer by its full path, so running rustle.exe out of Downloads cannot
+/// accidentally execute a planted Downloads\explorer.exe.
+#[cfg(windows)]
+fn explorer() -> PathBuf {
+    std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("explorer.exe")
+}
+
 /// Open the folder of the bundle, with the bundle selected where Windows can.
 pub fn show_in_folder(path: &Path) -> std::io::Result<()> {
     if cfg!(test) {
@@ -65,15 +92,9 @@ pub fn show_in_folder(path: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        // Resolve Explorer from SystemRoot so running rustle.exe out of Downloads cannot
-        // accidentally execute a planted Downloads\explorer.exe.
-        let explorer = std::env::var_os("SystemRoot")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
-            .join("explorer.exe");
         // Explorer wants the quotes after the comma, which std would put around the whole argument.
         // Spawn without blocking the UI thread if Explorer is slow to answer.
-        std::process::Command::new(explorer).raw_arg(format!("/select,\"{}\"", path.display())).spawn()?;
+        std::process::Command::new(explorer()).raw_arg(format!("/select,\"{}\"", path.display())).spawn()?;
         Ok(())
     }
     #[cfg(not(windows))]

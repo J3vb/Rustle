@@ -25,7 +25,7 @@ mod calendars;
 mod closing;
 mod messages;
 
-pub use messages::{Command, Event, Kept};
+pub use messages::{Command, Event, Kept, Skipped};
 
 /// Pictures from the web in mail are kept this long, then downloaded again when needed.
 const WEB_IMAGE_KEEP_DAYS: i64 = 30;

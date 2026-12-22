@@ -32,7 +32,8 @@ pub use backend::{ImapBackend, MailBackend, MailSession};
 pub use calendar::EventDraft;
 pub use leaving::Leaving;
 pub use outbox::OutboxOptions;
-pub use runtime::{Command, Engine, EngineConfig, EngineHandle, Event, Kept, UPDATES_OFF};
+pub use rules::RuleTrouble;
+pub use runtime::{Command, Engine, EngineConfig, EngineHandle, Event, Kept, Skipped, UPDATES_OFF};
 pub use sync::{OlderReport, SyncOptions, SyncReport, load_older, sync_account};
 pub use watch::WatchOptions;
 

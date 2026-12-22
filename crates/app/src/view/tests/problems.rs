@@ -1,0 +1,170 @@
+//! Review 22 Dec 2026, fix 6: unsent mail, mail waiting at quit and lock, and hidden
+//! recipients are on screen (C4, D3, B2).
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use rustle_domain::{FolderRole, OutboxId, OutboxState, OutgoingDraft};
+use rustle_engine::{Event, RuleTrouble};
+use rustle_storage::{KeySlot, MemorySlot, Vault};
+
+use super::*;
+use crate::away::Why;
+use crate::lock::Security;
+use crate::view::Locked;
+
+fn queue(store: &Store, subject: &str) -> OutboxId {
+    let account = store.list_accounts().unwrap()[0].id;
+    let mail = OutgoingDraft { to: vec!["anna@example.be".into()], subject: subject.into(), ..Default::default() };
+    store.outbox_add(account, &mail, None).unwrap()
+}
+
+/// A mail set to be sent in an hour.
+fn queue_later(store: &Store) -> OutboxId {
+    let account = store.list_accounts().unwrap()[0].id;
+    let mail = OutgoingDraft {
+        to: vec!["anna@example.be".into()],
+        subject: "Offer".into(),
+        send_at: Some(chrono::Utc::now().timestamp_millis() + 3_600_000),
+        ..Default::default()
+    };
+    store.outbox_add(account, &mail, None).unwrap()
+}
+
+#[gpui::test]
+fn mail_that_stopped_shows_a_card_and_marks_the_outbox(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let id = queue(&store, "Offer");
+    store.outbox_failed(id, OutboxState::Stopped, "add the attachment again", 0).unwrap();
+    let (view, _rec, cx) = open_with(cx, store);
+    assert!(cx.debug_bounds("unsent-card").is_some(), "told at start, not only behind the Outbox button");
+
+    click(cx, "unsent-later");
+    assert!(cx.debug_bounds("unsent-card").is_none());
+    assert!(cx.debug_bounds("outbox-button").is_some());
+
+    // Sent again and refused again: told again.
+    view.update(cx, |v, cx| {
+        v.state.store().outbox_retry_now(id).unwrap();
+        v.refresh_outbox(cx);
+        v.state.store().outbox_failed(id, OutboxState::Stopped, "refused", 0).unwrap();
+        v.refresh_outbox(cx);
+    });
+    cx.run_until_parked();
+    click(cx, "unsent-open");
+    assert!(cx.debug_bounds("outbox").is_some());
+    assert!(cx.debug_bounds("unsent-card").is_none());
+}
+
+#[gpui::test]
+fn a_rule_that_gave_up_is_on_screen_once(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail_and_trash());
+    let (account, trash) = view.read_with(cx, |v, _| {
+        let tree = &v.state.accounts[0];
+        let trash = tree.folders.iter().find(|f| f.role == Some(FolderRole::Trash)).unwrap();
+        (tree.account.id, trash.id)
+    });
+    assert!(cx.debug_bounds("rule-card").is_none());
+    let trouble = RuleTrouble::GaveUp(trash);
+    rec.events.try_send(Event::RuleFailed { account, trouble }).unwrap();
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("rule-card").is_some());
+    view.read_with(cx, |v, _| {
+        let line = v.state.rule_card().unwrap().1;
+        assert_eq!(line, "A rule could not move a mail to \"Trash\". It is still in your Inbox.");
+        assert_eq!(v.state.notices.len(), 1, "kept in the problem list too");
+    });
+
+    click(cx, "rule-later");
+    assert!(cx.debug_bounds("rule-card").is_none());
+    rec.events.try_send(Event::RuleFailed { account, trouble }).unwrap();
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("rule-card").is_none(), "the next mail hits the same trouble");
+
+    rec.events.try_send(Event::RuleFailed { account, trouble: RuleTrouble::Unavailable(trash) }).unwrap();
+    cx.run_until_parked();
+    click(cx, "rule-show");
+    assert!(cx.debug_bounds("rules-dialog").is_some());
+    assert!(cx.debug_bounds("rule-card").is_none());
+}
+
+#[gpui::test]
+fn closing_with_mail_waiting_asks_first(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    queue_later(&store);
+    let (view, _rec, cx) = open_with(cx, store);
+    view.update(cx, |v, cx| assert!(!v.prepare_main_close(cx), "the window stays"));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("close-question").is_some());
+
+    cx.simulate_keystrokes("escape");
+    assert!(cx.debug_bounds("close-question").is_none());
+
+    view.update(cx, |v, cx| v.quit_app(cx));
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| assert!(!v.has_quit, "Ctrl+Q asks too"));
+    click(cx, "close-keep");
+    view.read_with(cx, |v, _| assert!(!v.has_quit));
+
+    view.update(cx, |v, cx| v.quit_app(cx));
+    cx.run_until_parked();
+    click(cx, "close-anyway");
+    view.read_with(cx, |v, _| assert!(v.has_quit));
+}
+
+#[gpui::test]
+fn the_restart_for_an_update_does_not_ask_about_waiting_mail(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    queue_later(&store);
+    let (view, _rec, cx) = open_with(cx, store);
+    view.update(cx, |v, cx| {
+        v.installing.replaced = Some("rustle-new".into());
+        let ready = crate::state::Update::Ready { version: "9.9.9".into(), path: "download".into() };
+        v.state.update = ready.clone();
+        v.update_clicked(&ready, cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("close-question").is_none());
+    view.read_with(cx, |v, _| assert!(v.has_quit));
+    crate::installer::cancel_restart();
+}
+
+#[gpui::test]
+fn the_lock_says_that_mail_waits(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    queue_later(&store);
+    let (view, _rec, cx) = open_with(cx, store);
+    let slot: Arc<dyn KeySlot> = Arc::new(MemorySlot::default());
+    let key = Vault::new(&*slot).open_without_password().unwrap().unwrap();
+    let password = format!("{}-made-up", std::process::id()).repeat(2);
+    Vault::new(&*slot).set_password(&key, &password).unwrap();
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let into = seen.clone();
+    cx.update(|_, cx| cx.subscribe(&view, move |_, l: &Locked, _| into.borrow_mut().push(l.clone())).detach());
+    view.update(cx, |v, cx| {
+        v.away.away.probes = crate::away::Probes::NONE;
+        v.use_security(Some(Security { slot, key }), cx);
+        v.lock_now(Why::Asked, cx);
+    });
+    cx.run_until_parked();
+    let line = seen.borrow()[0].mail_waits.clone().expect("the unlock screen is told");
+    assert!(line.starts_with("1 mail waits until you unlock"), "{line}");
+    assert!(!line.contains("Offer") && !line.contains("anna"), "no names or subjects: {line}");
+}
+
+#[gpui::test]
+fn more_than_one_recipient_is_listed_under_the_field(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("a@evil.example");
+    assert!(cx.debug_bounds("chips-to").is_none(), "one address shows in the field itself");
+    cx.simulate_input(", anna@example.be");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("chips-to").is_some());
+
+    click(cx, "chip-to-0");
+    let compose = compose_of(&view, cx).unwrap();
+    assert_eq!(compose.read_with(cx, |c, cx| c.fields(cx)).0, "anna@example.be");
+    assert!(cx.debug_bounds("chips-to").is_none());
+}

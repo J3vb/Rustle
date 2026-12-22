@@ -199,8 +199,30 @@ impl Command {
     }
 }
 
+/// What a sync left out because Rustle cannot read it. Its last good copy stays.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Skipped {
+    /// Events of the account's own calendars.
+    Events,
+    /// Events of a subscribed web calendar.
+    FeedEvents {
+        calendar: String,
+    },
+    Contacts,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
+    /// An automatic rule did not do its work on new mail.
+    RuleFailed {
+        account: AccountId,
+        trouble: crate::rules::RuleTrouble,
+    },
+    ItemsSkipped {
+        account: AccountId,
+        what: Skipped,
+        count: usize,
+    },
     SyncStarted {
         account: AccountId,
     },

@@ -82,6 +82,7 @@ impl MailView {
         if self.outbox.is_empty() {
             self.show_outbox = false;
         }
+        self.prune_problems();
         self.confirm_outbox_delete = None;
         cx.notify();
     }

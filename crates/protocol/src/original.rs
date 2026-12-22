@@ -111,9 +111,15 @@ pub fn safe_page(html: &str) -> (String, Vec<String>) {
 /// As [`safe_page`], plus a pre-extracted map of normalized link URL -> visible texts
 /// (anchor text and descendant `<img alt>` / `<area alt>`), so link hover checks are O(1).
 pub fn safe_page_with_links(html: &str) -> (String, Vec<String>, std::collections::HashMap<String, Vec<String>>) {
-    let Some((dom, pictures)) = cleaned(html, View::Original, &rule_budget::RuleBudget::new()) else {
-        return (format!("<html><head>{}</head><body></body></html>", base()), Vec::new(), Default::default());
-    };
+    match page_of(html) {
+        Some(page) => (page.html, page.pictures, page.links),
+        None => (format!("<html><head>{}</head><body></body></html>", base()), Vec::new(), Default::default()),
+    }
+}
+
+/// `None` when the HTML cannot be made safe.
+fn page_of(html: &str) -> Option<OriginalPage> {
+    let (dom, pictures) = cleaned(html, View::Original, &rule_budget::RuleBudget::new())?;
     let links = extract_links_from_dom(&dom);
     let mut out = Vec::new();
     let document: SerializableHandle = dom.document.clone().into();
@@ -127,7 +133,7 @@ pub fn safe_page_with_links(html: &str) -> (String, Vec<String>, std::collection
         Some(at) => page.insert_str(at, &base()),
         None => page = format!("<html><head>{}</head><body></body></html>", base()),
     }
-    (format!("<!DOCTYPE html>{page}"), pictures, links)
+    Some(OriginalPage { html: format!("<!DOCTYPE html>{page}"), pictures, links, refused: false })
 }
 
 /// The web view answers an unavailable picture with a transparent pixel, so

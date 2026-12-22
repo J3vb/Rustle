@@ -11,7 +11,7 @@ async fn an_unreadable_event_cannot_replace_the_last_good_web_calendar() {
     let good = good.replace("END:VEVENT", "DTEND;VALUE=DATE:20261228\r\nEND:VEVENT");
     s.server.serve_web(FEED, "text/calendar", good.as_bytes());
     let account = s.account.id;
-    let (id, _) = subscribe(&s.store, &s.server, account, FEED, 1000).await.unwrap();
+    let (id, ..) = subscribe(&s.store, &s.server, account, FEED, 1000).await.unwrap();
     let before = s.store.calendar_objects(id).unwrap();
     let mut now = 1000;
     for broken in [
@@ -21,7 +21,7 @@ async fn an_unreadable_event_cannot_replace_the_last_good_web_calendar() {
     ] {
         s.server.serve_web(FEED, "text/calendar", broken.as_bytes());
         now += REFRESH_SECS;
-        assert!(!refresh(&s.store, &s.server, account, now).await.unwrap());
+        assert!(!refresh(&s.store, &s.server, account, now).await.unwrap().changed);
         assert_eq!(s.store.calendar_objects(id).unwrap(), before);
     }
     assert_eq!(s.server.web_fetch_count(), 4);
@@ -37,7 +37,7 @@ async fn invalid_exception_dates_cannot_replace_the_cached_series() {
                 RDATE;VALUE=PERIOD:20260211T090000Z/PT1H\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
     s.server.serve_web(FEED, "text/calendar", good.as_bytes());
     let account = s.account.id;
-    let (id, _) = subscribe(&s.store, &s.server, account, FEED, 1000).await.unwrap();
+    let (id, ..) = subscribe(&s.store, &s.server, account, FEED, 1000).await.unwrap();
     let before = s.store.calendar_objects(id).unwrap();
     let mut now = 1000;
     for broken in [
@@ -50,14 +50,14 @@ async fn invalid_exception_dates_cannot_replace_the_cached_series() {
     ] {
         s.server.serve_web(FEED, "text/calendar", broken.as_bytes());
         now += REFRESH_SECS;
-        assert!(!refresh(&s.store, &s.server, account, now).await.unwrap());
+        assert!(!refresh(&s.store, &s.server, account, now).await.unwrap().changed);
         assert_eq!(s.store.calendar_objects(id).unwrap(), before);
     }
     assert_eq!(s.server.web_fetch_count(), 7);
 
     let repaired = good.replace("20260210", "20260212");
     s.server.serve_web(FEED, "text/calendar", repaired.as_bytes());
-    assert!(refresh(&s.store, &s.server, account, now + REFRESH_SECS).await.unwrap());
+    assert!(refresh(&s.store, &s.server, account, now + REFRESH_SECS).await.unwrap().changed);
     assert_ne!(s.store.calendar_objects(id).unwrap(), before);
 }
 
@@ -70,11 +70,11 @@ async fn an_impossible_until_cannot_replace_the_cached_series() {
                 RRULE:FREQ=DAILY;UNTIL=20260207T090000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
     s.server.serve_web(FEED, "text/calendar", good.as_bytes());
     let account = s.account.id;
-    let (id, _) = subscribe(&s.store, &s.server, account, FEED, 1000).await.unwrap();
+    let (id, ..) = subscribe(&s.store, &s.server, account, FEED, 1000).await.unwrap();
     let before = s.store.calendar_objects(id).unwrap();
     let broken = good.replace("20260207", "20260230");
     s.server.serve_web(FEED, "text/calendar", broken.as_bytes());
-    assert!(!refresh(&s.store, &s.server, account, 1000 + REFRESH_SECS).await.unwrap());
+    assert!(!refresh(&s.store, &s.server, account, 1000 + REFRESH_SECS).await.unwrap().changed);
     assert_eq!(s.server.web_fetch_count(), 2);
     assert_eq!(s.store.calendar_objects(id).unwrap(), before);
 }
@@ -88,11 +88,11 @@ async fn a_zero_interval_cannot_replace_the_cached_series() {
                 RRULE:FREQ=DAILY;COUNT=7\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
     s.server.serve_web(FEED, "text/calendar", good.as_bytes());
     let account = s.account.id;
-    let (id, _) = subscribe(&s.store, &s.server, account, FEED, 1000).await.unwrap();
+    let (id, ..) = subscribe(&s.store, &s.server, account, FEED, 1000).await.unwrap();
     let before = s.store.calendar_objects(id).unwrap();
     let broken = good.replace("DAILY", "DAILY;INTERVAL=0");
     s.server.serve_web(FEED, "text/calendar", broken.as_bytes());
-    assert!(!refresh(&s.store, &s.server, account, 1000 + REFRESH_SECS).await.unwrap());
+    assert!(!refresh(&s.store, &s.server, account, 1000 + REFRESH_SECS).await.unwrap().changed);
     assert_eq!(s.server.web_fetch_count(), 2);
     assert_eq!(s.store.calendar_objects(id).unwrap(), before);
 }
@@ -106,17 +106,17 @@ async fn an_unknown_frequency_cannot_replace_the_cached_series() {
                 RRULE:FREQ=DAILY;COUNT=7\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
     s.server.serve_web(FEED, "text/calendar", good.as_bytes());
     let account = s.account.id;
-    let (id, _) = subscribe(&s.store, &s.server, account, FEED, 1000).await.unwrap();
+    let (id, ..) = subscribe(&s.store, &s.server, account, FEED, 1000).await.unwrap();
     let before = s.store.calendar_objects(id).unwrap();
 
     let broken = good.replace("DAILY", "SOMETIMES");
     s.server.serve_web(FEED, "text/calendar", broken.as_bytes());
-    assert!(!refresh(&s.store, &s.server, account, 1000 + REFRESH_SECS).await.unwrap());
+    assert!(!refresh(&s.store, &s.server, account, 1000 + REFRESH_SECS).await.unwrap().changed);
     assert_eq!(s.store.calendar_objects(id).unwrap(), before);
 
     let repaired = good.replace("DAILY", "WEEKLY");
     s.server.serve_web(FEED, "text/calendar", repaired.as_bytes());
-    assert!(refresh(&s.store, &s.server, account, 1000 + 2 * REFRESH_SECS).await.unwrap());
+    assert!(refresh(&s.store, &s.server, account, 1000 + 2 * REFRESH_SECS).await.unwrap().changed);
     assert_ne!(s.store.calendar_objects(id).unwrap(), before);
 }
 
@@ -145,26 +145,29 @@ async fn one_unreadable_event_does_not_stop_the_rest_of_a_web_calendar() {
     let account = s.account.id;
     let first = [event("a", "Kerstmis", "20261225"), event("b", "Nieuwjaar", "20270101")];
     s.server.serve_web(FEED, "text/calendar", &calendar(&first));
-    let (id, _) = subscribe(&s.store, &s.server, account, FEED, 1000).await.unwrap();
+    let (id, ..) = subscribe(&s.store, &s.server, account, FEED, 1000).await.unwrap();
 
     let second =
         [event("a", "Kerstdag", "20261225"), event("b", "Nieuwjaarsdag", "20270230"), event("c", "Pasen", "20270328")];
     s.server.serve_web(FEED, "text/calendar", &calendar(&second));
-    assert!(refresh(&s.store, &s.server, account, 1000 + REFRESH_SECS).await.unwrap(), "the good events changed");
+    assert!(
+        refresh(&s.store, &s.server, account, 1000 + REFRESH_SECS).await.unwrap().changed,
+        "the good events changed"
+    );
     let pairs = |list: &[(&str, &str)]| list.iter().map(|(u, t)| (u.to_string(), t.to_string())).collect::<Vec<_>>();
     assert_eq!(stored_feed(&s, id), pairs(&[("a", "Kerstdag"), ("b", "Nieuwjaar"), ("c", "Pasen")]));
 
     // The same answer again changes nothing; the repaired event comes in later.
-    assert!(!refresh(&s.store, &s.server, account, 1000 + 2 * REFRESH_SECS).await.unwrap());
+    assert!(!refresh(&s.store, &s.server, account, 1000 + 2 * REFRESH_SECS).await.unwrap().changed);
     let third = [second[0].clone(), event("b", "Nieuwjaarsdag", "20270101"), second[2].clone()];
     s.server.serve_web(FEED, "text/calendar", &calendar(&third));
-    assert!(refresh(&s.store, &s.server, account, 1000 + 3 * REFRESH_SECS).await.unwrap());
+    assert!(refresh(&s.store, &s.server, account, 1000 + 3 * REFRESH_SECS).await.unwrap().changed);
     assert_eq!(stored_feed(&s, id), pairs(&[("a", "Kerstdag"), ("b", "Nieuwjaarsdag"), ("c", "Pasen")]));
 
     // An event the feed no longer has goes, also while another one is unreadable.
     let fourth = [event("a", "Kerstdag", "20261332"), third[2].clone()];
     s.server.serve_web(FEED, "text/calendar", &calendar(&fourth));
-    assert!(refresh(&s.store, &s.server, account, 1000 + 4 * REFRESH_SECS).await.unwrap());
+    assert!(refresh(&s.store, &s.server, account, 1000 + 4 * REFRESH_SECS).await.unwrap().changed);
     assert_eq!(stored_feed(&s, id), pairs(&[("a", "Kerstdag"), ("c", "Pasen")]));
 }
 
@@ -180,13 +183,13 @@ async fn an_unreadable_change_keeps_the_whole_old_series() {
                   RECURRENCE-ID:20260208T090000Z\r\nDTSTART:20260208T100000Z\r\nEND:VEVENT\r\n";
     let first = [series.to_string(), event("x", "Match", "20260214")];
     s.server.serve_web(FEED, "text/calendar", &calendar(&first));
-    let (id, _) = subscribe(&s.store, &s.server, account, FEED, 1000).await.unwrap();
+    let (id, ..) = subscribe(&s.store, &s.server, account, FEED, 1000).await.unwrap();
     let before = stored_feed(&s, id);
 
     let changed = series.replace("COUNT=4", "COUNT=8").replace("20260208T100000Z", "20260230T100000Z");
     let second = [changed, event("x", "Wedstrijd", "20260214")];
     s.server.serve_web(FEED, "text/calendar", &calendar(&second));
-    assert!(refresh(&s.store, &s.server, account, 1000 + REFRESH_SECS).await.unwrap());
+    assert!(refresh(&s.store, &s.server, account, 1000 + REFRESH_SECS).await.unwrap().changed);
     let text = s.store.calendar_objects(id).unwrap().join("");
     assert!(text.contains("COUNT=4") && !text.contains("COUNT=8"), "the old series stays whole: {text}");
     assert!(text.contains("20260208T100000Z") && text.contains("SUMMARY:Wedstrijd"), "{text}");
@@ -202,7 +205,7 @@ async fn a_new_web_calendar_is_added_without_its_unreadable_events() {
     let account = s.account.id;
     let mixed = [event("a", "Kerstmis", "20261225"), event("b", "Nieuwjaar", "20270230")];
     s.server.serve_web(FEED, "text/calendar", &calendar(&mixed));
-    let (id, _) = subscribe(&s.store, &s.server, account, FEED, 1000).await.unwrap();
+    let (id, ..) = subscribe(&s.store, &s.server, account, FEED, 1000).await.unwrap();
     assert_eq!(stored_feed(&s, id), vec![("a".to_string(), "Kerstmis".to_string())]);
 
     let other = "https://holidays.example.org/nl.ics";
@@ -221,12 +224,15 @@ async fn events_without_an_id_are_kept() {
     let empty_id = event("", "Tweede kerstdag", "20261226");
     let feed = [no_id("Kerstmis"), no_id("Kerstmis"), empty_id, event("b", "Nieuwjaar", "20270101")];
     s.server.serve_web(FEED, "text/calendar", &calendar(&feed));
-    let (id, _) = subscribe(&s.store, &s.server, account, FEED, 1000).await.unwrap();
+    let (id, ..) = subscribe(&s.store, &s.server, account, FEED, 1000).await.unwrap();
     let stored = stored_feed(&s, id);
     assert_eq!(stored.len(), 4, "{stored:?}");
     let ids: std::collections::BTreeSet<_> = stored.iter().map(|(uid, _)| uid.clone()).collect();
     assert_eq!(ids.len(), 4, "every event has its own id: {stored:?}");
     assert!(ids.iter().all(|uid| !uid.is_empty()));
-    assert!(!refresh(&s.store, &s.server, account, 1000 + REFRESH_SECS).await.unwrap(), "the ids did not change");
+    assert!(
+        !refresh(&s.store, &s.server, account, 1000 + REFRESH_SECS).await.unwrap().changed,
+        "the ids did not change"
+    );
     assert_eq!(stored_feed(&s, id), stored);
 }

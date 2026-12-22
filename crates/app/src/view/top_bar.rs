@@ -218,8 +218,12 @@ impl MailView {
                 )
             })
             .when(!self.outbox.is_empty(), |d| {
+                let stuck = self.outbox.iter().any(crate::problems::needs_attention);
+                let picture = if stuck { Icon::Warning } else { Icon::Sent };
                 d.child(
-                    bar_pill("outbox-button", Icon::Sent, "Outbox", self.outbox.len(), self.show_outbox)
+                    bar_pill("outbox-button", picture, "Outbox", self.outbox.len(), self.show_outbox)
+                        // Mail that will not go out by itself turns the button red.
+                        .when(stuck, |d| d.bg(Theme::scam_bg()).border_color(Theme::error()))
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_outbox(cx))),
                 )
             })

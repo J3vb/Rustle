@@ -152,6 +152,7 @@ impl MailView {
             || self.rules_dialog.is_some()
             || self.link_warning.is_some()
             || self.state.delete_question().is_some()
+            || self.close_question_open()
             || self.unsubscribe_ask.is_some()
             || self.settings_view.is_some()
             || self.password_dialog.is_some()
@@ -413,7 +414,7 @@ impl MailView {
         // The web view is a window of its own that GPUI cannot draw over: reserve a
         // shrinkable spacer below `#page-slot` when the update card overlaps the pane,
         // while guaranteeing `#page-slot` keeps at least 80px in short windows.
-        let card_room = self.update_card_room();
+        let card_room = self.corner_card_room();
         div()
             .flex()
             .flex_col()

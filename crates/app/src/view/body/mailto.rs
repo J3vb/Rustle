@@ -1,5 +1,7 @@
 //! RFC 6068 links. Split on URI delimiters before decoding and keep literal plus signs.
 
+use rustle_protocol::headers::name_line;
+
 use crate::compose_logic::Seed;
 
 /// Decode exactly once. Form decoding would turn an address like a+b into a b.
@@ -27,12 +29,13 @@ fn header(raw: &str) -> Option<String> {
 }
 
 fn recipients(field: &mut String, raw: &str) -> Option<()> {
-    let value = header(raw)?;
-    if !value.trim().is_empty() {
+    // Blanks in a link must not push an address out of the field's sight.
+    let value = name_line(&header(raw)?);
+    if !value.is_empty() {
         if !field.is_empty() {
             field.push_str(", ");
         }
-        field.push_str(value.trim());
+        field.push_str(&value);
     }
     Some(())
 }
@@ -80,6 +83,13 @@ mod tests {
         assert_eq!(seed.subject, "é & %2B");
         assert_eq!(seed.body, "One\nTwo?");
         assert!(seed.attachment_names.is_empty());
+    }
+
+    /// Review 22 Dec 2026 (B2): spaces in a link hid all but the last address.
+    #[test]
+    fn a_link_cannot_hide_an_address_behind_spaces() {
+        let seed = prefill(&format!("a@evil.example,{}b@example.be", "%20".repeat(300))).unwrap();
+        assert_eq!(seed.to, "a@evil.example, b@example.be");
     }
 
     #[test]

@@ -37,6 +37,7 @@ mod notices;
 mod notify;
 mod office;
 mod pdf;
+mod problems;
 mod reminders;
 mod rich;
 mod rules_dialog;
@@ -48,6 +49,7 @@ mod sidebar;
 mod snooze;
 mod spawn;
 mod spellcheck;
+mod start_failed;
 mod state;
 mod support_bundle;
 mod tasks_view;
@@ -66,7 +68,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use gpui::prelude::*;
-use gpui::{AnyWindowHandle, App, Bounds, Entity, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+use gpui::{AnyWindowHandle, App, Bounds, Entity, Focusable, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 use rustle_accounts::{
     BrowserAuthorizer, FakeAuthorizer, KeyringKeySlot, KeyringSecrets, MemorySecrets, OAuthClients, OAuthSource,
     SecretKind, SecretStore, StoredCredentials, preset,
@@ -130,7 +132,7 @@ fn main() -> Result<()> {
             single::NAME,
             std::env::args_os().len(),
             || single::claim(!autostart::started_in_background()),
-            || first_start(&paths, &slot),
+            || Ok(first_start(&paths, &slot).unwrap_or_else(Start::Failed)),
         )?;
         let Some((start, asks)) = instance else { return Ok(()) };
         (start, Some(asks))
@@ -173,6 +175,7 @@ fn main() -> Result<()> {
             Start::Locked(mode) => {
                 open_unlock(mode, slot, paths, logs, AfterLock::default(), cx).detach_and_log_err(cx);
             }
+            Start::Failed(e) => open_start_failed(e, slot, paths, logs, cx),
         }
         if start_hidden() {
             tracing::info!("started with Windows: the window waits minimized");
@@ -200,6 +203,8 @@ fn main() -> Result<()> {
 enum Start {
     Ready(Box<(Store, EngineConfig)>, Option<Security>),
     Locked(UnlockMode),
+    /// The mail cannot be opened: say why in a window.
+    Failed(anyhow::Error),
 }
 
 /// Legacy updaters start their replacement without arguments, before shutdown.
@@ -257,6 +262,45 @@ fn first_start(paths: &AppPaths, slot: &Arc<dyn KeySlot>) -> Result<Start> {
     }
 }
 
+/// The window that says why the mail could not be opened, with "Try again".
+fn open_start_failed(error: anyhow::Error, slot: Arc<dyn KeySlot>, paths: AppPaths, logs: LogBuffer, cx: &mut App) {
+    tracing::error!(error = %format!("{error:#}"), "Rustle could not start");
+    START_HIDDEN.store(false, Ordering::Relaxed);
+    theme::use_appearance(
+        SettingsFile(Some(paths.config_dir.join("settings.json"))).load().appearance,
+        cx.window_appearance(),
+    );
+    let log_dir = paths.log_dir();
+    let retry: start_failed::Retry = Rc::new(move |cx: &mut App| match first_start(&paths, &slot) {
+        Ok(Start::Ready(ready, security)) => {
+            let opening = open_main(ready.0, ready.1, security, &paths, logs.clone(), None, cx);
+            cx.spawn(async move |_| opening.await.map(drop))
+        }
+        Ok(Start::Locked(mode)) => {
+            let opening = open_unlock(mode, slot.clone(), paths.clone(), logs.clone(), AfterLock::default(), cx);
+            cx.spawn(async move |_| opening.await.map(drop))
+        }
+        Ok(Start::Failed(e)) | Err(e) => gpui::Task::ready(Err(e)),
+    });
+    let opened = cx.open_window(window_options("Rustle", 560., 420., cx), move |window, cx| {
+        FRONT.set(Some(window.window_handle()));
+        window.on_window_should_close(cx, |_, cx| {
+            cx.quit();
+            true
+        });
+        let view = cx.new(|cx| start_failed::StartFailedView::new(&error, log_dir, retry, cx));
+        window.focus(&view.read(cx).focus_handle(cx), cx);
+        view
+    });
+    cx.spawn(async move |cx| {
+        if let Err(e) = opened.await {
+            tracing::error!(error = %e, "could not open the window that says why");
+            cx.update(|cx| cx.quit());
+        }
+    })
+    .detach();
+}
+
 fn is_wrong_key(e: &anyhow::Error) -> bool {
     matches!(e.downcast_ref::<StoreError>(), Some(StoreError::WrongKey))
 }
@@ -287,6 +331,8 @@ fn placed_window_options(title: &str, w: f32, h: f32, place: Option<WindowPlace>
 struct AfterLock {
     /// What could not be kept, shown on the unlock screen.
     not_kept: Option<String>,
+    /// Mail that waits while locked, shown on the unlock screen.
+    mail_waits: Option<String>,
     /// Closes when the old engine has stopped. A new engine waits for it, so two never run at once.
     stopping: Option<async_channel::Receiver<()>>,
     /// What the mail window gets back after unlocking.
@@ -319,8 +365,11 @@ fn open_unlock(
     }
     cx.open_window(window_options("Rustle", 560., 420., cx), move |window, cx| {
         let db = paths.db_path();
-        let view = cx
-            .new(|cx| UnlockView::new(mode, slot.clone(), Arc::new(KeyringSecrets), db, cx).with_note(after.not_kept));
+        let view = cx.new(|cx| {
+            UnlockView::new(mode, slot.clone(), Arc::new(KeyringSecrets), db, cx)
+                .with_note(after.not_kept)
+                .with_mail_waiting(after.mail_waits)
+        });
         let handle = window.window_handle();
         FRONT.set(Some(handle));
         let stopping = Rc::new(RefCell::new(after.stopping));
@@ -487,7 +536,8 @@ fn open_main(
                     drafts: locked.drafts.clone(),
                     contact: locked.contact.clone(),
                 });
-                let after = AfterLock { not_kept: locked.not_kept.clone(), stopping, back };
+                let mail_waits = locked.mail_waits.clone();
+                let after = AfterLock { not_kept: locked.not_kept.clone(), mail_waits, stopping, back };
                 // The unlock window opens first, so the app is never without a window. Without
                 // it the mail must not stay on screen: close Rustle instead.
                 let opening = open_unlock(UnlockMode::Away, slot.clone(), paths.clone(), logs.clone(), after, cx);

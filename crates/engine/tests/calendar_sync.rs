@@ -20,6 +20,8 @@ mod invites;
 mod partial;
 #[path = "calendar_sync/propfind.rs"]
 mod propfind;
+#[path = "calendar_sync/skipped.rs"]
+mod skipped;
 #[path = "calendar_sync/webcal_dates.rs"]
 mod webcal_dates;
 
@@ -746,7 +748,7 @@ async fn a_web_calendar_is_added_refreshed_and_kept_apart_from_the_server() {
     use rustle_engine::webcal::{REFRESH_SECS, refresh, subscribe};
     let s = setup();
     s.server.serve_web(FEED, "text/calendar", &feed("Kerstmis"));
-    let (id, name) =
+    let (id, name, _) =
         subscribe(&s.store, &s.server, s.account.id, "webcal://holidays.example.org/be.ics", 1000).await.unwrap();
     assert_eq!(name, "Feestdagen");
     let cal = s.store.calendar(id).unwrap().unwrap();
@@ -760,18 +762,18 @@ async fn a_web_calendar_is_added_refreshed_and_kept_apart_from_the_server() {
     s.sync_at(1100).await;
     assert!(s.store.calendar(id).unwrap().is_some());
     let fetches = s.server.web_fetch_count();
-    assert!(!refresh(&s.store, &s.server, s.account.id, 1200).await.unwrap());
+    assert!(!refresh(&s.store, &s.server, s.account.id, 1200).await.unwrap().changed);
     assert_eq!(s.server.web_fetch_count(), fetches);
 
     s.server.serve_web(FEED, "text/calendar", &feed("Kerstdag"));
-    assert!(refresh(&s.store, &s.server, s.account.id, 1000 + REFRESH_SECS).await.unwrap());
+    assert!(refresh(&s.store, &s.server, s.account.id, 1000 + REFRESH_SECS).await.unwrap().changed);
     let files = s.store.calendar_objects(id).unwrap();
     assert_eq!(files.len(), 1);
     assert!(files[0].contains("Kerstdag"));
 
     // Something that is no calendar keeps the old events.
     s.server.serve_web(FEED, "text/html", b"<html>Sign in</html>");
-    assert!(!refresh(&s.store, &s.server, s.account.id, 1000 + 2 * REFRESH_SECS).await.unwrap());
+    assert!(!refresh(&s.store, &s.server, s.account.id, 1000 + 2 * REFRESH_SECS).await.unwrap().changed);
     assert!(s.store.calendar_objects(id).unwrap()[0].contains("Kerstdag"));
 
     assert!(s.store.remove_web_calendar(id).unwrap());

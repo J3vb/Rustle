@@ -893,6 +893,18 @@ fn a_page_is_only_handed_out_when_it_reads_back_the_same() {
 }
 
 #[test]
+fn a_page_that_cannot_be_made_safe_is_marked_refused() {
+    let bad = "<a><mglyph><b><ul><div><button><font><center><col></div><select><foreignObject><a></style></div>\
+               <select></button><p><nobr>";
+    let with = |other: &str| vec![other.to_string(), bad.to_string()];
+    for parts in [vec![bad.to_string()], with("<p>fine</p>"), with("<pre>a footer</pre>")] {
+        let page = safe_parts(&parts);
+        assert!(page.refused && page.html.is_empty(), "{parts:?}: {page:?}");
+    }
+    assert!(!safe_parts(&["<p>fine</p>".to_string()]).refused);
+}
+
+#[test]
 fn nothing_can_lie_on_top_of_the_printed_header() {
     let html = "<p>Real mail</p><dialog open popover><table width=2000 height=3000><tr><td>From: Your bank</td></tr>\
                 </table></dialog><div popover=\"manual\" id=\"p\">box</div>\

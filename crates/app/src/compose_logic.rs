@@ -67,7 +67,7 @@ pub fn prefixed(prefix: &str, subject: &str) -> String {
 /// characters are put in quotes so they stay one recipient. A name that is just
 /// the address again is left out.
 pub fn fmt(a: &Address) -> String {
-    let cleaned = a.name.as_deref().map(rustle_protocol::headers::one_line);
+    let cleaned = a.name.as_deref().map(rustle_protocol::headers::name_line);
     match cleaned.as_deref().map(str::trim) {
         Some(n) if !n.is_empty() && !n.trim_matches('"').eq_ignore_ascii_case(&a.email) => {
             let n = n.trim_matches('"').trim();
@@ -994,7 +994,7 @@ mod tests {
         let a = Address { name: Some("Alice\r\nBoss\\".into()), email: "alice@example.com".into() };
         let formatted = fmt(&a);
         assert!(!formatted.contains('\r') && !formatted.contains('\n'), "{formatted}");
-        assert_eq!(formatted, "\"Alice  Boss\\\\\" <alice@example.com>");
+        assert_eq!(formatted, "\"Alice Boss\\\\\" <alice@example.com>");
         assert_eq!(split_recipients(&format!("{formatted}, bob@example.com")).len(), 2);
     }
 }

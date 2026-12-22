@@ -5,7 +5,7 @@
 use super::mail_rules::rule;
 use super::*;
 use rustle_domain::{RuleAction, RuleField};
-use rustle_engine::rules::{RulesReport, on_folder, on_new_mail};
+use rustle_engine::rules::{RuleTrouble, RulesReport, on_folder, on_new_mail};
 
 /// Ways a move can fail before anything was sent.
 #[derive(Clone, Copy, Debug)]
@@ -151,6 +151,8 @@ async fn mail_a_rule_could_not_move_gets_its_notice_after_the_last_try() {
         }
         let (notices, report) = on_new_mail(&s.store, &pool, account, arrivals).await;
         assert_eq!(report.failed.len(), 1, "round {round}");
+        let told = if round < 3 { vec![] } else { vec![RuleTrouble::GaveUp(folder_id(&s, "Work"))] };
+        assert_eq!(report.troubles, told, "round {round}: told once Rustle gives up");
         if round < 3 {
             assert!(notices.is_empty(), "round {round}: {notices:?}");
         } else {
@@ -230,6 +232,7 @@ async fn a_rule_copy_whose_answer_was_lost_is_never_sent_again() {
     assert_eq!(s.server.uids("Work").len(), 1, "the copy arrived");
     assert_eq!(s.server.connect_count(), logins, "no second try on a new login");
     assert!(report.retry.is_empty() && report.failed.len() == 1, "{report:?}");
+    assert!(report.troubles.is_empty(), "the mail may well have moved: {report:?}");
     assert!(notices.is_empty(), "it may have moved: the look at the folders shows where it is");
 
     tokio::time::advance(Duration::from_secs(61)).await;

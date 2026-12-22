@@ -90,7 +90,7 @@ Above an open mail sits one row of buttons, each with an icon, in three groups: 
 
 ## Mail rules
 
-Rules sort new mail in the Inbox by themselves. Right-click a mail and pick **Make a rule…** (the sender is filled in), or right-click an account and pick **Mail rules…**. A rule says: if the sender, the receiver or the subject has some text, then mark it read, flag it, move it to Trash or move it to a folder. Upper and lower case do not matter. Rules run top to bottom after each sync; a rule that moves a mail is the last one for that mail. When a move cannot be done right now (the connection broke off, or the server said no), the mail stays in the Inbox and no later rule touches it. Rustle tries the rule again at its next looks at the Inbox, three times in all. If it still does not work, you get the normal new-mail notice for that mail. Mail a rule moves away or marks read gives no new-mail notice. **Run on Inbox now** runs the rules on what is already in the Inbox. **Turn off** keeps a rule without using it. A rule that moves to a folder goes away when that folder is deleted.
+Rules sort new mail in the Inbox by themselves. Right-click a mail and pick **Make a rule…** (the sender is filled in), or right-click an account and pick **Mail rules…**. A rule says: if the sender, the receiver or the subject has some text, then mark it read, flag it, move it to Trash or move it to a folder. Upper and lower case do not matter. Rules run top to bottom after each sync; a rule that moves a mail is the last one for that mail. When a move cannot be done right now (the connection broke off, or the server said no), the mail stays in the Inbox and no later rule touches it. Rustle tries the rule again at its next looks at the Inbox, three times in all. If it still does not work, you get the normal new-mail notice for that mail, and a **Rule did not run** card says which folder the rule could not move it to. The same card shows when a rule's folder cannot take mail at all, or when a rule cannot mark or flag a mail. It comes once per problem each time Rustle runs, and the line stays in the problem list (⚠ in the status bar). Mail a rule moves away or marks read gives no new-mail notice. **Run on Inbox now** runs the rules on what is already in the Inbox. **Turn off** keeps a rule without using it. A rule that moves to a folder goes away when that folder is deleted.
 
 If Rustle is recovering a folder after an interrupted deletion, rules targeting that folder wait until the destination is known again. When a server cannot tell a message moved back to the Inbox apart from a new delivery, Rustle skips automatic rules for both copies. You may see a notification for each. You can still run the rules manually.
 
@@ -120,6 +120,10 @@ The **B**, **I**, **U** and **• List** buttons sit above the text you write. M
 
 When you press Send the message goes into the Outbox and the screen is free again at once. Rustle sends it in the background. If the mail server cannot be reached (no internet, server down) the message stays in the Outbox and Rustle tries again by itself: after 30 seconds, then 1, 2 and 5 minutes, then every 15 minutes, and right away when a sync works again. This also goes on after you close and open Rustle. The **Outbox** button at the top only shows when something waits; it lists each message with the reason, and **Send now**, **Change** (opens it as a draft again) and **Delete**. A message the server refuses for good (for example an address that does not exist) is not tried again: change or delete it. A message that waits for a new sign-in is sent as soon as you have signed in. If you close Rustle while a message is going out, it gets up to 10 seconds to finish.
 
+**Mail that was not sent** and will not go by itself (refused, needs a new sign-in, or stopped by an update) turns the **Outbox** button red, and a card bottom right says so, with **Open Outbox** and **Later**.
+
+**Closing with mail waiting** (Send later, the Undo time, or a message waiting for its next try): Rustle lists it and asks **Keep Rustle open** or **Close anyway**. It goes out when Rustle runs again. Closing to the tray does not ask, because Rustle keeps running. When Rustle locks itself, the unlock screen says how many messages wait.
+
 Rustle retries a timeout during sign-in. If the connection breaks during delivery, the server may already have the message. Check **Sent** before using **Send now** to avoid a duplicate.
 
 **Undo send**: after **Send** a bar at the bottom says *Sending in a moment…* with an **Undo** button. For 10 seconds you can take the message back; it opens again in the compose screen. Settings, **Undo send**, sets the time (5 to 30 seconds) or turns it off.
@@ -134,7 +138,7 @@ Rustle retries a timeout during sign-in. If the connection breaks during deliver
 
 **Web calendars** (public holidays, a club's matches): click **+ Subscribe to a web calendar…** under the calendar list and paste the link (`https://…` or `webcal://…`, usually ending in `.ics`). Rustle downloads it once to check it is a calendar, then again every six hours. It is read-only: its events can be looked at but not changed, and new events never go there. Plain `http://` links are refused, because anyone on the way could change them. The **✕** next to a web calendar removes it. A web calendar is kept with a mail account; with more than one account the dialog asks which. No password is ever sent to a web calendar link.
 
-If a calendar server sends an appointment Rustle cannot read (a missing start time, an impossible date or repeat rule), Rustle skips that one appointment and keeps its last good copy. The rest of the calendar still updates. The same goes for one unreadable event in a web calendar and one unreadable contact in an address book.
+If a calendar server sends an appointment Rustle cannot read (a missing start time, an impossible date or repeat rule), Rustle skips that one appointment and keeps its last good copy. The rest of the calendar still updates. The same goes for one unreadable event in a web calendar and one unreadable contact in an address book. The problem list (⚠ in the status bar) says how many were skipped. That line does not turn the ⚠ red.
 
 **Calendars on another server than your mail** (for example iCloud): open the account (the gear next to its name), type the address in **Calendar address** and press **Save calendar address**. For iCloud that is `caldav.icloud.com`, with an app-specific password from appleid.apple.com as the account password. The address must use https, because your password goes there. Rustle looks for your calendars there at once. Empty the field and save to let Rustle find the server itself again. When you move the account to the mail server of another provider, Rustle clears this address with its calendars, so your new password is not sent to the old provider: type it again if it is still right. Gmail and Outlook calendars always come from Google and Microsoft, so those accounts have no such field.
 
@@ -221,6 +225,7 @@ Good to know:
 - After a click inside the page, the keys (Delete, arrows, R) work again once you click in the message list.
 - While a menu or a window like Settings is open, the card is empty for that moment.
 - The original look uses the web view that comes with Windows (WebView2). If it is missing, Rustle says so above the mail and shows the clean view.
+- Rarely, a mail's page cannot be made safe. Rustle then shows its text and says **Shown as plain text** above it.
 
 ## Safe links
 
@@ -323,6 +328,10 @@ A deleted mail leaves the list at once, but Rustle waits five seconds before it 
 A delete **for good** (inside Trash, or in an account without a Trash folder) first asks "Delete for good?" in the middle of the window. **Enter** or the Delete button says yes, **Esc** or Cancel says no. Pressing Delete a second time does nothing, so a hurried double press cannot remove mail.
 
 ## Problems
+
+**Rustle cannot open your mail**: when the mail cannot be opened at start (disk full, damaged file, a newer Rustle used it), a window says why and what to do, with **Open log folder** and **Try again**. Nothing is deleted.
+
+**More than one address** in To, Cc or Bcc: they are also listed under the field, each with a cross to remove it. The line is red when a reply or a mail link filled them in. Check it: a long list can hide an address in the field itself.
 
 When something goes wrong (a server says no, a sign-in ran out, a file would not save), the status bar at the bottom says so in red. It stays there while other accounts keep syncing. Every problem is also kept in a list: click **⚠** in the status bar to see the recent ones with their time, and **Clear** to empty it.
 
