@@ -48,11 +48,12 @@ pub(super) enum Picture {
 pub(super) fn picture(parts: &[String]) -> Option<Picture> {
     // All parts share a budget, even if the same data URL occurs repeatedly.
     let mut budget = Budget::new();
+    let rules = super::rule_budget::RuleBudget::new();
     let mut candidate = None;
     for img in parts
         .iter()
         .filter_map(|html| super::parse_html(html))
-        .flat_map(|dom| super::print_rules::prune_screen(&dom).images)
+        .flat_map(|dom| super::print_rules::prune_screen(&dom, &rules).images)
         .filter(|img| {
             let NodeData::Element { attrs, .. } = &img.data else { return false };
             attrs.borrow().iter().any(|a| &*a.name.local == "src" && is_data_url(a.value.trim()))
@@ -65,7 +66,7 @@ pub(super) fn picture(parts: &[String]) -> Option<Picture> {
         if let Some(kind) = embedded_raster(src.value.trim(), &mut budget) {
             if matches!(kind, ImageType::Png) {
                 // Check the same bytes under print rules, without decoding them twice.
-                let visible = on_paper(parts, src.value.trim());
+                let visible = on_paper(parts, src.value.trim(), &rules);
                 return Some(if visible { Picture::Verified } else { Picture::ScreenOnly });
             }
             candidate = Some(Picture::Unverified);
@@ -74,9 +75,9 @@ pub(super) fn picture(parts: &[String]) -> Option<Picture> {
     candidate
 }
 
-fn on_paper(parts: &[String], src: &str) -> bool {
+fn on_paper(parts: &[String], src: &str, rules: &super::rule_budget::RuleBudget) -> bool {
     parts.iter().filter_map(|html| super::parse_html(html)).any(|dom| {
-        super::print_rules::prune(&dom).images.iter().any(|img| {
+        super::print_rules::prune(&dom, rules).images.iter().any(|img| {
             let NodeData::Element { attrs, .. } = &img.data else { return false };
             attrs.borrow().iter().any(|a| &*a.name.local == "src" && a.value.trim() == src)
         })

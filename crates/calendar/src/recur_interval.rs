@@ -5,9 +5,14 @@ use std::collections::{BTreeSet, HashSet};
 use chrono::{DateTime, Datelike, Duration, Months, NaiveDateTime};
 use rrule::{Frequency, RRule, Tz as RTz, Unvalidated};
 
-use super::{Frame, MAX_STEPS, Selection, parse_until, resolve_local_in_zone, rule_dates};
+use super::{Frame, MAX_STEPS, Round, parse_until, resolve_local_in_zone, rule_dates};
 
 const CHECKED_INTERVAL_THRESHOLD: i64 = 10_000;
+
+/// The most times one step of a rule may hold. The repeat library works out a whole
+/// year, month, week or day in one go: a yearly rule that names every hour, minute and
+/// second asks for 31 million times before the first one comes out.
+const MAX_TIMES_A_STEP: usize = 100_000;
 
 pub(super) struct RepeatRule {
     parsed: RRule<Unvalidated>,
@@ -18,10 +23,15 @@ pub(super) struct RepeatRule {
 
 impl RepeatRule {
     pub(super) fn parse(rule: &str, frame: Frame) -> Result<Self, String> {
+        // The repeat library cuts day names by bytes: `BYDAY=€` ended the program.
+        if !rule.is_ascii() {
+            return Err("letters a repeat rule cannot hold".to_string());
+        }
         let mut until = None;
         let mut interval = 1;
         let mut simple = true;
         let mut kept = Vec::new();
+        let mut times_a_day = 1usize;
         for part in rule.split(';').filter(|part| !part.is_empty()) {
             let Some((key, value)) = part.split_once('=') else {
                 kept.push(part);
@@ -45,13 +55,25 @@ impl RepeatRule {
                     }
                 }
                 "FREQ" | "COUNT" | "WKST" => kept.push(part),
-                _ => {
+                key => {
+                    if matches!(key, "BYHOUR" | "BYMINUTE" | "BYSECOND") {
+                        times_a_day = times_a_day.saturating_mul(value.split(',').count());
+                    }
                     simple = false;
                     kept.push(part);
                 }
             }
         }
-        let parsed = kept.join(";").parse().map_err(|e: rrule::RRuleError| e.to_string())?;
+        let parsed: RRule<Unvalidated> = kept.join(";").parse().map_err(|e: rrule::RRuleError| e.to_string())?;
+        let days = match parsed.get_freq() {
+            Frequency::Yearly => 366,
+            Frequency::Monthly => 31,
+            Frequency::Weekly => 7,
+            _ => 1,
+        };
+        if times_a_day.saturating_mul(days) > MAX_TIMES_A_STEP {
+            return Err("more times in one step than a calendar can show".to_string());
+        }
         Ok(Self { parsed, until, interval: i64::from(interval), simple })
     }
 
@@ -60,7 +82,7 @@ impl RepeatRule {
         start: DateTime<RTz>,
         windows: &[(DateTime<RTz>, DateTime<RTz>)],
         until: DateTime<RTz>,
-        selection: Selection,
+        round: &Round,
         exdates: &HashSet<DateTime<RTz>>,
     ) -> Result<(BTreeSet<DateTime<RTz>>, bool), String> {
         let freq = self.parsed.get_freq();
@@ -72,11 +94,11 @@ impl RepeatRule {
         if self.interval <= CHECKED_INTERVAL_THRESHOLD || (!self.simple && self.interval <= library_max) {
             // The library bounds work inside next(). The caller also caps yielded dates.
             let set = exdates.iter().fold(set.limit(), |set, &date| set.exdate(date));
-            return Ok(rule_dates(set.into_iter(), windows, until, selection));
+            return Ok(rule_dates(set.into_iter(), windows, until, round));
         }
         if !self.simple {
             let initial = (count != 0 && !exdates.contains(&start)).then_some(start);
-            let (dates, _) = rule_dates(initial.into_iter(), windows, until, selection);
+            let (dates, _) = rule_dates(initial.into_iter(), windows, until, round);
             return Ok((dates, count > 1 && start < until));
         }
 
@@ -117,7 +139,7 @@ impl RepeatRule {
             }
             None
         });
-        let (dates, truncated) = rule_dates(dates, windows, until, selection);
+        let (dates, truncated) = rule_dates(dates, windows, until, round);
         Ok((dates, truncated || limited))
     }
 }

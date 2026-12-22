@@ -42,6 +42,41 @@ async fn indexing_stops_when_the_engine_closes() {
     assert_eq!(s.store.unindexed_bodies(10).unwrap().len(), 1, "left for the next start");
 }
 
+/// Review 22 Dec 2026 (A1): a mail that ended the program while it was read for search was
+/// read again at every start, because its body was saved first and only marked as indexed
+/// after the reading. Now a note says which mails are being read.
+#[tokio::test]
+async fn a_mail_that_stopped_the_program_is_not_read_again_at_the_next_start() {
+    let s = setup();
+    for (uid, subject) in [(1, "One"), (2, "Two"), (3, "Three")] {
+        s.server.deliver("INBOX", subject, "x@y.be", uid);
+    }
+    s.sync().await;
+    let ids: Vec<_> = s.store.list_messages(s.inbox().id, 10, 0).unwrap().iter().map(|m| m.id).collect();
+    for (id, word) in ids.iter().zip(["zebra", "kangaroo", "walrus"]) {
+        s.store.save_body(*id, format!("Subject: x\r\n\r\nremember the {word}\r\n").as_bytes()).unwrap();
+    }
+    // The program stopped while these three were read as one batch: the notes are still there.
+    s.store.note_bodies_reading(&ids, false).unwrap();
+    assert_eq!(rustle_engine::search::index_pending(&s.store, &Default::default()).unwrap(), 3);
+    assert!(s.store.bodies_left_reading().unwrap().is_empty());
+    assert_eq!(s.store.search("kangaroo", 10).unwrap().len(), 1);
+
+    // It stopped again while one of them was read on its own: that one is left alone from now on.
+    for id in &ids {
+        s.store.save_body(*id, b"Subject: x\r\n\r\nnew text with a heron\r\n").unwrap();
+    }
+    s.store.note_bodies_reading(&ids[1..2], true).unwrap();
+    assert_eq!(rustle_engine::search::index_pending(&s.store, &Default::default()).unwrap(), 2);
+    assert_eq!(s.store.search("heron", 10).unwrap().len(), 2, "the other two are searchable");
+    assert!(s.store.unindexed_bodies(10).unwrap().is_empty() && s.store.bodies_left_reading().unwrap().is_empty());
+    assert_eq!(
+        rustle_engine::search::index_pending(&s.store, &Default::default()).unwrap(),
+        0,
+        "and it stays that way"
+    );
+}
+
 #[test]
 fn engine_indexes_old_bodies_on_start() {
     let s = setup();
