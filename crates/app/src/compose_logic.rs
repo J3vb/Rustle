@@ -365,12 +365,12 @@ fn is_address(entry: &str) -> bool {
         if quoted || comment {
             return false;
         }
-        // Two stray quotes or a comment around "<a@x>, Piet" would send to the last one only.
-        let swallowed = name.match_indices('<').any(|(at, _)| {
-            name[at..]
-                .split_once('>')
-                .is_some_and(|(inside, after)| inside.contains('@') && after.contains([',', ';', '\n']))
-        });
+        // Two stray quotes or a comment around "<a@x>, Piet" or "a@x, Piet" would send to the
+        // last one only. A name quoted as a whole may hold the second.
+        let whole = name.starts_with('"') && name.ends_with('"');
+        let swallowed = name
+            .match_indices([',', ';', '\n'])
+            .any(|(at, _)| name[..at].contains('@') && (!whole || name[..at].contains('>')));
         if swallowed {
             return false;
         }

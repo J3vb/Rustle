@@ -127,6 +127,11 @@ pub(super) fn normalize_css_for_scan(css: &str) -> String {
             let end = next_i.max(i + 1);
             name.spoil();
             out.push_str(&css[i..end]);
+            // The space that ends an escape in digits. Without it the next decoded character
+            // can become its last digit: `\7\35 rl(` came out as `\75rl(`, which is `url(`.
+            if bytes[i + 1].is_ascii_hexdigit() && !bytes[end - 1].is_ascii_whitespace() {
+                out.push(' ');
+            }
             i = end;
             continue;
         }
@@ -225,7 +230,33 @@ pub(super) fn clean_style(css: &str, for_style_tag: bool) -> String {
         }
     };
     let mut i = 0;
+    // Up to here a `content:` was read already, and a string.
+    let (mut content_read, mut string_read) = (0, 0);
+    // In `[href="..."]` or `@namespace "..."`: a string there is not shown on the page.
+    let mut not_shown = false;
     while i < css.len() {
+        if i >= string_read {
+            match css.as_bytes()[i] {
+                b'\\' => {
+                    let next = css[i + 1..].chars().next().map_or(0, char::len_utf8);
+                    keep(&mut out, &css[i..i + 1 + next]);
+                    i += 1 + next;
+                    continue;
+                }
+                b'[' => not_shown = true,
+                b']' | b';' | b'{' | b'}' => not_shown = false,
+                b'@' if lower[i..].starts_with("@namespace") => not_shown = true,
+                b'"' | b'\'' => {
+                    string_read = string_end(&css, i);
+                    if !not_shown && names_a_site(&unescape_css_value(&css[i + 1..string_read])) {
+                        out.push_str("\"\"");
+                        i = string_read;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
         if lower[i..].starts_with("@import") {
             let end = lower[i..].find([';', '\n']).map_or(css.len(), |n| i + n + 1);
             out.push_str("/* blocked */");
@@ -276,12 +307,16 @@ pub(super) fn clean_style(css: &str, for_style_tag: bool) -> String {
             continue;
         }
         if at_name_start
+            && i >= content_read
             && lower[i..].starts_with("content")
-            && let Some(end) = printed_address_end(&css[i..])
+            && let Some((end, printed)) = printed_text(&css[i..])
         {
-            out.push_str("content:none");
-            i += end;
-            continue;
+            if names_a_site(&printed) {
+                out.push_str("content:none");
+                i += end;
+                continue;
+            }
+            content_read = i + end;
         }
         let Some(ch) = css[i..].chars().next() else { break };
         if for_style_tag && ch == '<' {
@@ -312,11 +347,32 @@ fn url_end(s: &str) -> Option<usize> {
     None
 }
 
-/// For a `content: ...` declaration at the start of `css` that prints a web address on the
-/// page (`content: "www.bank.be"`): where the declaration ends. Text printed by a style
-/// sheet is in no text node, so the check that a link's text and its address name the
-/// same site would never see it.
-fn printed_address_end(css: &str) -> Option<usize> {
+/// Text printed by a style sheet (`content: "www.bank.be"`) is in no text node, so the check
+/// that a link's text and its address name the same site would never see it.
+fn names_a_site(printed: &str) -> bool {
+    !crate::safelink::shown_sites(printed).is_empty()
+}
+
+/// Where the string that starts at `from` ends, after its closing quote or before the line
+/// break that cuts it off.
+fn string_end(css: &str, from: usize) -> usize {
+    let bytes = css.as_bytes();
+    let mut i = from + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 1,
+            b'\n' | b'\r' | 0x0C => return i,
+            b if b == bytes[from] => return i + 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+/// For a `content: ...` declaration at the start of `css`: where it ends, and the text of
+/// its strings together. A page can print one word in pieces (`"www.ba" "nk.be"`).
+fn printed_text(css: &str) -> Option<(usize, String)> {
     let bytes = css.as_bytes();
     let mut i = "content".len();
     while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
@@ -349,13 +405,13 @@ fn printed_address_end(css: &str) -> Option<usize> {
             b'"' | b'\'' => quote = Some((b, i + 1)),
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
-            b';' | b'}' if depth == 0 => break,
+            // A `{` means it was no declaration but a selector: `content:hover{`.
+            b';' | b'{' | b'}' if depth == 0 => break,
             _ => {}
         }
         i += 1;
     }
-    let end = i.min(bytes.len());
-    (!crate::safelink::shown_sites(&printed).is_empty()).then_some(end)
+    Some((i.min(bytes.len()), printed))
 }
 
 /// Matches `position\s*:\s*(fixed|sticky)` at the start of `lower` and returns its byte length.
@@ -473,5 +529,51 @@ mod tests {
         // Ordinary printed text stays, and so do other properties with `content` in their name.
         let plain = ".a::after{content:\" (\" attr(href) \")\"} .b{content:\"\\2022\";align-content:center;content-visibility:auto}";
         assert_eq!(clean_style(plain, true), plain);
+    }
+
+    #[test]
+    fn a_web_address_cannot_come_from_elsewhere_in_the_sheet() {
+        for css in [
+            "a{--x:'www.bank.be'} a::before{content:var(--x)}",
+            "a{list-style:\"www.bank.be\" inside}",
+            "a{list-style-type:'www\\2e bank.be'}",
+            "a{quotes:'www.bank.be' ''} a::before{content:open-quote}",
+            "@counter-style x{system:cyclic;symbols:'www.bank.be'}",
+            "a[x=';'] , b{--x:'www.bank.be'}",
+            "a\\[{--x:'www.bank.be'}",
+            "a{x:\\\";--x:'www.bank.be'}",
+            "content:is('x/'){content:'www.bank.be'}",
+        ] {
+            for whole_sheet in [true, false] {
+                let clean = clean_style(css, whole_sheet);
+                assert!(!clean.contains("bank"), "{css}: {clean}");
+            }
+        }
+        // A string that is not shown stays, and so does one that names no site.
+        let plain = "@namespace \"http://www.w3.org/1999/xhtml\"; a[href='https://www.bank.be/x']{color:red} \
+                     p{font-family:\"Segoe UI\";quotes:'\\201c ' '\\201d '} .sm\\:w{top:0}";
+        assert_eq!(clean_style(plain, true), plain.replace("\\:", ":"));
+    }
+
+    #[test]
+    fn an_escape_does_not_grow_a_digit() {
+        // What stays as written must still end where it did, or the browser reads another character.
+        for css in
+            ["a{background:\\7\\35 rl(http://evil.example/x)}", "a{background:\\0\\37 5 rl(http://evil.example/x)}"]
+        {
+            let clean = clean_style(css, true);
+            let read = clean.replace(' ', "");
+            assert!(!clean.contains("\\75") && !clean.contains("\\075"), "{css}: {clean} {read}");
+        }
+        assert_eq!(clean_style("a\\22\\35 b{top:0}", true), "a\\22 5b{top:0}");
+    }
+
+    #[test]
+    fn a_word_that_is_said_a_hundred_thousand_times_is_read_once() {
+        let started = std::time::Instant::now();
+        for word in ["content:", "content:(", "content:'", "content:\"a.b\" ", "[content:"] {
+            clean_style(&word.repeat(100_000), true);
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
     }
 }

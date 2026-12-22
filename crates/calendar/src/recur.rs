@@ -875,11 +875,15 @@ fn rule_dates(
     };
     let mut candidates = Vec::new();
     // What this event may take: its own limit, or less when the calendar's is nearly used up.
-    let allowed = MAX_STEPS.min(round.steps.get());
+    let allowed = if round.out_of_time() { 0 } else { MAX_STEPS.min(round.steps.get()) };
     let mut truncated = allowed == 0;
     let mut taken = 0;
     for (index, dt) in iter.take(allowed).enumerate() {
         taken = index + 1;
+        if round.out_of_time() {
+            truncated = true;
+            break;
+        }
         if dt > until {
             break;
         }

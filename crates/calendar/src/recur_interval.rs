@@ -94,7 +94,18 @@ impl RepeatRule {
         if self.interval <= CHECKED_INTERVAL_THRESHOLD || (!self.simple && self.interval <= library_max) {
             // The library bounds work inside next(). The caller also caps yielded dates.
             let set = exdates.iter().fold(set.limit(), |set, &date| set.exdate(date));
-            return Ok(rule_dates(set.into_iter(), windows, until, round));
+            let mut dates = set.into_iter();
+            let mut left = usize::try_from(count).unwrap_or(usize::MAX).saturating_sub(exdates.len());
+            let dates = std::iter::from_fn(|| {
+                let date = dates.next();
+                match date {
+                    Some(_) => left = left.saturating_sub(1),
+                    None if left > 0 => round.searched_in_vain(),
+                    None => {}
+                }
+                date
+            });
+            return Ok(rule_dates(dates, windows, until, round));
         }
         if !self.simple {
             let initial = (count != 0 && !exdates.contains(&start)).then_some(start);

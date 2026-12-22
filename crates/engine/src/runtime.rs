@@ -401,7 +401,7 @@ impl Engine {
                             }
                             Err(e) => {
                                 let e: crate::EngineError = e;
-                                warn!(%account, error = %e, "message not accepted for sending");
+                                warn!(%account, error = %e.for_log(), "message not accepted for sending");
                                 let ev = Event::SendFailed { account, error: e.to_string(), kept: Kept::No };
                                 let _ = me.events.send(ev).await;
                             }

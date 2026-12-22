@@ -6,6 +6,8 @@
 //! it and Rustle decides, with the same rules as the clean view, whether that picture
 //! was downloaded. The web view adds a second lock with [`CONTENT_SECURITY_POLICY`].
 
+use std::collections::{HashMap, HashSet};
+
 use html5ever::serialize::{SerializeOpts, serialize};
 use markup5ever_rcdom::{NodeData, RcDom, SerializableHandle};
 
@@ -25,6 +27,7 @@ pub(crate) use embedded::{readable_cids, unusable_cids};
 use links::extract_links_from_dom;
 pub use links::{link_texts, normalized_link_key};
 pub(crate) use parts::safe_parts;
+pub(crate) use print_media::matches_media;
 
 /// Keep an image-only ticket. If it cannot be verified on paper, isolate the
 /// escaped alternative in its own part so sender styles cannot hide it.
@@ -110,7 +113,7 @@ pub fn safe_page(html: &str) -> (String, Vec<String>) {
 
 /// As [`safe_page`], plus a pre-extracted map of normalized link URL -> visible texts
 /// (anchor text and descendant `<img alt>` / `<area alt>`), so link hover checks are O(1).
-pub fn safe_page_with_links(html: &str) -> (String, Vec<String>, std::collections::HashMap<String, Vec<String>>) {
+pub fn safe_page_with_links(html: &str) -> (String, Vec<String>, HashMap<String, Vec<String>>) {
     match page_of(html) {
         Some(page) => (page.html, page.pictures, page.links),
         None => (format!("<html><head>{}</head><body></body></html>", base()), Vec::new(), Default::default()),
@@ -139,7 +142,7 @@ fn page_of(html: &str) -> Option<OriginalPage> {
 /// The web view answers an unavailable picture with a transparent pixel, so
 /// the browser cannot be relied on to show alt text. Keep the image as a
 /// hidden sibling so selectors still see the same element order and types.
-pub(crate) fn show_missing_alts(html: &mut String, missing: &std::collections::HashSet<&str>) {
+pub(crate) fn show_missing_alts(html: &mut String, missing: &HashSet<&str>) {
     use markup5ever_rcdom::Node;
 
     let Some(dom) = parse_html(html) else { return };
@@ -181,7 +184,7 @@ pub(crate) fn show_missing_alts(html: &mut String, missing: &std::collections::H
     }
 }
 
-fn missing_alt(attrs: &mut Vec<html5ever::Attribute>, missing: &std::collections::HashSet<&str>) -> Option<String> {
+fn missing_alt(attrs: &mut Vec<html5ever::Attribute>, missing: &HashSet<&str>) -> Option<String> {
     let attr = |key: &str| attrs.iter().find(|a| &*a.name.local == key).map(|a| a.value.trim());
     if !attr("src").is_some_and(|src| missing.contains(src)) || is_element_hidden(attrs) || is_tiny_picture(attrs) {
         return None;
@@ -197,7 +200,7 @@ fn missing_alt(attrs: &mut Vec<html5ever::Attribute>, missing: &std::collections
 
 #[derive(Default)]
 pub(crate) struct ImageInfo {
-    pub hidden: std::collections::HashSet<String>,
+    pub hidden: HashSet<String>,
     /// An embedded candidate to check only if a readable text alternative would be lost.
     pub embedded: bool,
 }
@@ -305,6 +308,7 @@ fn cleaned_once(html: &str, view: View, budget: &rule_budget::RuleBudget) -> (Rc
         View::MixedPaper | View::Print => print_rules::prune(&dom, budget),
     };
     let mut pictures: Vec<String> = Vec::new();
+    let mut known: HashSet<String> = HashSet::new();
     let mut todo = vec![(dom.document.clone(), false)];
     while let Some((node, ancestor_hidden)) = todo.pop() {
         node.children.borrow_mut().retain(|child| match &child.data {
@@ -386,7 +390,7 @@ fn cleaned_once(html: &str, view: View, budget: &rule_budget::RuleBudget) -> (Rc
                         && (lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("cid:"))
                     {
                         a.value = picture_address(&src).into();
-                        if !unseen && !pictures.contains(&src) {
+                        if !unseen && known.insert(src.clone()) {
                             pictures.push(src);
                         }
                     } else if internal_pictures && tag == "img" && src.starts_with(&format!("{PICTURE_PATH}?src=")) {

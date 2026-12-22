@@ -1,5 +1,7 @@
 //! A mail with several body parts, shown as one page.
 
+use std::collections::HashSet;
+
 use html5ever::serialize::{SerializeOpts, serialize};
 use markup5ever_rcdom::{Handle, NodeData, RcDom, SerializableHandle};
 
@@ -63,9 +65,10 @@ pub(crate) fn safe_parts(parts: &[String]) -> OriginalPage {
     let html = format!("<!DOCTYPE html><html><head>{}{media}</head><body>", base());
     let mut page = OriginalPage { html, ..Default::default() };
     let budget = rule_budget::RuleBudget::new();
+    let mut known = Known::default();
     for part in parts {
-        let screen = mixed_body(part, View::MixedScreen, &mut page, &budget);
-        let paper = mixed_body(part, View::MixedPaper, &mut page, &budget);
+        let screen = mixed_body(part, View::MixedScreen, &mut page, &mut known, &budget);
+        let paper = mixed_body(part, View::MixedPaper, &mut page, &mut known, &budget);
         if screen == paper {
             page.html.push_str("<section>");
             page.html.push_str(&screen);
@@ -86,20 +89,34 @@ pub(crate) fn safe_parts(parts: &[String]) -> OriginalPage {
     page
 }
 
-fn mixed_body(html: &str, view: View, page: &mut OriginalPage, budget: &rule_budget::RuleBudget) -> String {
+/// What the page already lists, to list everything once.
+#[derive(Default)]
+struct Known {
+    pictures: HashSet<String>,
+    /// A link's address with a text shown for it.
+    texts: HashSet<(String, String)>,
+}
+
+fn mixed_body(
+    html: &str,
+    view: View,
+    page: &mut OriginalPage,
+    known: &mut Known,
+    budget: &rule_budget::RuleBudget,
+) -> String {
     let Some((dom, pictures)) = cleaned(html, view, budget) else {
         page.refused = true;
         return String::new();
     };
     for src in pictures {
-        if !page.pictures.contains(&src) {
+        if known.pictures.insert(src.clone()) {
             page.pictures.push(src);
         }
     }
     for (url, texts) in extract_links_from_dom(&dom) {
-        let names = page.links.entry(url).or_default();
+        let names = page.links.entry(url.clone()).or_default();
         for text in texts {
-            if !names.contains(&text) {
+            if known.texts.insert((url.clone(), text.clone())) {
                 names.push(text);
             }
         }

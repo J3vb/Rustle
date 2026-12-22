@@ -295,7 +295,7 @@ impl Engine {
             Ok(Some(id)) => id,
             Ok(None) => return,
             Err(e) => {
-                warn!(%account, error = %e, "could not queue the draft change");
+                warn!(%account, error = %e.for_log(), "could not queue the draft change");
                 if uploading {
                     let _ = self.events.send(Event::DraftCopyFailed).await;
                 }
@@ -311,7 +311,7 @@ impl Engine {
             match self.pool.apply_draft_job(account, id).await {
                 Ok(true) => self.refresh_server_drafts(account).await,
                 Ok(false) => {}
-                Err(e) => warn!(%account, error = %e, "could not update the draft on the server"),
+                Err(e) => warn!(%account, error = %e.for_log(), "could not update the draft on the server"),
             }
         });
     }

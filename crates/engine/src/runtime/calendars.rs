@@ -332,6 +332,11 @@ impl Engine {
         fresh: Option<&CalendarSnapshot>,
     ) -> Option<AnswerWritten> {
         let cfg = &self.cfg;
+        if self.answered_again(&job) {
+            info!(account = %job.account, "calendar decline dropped: the meeting got a later answer");
+            self.finish_calendar_reply(id);
+            return None;
+        }
         let retry = || EngineError::Server("Could not check the calendar. Will retry the decline.".into());
         let result = async {
             let checked;
@@ -406,6 +411,19 @@ impl Engine {
                 None
             }
         }
+    }
+
+    /// Up to 0.3.2 the key of an answer had no organizer in it, so a later answer to the same
+    /// meeting has a row of its own and does not replace such a decline by itself.
+    fn answered_again(&self, job: &CalendarReply) -> bool {
+        let Some(invite) = rustle_calendar::read_invite(&job.invite) else { return false };
+        let Some(alias) = job.key.strip_prefix(&rustle_calendar::old_answer_key(&invite.event)) else { return false };
+        let key = format!("{}{alias}", rustle_calendar::answer_key(&invite.event));
+        // An answer that is still in the Outbox can be called off.
+        matches!(
+            self.cfg.store.invite_answer_status(job.account, &key),
+            Ok(Some((later, false))) if key != job.key && later.answered_at >= job.answered_at
+        )
     }
 
     async fn retry_calendar_declines(&self, account: AccountId, snapshot: &CalendarSnapshot) -> bool {

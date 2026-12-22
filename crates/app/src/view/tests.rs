@@ -454,6 +454,7 @@ mod bcc_signature;
 mod body_text;
 mod calendar;
 mod calendar_address;
+mod close_question;
 mod column_sort;
 mod columns;
 mod compose;

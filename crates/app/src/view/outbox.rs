@@ -134,6 +134,10 @@ impl MailView {
         self.show_drafts = false;
         self.show_snoozed = false;
         self.show_screen(Screen::Mail, cx);
+        // A message being written has the same place as the list: it goes on in its own window.
+        if self.show_outbox && self.compose.is_some() {
+            self.pop_out_compose(cx);
+        }
     }
 
     /// "Send now": do not wait for the next try.

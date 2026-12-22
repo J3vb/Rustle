@@ -101,6 +101,15 @@ impl EngineError {
         self.connection_lost() || matches!(self, EngineError::Copied(_))
     }
 
+    /// The words for the log. What the user can correct is told on screen only: it can name
+    /// a picked file or an address.
+    pub(crate) fn for_log(&self) -> String {
+        match self {
+            EngineError::Invalid(_) => "not accepted, the reason is shown on screen".into(),
+            other => other.to_string(),
+        }
+    }
+
     /// The same kind of error, for a second step that ends because of the first.
     pub(crate) fn clone_reason(&self) -> Self {
         match self {

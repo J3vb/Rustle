@@ -124,6 +124,39 @@ fn three_thousand_events_that_repeat_since_year_one_do_not_freeze_the_window() {
 }
 
 #[test]
+fn rules_for_a_date_that_hardly_or_never_comes_do_not_freeze_the_window() {
+    // 30 February never comes, and a Monday 29 February once in 28 years. The repeat library
+    // looks at every day in between, and only the dates that came out were counted.
+    for (rule, day) in [
+        ("FREQ=DAILY;BYMONTH=2;BYMONTHDAY=30", "20261201"),
+        ("FREQ=DAILY;COUNT=5;BYMONTH=2;BYMONTHDAY=30", "20261201"),
+        ("FREQ=DAILY;BYMONTH=2;BYMONTHDAY=29;BYDAY=MO", "00010101"),
+        ("FREQ=SECONDLY;BYMONTH=2;BYMONTHDAY=30", "20261201"),
+    ] {
+        let lines = format!("DTSTART:{day}T090000Z\r\nRRULE:{rule}\r\n");
+        let all: String = (0..3_000).map(|n| event(&n.to_string(), &lines)).collect();
+        let events = parse(&calendar(&all));
+        assert_eq!(events.len(), 3_000);
+        let (from, to) = december();
+        let start = Instant::now();
+        let found = expand_with_status(&events, from, to, &BRUSSELS);
+        assert!(start.elapsed() < Wait::from_secs(10), "{rule} took {:?}", start.elapsed());
+        assert!(found.truncated, "{rule}: the calendar says that it does not show everything");
+    }
+}
+
+#[test]
+fn a_rule_that_ended_does_not_use_up_the_calendar() {
+    // Forty rules that are finished, and one that goes on. A finished one costs what it yields.
+    let done = "DTSTART:20200101T090000Z\r\nRRULE:FREQ=DAILY;COUNT=10\r\nEXDATE:20200103T090000Z\r\n";
+    let mut all: String = (0..40).map(|n| event(&n.to_string(), done)).collect();
+    all.push_str(&event("goes-on", "DTSTART:20200101T090000Z\r\nRRULE:FREQ=DAILY\r\n"));
+    let (from, to) = december();
+    let found = expand_with_status(&parse(&calendar(&all)), from, to, &BRUSSELS);
+    assert_eq!((found.occurrences.len(), found.truncated), (42, false));
+}
+
+#[test]
 fn a_lot_of_notes_on_an_event_that_repeats_is_not_copied_without_end() {
     // Every one of up to 8,192 repeats in view got its own copy of the notes, and the
     // month view keeps one more for each day a repeat covers: 4.9 MB of notes took 40 GB.

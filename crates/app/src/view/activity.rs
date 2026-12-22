@@ -8,8 +8,8 @@ pub(super) const ACTIVITY_ROWS: usize = 400;
 pub(super) struct Installing {
     /// `None` in tests: replacing the test program is not what they are after.
     pub(super) replace: Option<fn(&std::path::Path, &str) -> anyhow::Result<std::path::PathBuf>>,
-    /// The new program that is in place already, when the restart was called off.
-    pub(super) replaced: Option<std::path::PathBuf>,
+    /// The new program that is in place already and its version, when the restart was called off.
+    pub(super) replaced: Option<(std::path::PathBuf, String)>,
 }
 
 impl Default for Installing {
@@ -100,6 +100,7 @@ impl MailView {
             || self.unsubscribe_ask.is_some()
             || self.link_warning.is_some()
             || self.state.delete_question().is_some()
+            || self.close_question_open()
         {
             self.open_reader(mail.message, true, cx);
             return;
@@ -242,8 +243,9 @@ impl MailView {
                     })
                 {
                     self.state.status = Status::Error("Send or discard your message first, then restart.".into());
-                } else if let Some(exe) = self.installing.replaced.clone() {
-                    // Replaced already, the restart was called off: only restart.
+                } else if let Some((exe, _)) = self.installing.replaced.clone().filter(|(_, v)| *v == version) {
+                    // Replaced already, the restart was called off: only restart. A newer
+                    // version that came out since still has to be put in place.
                     self.restart_into(exe, version, cx);
                 } else if let Some(replace) = self.installing.replace {
                     self.updating = true;
@@ -268,7 +270,7 @@ impl MailView {
                         // With the window gone (locked), do not quit: the unlock window may hold
                         // drafts in memory. The new version starts with the next launch.
                         let _ = this.update(cx, |view, cx| {
-                            view.installing.replaced = Some(exe.clone());
+                            view.installing.replaced = Some((exe.clone(), version.clone()));
                             view.restart_into(exe, version, cx);
                         });
                     })

@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 
 use gpui::prelude::*;
-use gpui::{AnyElement, Context, Div, FontWeight, Hsla, SharedString, div, px};
+use gpui::{AnyElement, Context, Div, FocusHandle, FontWeight, Hsla, SharedString, Window, div, px};
 use rustle_domain::{OutboxId, OutboxItem};
 
 use super::MailView;
@@ -20,6 +20,12 @@ use crate::theme::{Theme, scaled};
 const CARD_ROOM_NORMAL: f32 = 158.;
 /// OpenDyslexic uses taller line metrics, so the card needs extra vertical clearance.
 const CARD_ROOM_EASY_FONT: f32 = 192.;
+/// Those heights count on a line of two rows. A longer one gets a third row and its height,
+/// and is cut there: more would push the title under the web view.
+const LINE_ROWS: usize = 3;
+const ROW_ROOM: f32 = 28.;
+/// Bytes, not letters: Chinese or Japanese letters are twice as wide and take three.
+const TWO_ROWS_HOLD: usize = 64;
 /// The question before closing lists this many mails, then says how many more.
 const LISTED: usize = 5;
 
@@ -27,9 +33,18 @@ const LISTED: usize = 5;
 pub(super) struct Problems {
     /// Unsent mail whose card was closed. The Outbox button stays marked.
     seen: HashSet<OutboxId>,
-    /// The question before closing: subject and time of each waiting mail.
-    close_ask: Option<Vec<(String, String)>>,
+    close_ask: Option<CloseAsk>,
     close_confirmed: bool,
+}
+
+/// The question before closing. It has the keyboard while it is open: what is under it (a
+/// message being written, a dialog, the contacts) must not get the keys.
+struct CloseAsk {
+    /// Subject and time of each waiting mail.
+    waiting: Vec<(String, String)>,
+    focus: FocusHandle,
+    /// Where the keyboard was, for when Rustle stays open.
+    before: Option<FocusHandle>,
 }
 
 /// The coloured square with a picture at the start of a card.
@@ -79,7 +94,7 @@ pub(super) fn corner_card(
                             .text_color(Theme::bright())
                             .child(title),
                     )
-                    .child(div().text_sm().text_color(Theme::muted()).child(line)),
+                    .child(div().text_sm().text_color(Theme::muted()).line_clamp(LINE_ROWS).child(line)),
             ),
         )
         .child(buttons);
@@ -119,7 +134,14 @@ impl MailView {
             return 0.;
         }
         let easy_font = self.settings.font.to_ascii_lowercase().contains("opendyslexic");
-        let above_status = if easy_font { CARD_ROOM_EASY_FONT } else { CARD_ROOM_NORMAL } * self.text_scale();
+        let line = if self.unsent_card_shown() {
+            problems::unsent_line(&self.unsent()).len()
+        } else {
+            self.state.rule_card().map_or(0, |(_, line)| line.len())
+        };
+        let third_row = if line > TWO_ROWS_HOLD { ROW_ROOM } else { 0. };
+        let normal = if easy_font { CARD_ROOM_EASY_FONT } else { CARD_ROOM_NORMAL };
+        let above_status = (normal + third_row) * self.text_scale();
         let below_pane = if self.layout.show_activity { self.layout.activity_h + super::HANDLE } else { 0. };
         (above_status - below_pane).max(0.)
     }
@@ -197,7 +219,10 @@ impl MailView {
             return false;
         }
         tracing::info!(waiting = waiting.len(), "asked before closing: mail waits to be sent");
-        self.problems.close_ask = Some(waiting);
+        match &mut self.problems.close_ask {
+            Some(ask) => ask.waiting = waiting,
+            None => self.problems.close_ask = Some(CloseAsk { waiting, focus: cx.focus_handle(), before: None }),
+        }
         cx.notify();
         // Quit from the tray: the question must be on screen.
         cx.defer(|cx| {
@@ -216,6 +241,16 @@ impl MailView {
         self.problems.close_ask.is_some()
     }
 
+    /// Before a frame is drawn: the question takes the keyboard, also from something that
+    /// asked for it meanwhile.
+    pub(super) fn focus_close_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ask) = &mut self.problems.close_ask else { return };
+        if !ask.focus.is_focused(window) {
+            ask.before = window.focused(cx);
+            window.focus(&ask.focus, cx);
+        }
+    }
+
     /// The restart after an update closes without asking: the mail goes out right after.
     pub(super) fn close_without_asking(&mut self) {
         self.problems.close_confirmed = true;
@@ -227,9 +262,8 @@ impl MailView {
     }
 
     pub(super) fn answer_close_question(&mut self, close: bool, cx: &mut Context<Self>) {
-        if self.problems.close_ask.take().is_none() {
-            return;
-        }
+        let Some(ask) = self.problems.close_ask.take() else { return };
+        self.pending_focus = ask.before.or_else(|| Some(self.focus.clone()));
         if close {
             self.close_without_asking();
             self.quit_app(cx);
@@ -238,7 +272,7 @@ impl MailView {
     }
 
     pub(super) fn render_close_question(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let waiting = self.problems.close_ask.as_ref()?;
+        let CloseAsk { waiting, focus, .. } = self.problems.close_ask.as_ref()?;
         let rows = waiting.iter().take(LISTED).map(|(subject, due)| {
             div()
                 .flex()
@@ -298,6 +332,9 @@ impl MailView {
         Some(
             div()
                 .id("close-question-overlay")
+                .track_focus(focus)
+                .key_context("CloseQuestion")
+                .on_action(cx.listener(|this, _: &super::KeepRustleOpen, _, cx| this.answer_close_question(false, cx)))
                 .absolute()
                 .inset_0()
                 .occlude()

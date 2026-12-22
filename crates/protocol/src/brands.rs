@@ -4,7 +4,11 @@
 use crate::safelink;
 
 /// Each company with the sites its own mail comes from. Names are lower case without
-/// spaces or signs.
+/// spaces or signs. A missing site means a false alarm on real mail, so where a company
+/// publishes its list, all of it is here:
+/// KBC: kbc.be/retail/en/info/secure4u/Authentieke_e-mails.html
+/// Meta: meta.com/help/policies/safety/avoid-scammers
+/// DHL: dhl.com/be-nl/home/footer/fraud-awareness.html
 const BRANDS: &[(&[&str], &[&str])] = &[
     (&["lastpass"], &["lastpass.com", "logmein.com", "goto.com"]),
     (&["bitwarden"], &["bitwarden.com"]),
@@ -21,8 +25,11 @@ const BRANDS: &[(&[&str], &[&str])] = &[
         &["amazon.com", "amazon.com.be", "amazon.nl", "amazon.de", "amazon.fr", "amazon.co.uk"],
     ),
     (&["netflix"], &["netflix.com"]),
-    (&["facebook", "meta"], &["facebook.com", "facebookmail.com", "meta.com"]),
-    (&["instagram"], &["instagram.com"]),
+    (
+        &["facebook", "meta"],
+        &["facebook.com", "facebookmail.com", "fb.com", "meta.com", "metamail.com", "instagram.com"],
+    ),
+    (&["instagram"], &["instagram.com", "facebookmail.com", "facebook.com", "fb.com", "meta.com", "metamail.com"]),
     (&["linkedin"], &["linkedin.com"]),
     (&["dropbox"], &["dropbox.com", "dropboxmail.com"]),
     (&["docusign"], &["docusign.com", "docusign.net"]),
@@ -30,12 +37,24 @@ const BRANDS: &[(&[&str], &[&str])] = &[
     (&["binance"], &["binance.com"]),
     (
         &["dhl", "dhlexpress", "dhlparcel"],
-        &["dhl.com", "dhl.be", "dhl.nl", "dhl.de", "dhlparcel.be", "dhlparcel.nl", "dhlecommerce.nl"],
+        &[
+            "dhl.com",
+            "dhl-news.com",
+            "dpdhl.com",
+            "dhl.be",
+            "dhl.nl",
+            "dhl.de",
+            "dhl.fr",
+            "dhl.ae",
+            "dhlparcel.be",
+            "dhlparcel.nl",
+            "dhlecommerce.nl",
+        ],
     ),
     (&["bpost"], &["bpost.be", "bpost.group"]),
     (&["postnl"], &["postnl.nl", "postnl.be", "postnl.com"]),
     (&["fedex"], &["fedex.com"]),
-    (&["kbc"], &["kbc.be", "kbc.com", "kbcbrussels.be"]),
+    (&["kbc"], &["kbc.be", "kbc.com", "kbcbrussels.be", "kbcmail.be", "mail-kbc.be", "kbcam.be"]),
     (&["belfius"], &["belfius.be"]),
     (&["argenta"], &["argenta.be"]),
     (&["bnpparibasfortis"], &["bnpparibasfortis.be", "bnpparibasfortis.com"]),
@@ -171,6 +190,14 @@ mod tests {
             ("Apple", "email.apple.com"),
             ("Amazon", "amazon.com.be"),
             ("Instagram", "mail.instagram.com"),
+            ("KBC", "kbcmail.be"),
+            ("KBC", "mail-kbc.be"),
+            ("KBC", "mm.kbcam.be"),
+            ("Meta", "global.metamail.com"),
+            ("Facebook", "business.fb.com"),
+            ("DHL", "dhl-news.com"),
+            ("DHL Express", "dpdhl.com"),
+            ("DHL", "dhl.fr"),
             ("Apple Janssens", "gmail.com"),
             ("Google Developers Gent", "gmail.com"),
             ("Microsoft Outlook", "contoso.example"),

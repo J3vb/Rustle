@@ -16,6 +16,11 @@ use crate::safelink;
 const MAX_TEXT_BYTES: usize = 64 * 1024;
 /// Sites kept when a text is made shorter. Two that differ already make a warning.
 const MAX_KEPT_SITES: usize = 16;
+/// Of a site's name this much is kept, from its end. No real name is longer.
+const MAX_SITE_NAME: usize = 253;
+/// Links that share a text each get a copy. When the copies would take more than this,
+/// each gets only the first two sites the text names.
+const MAX_SHARED_BYTES: usize = 1024 * 1024;
 /// The end of a text that has no white space yet: the next piece may finish its last word.
 const MAX_WORD_END: usize = 512;
 /// Links inside links that each get their own text. One more level deep, a link shares
@@ -61,22 +66,30 @@ impl Shown {
 
     /// Keeps the sites the text names, and the word it ends in when that is not finished.
     fn shorten(&mut self) {
-        let mut kept: Vec<String> = Vec::new();
-        for site in safelink::shown_sites(&self.0) {
-            if kept.len() < MAX_KEPT_SITES && !kept.iter().any(|k| safelink::same_site(k, &site)) {
-                kept.push(site);
-            }
-        }
+        let mut short = self.sites(MAX_KEPT_SITES);
         let last_word = self.0.rsplit(char::is_whitespace).next().unwrap_or_default();
         let last_word: String = last_word.chars().filter(|c| !safelink::is_invisible(*c)).collect();
         let mut from = last_word.len().saturating_sub(MAX_WORD_END);
         while !last_word.is_char_boundary(from) {
             from += 1;
         }
-        // With `https://` in front a site is read as a site again, whatever its ending.
-        let mut short: String = kept.iter().map(|site| format!("https://{site} ")).collect();
         short.push_str(&last_word[from..]);
         self.0 = short;
+    }
+
+    /// The first `most` different sites the text names.
+    fn sites(&self, most: usize) -> String {
+        let sites = safelink::distinct_sites(safelink::shown_sites(&self.0).into_iter());
+        let end_of = |site: &str| {
+            let mut from = site.len().saturating_sub(MAX_SITE_NAME);
+            while !site.is_char_boundary(from) {
+                from += 1;
+            }
+            // The cut can fall in front of a `-` or an `xn--`: with a letter first it is a name.
+            if from == 0 { site.to_string() } else { format!("x{}", &site[from..]) }
+        };
+        // With `https://` in front a site is read as a site again, whatever its ending.
+        sites.iter().take(most).map(|site| format!("https://{} ", end_of(site))).collect()
     }
 }
 
@@ -110,7 +123,10 @@ pub(super) fn extract_links_from_dom(dom: &RcDom) -> HashMap<String, Vec<String>
                 if let Some(outer) = open.last_mut() {
                     outer.shown.add(&done.shown.0);
                 }
-                let text = done.shown.0.split_whitespace().collect::<Vec<_>>().join(" ");
+                let mut text = done.shown.0.split_whitespace().collect::<Vec<_>>().join(" ");
+                if done.keys.len() > 1 && text.len().saturating_mul(done.keys.len()) > MAX_SHARED_BYTES {
+                    text = done.shown.sites(2).trim_end().to_string();
+                }
                 for key in done.keys {
                     let list = found.entry(key.clone()).or_default();
                     // A link with no text (a picture button) is kept too: the scam check needs it.
@@ -231,6 +247,20 @@ mod tests {
         let html = format!("<a href=\"https://evil.example/\">{filler}www.ba<b>nk.be</b></a>");
         let texts = &links(&html)["https://evil.example/"];
         assert!(texts[0].ends_with("www.bank.be"), "{}", &texts[0][texts[0].len().saturating_sub(40)..]);
+    }
+
+    #[test]
+    fn a_very_long_site_name_is_cut_and_still_counts() {
+        let filler = "word ".repeat(30_000);
+        for cut in ["", "-", "xn--", "a-xn--", "."] {
+            // The cut falls right before `cut`, for each length of what stands behind it.
+            let end = format!("{}.bank.be", "a".repeat(MAX_SITE_NAME - ".bank.be".len() - cut.len()));
+            let html =
+                format!("<a href=\"https://evil.example/\">https://{}b{cut}{end} {filler}</a>", "a.".repeat(4_000));
+            assert!(warns(&html, "https://evil.example/"), "cut before {cut:?}");
+            let html = html.replace("evil.example", "www.bank.be");
+            assert!(!warns(&html, "https://www.bank.be/"), "cut before {cut:?}: the same site");
+        }
     }
 
     #[test]

@@ -374,7 +374,23 @@ fn a_restart_that_is_called_off_is_not_left_waiting(cx: &mut TestAppContext) {
     view.read_with(cx, |v, _| {
         assert!(!v.has_quit, "the draft could not be saved");
         assert!(!v.updating, "the button works again");
-        assert_eq!(v.installing.replaced.as_deref(), Some(std::path::Path::new("new.exe")));
+        assert_eq!(v.installing.replaced, Some(("new.exe".into(), "0.9.0".into())));
     });
     assert!(!crate::installer::restart_is_pending(), "a later quit must not start Rustle again");
+
+    // A newer version comes out before the restart: that one is put in place, not the old one.
+    view.update(cx, |v, cx| {
+        v.state.update = Update::Ready { version: "0.9.1".into(), path: "newer.exe".into() };
+        v.installing.replace = Some(|_, version| {
+            assert_eq!(version, "0.9.1");
+            Ok("newer.exe".into())
+        });
+        let shown = v.state.update.clone();
+        v.update_clicked(&shown, cx);
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.installing.replaced, Some(("newer.exe".into(), "0.9.1".into())));
+    });
+    crate::installer::cancel_restart();
 }

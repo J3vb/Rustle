@@ -5,7 +5,12 @@
 //!
 //! No network: everything is read from the address and the text the mail shows.
 
+use std::collections::HashSet;
+
 use url::{Host, Url};
+
+/// Sites a warning names at most. Two that differ already make one.
+const MAX_MISMATCHES: usize = 16;
 
 /// Something about a link that the user should know before it opens.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,7 +93,7 @@ pub fn check(url: &str, shown: &[String]) -> LinkCheck {
     let Some(host) = parsed.host() else { return LinkCheck { open, ..Default::default() } };
     let mut site = host.to_string().to_ascii_lowercase();
     let mut concerns = Vec::new();
-    let shown_list: Vec<String> = shown.iter().flat_map(|text| shown_sites(text)).collect();
+    let shown_list = distinct_sites(shown.iter().flat_map(|text| shown_sites(text)));
     let check_target = |target: &Url, concerns: &mut Vec<Concern>| -> Option<(String, bool)> {
         if !matches!(target.scheme(), "http" | "https") {
             return None;
@@ -99,6 +104,9 @@ pub fn check(url: &str, shown: &[String]) -> LinkCheck {
         for shown_site in &shown_list {
             if !same_site(shown_site, &t_site) {
                 risky = true;
+                if concerns.len() >= MAX_MISMATCHES {
+                    break;
+                }
                 if !concerns.iter().any(|c| matches!(c, Concern::Mismatch { shown } if *shown == *shown_site)) {
                     concerns.push(Concern::Mismatch { shown: shown_site.clone() });
                 }
@@ -227,9 +235,10 @@ const KNOWN_ENDINGS: &[&str] = &[
 pub fn shown_sites(text: &str) -> Vec<String> {
     let clean: String = text.chars().filter(|c| !is_invisible(*c)).collect();
     let mut out: Vec<String> = Vec::new();
+    let mut known: HashSet<String> = HashSet::new();
     for word in clean.split(|c: char| c.is_whitespace() || matches!(c, '|' | '•' | '→' | '—' | '–')) {
         if let Some(site) = shown_site(word)
-            && !out.contains(&site)
+            && known.insert(site.clone())
         {
             out.push(site);
         }
@@ -292,6 +301,12 @@ pub fn shown_site(text: &str) -> Option<String> {
 pub fn same_site(a: &str, b: &str) -> bool {
     let (a, b) = (a.trim_end_matches('.').to_ascii_lowercase(), b.trim_end_matches('.').to_ascii_lowercase());
     a == b || base_name(&a) == base_name(&b)
+}
+
+/// One name for each site: the first of all names that are the [`same_site`].
+pub(crate) fn distinct_sites(names: impl Iterator<Item = String>) -> Vec<String> {
+    let mut known: HashSet<String> = HashSet::new();
+    names.filter(|name| known.insert(base_name(name).to_string())).collect()
 }
 
 /// The name a site is registered under, from the public suffix list ("bank.be",
