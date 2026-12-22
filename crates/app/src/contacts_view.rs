@@ -12,6 +12,7 @@ use gpui::{
 use rustle_domain::AccountId;
 use rustle_storage::{Person, Store};
 
+use crate::account_colour::AccountColours;
 use crate::contacts_sources::avatar;
 use crate::contacts_state::{ContactsState, Show};
 use crate::icons::{Icon, icon};
@@ -150,6 +151,8 @@ pub struct ContactsView {
     scroll: UniformListScrollHandle,
     /// Account id → its mail address, for "in the address book of …" and the list on the left.
     pub(crate) accounts: Vec<(AccountId, String)>,
+    /// The colours chosen for accounts.
+    pub(crate) colours: AccountColours,
     /// The address that was copied last, to say so next to it.
     copied: Option<String>,
 }
@@ -179,6 +182,7 @@ impl ContactsView {
             _search_sub: search_sub,
             scroll: UniformListScrollHandle::new(),
             accounts,
+            colours: AccountColours::default(),
             copied: None,
         }
     }
@@ -197,6 +201,11 @@ impl ContactsView {
         self.accounts = Self::read_accounts(store);
         self.state.reload();
         self.own.reload_groups(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn set_colours(&mut self, colours: AccountColours, cx: &mut Context<Self>) {
+        self.colours = colours;
         cx.notify();
     }
 
