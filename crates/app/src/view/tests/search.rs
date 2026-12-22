@@ -104,3 +104,60 @@ fn a_rejected_search_shows_an_error_instead_of_nothing_found(cx: &mut TestAppCon
     assert!(cx.debug_bounds("list-load-error").is_none());
     view.read_with(cx, |v, _| assert_eq!(v.state.messages.len(), 30));
 }
+
+/// The cross in the box empties it in one click: the folder is back, the panel stays
+/// shut and the keys stay in the box.
+#[gpui::test]
+fn the_cross_empties_the_search_box(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    let shown = |view: &Entity<MailView>, cx: &mut VisualTestContext| {
+        view.read_with(cx, |v, cx| (v.search.read(cx).text().to_string(), v.state.search.clone()))
+    };
+    assert!(cx.debug_bounds("search-empty").is_none(), "nothing to empty");
+    assert!(cx.debug_bounds("search-key").is_some());
+
+    cx.simulate_keystrokes("ctrl-e");
+    cx.simulate_input("Subject 2");
+    search_settles(cx);
+    assert!(cx.debug_bounds("search-key").is_none(), "the cross takes the key's place");
+    let field = cx.debug_bounds("search").unwrap();
+    let cross = cx.debug_bounds("search-empty").expect("the cross");
+    assert!(cross.right() <= field.right() && cross.left() > field.center().x, "at the right end, inside");
+
+    click(cx, "search-empty");
+    search_settles(cx);
+    assert_eq!(shown(&view, cx), (String::new(), None));
+    assert_eq!(view.read_with(cx, |v, _| v.state.messages.len()), 30, "the folder again");
+    assert!(cx.debug_bounds("search-empty").is_none());
+    assert!(cx.debug_bounds("search-panel").is_none(), "nothing drops over the folder");
+
+    cx.simulate_input("Subject 29");
+    search_settles(cx);
+    assert_eq!(shown(&view, cx), ("Subject 29".into(), Some("Subject 29".into())), "typed straight on");
+}
+
+/// Also from the list, after Enter; and Ctrl+Z brings the text back.
+#[gpui::test]
+fn the_cross_works_from_the_results_and_can_be_undone(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_keystrokes("ctrl-e");
+    cx.simulate_input("Subject 2");
+    cx.simulate_keystrokes("enter");
+    search_settles(cx);
+    click(cx, "search-empty");
+    search_settles(cx);
+    assert_eq!(view.read_with(cx, |v, cx| v.search.read(cx).text().to_string()), "");
+    cx.simulate_keystrokes("ctrl-z");
+    search_settles(cx);
+    assert_eq!(view.read_with(cx, |v, _| v.state.search.clone()), Some("Subject 2".into()));
+}
+
+/// The box draws its own edge: a click on the key hint still puts the keys in the box.
+#[gpui::test]
+fn a_click_on_the_key_hint_goes_into_the_box(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    click(cx, "search-key");
+    cx.simulate_input("Subject 29");
+    search_settles(cx);
+    assert_eq!(view.read_with(cx, |v, _| v.state.search.clone()), Some("Subject 29".into()));
+}
