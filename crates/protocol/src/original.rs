@@ -107,13 +107,14 @@ pub fn safe_page(html: &str) -> (String, Vec<String>) {
 /// As [`safe_page`], plus a pre-extracted map of normalized link URL -> visible texts
 /// (anchor text and descendant `<img alt>` / `<area alt>`), so link hover checks are O(1).
 pub fn safe_page_with_links(html: &str) -> (String, Vec<String>, std::collections::HashMap<String, Vec<String>>) {
-    page_of(html).unwrap_or_else(|| {
-        (format!("<html><head>{}</head><body></body></html>", base()), Vec::new(), Default::default())
-    })
+    match page_of(html) {
+        Some(page) => (page.html, page.pictures, page.links),
+        None => (format!("<html><head>{}</head><body></body></html>", base()), Vec::new(), Default::default()),
+    }
 }
 
 /// `None` when the HTML cannot be made safe.
-fn page_of(html: &str) -> Option<(String, Vec<String>, std::collections::HashMap<String, Vec<String>>)> {
+fn page_of(html: &str) -> Option<OriginalPage> {
     let (dom, pictures) = cleaned(html, View::Original, &rule_budget::RuleBudget::new())?;
     let links = extract_links_from_dom(&dom);
     let mut out = Vec::new();
@@ -128,7 +129,7 @@ fn page_of(html: &str) -> Option<(String, Vec<String>, std::collections::HashMap
         Some(at) => page.insert_str(at, &base()),
         None => page = format!("<html><head>{}</head><body></body></html>", base()),
     }
-    Some((format!("<!DOCTYPE html>{page}"), pictures, links))
+    Some(OriginalPage { html: format!("<!DOCTYPE html>{page}"), pictures, links, refused: false })
 }
 
 /// The web view answers an unavailable picture with a transparent pixel, so
@@ -196,10 +197,7 @@ fn missing_alt(attrs: &mut Vec<html5ever::Attribute>, missing: &std::collections
 pub(crate) fn safe_parts(parts: &[String]) -> OriginalPage {
     let refused = || OriginalPage { refused: true, ..Default::default() };
     if let [part] = parts {
-        return match page_of(part) {
-            Some((html, pictures, links)) => OriginalPage { html, pictures, links, refused: false },
-            None => refused(),
-        };
+        return page_of(part).unwrap_or_else(refused);
     }
     let media = "<style>@media screen{.rustle-paper{display:none}}@media print{.rustle-screen{display:none}}</style>";
     let html = format!("<!DOCTYPE html><html><head>{}{media}</head><body>", base());
