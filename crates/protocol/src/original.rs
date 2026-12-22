@@ -7,15 +7,13 @@
 //! was downloaded. The web view adds a second lock with [`CONTENT_SECURITY_POLICY`].
 
 use html5ever::serialize::{SerializeOpts, serialize};
-use html5ever::tendril::TendrilSink;
-use html5ever::tree_builder::TreeBuilderOpts;
-use html5ever::{ParseOpts, parse_document};
 use markup5ever_rcdom::{NodeData, RcDom, SerializableHandle};
 
 use crate::mime::OriginalPage;
 
 mod embedded;
 mod print_rules;
+mod rule_budget;
 
 pub(crate) use embedded::{readable_cids, unusable_cids};
 
@@ -91,7 +89,7 @@ pub fn safe_page(html: &str) -> (String, Vec<String>) {
 /// As [`safe_page`], plus a pre-extracted map of normalized link URL -> visible texts
 /// (anchor text and descendant `<img alt>` / `<area alt>`), so link hover checks are O(1).
 pub fn safe_page_with_links(html: &str) -> (String, Vec<String>, std::collections::HashMap<String, Vec<String>>) {
-    let Some((dom, pictures)) = cleaned(html, View::Original) else {
+    let Some((dom, pictures)) = cleaned(html, View::Original, &rule_budget::RuleBudget::new()) else {
         return (format!("<html><head>{}</head><body></body></html>", base()), Vec::new(), Default::default());
     };
     let links = extract_links_from_dom(&dom);
@@ -180,9 +178,10 @@ pub(crate) fn safe_parts(parts: &[String]) -> OriginalPage {
     let media = "<style>@media screen{.rustle-paper{display:none}}@media print{.rustle-screen{display:none}}</style>";
     let html = format!("<!DOCTYPE html><html><head>{}{media}</head><body>", base());
     let mut page = OriginalPage { html, ..Default::default() };
+    let budget = rule_budget::RuleBudget::new();
     for part in parts {
-        let screen = mixed_body(part, View::MixedScreen, &mut page);
-        let paper = mixed_body(part, View::MixedPaper, &mut page);
+        let screen = mixed_body(part, View::MixedScreen, &mut page, &budget);
+        let paper = mixed_body(part, View::MixedPaper, &mut page, &budget);
         if screen == paper {
             page.html.push_str("<section>");
             page.html.push_str(&screen);
@@ -199,8 +198,8 @@ pub(crate) fn safe_parts(parts: &[String]) -> OriginalPage {
     page
 }
 
-fn mixed_body(html: &str, view: View, page: &mut OriginalPage) -> String {
-    let Some((dom, pictures)) = cleaned(html, view) else { return String::new() };
+fn mixed_body(html: &str, view: View, page: &mut OriginalPage, budget: &rule_budget::RuleBudget) -> String {
+    let Some((dom, pictures)) = cleaned(html, view, budget) else { return String::new() };
     for src in pictures {
         if !page.pictures.contains(&src) {
             page.pictures.push(src);
@@ -225,8 +224,7 @@ pub(crate) struct ImageInfo {
 }
 
 /// Inspect actual image elements, with HTML entities decoded by the same parser as the original page.
-pub(crate) fn image_info(html: &str) -> ImageInfo {
-    let Some(dom) = parse_html(html) else { return ImageInfo::default() };
+pub(crate) fn image_info(dom: &RcDom) -> ImageInfo {
     let mut found = ImageInfo::default();
     let mut todo = vec![(dom.document.clone(), false, false)];
     while let Some((node, ancestor_hidden, mut banned)) = todo.pop() {
@@ -291,22 +289,19 @@ enum View {
     Print,
 }
 
+/// Every tree here is read within the limits of [`crate::bounded`].
 fn parse_html(html: &str) -> Option<RcDom> {
-    let opts = ParseOpts {
-        tree_builder: TreeBuilderOpts { scripting_enabled: false, ..Default::default() },
-        ..Default::default()
-    };
-    parse_document(RcDom::default(), opts).from_utf8().read_from(&mut html.as_bytes()).ok()
+    Some(crate::bounded::dom(html))
 }
 
-fn cleaned(html: &str, view: View) -> Option<(RcDom, Vec<String>)> {
+fn cleaned(html: &str, view: View, budget: &rule_budget::RuleBudget) -> Option<(RcDom, Vec<String>)> {
     let dom = parse_html(html)?;
     let internal_pictures = view == View::Print;
     let plain = view != View::Original;
     let resolved = match view {
         View::Original => Default::default(),
-        View::MixedScreen => print_rules::prune_screen(&dom),
-        View::MixedPaper | View::Print => print_rules::prune(&dom),
+        View::MixedScreen => print_rules::prune_screen(&dom, budget),
+        View::MixedPaper | View::Print => print_rules::prune(&dom, budget),
     };
     let mut pictures: Vec<String> = Vec::new();
     let mut todo = vec![(dom.document.clone(), false)];
@@ -827,14 +822,7 @@ pub fn normalized_link_key(url: &str) -> Option<String> {
 /// "https://bank.be/" that a click hands over.
 pub fn link_texts(page: &str, url: &str) -> Vec<String> {
     let Some(wanted) = normalized_link_key(url) else { return Vec::new() };
-    let opts = ParseOpts {
-        tree_builder: TreeBuilderOpts { scripting_enabled: false, ..Default::default() },
-        ..Default::default()
-    };
-    let Ok(dom) = parse_document(RcDom::default(), opts).from_utf8().read_from(&mut page.as_bytes()) else {
-        return Vec::new();
-    };
-    extract_links_from_dom(&dom).remove(&wanted).unwrap_or_default()
+    extract_links_from_dom(&crate::bounded::dom(page)).remove(&wanted).unwrap_or_default()
 }
 
 /// Maximum nodes and bytes inspected per anchor so hostile deep trees cannot stack-overflow or stall.
@@ -945,7 +933,9 @@ pub fn print_page(subject: &str, header: &[(&str, String)], page: Option<&str>, 
     let mail = match page {
         // Built again from the cleaned tree, without the mail's own styles: our header is
         // ours alone, and the mail can't hide it, cover it or put a false one in its place.
-        Some(page) => cleaned(page, View::Print).map(|(dom, _)| body_html(&dom)).unwrap_or_default(),
+        Some(page) => cleaned(page, View::Print, &rule_budget::RuleBudget::new())
+            .map(|(dom, _)| body_html(&dom))
+            .unwrap_or_default(),
         None => format!("<div class=\"rustle-print-text\">{}</div>", escape(text)),
     };
     format!("<!DOCTYPE html><html><head>{}{PRINT_STYLE}</head><body>{head}{mail}</body></html>", base())

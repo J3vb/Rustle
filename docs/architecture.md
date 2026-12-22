@@ -178,3 +178,14 @@ Saved searches: table `saved_searches` (`storage/src/saved_searches.rs`), one ro
 ## Printing, in short
 
 The Print button in the mail's button row (only where the web view is) opens a tracked window of its own (`app/src/view/print.rs`, closed automatically on quit or away-lock) with a second web view. Its page is `original::print_page`: the subject, From, To and Date on top (escaped), then the mail: for HTML mail its safe page cleaned once more without any style, class or id of its own (so it can't hide, cover or restyle the header), with the same policy, virus checks (`picture_allowed`), and sniffed raster image filtering (`images::drawable`) as the original look; else its text. After a short moment the app asks the web view to print (`WebPane::print`, run by the app, so the page's own scripts stay off) and Windows' print window opens; Print in the bar opens it again. Nothing is written to disk.
+
+## Input Rustle does not trust, in short
+
+A mail, a calendar feed or a mail server can be built to crash or stall a mail program, and what is stored is read again at every start. Each of these has a hard limit and a test (`crates/protocol/tests/hostile_html.rs`, `crates/calendar/tests/hostile_calendar.rs`):
+
+- **Every HTML parse goes through `protocol::bounded`.** It stops at 512 levels deep, at 500,000 elements, or after a few seconds. The mail then ends with a line that says the rest was left out. Never call `html5ever::parse_document` anywhere else: its own tree builder gets slow on deep nesting, so a limit has to sit inside the parse.
+- **The text view does not hand the mail's style sheet to `html2text`.** `mime/html/prepare.rs` works out what the mail hides, inside a work budget, and only follows rules it can read for sure: showing a line too many is harmless, hiding one a browser shows loses mail text. `html2text` runs inside `catch_unwind`, with plain text as the fallback.
+- **Style rules for the original look and for printing** share one `RuleBudget` per mail.
+- **`open_mail` and `parse_body` do not panic.** A panic becomes a one-line note in that mail.
+- **Search indexing notes which mails it is reading** (`ui_state`, names `search.reading.<id>`). A mail that stopped the program is left out of search at the next start, so it cannot stop every start.
+- **Calendar dates** are eight digits, in the years 1 to 9999. **Repeat rules** are ASCII and run inside `catch_unwind`. One round of working out a calendar has a total budget for steps and for copied text (`recur_round.rs`), on top of the limits per event.

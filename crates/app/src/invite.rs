@@ -43,7 +43,9 @@ fn when_text(event: &VEvent, zone: &DisplayZone) -> (String, Option<NaiveDate>) 
     first.exdates.clear();
     first.recurrence_id = None;
     let Some(start) = first.start.as_ref().map(|s| s.naive()) else { return (String::new(), None) };
-    let found = rustle_calendar::expand(&[first], start - Duration::days(2), start + Duration::days(3), zone);
+    let around = (start.checked_sub_signed(Duration::days(2)), start.checked_add_signed(Duration::days(3)));
+    let (Some(from), Some(to)) = around else { return (String::new(), None) };
+    let found = rustle_calendar::expand(&[first], from, to, zone);
     let Some(o) = found.first() else { return (String::new(), None) };
     let long = "%a %-d %B %Y";
     let text = if o.all_day {
@@ -221,6 +223,19 @@ pub(crate) mod tests {
         assert_eq!(sender_differs(&c, None).as_deref(), Some("(unknown)"));
         let bare = invite_ics("REQUEST", "").replace("ORGANIZER;CN=Ann Peeters:", "ORGANIZER:");
         assert_eq!(card(&bare, &BRUSSELS, "jo@example.org").unwrap().organizer.as_deref(), Some("ann@example.org"));
+    }
+
+    /// Review 22 Dec 2026 (A3): an invitation dated in year 262142 ended the program each
+    /// time the mail was opened, in the sum of that date and three days.
+    #[test]
+    fn an_invitation_dated_outside_any_calendar_gets_a_card_without_a_time() {
+        for start in ["DTSTART;VALUE=DATE:+262142 1231", "DTSTART:+262142 12 31T235959Z", "DTSTART:-262143 1 1T000000Z"]
+        {
+            let text = invite_ics("REQUEST", "").replace("DTSTART:20261214T090000Z", start);
+            if let Some(c) = card(&text, &BRUSSELS, "jo@example.org") {
+                assert_eq!((c.when.as_str(), c.day), ("", None), "{start}");
+            }
+        }
     }
 
     /// Review: "Meeting invites: the .ics in a mail is only an attachment."

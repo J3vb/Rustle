@@ -1,6 +1,6 @@
 //! A small, forgiving iCalendar reader. It only keeps what Rustle shows.
 
-use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
 
 /// A start or end time as written in the file.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -595,16 +595,33 @@ fn unescape(value: &str) -> String {
     out
 }
 
+/// A date as a calendar file writes it: eight digits, `20261224`. Left to itself the date
+/// library also takes spaces, a sign and a year of any length. Year 262142 is a date it
+/// can hold, but adding a day or a time zone to it is not, and that ends the program.
+pub(crate) fn plain_date(value: &str) -> Option<NaiveDate> {
+    let plain = value.len() == 8 && value.bytes().all(|b| b.is_ascii_digit());
+    let date = NaiveDate::parse_from_str(value, "%Y%m%d").ok().filter(|_| plain)?;
+    (1..=9999).contains(&date.year()).then_some(date)
+}
+
+/// A date and time as a calendar file writes it: `20261224T183000`, with the same limits.
+pub(crate) fn plain_date_time(value: &str) -> Option<NaiveDateTime> {
+    let (date, time) = value.split_once(['T', 't'])?;
+    let plain = time.len() == 6 && time.bytes().all(|b| b.is_ascii_digit());
+    let time = NaiveTime::parse_from_str(time, "%H%M%S").ok().filter(|_| plain)?;
+    Some(plain_date(date)?.and_time(time))
+}
+
 fn parse_time(value: &str, params: &Params) -> Option<EventTime> {
     let value = value.trim();
     if param(params, "VALUE") == Some("DATE") || (value.len() == 8 && value.bytes().all(|b| b.is_ascii_digit())) {
-        return NaiveDate::parse_from_str(value, "%Y%m%d").ok().map(EventTime::Date);
+        return plain_date(value).map(EventTime::Date);
     }
     if let Some(utc) = value.strip_suffix(['Z', 'z']) {
-        let t = NaiveDateTime::parse_from_str(utc, "%Y%m%dT%H%M%S").ok()?;
+        let t = plain_date_time(utc)?;
         return Some(EventTime::Utc(Utc.from_utc_datetime(&t)));
     }
-    let local = NaiveDateTime::parse_from_str(value, "%Y%m%dT%H%M%S").ok()?;
+    let local = plain_date_time(value)?;
     Some(match param(params, "TZID") {
         Some(tzid) if !tzid.is_empty() => EventTime::Zoned { local, tzid: tzid.to_string() },
         _ => EventTime::Floating(local),

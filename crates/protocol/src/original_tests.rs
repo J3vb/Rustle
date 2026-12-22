@@ -132,7 +132,7 @@ fn tracking_pixels_and_hidden_pictures_are_never_asked_for() {
     let (page, pictures) = safe_page(html);
     assert_eq!(pictures, vec!["https://img.example/logo.png", "https://img.example/wide.png"]);
     assert!(page.contains("width=\"1\" height=\"1\"") && !page.contains("//track.example"), "{page}");
-    let hidden = image_info(html).hidden;
+    let hidden = image_info(&crate::bounded::dom(html)).hidden;
     for url in [
         "https://track.example/open?id=1&u=2",
         "https://track.example/b.gif",
@@ -261,17 +261,25 @@ fn download_attribute_data_href_feimage_and_svg_smil_are_blocked() {
 
 #[test]
 fn deeply_nested_links_and_area_alt_do_not_overflow_and_preserve_text() {
-    let open: String = "<span>".repeat(5_000);
-    let close: String = "</span>".repeat(5_000);
-    let html = format!(
-        "<a href=\"https://evil.example/\">{open}www.bank.be{close}</a>\
-         <a href=\"https://evil2.example/\"><img src=\"cid:x\" alt=\"bank.be\"></a>\
-         <map><area href=\"https://evil3.example/\" alt=\"login.bank.be\"></map>"
-    );
-    let (_, _, links) = safe_page_with_links(&html);
-    assert!(links.contains_key("https://evil.example/"));
+    let page_of = |depth: usize| {
+        format!(
+            "<a href=\"https://evil.example/\">{}www.bank.be{}</a>\
+             <a href=\"https://evil2.example/\"><img src=\"cid:x\" alt=\"bank.be\"></a>\
+             <map><area href=\"https://evil3.example/\" alt=\"login.bank.be\"></map>",
+            "<span>".repeat(depth),
+            "</span>".repeat(depth)
+        )
+    };
+    // Deep, but within what a page may be (see `bounded`): everything is read.
+    let (_, _, links) = safe_page_with_links(&page_of(400));
+    assert_eq!(links.get("https://evil.example/").map(Vec::as_slice), Some(&["www.bank.be".to_string()][..]));
     assert_eq!(links.get("https://evil2.example/").map(Vec::as_slice), Some(&["bank.be".to_string()][..]));
     assert_eq!(links.get("https://evil3.example/").map(Vec::as_slice), Some(&["login.bank.be".to_string()][..]));
+    // Deeper than a page may be: the reading stops there. What comes after is not in the
+    // page, so it is not in the list of links either.
+    let (page, _, links) = safe_page_with_links(&page_of(5_000));
+    assert!(links.contains_key("https://evil.example/"));
+    assert!(!links.contains_key("https://evil2.example/") && !page.contains("evil2.example"), "{links:?}");
 }
 
 #[test]
