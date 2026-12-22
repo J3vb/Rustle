@@ -63,6 +63,7 @@ impl MailView {
                 }
                 form.update(cx, |f, cx| f.calendar_address_result(result, cx));
             }
+            FormEvent::SaveColour { account, colour } => this.save_account_colour(*account, *colour, cx),
             FormEvent::Close => this.close_form(cx),
         });
         self.pending_focus = Some(form.read(cx).first_field(cx));
@@ -188,6 +189,7 @@ impl MailView {
             provider: t.account.config.provider,
         };
         let config = t.account.config.clone();
+        let colour = self.account_colour(account);
         self.open_form(mode, cx);
         let signature = self.state.store().signature(account).unwrap_or_default();
         let aliases = self.state.store().aliases(account).unwrap_or_else(|e| {
@@ -201,6 +203,7 @@ impl MailView {
         if let Some(form) = &self.form {
             form.update(cx, |f, cx| {
                 f.set_current(&config, cx);
+                f.set_colour(colour, cx);
                 f.set_signature(signature, cx);
                 f.set_aliases(&aliases, cx);
                 match calendar {

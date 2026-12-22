@@ -75,6 +75,14 @@ fn mark_cell(column: Column, ix: usize, width: f32, cx: &mut Context<MailView>) 
         }))
 }
 
+impl MailView {
+    /// In All inboxes each mail has a soft fill in the colour of its account.
+    pub(super) fn row_fill(&self, m: &MessageSummary) -> Option<Hsla> {
+        let folder = self.state.all_inboxes.then(|| self.state.folder(m.folder_id)).flatten()?;
+        Some(Theme::account_row(self.account_colour(folder.account_id)))
+    }
+}
+
 #[expect(clippy::too_many_lines, reason = "one GPUI builder; split when it next grows")]
 pub(super) fn message_row(view: &MailView, ix: usize, cx: &mut Context<MailView>) -> gpui::Stateful<gpui::Div> {
     let state = &view.state;
@@ -116,6 +124,7 @@ pub(super) fn message_row(view: &MailView, ix: usize, cx: &mut Context<MailView>
         let tint = account.and_then(|_| state.folder(m.folder_id)).map(|f| view.account_tint(f.account_id));
         (account.cloned(), tint)
     };
+    let fill = view.row_fill(m);
     let arrow = matches!(thread, ThreadRow::Lead { .. }).then(|| {
         let open = matches!(thread, ThreadRow::Lead { open: true, .. });
         div()
@@ -154,7 +163,7 @@ pub(super) fn message_row(view: &MailView, ix: usize, cx: &mut Context<MailView>
         .when(selected, |d| {
             d.bg(Theme::selected()).child(div().absolute().left_0().top_0().bottom_0().w(px(2.)).bg(Theme::accent()))
         })
-        .when(!selected, |d| d.hover(|s| s.bg(Theme::hover())))
+        .when(!selected, |d| d.when_some(fill, |d, c| d.bg(c)).hover(|s| s.bg(Theme::hover())))
         .when(member && !marks_first, |d| d.pl(scaled(columns::ROW_PAD + MEMBER_STEP)))
         // The first place: the arrow of a conversation, or the dot of an unread mail.
         // An unread conversation has its arrow in the accent colour.
@@ -228,7 +237,11 @@ pub(super) fn message_row(view: &MailView, ix: usize, cx: &mut Context<MailView>
                     .max_w(scaled(90.))
                     .truncate()
                     .text_xs()
-                    .text_color(tint.unwrap_or_else(Theme::muted))
+                    .text_color(Theme::muted())
+                    // The account's name sits on a label in its colour.
+                    .when_some(tint, |d, c| {
+                        d.px(px(7.)).rounded_full().bg(c).text_color(Theme::bg()).font_weight(FontWeight::SEMIBOLD)
+                    })
                     .child(f),
             )
         })
