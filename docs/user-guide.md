@@ -120,6 +120,10 @@ The **B**, **I**, **U** and **• List** buttons sit above the text you write. M
 
 When you press Send the message goes into the Outbox and the screen is free again at once. Rustle sends it in the background. If the mail server cannot be reached (no internet, server down) the message stays in the Outbox and Rustle tries again by itself: after 30 seconds, then 1, 2 and 5 minutes, then every 15 minutes, and right away when a sync works again. This also goes on after you close and open Rustle. The **Outbox** button at the top only shows when something waits; it lists each message with the reason, and **Send now**, **Change** (opens it as a draft again) and **Delete**. A message the server refuses for good (for example an address that does not exist) is not tried again: change or delete it. A message that waits for a new sign-in is sent as soon as you have signed in. If you close Rustle while a message is going out, it gets up to 10 seconds to finish.
 
+**Mail that was not sent** and will not go by itself (refused, needs a new sign-in, or stopped by an update) turns the **Outbox** button red, and a card bottom right says so, with **Open Outbox** and **Later**.
+
+**Closing with mail waiting** (Send later, the Undo time, or a message waiting for its next try): Rustle lists it and asks **Keep Rustle open** or **Close anyway**. It goes out when Rustle runs again. Closing to the tray does not ask, because Rustle keeps running. When Rustle locks itself, the unlock screen says how many messages wait.
+
 Rustle retries a timeout during sign-in. If the connection breaks during delivery, the server may already have the message. Check **Sent** before using **Send now** to avoid a duplicate.
 
 **Undo send**: after **Send** a bar at the bottom says *Sending in a moment…* with an **Undo** button. For 10 seconds you can take the message back; it opens again in the compose screen. Settings, **Undo send**, sets the time (5 to 30 seconds) or turns it off.
@@ -321,6 +325,10 @@ A deleted mail leaves the list at once, but Rustle waits five seconds before it 
 A delete **for good** (inside Trash, or in an account without a Trash folder) first asks "Delete for good?" in the middle of the window. **Enter** or the Delete button says yes, **Esc** or Cancel says no. Pressing Delete a second time does nothing, so a hurried double press cannot remove mail.
 
 ## Problems
+
+**Rustle cannot open your mail**: when the mail cannot be opened at start (disk full, damaged file, a newer Rustle used it), a window says why and what to do, with **Open log folder** and **Try again**. Nothing is deleted.
+
+**More than one address** in To, Cc or Bcc: they are also listed under the field, each with a cross to remove it. The line is red when a reply or a mail link filled them in. Check it: a long list can hide an address in the field itself.
 
 When something goes wrong (a server says no, a sign-in ran out, a file would not save), the status bar at the bottom says so in red. It stays there while other accounts keep syncing. Every problem is also kept in a list: click **⚠** in the status bar to see the recent ones with their time, and **Clear** to empty it.
 
