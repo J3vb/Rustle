@@ -49,7 +49,7 @@ impl SessionPool {
             let _leaving = self.leaving.start_in(from.id, from.uid_validity, &uids);
             let unavailable = Arc::new(AtomicBool::new(false));
             let target = Target::Rule(dest, unavailable.clone());
-            if let Err(e) = self.send_move(MoveGroup { source, messages }, &uids, &target).await {
+            if let Err(e) = self.send_move(MoveGroup { source, messages }, &uids, &target, &Arc::default()).await {
                 if unavailable.load(Ordering::Relaxed) {
                     return Ok(RuleMove::Unavailable(e));
                 }
@@ -68,6 +68,7 @@ impl MoveGroup {
         dest: &Folder,
         uids: &[u32],
         unavailable: &AtomicBool,
+        sent: &AtomicBool,
     ) -> Result<(), EngineError> {
         // One result per command. The caller accounts for each completed batch
         // before trying another against a possibly different destination.
@@ -91,6 +92,7 @@ impl MoveGroup {
         self.check_open_source(store, None)?;
         // Once dispatch can begin, a lost reply must not cause another copy.
         store.finish_inbox_arrivals(self.messages.iter().map(|&(_, id)| id))?;
+        sent.store(true, Ordering::SeqCst);
         s.move_messages(uids, &dest.path).await
     }
 

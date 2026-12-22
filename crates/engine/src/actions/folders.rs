@@ -104,15 +104,18 @@ impl SessionPool {
             // The server is asked for everything in the folder, also for mail that a
             // delete of its own is already taking away.
             let (_hidden, _) = self.store.hide_for_move(folder, f.uid_validity, &local)?;
+            let sent = Arc::new(AtomicBool::new(false));
             let count = self
-                .run_once(f.account_id, |s| {
-                    let (store, source) = (self.store.clone(), f.clone());
+                .run_until_sent(f.account_id, &sent, |s| {
+                    let (store, source, sent) = (self.store.clone(), f.clone(), sent.clone());
                     Box::pin(async move {
                         check_source(&store, &source)?;
                         same_mailbox(source.uid_validity, s.select(&source.path).await?.uid_validity)?;
                         let uids = s.all_uids().await?;
                         check_source(&store, &source)?;
                         same_mailbox(source.uid_validity, s.select(&source.path).await?.uid_validity)?;
+                        // Nothing is deleted yet. Until here a new login may start over.
+                        sent.store(true, Ordering::SeqCst);
                         for chunk in uids.chunks(UIDS_PER_COMMAND) {
                             s.expunge_messages(chunk).await?;
                         }
@@ -165,11 +168,22 @@ impl SessionPool {
         async {
             // CREATE is final once acknowledged. Still propagate an EXAMINE
             // failure to the pool so it discards a broken connection.
-            let created = Arc::new(AtomicBool::new(false));
+            let (created, sent) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+            let inbox = folders.iter().find(|f| f.role == Some(FolderRole::Inbox)).map(|f| f.path.clone());
             let result = self
-                .run_once(account, |s| {
-                    let (path, created) = (path.clone(), created.clone());
+                .run_until_sent(account, &sent, |s| {
+                    let (path, created, sent) = (path.clone(), created.clone(), sent.clone());
+                    let inbox = inbox.clone().unwrap_or_else(|| "INBOX".into());
                     Box::pin(async move {
+                        // CREATE must not go out twice. A connection that died or went stale
+                        // while it waited fails at this harmless question instead, and a new
+                        // login takes over. A plain no says the connection is fine.
+                        if let Err(e) = s.examine(&inbox).await
+                            && !matches!(e, EngineError::Server(_))
+                        {
+                            return Err(e);
+                        }
+                        sent.store(true, Ordering::SeqCst);
                         s.create_folder(&path).await?;
                         created.store(true, Ordering::SeqCst);
                         s.examine(&path).await

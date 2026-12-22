@@ -4,6 +4,7 @@
 //! through messages doesn't log in every time.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError};
 
 use futures::future::BoxFuture;
@@ -107,6 +108,25 @@ struct Taken {
     /// It sat unused for a while before this. A server can let such a session go stale:
     /// it still answers "are you there", and says BAD to everything else.
     quiet: bool,
+}
+
+/// May a step run again on a new login, after its connection turned out to be gone?
+#[derive(Clone, Copy)]
+enum Again<'a> {
+    Yes,
+    No,
+    /// Not once the step has set this: a command that must not go out twice is on its way.
+    Until(&'a AtomicBool),
+}
+
+impl Again<'_> {
+    fn allowed(self) -> bool {
+        match self {
+            Again::Yes => true,
+            Again::No => false,
+            Again::Until(sent) => !sent.load(Ordering::SeqCst),
+        }
+    }
 }
 
 /// Connections the pool keeps per account. Two, so that a slow step (a big download, the
@@ -224,7 +244,23 @@ impl SessionPool {
     where
         F: for<'a> Fn(&'a mut dyn MailSession) -> BoxFuture<'a, Result<T, EngineError>>,
     {
-        self.run_pooled(account, 1, false, move |s, _| op(s)).await.0
+        self.run_pooled(account, 1, Again::No, move |s, _| op(s)).await.0
+    }
+
+    /// Like [`Self::run`] until `op` sets `sent`. It does that just before the first
+    /// command that must not go out twice (MOVE, COPY, CREATE). A connection that died
+    /// or went stale while it waited fails before that, at the folder being opened, and
+    /// then a new login does the work.
+    pub(crate) async fn run_until_sent<T, F>(
+        &self,
+        account: AccountId,
+        sent: &AtomicBool,
+        op: F,
+    ) -> Result<T, EngineError>
+    where
+        F: for<'a> Fn(&'a mut dyn MailSession) -> BoxFuture<'a, Result<T, EngineError>>,
+    {
+        self.run_pooled(account, 1, Again::Until(sent), move |s, _| op(s)).await.0
     }
 
     /// Like [`Self::run`], with no other connection of this pool open for the account
@@ -247,7 +283,7 @@ impl SessionPool {
     where
         F: for<'a> Fn(&'a mut dyn MailSession) -> BoxFuture<'a, Result<T, EngineError>>,
     {
-        self.run_pooled(account, turns_needed, true, move |s, _| op(s)).await.0
+        self.run_pooled(account, turns_needed, Again::Yes, move |s, _| op(s)).await.0
     }
 
     /// Pass the endpoint used to log in to each attempt, including a retry.
@@ -256,7 +292,7 @@ impl SessionPool {
         &self,
         account: AccountId,
         turns_needed: u32,
-        retry: bool,
+        again: Again<'_>,
         op: F,
     ) -> (Result<T, EngineError>, bool)
     where
@@ -323,7 +359,7 @@ impl SessionPool {
             return (Err(error), false);
         }
         drop(session);
-        if !reused || !retry {
+        if !reused || !again.allowed() {
             return (Err(error), false);
         }
         debug!(%error, "pooled connection was gone, retrying on a fresh one");

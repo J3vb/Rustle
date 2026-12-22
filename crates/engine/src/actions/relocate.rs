@@ -1,6 +1,7 @@
 //! Moving and deleting mail on the server: the user's own clicks, and the rules.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rustle_domain::folder_label;
 use rustle_domain::{AccountId, FolderId, FolderRole, MessageId, MessageLocation};
@@ -15,7 +16,8 @@ use crate::backend::MailSession;
 #[derive(Clone)]
 pub(super) enum Target {
     Folder(rustle_domain::Folder),
-    Rule(rustle_domain::Folder, Arc<std::sync::atomic::AtomicBool>),
+    /// With the sign that the destination is no longer the folder the rule was made for.
+    Rule(rustle_domain::Folder, Arc<AtomicBool>),
     Expunge,
 }
 
@@ -100,7 +102,7 @@ impl SessionPool {
                 if uids.is_empty() {
                     continue;
                 }
-                self.send_move(group, &uids, &target).await?;
+                self.send_move(group, &uids, &target, &Arc::default()).await?;
             }
             Ok(account)
         }
@@ -108,23 +110,35 @@ impl SessionPool {
         .await
     }
 
-    pub(super) async fn send_move(&self, group: MoveGroup, uids: &[u32], target: &Target) -> Result<(), EngineError> {
+    /// A pooled connection can have died or gone stale while it waited. That shows when
+    /// the folders are opened, and then a new login does the work. Once `sent` is set a
+    /// MOVE or COPY is on its way, and this never sends another: a lost answer could
+    /// otherwise leave two copies.
+    pub(super) async fn send_move(
+        &self,
+        group: MoveGroup,
+        uids: &[u32],
+        target: &Target,
+        sent: &Arc<AtomicBool>,
+    ) -> Result<(), EngineError> {
         let loc = &group.source;
-        self.run_once(loc.account, |s| {
-            let (store, leaving) = (self.store.clone(), self.leaving.clone());
+        self.run_until_sent(loc.account, sent, |s| {
+            let (store, leaving, sent) = (self.store.clone(), self.leaving.clone(), sent.clone());
             let (group, uids, target) = (group.clone(), uids.to_vec(), target.clone());
             Box::pin(async move {
                 match target {
                     Target::Folder(dest) | Target::Rule(dest, _) if dest.role == Some(FolderRole::Inbox) => {
-                        group.return_to_inbox(s, &store, &leaving, &dest).await
+                        group.return_to_inbox(s, &store, &leaving, &dest, &sent).await
                     }
                     Target::Rule(dest, unavailable) => {
-                        group.send_rule_move(s, &store, &dest, &uids, &unavailable).await
+                        group.send_rule_move(s, &store, &dest, &uids, &unavailable, &sent).await
                     }
                     Target::Folder(dest) => {
                         group.open_source(s, &store, Some(&dest)).await?;
+                        sent.store(true, Ordering::SeqCst);
                         s.move_messages(&uids, &dest.path).await
                     }
+                    // Never marked as sent: deleting the same mail twice does no harm.
                     Target::Expunge => {
                         group.open_source(s, &store, None).await?;
                         s.expunge_messages(&uids).await
@@ -192,6 +206,7 @@ impl MoveGroup {
         store: &Store,
         leaving: &crate::Leaving,
         dest: &rustle_domain::Folder,
+        sent: &AtomicBool,
     ) -> Result<(), EngineError> {
         for batch in self.messages.chunks(UIDS_PER_COMMAND) {
             let _guard = leaving.returns.lock(dest.id).await;
@@ -210,6 +225,7 @@ impl MoveGroup {
                 }
             }
             let uids: Vec<_> = batch.iter().map(|m| m.0).collect();
+            sent.store(true, Ordering::SeqCst);
             let markers = store.begin_inbox_return(dest, after, &rows)?;
             let mut copied = Vec::new();
             let result = s.move_with_uids(&uids, &dest.path, &mut copied).await;
