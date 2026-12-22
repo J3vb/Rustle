@@ -255,6 +255,12 @@ impl MailState {
                 self.status = self.scheduled_status(*id).unwrap_or_else(|| self.queued_status(*id, "Sending…"));
             }
             Event::OutboxChanged => {}
+            Event::ItemsSkipped { account, what, count } => {
+                let name = self.accounts.iter().find(|t| t.account.id == *account);
+                let name = name.map_or("Account", |t| t.account.config.display_name.as_str());
+                let text = crate::notices::skipped_text(what, name, *count);
+                self.notices.note_quiet(&text, chrono::Local::now());
+            }
             Event::SendFailed { error, kept, .. } => {
                 use rustle_engine::Kept;
                 self.status = Status::Error(match kept {

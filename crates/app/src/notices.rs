@@ -1,9 +1,10 @@
 //! The notice list: recent problems, kept so one is never lost when the status
 //! line moves on (a sync starting used to hide an error the moment it came).
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 use chrono::{DateTime, Local};
+use rustle_engine::Skipped;
 
 /// How many problems are kept.
 const KEEP: usize = 50;
@@ -18,6 +19,8 @@ pub struct Notice {
 pub struct Notices {
     items: VecDeque<Notice>,
     unseen: usize,
+    /// The quiet notes already listed since Rustle started.
+    told: HashSet<String>,
 }
 
 impl Notices {
@@ -29,6 +32,16 @@ impl Notices {
         self.items.push_front(Notice { text: text.to_string(), at });
         self.items.truncate(KEEP);
         self.unseen = (self.unseen + 1).min(KEEP);
+    }
+
+    /// Keep a note that is not urgent: each text is listed once per run, also after
+    /// the list was cleared, and it does not turn the chip red.
+    pub fn note_quiet(&mut self, text: &str, at: DateTime<Local>) {
+        if !self.told.insert(text.to_string()) {
+            return;
+        }
+        self.items.push_front(Notice { text: text.to_string(), at });
+        self.items.truncate(KEEP);
     }
 
     /// Newest first.
@@ -59,9 +72,44 @@ impl Notices {
     }
 }
 
+/// What to say about items a sync left out. `account` and calendar names come from
+/// servers and settings, so they are put on one line here.
+pub fn skipped_text(what: &Skipped, account: &str, count: usize) -> String {
+    let one = count == 1;
+    let (whose, thing) = match what {
+        Skipped::Events => (rustle_protocol::headers::name_line(account), if one { "event" } else { "events" }),
+        Skipped::FeedEvents { calendar } => {
+            let name = rustle_protocol::headers::name_line(calendar);
+            (format!("Calendar \"{name}\""), if one { "event" } else { "events" })
+        }
+        Skipped::Contacts => (rustle_protocol::headers::name_line(account), if one { "contact" } else { "contacts" }),
+    };
+    let was = if one { "was" } else { "were" };
+    format!("{whose}: {count} {thing} could not be read and {was} skipped.")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_quiet_note_is_listed_once_and_stays_quiet() {
+        let mut n = Notices::default();
+        let now = Local::now();
+        let text = skipped_text(&Skipped::Contacts, "Work", 2);
+        assert_eq!(text, "Work: 2 contacts could not be read and were skipped.");
+        n.note_quiet(&text, now);
+        n.note("broken", now);
+        n.note_quiet(&text, now);
+        assert_eq!((n.len(), n.unseen()), (2, 1));
+        n.clear();
+        n.note_quiet(&text, now);
+        assert!(n.is_empty(), "every sync says it again: once is enough");
+        assert_eq!(
+            skipped_text(&Skipped::FeedEvents { calendar: "Holidays\nBE".into() }, "Work", 1),
+            "Calendar \"Holidays BE\": 1 event could not be read and was skipped."
+        );
+    }
 
     #[test]
     fn newest_first_no_repeats_and_a_limit() {

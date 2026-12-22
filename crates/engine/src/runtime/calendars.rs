@@ -8,7 +8,7 @@ use rustle_domain::{AccountId, CalendarId, OutboxId, Provider};
 use rustle_storage::CalendarReply;
 use tracing::{info, warn};
 
-use super::{Engine, Event};
+use super::{Engine, Event, Skipped};
 use crate::EngineError;
 use crate::calendar::{AnswerWritten, CALDAV, CalendarSnapshot, QueuedReply};
 
@@ -59,7 +59,10 @@ impl Engine {
         )
         .await
         {
-            Ok(Some(report)) => Some(Event::ContactsSynced { account, changed: report.fetched + report.removed > 0 }),
+            Ok(Some(report)) => {
+                self.tell_skipped(account, Skipped::Contacts, report.unreadable).await;
+                Some(Event::ContactsSynced { account, changed: report.fetched + report.removed > 0 })
+            }
             Ok(None) => None,
             Err(e) => {
                 let needs_sign_in = e.needs_sign_in();
@@ -90,6 +93,7 @@ impl Engine {
                 let declines = self.retry_calendar_declines(account, &snapshot).await;
                 let web = self.refresh_web_calendars(account).await;
                 let report = snapshot.report;
+                self.tell_skipped(account, Skipped::Events, report.unreadable).await;
                 if report.failed > 0 {
                     let error =
                         format!("Could not sync {} of {} calendars. Will retry.", report.failed, report.calendars);
@@ -111,20 +115,34 @@ impl Engine {
         }
     }
 
+    async fn tell_skipped(&self, account: AccountId, what: Skipped, count: usize) {
+        if count > 0 {
+            let _ = self.events.send(Event::ItemsSkipped { account, what, count }).await;
+        }
+    }
+
     /// The account's web calendars that are due. True when one changed.
     pub(super) async fn refresh_web_calendars(&self, account: AccountId) -> bool {
         let now = chrono::Utc::now().timestamp();
-        crate::webcal::refresh(&self.cfg.store, self.cfg.backend.as_ref(), account, now).await.unwrap_or_else(|e| {
+        let done = crate::webcal::refresh(&self.cfg.store, self.cfg.backend.as_ref(), account, now).await;
+        let done = done.unwrap_or_else(|e| {
             warn!(%account, error = %e, "web calendars not refreshed");
-            false
-        })
+            Default::default()
+        });
+        for (calendar, count) in done.left_out {
+            self.tell_skipped(account, Skipped::FeedEvents { calendar }, count).await;
+        }
+        done.changed
     }
 
     /// Subscribe to a web calendar (`Command::SubscribeCalendar`; runs in the background).
     pub(super) async fn subscribe_web_calendar(self: Arc<Self>, account: AccountId, url: String, request: u64) {
         let now = chrono::Utc::now().timestamp();
         let ev = match crate::webcal::subscribe(&self.cfg.store, self.cfg.backend.as_ref(), account, &url, now).await {
-            Ok((_, name)) => Event::WebCalendarAdded { account, name, request },
+            Ok((_, name, left_out)) => {
+                self.tell_skipped(account, Skipped::FeedEvents { calendar: name.clone() }, left_out).await;
+                Event::WebCalendarAdded { account, name, request }
+            }
             Err(e) => {
                 warn!(%account, error = %e, "web calendar not added");
                 Event::WebCalendarFailed { error: e.to_string(), request: Some(request) }
