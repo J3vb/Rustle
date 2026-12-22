@@ -133,11 +133,13 @@ fn the_release_packaging_step_copies_complete_license_texts_and_rejects_empty_fi
 }
 
 /// The lines of one job of the release workflow.
+#[cfg(target_os = "linux")]
 fn job<'a>(name: &str) -> Vec<&'a str> {
     block(RELEASE, &format!("{name}:"))
 }
 
 /// The shell script of the step called `name`.
+#[cfg(target_os = "linux")]
 fn script(job: &[&str], name: &str) -> String {
     let start = job.iter().position(|line| *line == format!("- name: {name}")).unwrap_or_else(|| panic!("{name}"));
     let step: Vec<&str> = job[start + 1..].iter().copied().take_while(|line| !line.starts_with("- ")).collect();
@@ -145,6 +147,7 @@ fn script(job: &[&str], name: &str) -> String {
     step[run + 1..].join("\n")
 }
 
+#[cfg(target_os = "linux")]
 fn bash(dir: &Path, script: &str, env: &[(&str, &str)]) -> bool {
     Command::new("bash")
         .current_dir(dir)
