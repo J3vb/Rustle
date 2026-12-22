@@ -1,9 +1,10 @@
-//! Account details the main window keeps: signatures, send-as addresses, and
-//! the list of addresses mail can go out as.
+//! Account details the main window keeps: signatures, colours, send-as addresses,
+//! and the list of addresses mail can go out as.
 
 use gpui::Context;
 
 use super::MailView;
+use crate::account_colour::AccountColour;
 use crate::compose::Sender;
 use crate::state::Status;
 
@@ -61,6 +62,23 @@ impl MailView {
             }
         }
         cx.notify();
+    }
+
+    pub(super) fn save_account_colour(
+        &mut self,
+        account: rustle_domain::AccountId,
+        colour: AccountColour,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tree) = self.state.accounts.iter().find(|t| t.account.id == account) else { return };
+        let email = tree.account.config.email.clone();
+        if !self.state.colours.choose(&email, colour) {
+            return;
+        }
+        tracing::info!(account = account.0, colour = colour.name(), "account colour chosen");
+        let colours = self.state.colours.clone();
+        self.contacts.update(cx, |c, cx| c.set_colours(colours, cx));
+        self.remember_sidebar(cx);
     }
 
     /// Every address mail can go out as: each account, followed by its send-as addresses.

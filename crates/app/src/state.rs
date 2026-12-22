@@ -138,6 +138,8 @@ pub struct MailState {
     pub collapsed: Collapsed,
     /// Your own order of the folder list.
     pub order: Order,
+    /// The colours chosen for accounts.
+    pub colours: crate::account_colour::AccountColours,
     /// The folders left out of the folder list.
     pub hidden: Hidden,
     /// The accounts that show their hidden folders for now (not saved).
@@ -293,6 +295,7 @@ impl MailState {
             accounts: Vec::new(),
             collapsed,
             order,
+            colours: Default::default(),
             hidden,
             revealed: HashSet::new(),
             folder_edits: HashMap::new(),
