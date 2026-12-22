@@ -267,8 +267,11 @@ impl ImapConnection {
         // Through `ask`: a refused list read as "no folders", and the sync then removed
         // every folder here, with its mail.
         self.ask("LIST \"\" *", |line| {
+            // A folder without a name is none. The folder list starts its tree at the empty
+            // name, so one such line made it walk in a circle without end.
             if let Response::MailboxData(MailboxDatum::List(MailboxListData { name_attributes, delimiter, name })) =
                 line
+                && !name.is_empty()
             {
                 let flagged = role_from_attributes(name_attributes);
                 folders.push(RemoteFolder {

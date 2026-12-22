@@ -10,11 +10,7 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use html5ever::serialize::{SerializeOpts, serialize};
-use html5ever::tendril::TendrilSink;
-use html5ever::tree_builder::TreeBuilderOpts;
-use html5ever::{ParseOpts, parse_document};
-use markup5ever_rcdom::{Handle, Node, NodeData, RcDom, SerializableHandle};
+use markup5ever_rcdom::{Handle, Node, NodeData, RcDom};
 
 /// What stands between two joined cells: three spaces that HTML does not fold into one.
 const GAP: &str = "\u{a0}\u{a0}\u{a0}";
@@ -25,17 +21,8 @@ const MAX_ROW: usize = 110;
 /// Deeper nesting than this inside one cell is left alone.
 const MAX_DEPTH: usize = 48;
 
-/// The same HTML with short table rows joined, and how many rows that were.
-/// `None` when no row was joined: the caller keeps the HTML it has.
-pub fn join_short_rows(html: &str) -> Option<(String, usize)> {
-    if !html.as_bytes().windows(3).any(|w| w.eq_ignore_ascii_case(b"<tr")) {
-        return None;
-    }
-    let opts = ParseOpts {
-        tree_builder: TreeBuilderOpts { scripting_enabled: false, ..Default::default() },
-        ..Default::default()
-    };
-    let dom = parse_document(RcDom::default(), opts).from_utf8().read_from(&mut html.as_bytes()).ok()?;
+/// Join the short table rows of this page, and say how many rows that were.
+pub fn join_short_rows(dom: &RcDom) -> usize {
     let hiding = hiding_classes(&dom.document);
     // Every row, a row before the rows inside it.
     let mut rows = Vec::new();
@@ -47,15 +34,7 @@ pub fn join_short_rows(html: &str) -> Option<(String, usize)> {
         todo.extend(node.children.borrow().iter().cloned());
     }
     // Inner rows first: a cell that holds a small table of its own is one line after that.
-    let joined = rows.iter().rev().filter(|row| join_row(row, &hiding)).count();
-    if joined == 0 {
-        return None;
-    }
-    let mut out = Vec::new();
-    let document: SerializableHandle = dom.document.clone().into();
-    let opts = SerializeOpts { scripting_enabled: false, ..Default::default() };
-    serialize(&mut out, &document, opts).ok()?;
-    Some((String::from_utf8(out).ok()?, joined))
+    rows.iter().rev().filter(|row| join_row(row, &hiding)).count()
 }
 
 fn tag(node: &Handle) -> Option<&str> {
@@ -250,7 +229,7 @@ fn cell_kind(cell: &Handle, hiding: &HashSet<String>) -> Cell {
 
 /// The content of a one-line cell as pieces of a line: the text, with bold, links and
 /// the like kept, and without the wrappers that would start a new line.
-fn pieces(node: &Handle, hiding: &HashSet<String>) -> Vec<Handle> {
+fn pieces(node: &Handle, hiding: &HashSet<String>, depth: usize) -> Vec<Handle> {
     let mut out = Vec::new();
     for child in node.children.borrow().iter() {
         match &child.data {
@@ -260,11 +239,14 @@ fn pieces(node: &Handle, hiding: &HashSet<String>) -> Vec<Handle> {
                 if name == "br" {
                     continue;
                 }
-                if hidden(child, hiding) != Hidden::No {
+                // What `cell_kind` did not look into stays as it is: hidden parts, styles and
+                // scripts, and anything deeper than a one-line cell can be.
+                let opaque = matches!(name, "style" | "script" | "head" | "title") || depth > MAX_DEPTH;
+                if opaque || hidden(child, hiding) != Hidden::No {
                     out.push(child.clone());
                     continue;
                 }
-                let inner = pieces(child, hiding);
+                let inner = pieces(child, hiding, depth + 1);
                 if is_plain_block(name) {
                     // The wrapper goes away. It must let go of its children first: a node
                     // that is dropped empties everything that still hangs under it.
@@ -330,7 +312,7 @@ fn join_row(row: &Handle, hiding: &HashSet<String>) -> bool {
     }
     let mut content: Vec<Handle> = Vec::new();
     for (ix, cell) in lines.iter().enumerate() {
-        let part = pieces(cell, hiding);
+        let part = pieces(cell, hiding, 1);
         trim_ends(&part);
         if ix > 0 {
             content.push(Node::new(NodeData::Text { contents: RefCell::new(GAP.into()) }));
@@ -346,8 +328,15 @@ fn join_row(row: &Handle, hiding: &HashSet<String>) -> bool {
 mod tests {
     use super::*;
 
+    /// The HTML with its short rows joined and how many rows that were, or `None` when no row was.
+    fn joined(html: &str) -> Option<(String, usize)> {
+        let dom = crate::bounded::dom(html);
+        let rows = join_short_rows(&dom);
+        (rows > 0).then(|| (crate::bounded::html_of(&dom).unwrap(), rows))
+    }
+
     fn body_of(html: &str) -> String {
-        let Some((out, _)) = join_short_rows(html) else { return "(unchanged)".into() };
+        let Some((out, _)) = joined(html) else { return "(unchanged)".into() };
         let from = out.find("<body>").map(|i| i + 6).unwrap_or(0);
         let to = out.find("</body>").unwrap_or(out.len());
         out[from..to].replace("&nbsp;&nbsp;&nbsp;", " | ").split_whitespace().collect::<Vec<_>>().join(" ")
@@ -360,7 +349,7 @@ mod tests {
             body_of(html),
             "<table><tbody><tr><td>1 | Soup of the day | <b>€4.50</b></td><td></td><td></td></tr></tbody></table>"
         );
-        assert_eq!(join_short_rows(html).unwrap().1, 1);
+        assert_eq!(joined(html).unwrap().1, 1);
     }
 
     #[test]
@@ -437,5 +426,19 @@ mod tests {
             body_of(html),
             "<table><tbody><tr><th>Track | <a href=\"https://example.com/t\">your <i>order</i></a></th><td></td></tr></tbody></table>"
         );
+    }
+
+    /// Review 22 Dec 2026 (A1): a style inside a cell was skipped when the cell was judged,
+    /// and then walked without a limit when the row was joined, which ended the program.
+    #[test]
+    fn a_deep_tree_behind_a_style_tag_in_a_cell_is_not_walked() {
+        let html = format!("<table><tr><td>1</td><td>2<math><style>{}", "<g>".repeat(480));
+        let dom = crate::bounded::dom(&html);
+        let small_stack = std::thread::Builder::new().stack_size(128 * 1024);
+        // The tree itself cannot move to another thread, so the whole job runs there.
+        let rows = small_stack.spawn(move || join_short_rows(&crate::bounded::dom(&html))).unwrap().join().unwrap();
+        assert_eq!(rows, 1);
+        assert_eq!(join_short_rows(&dom), 1);
+        assert!(crate::bounded::html_of(&dom).unwrap().contains("<td>1&nbsp;&nbsp;&nbsp;2<math><style>"));
     }
 }

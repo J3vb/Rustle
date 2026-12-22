@@ -241,6 +241,18 @@ async fn an_empty_folder_list_is_an_error() {
     assert!(conn.list_folders().await.is_err());
 }
 
+/// Review 22 Dec 2026 (A6): a server that lists a folder with an empty name froze the
+/// window for good, because the folder list takes the empty name for the top of its tree.
+#[tokio::test]
+async fn a_folder_without_a_name_is_left_out_of_the_list() {
+    let mut conn = connection_answering_uid_commands_with(
+        "* LIST (\\HasNoChildren) \"/\" \"\"\r\n* LIST (\\HasNoChildren) \"/\" INBOX\r\n{tag} OK done\r\n",
+    )
+    .await;
+    let folders = conn.list_folders().await.unwrap();
+    assert_eq!(folders.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), vec!["INBOX"]);
+}
+
 #[tokio::test]
 async fn the_answers_to_a_folder_list_a_header_fetch_and_a_mail_fetch_are_read() {
     let mut conn = connection_answering_uid_commands_with(

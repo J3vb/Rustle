@@ -162,7 +162,7 @@ impl ContactsView {
                     source_row(
                         format!("contacts-show-account-{n}"),
                         Icon::Book,
-                        Theme::account_tint(ix),
+                        Theme::account_tint(self.colours.of(email, ix)),
                         email.clone(),
                         Some(count),
                         shows(Show::Account(id)),

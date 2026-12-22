@@ -10,11 +10,13 @@ use rustle_accounts::presets::guess_provider;
 use rustle_domain::{AccountConfig, AccountId, AuthKind, Provider, Secret, ServerConfig};
 use rustle_engine::Command;
 
+use crate::account_colour::AccountColour;
 use crate::input::{Changed, TextInput};
 use crate::textarea::TextArea;
 use crate::theme::{Theme, scaled};
 
 mod aliases;
+mod colour;
 mod existing;
 mod parts;
 mod servers;
@@ -166,6 +168,11 @@ pub enum FormEvent {
         account: AccountId,
         text: String,
     },
+    /// Show the account in this colour from now on.
+    SaveColour {
+        account: AccountId,
+        colour: AccountColour,
+    },
     Close,
 }
 
@@ -215,6 +222,8 @@ pub struct AccountForm {
     /// The account as it is stored, for an existing one: what the fields started with.
     current: Option<AccountConfig>,
     pub name_saved: bool,
+    /// Existing account: the colour it has now.
+    pub colour: Option<AccountColour>,
     suggested: (String, String),
     focus: FocusHandle,
     _subs: Vec<Subscription>,
@@ -307,6 +316,7 @@ impl AccountForm {
             servers_touched: false,
             current: None,
             name_saved: false,
+            colour: None,
             suggested: Default::default(),
             focus: cx.focus_handle(),
             _subs: subs,
@@ -399,68 +409,6 @@ impl AccountForm {
 
     pub fn toggle_browser_help(&mut self, cx: &mut Context<Self>) {
         self.browser_help_open = !self.browser_help_open;
-        cx.notify();
-    }
-
-    /// Show the signature that is stored for this account.
-    pub fn set_signature(&mut self, text: String, cx: &mut Context<Self>) {
-        self.signature.update(cx, |a, cx| a.set_text(text, 0, cx));
-        self.signature_saved = false;
-    }
-
-    pub fn signature_text(&self, cx: &App) -> String {
-        self.signature.read(cx).text().to_string()
-    }
-
-    fn save_signature(&mut self, cx: &mut Context<Self>) {
-        let Mode::Existing { account, .. } = self.mode else { return };
-        let text = self.signature_text(cx).trim().to_string();
-        cx.emit(FormEvent::SaveSignature { account, text });
-    }
-
-    /// The view stored the signature.
-    pub fn signature_was_saved(&mut self, cx: &mut Context<Self>) {
-        self.signature_saved = true;
-        cx.notify();
-    }
-
-    /// Show the calendar address that is stored for this account.
-    pub fn set_calendar_address(&mut self, text: String, cx: &mut Context<Self>) {
-        self.calendar_stored = text.clone();
-        self.calendar_address.update(cx, |i, cx| i.set_text(text, cx));
-        self.calendar_saved = false;
-        self.calendar_error = None;
-    }
-
-    /// Reading the stored address failed: say so and offer no Save.
-    pub fn calendar_address_unreadable(&mut self, error: String, cx: &mut Context<Self>) {
-        self.calendar_unreadable = true;
-        self.calendar_saved = false;
-        self.calendar_error = Some(error);
-        cx.notify();
-    }
-
-    fn save_calendar_address(&mut self, cx: &mut Context<Self>) {
-        let Mode::Existing { account, .. } = self.mode else { return };
-        if self.calendar_unreadable {
-            return;
-        }
-        let text = self.calendar_address.read(cx).text().to_string();
-        cx.emit(FormEvent::SaveCalendarAddress { account, text });
-    }
-
-    /// The view stored the address (as cleaned up) or refused it.
-    pub fn calendar_address_result(&mut self, result: Result<Option<String>, String>, cx: &mut Context<Self>) {
-        match result {
-            Ok(url) => {
-                self.set_calendar_address(url.unwrap_or_default(), cx);
-                self.calendar_saved = true;
-            }
-            Err(e) => {
-                self.calendar_saved = false;
-                self.calendar_error = Some(e);
-            }
-        }
         cx.notify();
     }
 
@@ -965,6 +913,7 @@ impl Render for AccountForm {
             .on_action(cx.listener(Self::focus_next))
             .on_action(cx.listener(Self::focus_prev))
             .w(scaled(520.))
+            .max_h(gpui::relative(0.94))
             .flex()
             .flex_col()
             .bg(Theme::bar())
@@ -985,7 +934,9 @@ impl Render for AccountForm {
                     .text_sm()
                     .child(div().font_weight(FontWeight::SEMIBOLD).text_color(Theme::bright()).child(self.title())),
             )
-            .child(body)
+            // A long account does not fit every screen: the middle scrolls, so the
+            // title and the buttons stay in sight.
+            .child(div().id("form-body").flex().flex_col().min_h_0().overflow_y_scroll().child(body))
             .child(footer)
     }
 }

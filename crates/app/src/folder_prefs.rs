@@ -1,5 +1,5 @@
 //! How you arranged the folder list: closed accounts and folders, your own order,
-//! and the folder that was open. These name mail addresses and folders, so they are
+//! account colours and the folder that was open. These name mail addresses and folders, so they are
 //! kept in the encrypted store, not in the plain `layout.json` next to it.
 //!
 //! Copies from before kept them in `layout.json`; the first start moves them over.
@@ -10,6 +10,7 @@ use rustle_storage::Store;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
+use crate::account_colour::AccountColours;
 use crate::sidebar::{Collapsed, Hidden, Order};
 
 /// Their name in the store.
@@ -28,6 +29,8 @@ pub struct FolderPrefs {
     pub last_folder: Option<FolderKey>,
     /// The folders left out of the folder list.
     pub hidden: Hidden,
+    /// The colours chosen for accounts.
+    pub colours: AccountColours,
 }
 
 /// A folder by account address and path: folder ids change when the mail is downloaded again.
@@ -149,6 +152,7 @@ mod tests {
         prefs.collapsed.toggle_folder("me@example.com", "INBOX");
         prefs.order.accounts = vec!["work@example.com".into(), "me@example.com".into()];
         prefs.last_folder = Some(FolderKey { account: "me@example.com".into(), path: "Sent".into() });
+        prefs.colours.choose("me@example.com", crate::account_colour::AccountColour::Pink);
         prefs
     }
 
@@ -173,11 +177,13 @@ mod tests {
         std::fs::write(&path, old.to_string()).unwrap();
         let store = Store::open_in_memory().unwrap();
 
-        assert_eq!(FolderPrefs::load(&store, Some(&path)).0, arranged());
+        // An old file never held colours.
+        let moved = FolderPrefs { colours: Default::default(), ..arranged() };
+        assert_eq!(FolderPrefs::load(&store, Some(&path)).0, moved);
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.contains("example.com") && !text.contains("INBOX"), "{text}");
         assert_eq!(Layout::load(&path).sidebar_w, 300.0, "the rest of the layout stays");
-        assert_eq!(FolderPrefs::load(&store, Some(&path)).0, arranged(), "now from the store");
+        assert_eq!(FolderPrefs::load(&store, Some(&path)).0, moved, "now from the store");
     }
 
     #[test]

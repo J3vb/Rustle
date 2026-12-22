@@ -5,6 +5,9 @@ use rustle_domain::MessageId;
 
 use super::{Result, Store};
 
+/// `ui_state` names of the bodies that are being read for the search index right now.
+const READING: &str = "search.reading.";
+
 impl Store {
     pub fn save_body(&self, id: MessageId, raw: &[u8]) -> Result<()> {
         self.conn().execute(
@@ -70,6 +73,53 @@ impl Store {
         Ok(())
     }
 
+    /// Note that these bodies are about to be read for the search index; `alone` for one
+    /// that is read on its own. The notes go when the reading is done. One that is still
+    /// there at the next start means the program stopped while that body was read.
+    pub fn note_bodies_reading(&self, ids: &[MessageId], alone: bool) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = crate::write_tx(&mut conn)?;
+        {
+            let mut note = tx.prepare(
+                "INSERT INTO ui_state (name, value) VALUES (?1, ?2) ON CONFLICT (name) DO UPDATE SET value = ?2",
+            )?;
+            for id in ids {
+                note.execute(params![format!("{READING}{}", id.0), if alone { "alone" } else { "batch" }])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Take the notes of [`Self::note_bodies_reading`] away again.
+    pub fn forget_bodies_reading(&self, ids: &[MessageId]) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = crate::write_tx(&mut conn)?;
+        {
+            let mut forget = tx.prepare("DELETE FROM ui_state WHERE name = ?1")?;
+            for id in ids {
+                forget.execute([format!("{READING}{}", id.0)])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The bodies whose reading never finished, and whether each was read on its own.
+    pub fn bodies_left_reading(&self) -> Result<Vec<(MessageId, bool)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT name, value FROM ui_state WHERE name GLOB ?1 ORDER BY name")?;
+        let rows = stmt.query_map([format!("{READING}*")], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (name, value) = row?;
+            if let Some(id) = name.strip_prefix(READING).and_then(|id| id.parse().ok()) {
+                out.push((MessageId(id), value == "alone"));
+            }
+        }
+        Ok(out)
+    }
+
     /// Index a batch of downloaded message texts in a single transaction.
     pub fn index_body_texts(&self, items: &[(MessageId, String)]) -> Result<()> {
         if items.is_empty() {
@@ -109,5 +159,31 @@ impl Store {
             out.push((id, raw));
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rustle_domain::MessageId;
+
+    use crate::Store;
+
+    /// Review 22 Dec 2026 (A1): the search index notes which bodies it is reading, so a body
+    /// that stops the program is known at the next start.
+    #[test]
+    fn bodies_being_read_for_search_are_noted_until_the_reading_is_done() {
+        let store = Store::open_in_memory().unwrap();
+        assert!(store.bodies_left_reading().unwrap().is_empty());
+        store.note_bodies_reading(&[MessageId(7), MessageId(9)], false).unwrap();
+        store.note_bodies_reading(&[MessageId(9)], true).unwrap();
+        // Another setting whose name only looks like a note is not one.
+        store.set_ui_state("search.reading.soon", "batch").unwrap();
+        store.set_ui_state("search.read", "alone").unwrap();
+        assert_eq!(store.bodies_left_reading().unwrap(), vec![(MessageId(7), false), (MessageId(9), true)]);
+        store.forget_bodies_reading(&[MessageId(7), MessageId(8)]).unwrap();
+        assert_eq!(store.bodies_left_reading().unwrap(), vec![(MessageId(9), true)]);
+        store.forget_bodies_reading(&[MessageId(9)]).unwrap();
+        assert!(store.bodies_left_reading().unwrap().is_empty());
+        assert_eq!(store.ui_state("search.read").unwrap().as_deref(), Some("alone"), "other settings stay");
     }
 }

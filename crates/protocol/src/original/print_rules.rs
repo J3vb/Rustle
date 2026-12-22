@@ -5,6 +5,8 @@ use std::collections::{HashMap, HashSet};
 use html5ever::Attribute;
 use markup5ever_rcdom::{Handle, NodeData, RcDom};
 
+use super::rule_budget::RuleBudget;
+
 const FIRST_CHILD: &str = ":first-child";
 const LAST_CHILD: &str = ":last-child";
 const ONLY_CHILD: &str = ":only-child";
@@ -252,22 +254,27 @@ struct PrintRules {
     // Look up rules by one part of their rightmost selector, e.g. ".preview" in "div p.preview".
     rules: HashMap<String, Vec<Rule>>,
     order: usize,
+    selectors: usize,
+    budget: RuleBudget,
 }
+
+/// More selectors than this in one HTML part are not read: every rule takes memory.
+const MAX_SELECTORS: usize = 20_000;
 
 /// Drop hidden subtrees while the elements still have their classes, ids and styles.
 /// The page builder strips the styles afterwards, including rules we did not interpret.
-pub(super) fn prune(dom: &RcDom) -> Resolved {
-    prune_for(dom, "print")
+pub(super) fn prune(dom: &RcDom, budget: &RuleBudget) -> Resolved {
+    prune_for(dom, "print", budget)
 }
 
 /// Each HTML part must resolve its own screen styles before being joined to another part.
-pub(super) fn prune_screen(dom: &RcDom) -> Resolved {
-    prune_for(dom, "screen")
+pub(super) fn prune_screen(dom: &RcDom, budget: &RuleBudget) -> Resolved {
+    prune_for(dom, "screen", budget)
 }
 
-fn prune_for(dom: &RcDom, medium: &str) -> Resolved {
+fn prune_for(dom: &RcDom, medium: &str, budget: &RuleBudget) -> Resolved {
     let mut resolved = Resolved::default();
-    let rules = PrintRules::read(dom, medium);
+    let rules = PrintRules { budget: budget.clone(), ..PrintRules::read(dom, medium) };
     let mut ancestors = Vec::new();
     let root = Visibility { visible: true, font: Font { em: 16.0, rem: 16.0 }, ..Default::default() };
     let mut todo = vec![(dom.document.clone(), 0, Element::new(), root)];
@@ -421,6 +428,10 @@ impl PrintRules {
 
     /// Tags, classes, ids and structural pseudo-classes, optionally scoped by ancestors.
     fn add_selector(&mut self, selector: &str, declarations: Declarations) {
+        if self.selectors >= MAX_SELECTORS {
+            return;
+        }
+        self.selectors += 1;
         let mut ancestors = Vec::new();
         let mut parents = Chain::new();
         let mut child = false;
@@ -472,7 +483,10 @@ impl PrintRules {
             }
         };
         for rule in keys.iter().filter_map(|key| self.rules.get(key)).flatten() {
-            if rule.matches(keys, ancestors) {
+            if !self.budget.spend(1 + rule.ancestors.len() * ancestors.len()) {
+                break;
+            }
+            if rule.matches(keys, ancestors) && self.budget.spend(PROPERTIES) {
                 apply(rule.declarations, false, rule.specificity, rule.order);
             }
         }

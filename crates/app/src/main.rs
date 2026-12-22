@@ -6,6 +6,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod about;
+mod account_colour;
 mod account_form;
 mod attachments;
 mod autostart;
