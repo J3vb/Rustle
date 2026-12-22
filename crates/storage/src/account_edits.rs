@@ -533,7 +533,7 @@ mod tests {
         let guard = lock_account_edits(&app.conn()).unwrap();
         let password = std::cell::Cell::new("old");
         let sign_in = || -> Result<()> {
-            cli.set_servers_with(id, &cfg, &cfg.imap, &cfg.smtp, || {
+            cli.set_servers_with(id, &cfg, &cfg.imap, &cfg.smtp, &[], || {
                 password.set("new");
                 Ok(|| Ok(()))
             })
@@ -603,7 +603,7 @@ mod tests {
         let tx = crate::write_tx(&mut conn).unwrap();
         credential.set("app");
         tx.execute_batch("ROLLBACK").unwrap();
-        let changed: Result<()> = cli.set_servers_with(id, &cfg, &cfg.imap, &cfg.smtp, || {
+        let changed: Result<()> = cli.set_servers_with(id, &cfg, &cfg.imap, &cfg.smtp, &[], || {
             credential.set("new");
             Ok(|| Ok(()))
         });
@@ -631,7 +631,7 @@ mod tests {
             app.set_servers(id, &fresh.imap, &fresh.smtp).unwrap();
             let folder = app.upsert_folder(id, "Work", None, None).unwrap();
             let written = std::cell::Cell::new(false);
-            let result: Result<()> = cli.set_servers_with(id, &stale, &stale.imap, &stale.smtp, || {
+            let result: Result<()> = cli.set_servers_with(id, &stale, &stale.imap, &stale.smtp, &[], || {
                 written.set(true);
                 Ok(|| Ok(()))
             });
@@ -749,7 +749,10 @@ mod tests {
         let writes = &std::cell::Cell::new(0);
         let before_change = cfg.clone();
         cfg.imap.host = "alias.example.org".into();
-        let result: Result<()> = store.set_servers_with(account, &before_change, &cfg.imap, &cfg.smtp, || {
+        // A calendar address that goes with the servers comes back with them too.
+        store.set_dav_endpoint(account, "caldav-manual", Some("https://dav.example.org/"), 1).unwrap();
+        let forget = ["caldav-manual"];
+        let result: Result<()> = store.set_servers_with(account, &before_change, &cfg.imap, &cfg.smtp, &forget, || {
             writes.set(1);
             Ok(move || {
                 writes.set(2);
@@ -758,6 +761,7 @@ mod tests {
         });
         assert!(matches!(result, Err(StoreError::Sqlite(_))));
         assert_eq!(writes.get(), 2);
+        assert!(store.dav_endpoint(account, "caldav-manual").unwrap().is_some_and(|e| e.url.is_some()));
         assert_ne!(store.get_account(account).unwrap().config.imap, cfg.imap);
         assert_eq!(store.rules(account).unwrap(), before);
         assert!(store.folder(folder).is_ok());

@@ -153,7 +153,7 @@ fn bash(dir: &Path, script: &str, env: &[(&str, &str)]) -> bool {
         .envs(env.iter().copied())
         .args(["-e", "-c", script])
         .output()
-        .unwrap()
+        .expect("run bash")
         .status
         .success()
 }
