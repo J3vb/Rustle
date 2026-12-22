@@ -50,7 +50,7 @@ impl AccountForm {
                     .on_click(cx.listener(move |t, _, _, cx| t.pick_colour(colour, cx))),
             );
         }
-        let name = self.values(cx).name;
+        let name = self.name.read(cx).text().to_string();
         body.child(
             div()
                 .debug_selector(|| "form-colour".into())
