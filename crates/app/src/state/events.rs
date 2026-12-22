@@ -244,7 +244,7 @@ impl MailState {
             }
             Event::MessageSent { saved_copy, copy_failed, .. } => {
                 self.status = if *copy_failed {
-                    Status::Error("Sent, but no copy could be saved in Sent".into())
+                    Status::Error("Sent. The copy in Sent could not be saved yet; Rustle tries again.".into())
                 } else if *saved_copy {
                     Status::Ok("Sent, copy saved in Sent".into())
                 } else {
