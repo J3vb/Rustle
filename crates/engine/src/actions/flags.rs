@@ -475,7 +475,7 @@ impl SessionPool {
             None => {
                 let sign_ins = on_its_way.sign_ins(loc.account);
                 let (result, login_failed) = self
-                    .run_pooled(loc.account, 1, true, |s, server| {
+                    .run_pooled(loc.account, 1, super::Again::Yes, |s, server| {
                         let (store, loc) = (self.store.clone(), loc.clone());
                         let (add, remove) = (add.clone(), remove.clone());
                         Box::pin(async move {
@@ -719,7 +719,7 @@ impl SessionPool {
         }
         let count = Arc::new(AtomicUsize::new(0));
         let (result, _) = self
-            .run_pooled(account, 1, false, |s, server| {
+            .run_pooled(account, 1, super::Again::No, |s, server| {
                 let folder = folder.clone();
                 let store = self.store.clone();
                 let count = count.clone();
@@ -814,7 +814,7 @@ impl SessionPool {
                     None => {
                         let sign_ins = on_its_way.sign_ins(loc.account);
                         let (result, login_failed) = self
-                            .run_pooled(loc.account, 1, true, |s, server| {
+                            .run_pooled(loc.account, 1, super::Again::Yes, |s, server| {
                                 let store = self.store.clone();
                                 let (loc, ids) = (loc.clone(), ids.clone());
                                 let (add, remove) = (add.clone(), remove.clone());

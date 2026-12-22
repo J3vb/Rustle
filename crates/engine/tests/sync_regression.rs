@@ -888,12 +888,16 @@ mod search;
 
 #[path = "sync_regression/colour_tags.rs"]
 mod colour_tags;
+#[path = "sync_regression/gone_connections.rs"]
+mod gone_connections;
 #[path = "sync_regression/leaving.rs"]
 mod leaving;
 #[path = "sync_regression/mail_rules.rs"]
 mod mail_rules;
 #[path = "sync_regression/pictures.rs"]
 mod pictures;
+#[path = "sync_regression/rule_retries.rs"]
+mod rule_retries;
 #[path = "sync_regression/unsubscribe.rs"]
 mod unsubscribe;
 #[path = "sync_regression/updates.rs"]

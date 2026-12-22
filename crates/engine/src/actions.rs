@@ -4,6 +4,7 @@
 //! through messages doesn't log in every time.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError};
 
 use futures::future::BoxFuture;
@@ -22,11 +23,13 @@ use crate::backend::{MailBackend, MailSession};
 
 mod flags;
 pub(crate) mod folders;
+mod relocate;
 mod rule_moves;
 
 use flags::FlagQueue;
 pub use flags::{BulkFlagReport, FlagChange, StartedBulkFlags, StartedFlags};
 pub use folders::FolderEdit;
+use relocate::{MoveGroup, Target};
 pub(crate) use rule_moves::RuleMove;
 
 pub struct SessionPool {
@@ -46,6 +49,8 @@ pub struct SessionPool {
     pub(crate) draft_line: crate::server_drafts::DraftLine,
     /// Mail taken out here whose move or delete is still on its way to the server.
     leaving: Arc<crate::Leaving>,
+    /// New mail a rule could not move yet.
+    pub(crate) rule_retries: crate::rules::RuleRetries,
 }
 
 /// Sync-kept connections plus their generation/closed state guarded by a single lock.
@@ -107,6 +112,25 @@ struct Taken {
     quiet: bool,
 }
 
+/// May a step run again on a new login, after its connection turned out to be gone?
+#[derive(Clone, Copy)]
+enum Again<'a> {
+    Yes,
+    No,
+    /// Not once the step has set this: a command that must not go out twice is on its way.
+    Until(&'a AtomicBool),
+}
+
+impl Again<'_> {
+    fn allowed(self) -> bool {
+        match self {
+            Again::Yes => true,
+            Again::No => false,
+            Again::Until(sent) => !sent.load(Ordering::SeqCst),
+        }
+    }
+}
+
 /// Connections the pool keeps per account. Two, so that a slow step (a big download, the
 /// look at Trash after a delete) does not hold up the next click.
 const CONNECTIONS_PER_ACCOUNT: u32 = 2;
@@ -127,6 +151,7 @@ impl SessionPool {
             sync_sessions: Mutex::new(SyncSessions::default()),
             draft_line: Default::default(),
             leaving: Default::default(),
+            rule_retries: Default::default(),
         }
     }
 
@@ -222,7 +247,23 @@ impl SessionPool {
     where
         F: for<'a> Fn(&'a mut dyn MailSession) -> BoxFuture<'a, Result<T, EngineError>>,
     {
-        self.run_pooled(account, 1, false, move |s, _| op(s)).await.0
+        self.run_pooled(account, 1, Again::No, move |s, _| op(s)).await.0
+    }
+
+    /// Like [`Self::run`] until `op` sets `sent`. It does that just before the first
+    /// command that must not go out twice (MOVE, COPY, CREATE). A connection that died
+    /// or went stale while it waited fails before that, at the folder being opened, and
+    /// then a new login does the work.
+    pub(crate) async fn run_until_sent<T, F>(
+        &self,
+        account: AccountId,
+        sent: &AtomicBool,
+        op: F,
+    ) -> Result<T, EngineError>
+    where
+        F: for<'a> Fn(&'a mut dyn MailSession) -> BoxFuture<'a, Result<T, EngineError>>,
+    {
+        self.run_pooled(account, 1, Again::Until(sent), move |s, _| op(s)).await.0
     }
 
     /// Like [`Self::run`], with no other connection of this pool open for the account
@@ -245,7 +286,7 @@ impl SessionPool {
     where
         F: for<'a> Fn(&'a mut dyn MailSession) -> BoxFuture<'a, Result<T, EngineError>>,
     {
-        self.run_pooled(account, turns_needed, true, move |s, _| op(s)).await.0
+        self.run_pooled(account, turns_needed, Again::Yes, move |s, _| op(s)).await.0
     }
 
     /// Pass the endpoint used to log in to each attempt, including a retry.
@@ -254,7 +295,7 @@ impl SessionPool {
         &self,
         account: AccountId,
         turns_needed: u32,
-        retry: bool,
+        again: Again<'_>,
         op: F,
     ) -> (Result<T, EngineError>, bool)
     where
@@ -321,7 +362,7 @@ impl SessionPool {
             return (Err(error), false);
         }
         drop(session);
-        if !reused || !retry {
+        if !reused || !again.allowed() {
             return (Err(error), false);
         }
         debug!(%error, "pooled connection was gone, retrying on a fresh one");
@@ -767,216 +808,6 @@ impl SessionPool {
         }
         .instrument(span)
         .await
-    }
-}
-
-/// Where a delete or move goes on the server.
-#[derive(Clone)]
-enum Target {
-    Folder(rustle_domain::Folder),
-    Rule(rustle_domain::Folder, Arc<std::sync::atomic::AtomicBool>),
-    Expunge,
-}
-
-impl SessionPool {
-    /// Move messages to another folder of the same account.
-    pub async fn move_messages(&self, ids: &[MessageId], dest: FolderId) -> Result<AccountId, EngineError> {
-        let dest_folder = self.store.folder(dest)?;
-        self.relocate(ids, dest_folder.account_id, Target::Folder(dest_folder)).await
-    }
-
-    /// A normal delete is always reversible. This includes deletes from notifications.
-    pub async fn delete_messages(&self, ids: &[MessageId]) -> Result<AccountId, EngineError> {
-        self.delete_confirmed(ids, false).await
-    }
-
-    /// Use the exact action the user approved. Never downgrade a move to an expunge.
-    pub async fn delete_confirmed(&self, ids: &[MessageId], permanent: bool) -> Result<AccountId, EngineError> {
-        if ids.is_empty() {
-            return Err(EngineError::Invalid("nothing selected".into()));
-        }
-        let mut by_account: Vec<(AccountId, Vec<MessageId>)> = Vec::new();
-        for id in ids {
-            let loc = self.store.message_location(*id)?;
-            match by_account.iter_mut().find(|(a, _)| *a == loc.account) {
-                Some((_, list)) => list.push(*id),
-                None => by_account.push((loc.account, vec![*id])),
-            }
-        }
-        let first = by_account[0].0;
-        for (account, group) in by_account {
-            let trash = self
-                .store
-                .list_folders(account)?
-                .into_iter()
-                .find(|f| f.role == Some(FolderRole::Trash) && f.selectable);
-            for id in &group {
-                let loc = self.store.message_location(*id)?;
-                if permanent != trash.as_ref().is_none_or(|t| t.id == loc.folder) {
-                    return Err(EngineError::Invalid("Trash changed. Sync and try again.".into()));
-                }
-            }
-            if permanent {
-                self.relocate(&group, account, Target::Expunge).await?;
-            } else if let Some(t) = trash {
-                self.relocate(&group, account, Target::Folder(t)).await?;
-            }
-        }
-        Ok(first)
-    }
-
-    /// Keep the source rows and their identities until the server confirms the change.
-    /// The window hides a pending delete immediately.
-    async fn relocate(&self, ids: &[MessageId], account: AccountId, target: Target) -> Result<AccountId, EngineError> {
-        self.wait_for_flags(account).await;
-        let mut groups: Vec<MoveGroup> = Vec::new();
-        for id in ids {
-            let loc = self.store.message_location(*id)?;
-            if loc.account != account {
-                return Err(EngineError::Invalid("messages can only move within one account".into()));
-            }
-            let message = (loc.uid, *id);
-            match groups.iter_mut().find(|g| g.source.folder == loc.folder) {
-                Some(group) => group.messages.push(message),
-                None => groups.push(MoveGroup { source: loc, messages: vec![message] }),
-            }
-        }
-        let span = info_span!("relocate", %account, count = ids.len());
-        async {
-            for mut group in groups {
-                let loc = &group.source;
-                if matches!(&target, Target::Folder(f) if f.path == loc.folder_path) {
-                    continue;
-                }
-                group.messages.sort_unstable_by_key(|m| m.0);
-                group.messages.dedup_by_key(|m| m.0);
-                let uids: Vec<_> = group.messages.iter().map(|m| m.0).collect();
-                let _leaving = self.leaving.start_in(loc.folder, loc.uid_validity, &uids);
-                let _hidden = self.store.hide_for_move(loc.folder, loc.uid_validity, &uids)?;
-                self.send_move(group, &uids, &target).await?;
-            }
-            Ok(account)
-        }
-        .instrument(span)
-        .await
-    }
-
-    async fn send_move(&self, group: MoveGroup, uids: &[u32], target: &Target) -> Result<(), EngineError> {
-        let loc = &group.source;
-        self.run_once(loc.account, |s| {
-            let (store, leaving) = (self.store.clone(), self.leaving.clone());
-            let (group, uids, target) = (group.clone(), uids.to_vec(), target.clone());
-            Box::pin(async move {
-                match target {
-                    Target::Folder(dest) | Target::Rule(dest, _) if dest.role == Some(FolderRole::Inbox) => {
-                        group.return_to_inbox(s, &store, &leaving, &dest).await
-                    }
-                    Target::Rule(dest, unavailable) => {
-                        group.send_rule_move(s, &store, &dest, &uids, &unavailable).await
-                    }
-                    Target::Folder(dest) => {
-                        group.open_source(s, &store, Some(&dest)).await?;
-                        s.move_messages(&uids, &dest.path).await
-                    }
-                    Target::Expunge => {
-                        group.open_source(s, &store, None).await?;
-                        s.expunge_messages(&uids).await
-                    }
-                }
-            })
-        })
-        .await?;
-        self.store.remove_moved_uids(loc.folder, loc.uid_validity, uids)?;
-        info!(from = %folder_label(&loc.folder_path), count = uids.len(), "messages relocated");
-        Ok(())
-    }
-}
-
-#[derive(Clone)]
-struct MoveGroup {
-    source: MessageLocation,
-    messages: Vec<(u32, MessageId)>,
-}
-
-impl MoveGroup {
-    /// Recheck both names after waiting for the session. A pending RENAME means
-    /// that another client may already have taken over the old path.
-    async fn open_source(
-        &self,
-        s: &mut dyn MailSession,
-        store: &Store,
-        dest: Option<&rustle_domain::Folder>,
-    ) -> Result<(), EngineError> {
-        let loc = &self.source;
-        let status = s.open_write(&loc.folder_path).await?;
-        check_validity(loc, status.uid_validity)?;
-        self.check_open_source(store, dest)
-    }
-
-    fn check_open_source(&self, store: &Store, dest: Option<&rustle_domain::Folder>) -> Result<(), EngineError> {
-        let loc = &self.source;
-        for (pending, _) in store.pending_folder_renames(loc.account)? {
-            if pending == loc.folder || dest.is_some_and(|d| d.id == pending) {
-                return Err(EngineError::Invalid(folders::RECOVERY_DEFERRED.into()));
-            }
-        }
-        let current = store.folder(loc.folder)?;
-        if current.account_id != loc.account
-            || current.path != loc.folder_path
-            || current.uid_validity != loc.uid_validity
-        {
-            return Err(EngineError::Invalid("Source folder changed. Sync and try again.".into()));
-        }
-        if let Some(dest) = dest {
-            folders::check_source(store, dest)?;
-        }
-        Ok(())
-    }
-
-    /// Persist each command's returns before another Inbox sync or shutdown.
-    /// A later refusal must leave earlier successful batches intact.
-    async fn return_to_inbox(
-        &self,
-        s: &mut dyn MailSession,
-        store: &Store,
-        leaving: &crate::Leaving,
-        dest: &rustle_domain::Folder,
-    ) -> Result<(), EngineError> {
-        for batch in self.messages.chunks(UIDS_PER_COMMAND) {
-            let _guard = leaving.returns.lock(dest.id).await;
-            // Even a UIDPLUS server can lose its reply. Never include deliveries
-            // that already reached the Inbox in this command's fallback.
-            let status = s.examine(&dest.path).await?;
-            if Some(status.uid_validity) != dest.uid_validity {
-                return Err(EngineError::Invalid("Inbox changed. Sync and try again.".into()));
-            }
-            let after = status.uid_next.unwrap_or(1).saturating_sub(1);
-            self.open_source(s, store, Some(dest)).await?;
-            let mut rows = Vec::with_capacity(batch.len());
-            for &(_, id) in batch {
-                if let Some(row) = store.message_summary(id)? {
-                    rows.push(row);
-                }
-            }
-            let uids: Vec<_> = batch.iter().map(|m| m.0).collect();
-            let markers = store.begin_inbox_return(dest, after, &rows)?;
-            let mut copied = Vec::new();
-            let result = s.move_with_uids(&uids, &dest.path, &mut copied).await;
-            if uids.len() > 1 && copied.is_empty() && matches!(result, Err(EngineError::Server(_))) {
-                // A tagged NO can follow a partial UID MOVE (RFC 6851 §3.3).
-                // Check just these UIDs in the still-selected source. A failed
-                // check leaves the pre-command fallback intact, as for a lost reply.
-                let flags = s.fetch_flags(&uids).await?;
-                let present: std::collections::HashSet<_> = flags.into_iter().map(|(uid, _)| uid).collect();
-                let outcomes = markers.into_iter().zip(&rows).map(|(id, row)| (id, !present.contains(&row.uid)));
-                store.reconcile_inbox_return(dest, outcomes, &[])?;
-            } else if !copied.is_empty() || !result.as_ref().is_err_and(|e| e.connection_lost()) {
-                let applied = result.is_ok() || result.as_ref().is_err_and(|e| e.move_may_have_applied());
-                store.finish_inbox_return(dest, &markers, &copied, applied)?;
-            }
-            result?;
-        }
-        Ok(())
     }
 }
 
