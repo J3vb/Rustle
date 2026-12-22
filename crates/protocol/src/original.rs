@@ -14,6 +14,8 @@ use crate::mime::OriginalPage;
 mod css;
 mod embedded;
 mod links;
+mod parts;
+mod print_media;
 mod print_rules;
 mod rule_budget;
 mod stable;
@@ -22,6 +24,7 @@ use css::{clean_style, normalize_css_for_scan};
 pub(crate) use embedded::{readable_cids, unusable_cids};
 use links::extract_links_from_dom;
 pub use links::{link_texts, normalized_link_key};
+pub(crate) use parts::safe_parts;
 
 /// Keep an image-only ticket. If it cannot be verified on paper, isolate the
 /// escaped alternative in its own part so sender styles cannot hide it.
@@ -29,7 +32,8 @@ pub(crate) fn keep_embedded_picture(parts: &mut Vec<String>, text: &str) -> bool
     let style = match embedded::picture(parts) {
         Some(embedded::Picture::Verified) => return true,
         Some(embedded::Picture::ScreenOnly) => "<style media=screen>pre{display:none}</style>",
-        Some(embedded::Picture::Unverified) => "",
+        // Empty, but it keeps this from being taken for a plain part of the mail.
+        Some(embedded::Picture::Unverified) => "<style></style>",
         None => return false,
     };
     parts.push(format!("{style}<pre>{}</pre>", escape(text)));
@@ -191,62 +195,6 @@ fn missing_alt(attrs: &mut Vec<html5ever::Attribute>, missing: &std::collections
     Some(alt)
 }
 
-/// Each MIME part is its own document. Resolve its visibility before joining the
-/// bodies, so a selector in one part can never match an element in the next.
-/// Keep one copy unless the sender asked for different content on paper.
-pub(crate) fn safe_parts(parts: &[String]) -> OriginalPage {
-    let refused = || OriginalPage { refused: true, ..Default::default() };
-    if let [part] = parts {
-        return page_of(part).unwrap_or_else(refused);
-    }
-    let media = "<style>@media screen{.rustle-paper{display:none}}@media print{.rustle-screen{display:none}}</style>";
-    let html = format!("<!DOCTYPE html><html><head>{}{media}</head><body>", base());
-    let mut page = OriginalPage { html, ..Default::default() };
-    let budget = rule_budget::RuleBudget::new();
-    for part in parts {
-        let screen = mixed_body(part, View::MixedScreen, &mut page, &budget);
-        let paper = mixed_body(part, View::MixedPaper, &mut page, &budget);
-        if screen == paper {
-            page.html.push_str("<section>");
-            page.html.push_str(&screen);
-            page.html.push_str("</section>");
-        } else {
-            page.html.push_str("<section class=\"rustle-screen\">");
-            page.html.push_str(&screen);
-            page.html.push_str("</section><section class=\"rustle-paper\">");
-            page.html.push_str(&paper);
-            page.html.push_str("</section>");
-        }
-    }
-    if page.refused {
-        // Showing the other parts alone would drop words without saying so.
-        return refused();
-    }
-    page.html.push_str("</body></html>");
-    page
-}
-
-fn mixed_body(html: &str, view: View, page: &mut OriginalPage, budget: &rule_budget::RuleBudget) -> String {
-    let Some((dom, pictures)) = cleaned(html, view, budget) else {
-        page.refused = true;
-        return String::new();
-    };
-    for src in pictures {
-        if !page.pictures.contains(&src) {
-            page.pictures.push(src);
-        }
-    }
-    for (url, texts) in extract_links_from_dom(&dom) {
-        let names = page.links.entry(url).or_default();
-        for text in texts {
-            if !names.contains(&text) {
-                names.push(text);
-            }
-        }
-    }
-    body_html(&dom)
-}
-
 #[derive(Default)]
 pub(crate) struct ImageInfo {
     pub hidden: std::collections::HashSet<String>,
@@ -375,6 +323,13 @@ fn cleaned_once(html: &str, view: View, budget: &rule_budget::RuleBudget) -> (Rc
         if let NodeData::Element { name, attrs, .. } = &node.data {
             let tag = str::to_ascii_lowercase(&name.local);
             let mut attrs = attrs.borrow_mut();
+            // The mail's own CSS can show a `hidden` element; what is left of them after
+            // pruning is shown, and the attribute would hide it again without that CSS.
+            // `name` can stand in the way of the print page's own script
+            // (`<img name="readyState">` replaces `document.readyState`).
+            if plain {
+                attrs.retain(|a| !matches!(&*a.name.local, "hidden" | "name"));
+            }
             // Check tracking dimensions before stripping inline styles from a mixed part.
             this_hidden = ancestor_hidden || is_element_hidden(&attrs);
             let unseen = tag == "img" && (this_hidden || is_tiny_picture(&attrs));
@@ -514,10 +469,11 @@ fn normalized_inline_style(attrs: &[html5ever::Attribute]) -> String {
 }
 
 fn is_element_hidden(attrs: &[html5ever::Attribute]) -> bool {
-    if attrs.iter().any(|a| str::eq_ignore_ascii_case(&a.name.local, "hidden")) {
+    let style = normalized_inline_style(attrs);
+    let shown = style.split(';').any(|r| r.starts_with("display:") && !r.starts_with("display:none"));
+    if !shown && attrs.iter().any(|a| str::eq_ignore_ascii_case(&a.name.local, "hidden")) {
         return true;
     }
-    let style = normalized_inline_style(attrs);
     style.contains("display:none")
         || style.contains("visibility:hidden")
         || style.contains("visibility:collapse")

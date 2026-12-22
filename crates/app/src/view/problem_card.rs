@@ -221,6 +221,11 @@ impl MailView {
         self.problems.close_confirmed = true;
     }
 
+    /// A close that was called off forgets the answer: the next one asks again.
+    pub(super) fn ask_again_before_closing(&mut self) {
+        self.problems.close_confirmed = false;
+    }
+
     pub(super) fn answer_close_question(&mut self, close: bool, cx: &mut Context<Self>) {
         if self.problems.close_ask.take().is_none() {
             return;

@@ -114,6 +114,23 @@ fn closing_with_mail_waiting_asks_first(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_restart_for_an_update_does_not_ask_about_waiting_mail(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    queue_later(&store);
+    let (view, _rec, cx) = open_with(cx, store);
+    view.update(cx, |v, cx| {
+        v.installing.replaced = Some("rustle-new".into());
+        let ready = crate::state::Update::Ready { version: "9.9.9".into(), path: "download".into() };
+        v.state.update = ready.clone();
+        v.update_clicked(&ready, cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("close-question").is_none());
+    view.read_with(cx, |v, _| assert!(v.has_quit));
+    crate::installer::cancel_restart();
+}
+
+#[gpui::test]
 fn the_lock_says_that_mail_waits(cx: &mut TestAppContext) {
     let store = store_with_mail();
     queue_later(&store);

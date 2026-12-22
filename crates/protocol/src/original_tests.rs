@@ -896,7 +896,8 @@ fn a_page_is_only_handed_out_when_it_reads_back_the_same() {
 fn a_page_that_cannot_be_made_safe_is_marked_refused() {
     let bad = "<a><mglyph><b><ul><div><button><font><center><col></div><select><foreignObject><a></style></div>\
                <select></button><p><nobr>";
-    for parts in [vec![bad.to_string()], vec!["<p>fine</p>".to_string(), bad.to_string()]] {
+    let with = |other: &str| vec![other.to_string(), bad.to_string()];
+    for parts in [vec![bad.to_string()], with("<p>fine</p>"), with("<pre>a footer</pre>")] {
         let page = safe_parts(&parts);
         assert!(page.refused && page.html.is_empty(), "{parts:?}: {page:?}");
     }

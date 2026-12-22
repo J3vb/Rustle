@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use html5ever::Attribute;
 use markup5ever_rcdom::{Handle, NodeData, RcDom};
 
+use super::print_media::{applies_to, mask_values, matches_media};
 use super::rule_budget::RuleBudget;
 
 const FIRST_CHILD: &str = ":first-child";
@@ -301,7 +302,7 @@ fn prune_for(dom: &RcDom, medium: &str, budget: &RuleBudget) -> Resolved {
             let (first, last) = bounds[&(name.ns.clone(), name.local.clone())];
             let attrs = attrs.borrow();
             let in_svg = &*name.ns == "http://www.w3.org/2000/svg";
-            if attr(&attrs, "hidden").is_some() || super::is_banned(&name.local, in_svg) {
+            if super::is_banned(&name.local, in_svg) {
                 return false;
             }
             let mut keys = Element::from(["*".to_string(), str::to_ascii_lowercase(&name.local)]);
@@ -497,7 +498,8 @@ impl PrintRules {
             Some((_, Value::Test(value))) => Some(value),
             _ => None,
         };
-        if chosen(NoBox) == Some(true) {
+        // `hidden` is the browser's own `display:none`: any display of the mail's own beats it.
+        if chosen(NoBox).unwrap_or_else(|| attr(attrs, "hidden").is_some()) {
             return None;
         }
         // Font-size percentages and em use the inherited size. Other em lengths
@@ -691,69 +693,6 @@ fn sized_by_default(tag: &str) -> bool {
     )
 }
 
-fn matches_media(query: &str, medium: &str) -> bool {
-    query.split(',').map(str::trim_ascii).any(|s| s.eq_ignore_ascii_case(medium) || s.eq_ignore_ascii_case("all"))
-}
-
-fn applies_to(attrs: &[Attribute], medium: &str) -> bool {
-    attrs.iter().all(|a| match &*a.name.local {
-        "type" => a.value.trim_ascii().eq_ignore_ascii_case("text/css"),
-        "media" => matches_media(&a.value, medium),
-        "title" | "disabled" | "scoped" => false,
-        _ => true,
-    })
-}
-
-/// Keep punctuation inside quoted text, attribute selectors and functions out of the rule parser.
-/// Preserve a simple :not() argument only when it cannot contain any rule delimiters.
-fn mask_values(css: &str) -> String {
-    let css = super::normalize_css_for_scan(css);
-    let mut result = String::with_capacity(css.len());
-    let mut chars = css.chars();
-    let mut quote = None;
-    let mut depth = 0;
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            let _ = chars.next();
-            result.push('?');
-        } else if let Some(q) = quote {
-            if c == q || matches!(c, '\r' | '\n' | '\x0c') {
-                quote = None;
-            }
-        } else if matches!(c, '"' | '\'') {
-            quote = Some(c);
-            result.push('?');
-        } else if c == '('
-            && depth == 0
-            && result.get(result.len().saturating_sub(4)..).is_some_and(|s| s.eq_ignore_ascii_case(":not"))
-            && let Some(arg) = simple_argument(chars.as_str())
-        {
-            result.push('(');
-            result.push_str(arg.trim_ascii());
-            result.push(')');
-            chars = chars.as_str()[arg.len() + 1..].chars();
-        } else if matches!(c, '(' | '[') {
-            depth += 1;
-            result.push('?');
-        } else if depth > 0 {
-            if matches!(c, ')' | ']') {
-                depth -= 1;
-            }
-        } else {
-            result.push(c);
-        }
-    }
-    result
-}
-
-fn simple_argument(tail: &str) -> Option<&str> {
-    let (arg, _) = tail.split_once(')')?;
-    arg.trim_ascii()
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'#' | b':' | b'_' | b'-' | b'*'))
-        .then_some(arg)
-}
-
 fn length(value: &str) -> Option<f64> {
     let number = value.trim_end_matches(|c: char| c.is_ascii_alphabetic());
     let unit = &value[number.len()..];
@@ -771,7 +710,7 @@ fn tiny_attribute(attrs: &[Attribute], name: &str) -> bool {
     attr(attrs, name).is_some_and(|s| super::is_tiny_css_length(&s.trim_ascii().to_ascii_lowercase()))
 }
 
-fn pixels(value: &str) -> Option<f64> {
+pub(super) fn pixels(value: &str) -> Option<f64> {
     let zero = length(value) == Some(0.0) || percentage(value) == Some(0.0);
     if zero || matches!(value, "initial" | "unset" | "revert") {
         return Some(0.0);

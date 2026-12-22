@@ -166,6 +166,19 @@ pub fn schedule_restart(exe: PathBuf, version: String) {
     *PENDING_RESTART.lock().unwrap_or_else(|e| e.into_inner()) = Some((exe, version));
 }
 
+/// The quit for the restart was called off (or cannot happen): a later quit must not start
+/// Rustle again.
+pub fn cancel_restart() {
+    if PENDING_RESTART.lock().unwrap_or_else(|e| e.into_inner()).take().is_some() {
+        info!("restart for the update called off, it starts with the next launch");
+    }
+}
+
+#[cfg(test)]
+pub fn restart_is_pending() -> bool {
+    PENDING_RESTART.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+}
+
 /// Release the single-instance lock and spawn the updated executable if a restart was scheduled.
 pub fn run_pending_restart() {
     let Some((exe, version)) = PENDING_RESTART.lock().unwrap_or_else(|e| e.into_inner()).take() else {

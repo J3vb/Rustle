@@ -128,8 +128,9 @@ impl MailView {
                         crate::scan::not_checked_note(checked)
                     )),
                     Err(e) => {
-                        tracing::warn!(error = %e, "could not open attachment");
-                        Status::Error(format!("Attachment: {e}"))
+                        let kind = crate::attachments::failure_for_log(&e);
+                        tracing::warn!(kind, "could not open attachment");
+                        Status::Error(format!("Attachment: {e:#}"))
                     }
                 };
                 cx.notify();

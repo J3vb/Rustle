@@ -334,3 +334,43 @@ fn a_notice_reveals_the_message_without_confirming_unsubscribe(cx: &mut TestAppC
         .any(|(id, _, window)| *id == message && window.debug_bounds("body").is_some());
     assert!(visible);
 }
+
+/// Q42: a clicked notice must not put another mail behind a question that is on screen.
+#[gpui::test]
+fn a_notice_leaves_the_link_warning_and_the_delete_question_alone(cx: &mut TestAppContext) {
+    for delete_question in [false, true] {
+        let store = store_with_mail();
+        let account = store.list_accounts().unwrap()[0].id;
+        cx.update(crate::notify::identify);
+        let (view, rec, cx) = open_with(cx, store.clone());
+        cx.update(|window, cx| crate::notify::open_on_click(window, &view, cx));
+        cx.simulate_keystrokes("down");
+        if delete_question {
+            // No Trash folder: every delete asks first.
+            cx.simulate_keystrokes("delete");
+        } else {
+            view.update(cx, |v, _| {
+                v.link_warning = Some(crate::view::safe_link::LinkWarning {
+                    url: "https://evil.example/".into(),
+                    check: rustle_protocol::safelink::check("https://evil.example/", &["www.bank.be".into()]),
+                });
+            });
+        }
+        cx.run_until_parked();
+        let open = view.read_with(cx, |v, _| v.state.selected().map(|m| m.id));
+
+        let mail = deliver_new(&store, 31, "Bart", "Quote");
+        rec.events.try_send(Event::NewMail { account, mail: vec![mail] }).unwrap();
+        cx.run_until_parked();
+        let tag = cx.shown_system_notifications().last().unwrap().tag.clone();
+        cx.simulate_system_notification_response(gpui::SystemNotificationResponse { tag, action_id: None });
+        cx.run_until_parked();
+
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.state.selected().map(|m| m.id), open, "delete question: {delete_question}");
+            assert_eq!(v.readers.len(), 1, "the new mail opens in its own window");
+            assert_eq!(v.link_warning.is_some(), !delete_question);
+            assert_eq!(v.state.delete_question().is_some(), delete_question);
+        });
+    }
+}
