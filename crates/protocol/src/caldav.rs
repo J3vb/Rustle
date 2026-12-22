@@ -625,8 +625,7 @@ fn parse_rows(
 ) -> Result<Vec<DavResponse>, ProtocolError> {
     let strict = required.is_some();
     let incomplete = required.unwrap_or(incomplete_calendar);
-    let opts = roxmltree::ParsingOptions { nodes_limit: MAX_DAV_XML_NODES, ..Default::default() };
-    let doc = roxmltree::Document::parse_with_options(xml, opts)
+    let doc = crate::bounded_xml::read(xml, MAX_DAV_XML_NODES)
         .map_err(|e| ProtocolError::Http(format!("bad server reply: {e}")))?;
     let is = |n: &roxmltree::Node, ns: &str, name: &str| {
         n.is_element() && n.tag_name().name() == name && n.tag_name().namespace() == Some(ns)
