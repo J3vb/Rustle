@@ -85,6 +85,7 @@ mod link_hover;
 mod list;
 mod mail_actions;
 mod menu;
+mod menu_look;
 mod reading_pane;
 mod reminders;
 mod rules_host;

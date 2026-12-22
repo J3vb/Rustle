@@ -3,7 +3,8 @@
 use super::*;
 use crate::view::actions::Shape;
 
-const ALL: [&str; 11] = [
+const ALL: [&str; 12] = [
+    "save-file",
     "reply",
     "reply-all",
     "forward",
@@ -31,6 +32,7 @@ fn open_at(cx: &mut TestAppContext, width: f32) -> (Entity<MailView>, crate::lin
 
 fn with_words(cx: &mut VisualTestContext) -> Vec<&'static str> {
     let words = [
+        "save-file-words",
         "reply-words",
         "reply-all-words",
         "forward-words",
@@ -69,7 +71,7 @@ fn in_a_wide_window_every_button_shows_its_icon_and_its_words(cx: &mut TestAppCo
     let (view, _rec, cx) = open_at(cx, 2000.);
     view.read_with(cx, |v, _| assert_eq!(v.action_shape, Shape::Words(3)));
     assert_eq!(drawn(cx, &ALL), ALL);
-    assert_eq!(with_words(cx).len(), 11);
+    assert_eq!(with_words(cx).len(), 12);
     assert!(cx.debug_bounds("more-actions").is_none());
     assert_one_line(cx, "message-actions", &ALL);
 
@@ -102,8 +104,8 @@ fn in_a_narrower_window_the_words_go_group_by_group_and_nothing_wraps(cx: &mut T
                 let words = with_words(cx);
                 let expected: &[&str] = match worded {
                     3 => &ALL,
-                    2 => &["reply", "reply-all", "forward", "archive", "spam", "snooze", "move", "delete"],
-                    1 => &["reply", "reply-all", "forward"],
+                    2 => &["save-file", "reply", "reply-all", "forward", "archive", "spam", "snooze", "move", "delete"],
+                    1 => &["save-file", "reply", "reply-all", "forward"],
                     _ => &[],
                 };
                 assert_eq!(words.len(), expected.len(), "at {width}: {words:?}");
@@ -112,7 +114,11 @@ fn in_a_narrower_window_the_words_go_group_by_group_and_nothing_wraps(cx: &mut T
                 }
             }
             Shape::Folded => {
-                assert_one_line(cx, "message-actions", &["reply", "reply-all", "forward", "delete", "more-actions"]);
+                assert_one_line(
+                    cx,
+                    "message-actions",
+                    &["save-file", "reply", "reply-all", "forward", "delete", "more-actions"],
+                );
                 assert!(with_words(cx).is_empty());
                 assert!(
                     drawn(cx, &["toggle-read", "toggle-flag", "copy-text", "archive", "spam", "snooze", "move"])
@@ -252,7 +258,7 @@ fn in_a_tiny_window_the_folded_row_wraps_and_no_button_is_out_of_reach(cx: &mut 
     let row = cx.debug_bounds("message-actions").expect("row drawn");
     assert!(f32::from(row.size.width) < 179., "the pane is narrower than the folded row: {row:?}");
     let mut tops = Vec::new();
-    for name in ["reply", "reply-all", "forward", "delete", "more-actions"] {
+    for name in ["save-file", "reply", "reply-all", "forward", "delete", "more-actions"] {
         let b = cx.debug_bounds(name).unwrap_or_else(|| panic!("{name} not drawn"));
         assert!(b.left() >= row.left() && b.right() <= row.right(), "{name} is whole: {b:?} in {row:?}");
         assert!(b.right() <= pane.right());
@@ -319,13 +325,13 @@ fn a_click_takes_the_tip_away(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_row_is_not_built_when_it_is_not_on_screen(cx: &mut TestAppContext) {
     let (view, _rec, cx) = open_at(cx, 1400.);
-    assert_eq!(view.read_with(cx, |v, _| v.action_row.len()), 3);
+    assert_eq!(view.read_with(cx, |v, _| v.action_row.len()), 4);
     cx.simulate_keystrokes("ctrl-2");
     cx.run_until_parked();
     assert!(view.read_with(cx, |v, _| v.action_row.is_empty()), "nothing to build on the calendar screen");
     cx.simulate_keystrokes("ctrl-1");
     cx.run_until_parked();
-    assert_eq!(view.read_with(cx, |v, _| v.action_row.len()), 3);
+    assert_eq!(view.read_with(cx, |v, _| v.action_row.len()), 4);
 }
 
 /// Review: a button that went away under the mouse kept its tip for when it came back.

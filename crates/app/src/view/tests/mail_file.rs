@@ -137,3 +137,20 @@ fn saved_file_status_is_visible_in_a_separate_reader(cx: &mut TestAppContext) {
     let label = format!("reader-status-{status}");
     assert!(height(own, Box::leak(label.into_boxed_str())) > 0.);
 }
+
+/// Jeroen: saving a mail was only in the right-click menu and nobody found it.
+#[gpui::test]
+fn the_button_above_a_mail_saves_it_as_a_file(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    open_first_with_body(&view, cx, RAW_WITH_ATTACHMENT);
+    click(cx, "save-file");
+    assert!(cx.did_prompt_for_new_path());
+    let target = dir.path().join("button.eml");
+    cx.simulate_new_path_selection({
+        let target = target.clone();
+        move |_| Some(target)
+    });
+    cx.run_until_parked();
+    assert_eq!(std::fs::read(&target).unwrap(), RAW_WITH_ATTACHMENT);
+}
