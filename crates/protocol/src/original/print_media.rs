@@ -10,9 +10,10 @@ use super::print_rules::pixels;
 const WIDE_SCREEN: f64 = 800.0;
 
 /// `print`, `screen` or `all`, and `min-width` conditions a wide window meets. Every other
-/// query is not followed: what it hides stays on the page.
-pub(super) fn matches_media(query: &str, medium: &str) -> bool {
-    query.split(',').any(|one| matches_query(&one.trim_ascii().to_ascii_lowercase(), medium))
+/// query is not followed: what it hides stays on the page. No query at all is every medium.
+pub(crate) fn matches_media(query: &str, medium: &str) -> bool {
+    query.trim_ascii().is_empty()
+        || query.split(',').any(|one| matches_query(&one.trim_ascii().to_ascii_lowercase(), medium))
 }
 
 fn matches_query(query: &str, medium: &str) -> bool {
@@ -67,6 +68,8 @@ pub(super) fn mask_values(css: &str) -> String {
     let mut depth = 0;
     while let Some(c) = chars.next() {
         if c == '\\' {
+            // An escape is digits and one space here: that is how the reader above writes it.
+            chars = chars.as_str().trim_start_matches(|c: char| c.is_ascii_hexdigit()).chars();
             let _ = chars.next();
             result.push('?');
         } else if let Some(q) = quote {

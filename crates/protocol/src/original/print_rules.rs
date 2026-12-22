@@ -223,9 +223,17 @@ struct Rule {
     specificity: Specificity,
     order: usize,
     declarations: Declarations,
+    /// How long the selector is as written: a check of it costs by its length.
+    written: usize,
 }
 
 impl Rule {
+    /// What one check may cost at this depth. An ordinary selector without ancestors counts as one.
+    fn cost(&self, depth: usize) -> usize {
+        let above: usize = self.ancestors.iter().map(Vec::len).sum();
+        (1 + self.written / 16).saturating_mul(1 + above * depth)
+    }
+
     fn matches(&self, keys: &Element, ancestors: &[Element]) -> bool {
         if !self.target.matches(keys) || self.parents.len() > ancestors.len() {
             return false;
@@ -457,7 +465,8 @@ impl PrintRules {
         }
         let Some(target) = parents.pop() else { return };
         let key = target.required.last().cloned().unwrap_or_else(|| "*".to_string());
-        let rule = Rule { target, parents, ancestors, specificity, order: self.order, declarations };
+        let written = selector.len();
+        let rule = Rule { target, parents, ancestors, specificity, order: self.order, declarations, written };
         self.rules.entry(key).or_default().push(rule);
     }
 
@@ -484,7 +493,7 @@ impl PrintRules {
             }
         };
         for rule in keys.iter().filter_map(|key| self.rules.get(key)).flatten() {
-            if !self.budget.spend(1 + rule.ancestors.len() * ancestors.len()) {
+            if !self.budget.spend(rule.cost(ancestors.len())) {
                 break;
             }
             if rule.matches(keys, ancestors) && self.budget.spend(PROPERTIES) {

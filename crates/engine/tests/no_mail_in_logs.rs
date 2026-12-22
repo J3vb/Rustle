@@ -27,6 +27,8 @@ const REPLY_TEXT: &str = "Replytextmarker4417";
 const RECIPIENT: &str = "otherperson@example.net";
 /// A folder the user made: its name can be as private as a subject.
 const OWN_FOLDER: &str = "Lawyerfolder6203";
+/// A picked file that is gone by the time the mail is sent.
+const PICKED_FILE: &str = "Diagnosis8815.pdf";
 
 fn wait_for(handle: &EngineHandle, what: &str, mut found: impl FnMut(&Event) -> bool) {
     let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
@@ -101,6 +103,12 @@ fn mail_content_never_reaches_the_logs() {
     handle.send(Command::Move { messages: vec![other], to: inbox.id });
     wait_for(&handle, "mail moved", |e| matches!(e, Event::Relocated { .. }));
 
+    let with_file = OutgoingDraft { files: vec![PICKED_FILE.into()], ..draft.clone() };
+    handle.send(Command::Send { account: id, draft: with_file.clone(), source: None });
+    wait_for(&handle, "the refusal", |e| matches!(e, Event::SendFailed { error, .. } if error.contains(PICKED_FILE)));
+    handle.send(Command::SaveDraftOnServer { account: id, draft: Box::new(with_file), token: "copy".into() });
+    wait_for(&handle, "the draft copy failing", |e| matches!(e, Event::DraftCopyFailed));
+
     handle.send(Command::Send { account: id, draft, source: None });
     wait_for(&handle, "message sent", |e| matches!(e, Event::MessageSent { .. }));
     assert_eq!(server.sent().len(), 1);
@@ -118,6 +126,7 @@ fn mail_content_never_reaches_the_logs() {
             ("reply text", REPLY_TEXT),
             ("recipient", RECIPIENT),
             ("own folder name", OWN_FOLDER),
+            ("picked file name", PICKED_FILE),
         ] {
             assert!(!line.contains(marker), "a {} line from {} holds the mail's {name}", entry.level, entry.target);
         }

@@ -93,3 +93,13 @@ fn two_quotes_or_a_comment_cannot_swallow_a_recipient() {
         assert!(is_address(to), "{to}");
     }
 }
+
+#[test]
+fn stray_quotes_cannot_hide_a_bare_address_in_a_name() {
+    let send = |to: &str| to_draft(&Seed::default(), &Typed { to: to.into(), ..Default::default() });
+    // The two quotes make one name of it: the mail went to b@x.org only.
+    assert!(send("Jan 24\" a@x.org, Piet 12\" <b@x.org>").is_err());
+    assert!(send("Jan 24\" a@x.org; Piet 12\" <b@x.org>").is_err());
+    let quoted = "\"a@x.org, Piet\" <b@x.org>";
+    assert_eq!(send(quoted).unwrap().to, [quoted], "a name in quotes may look like an address");
+}

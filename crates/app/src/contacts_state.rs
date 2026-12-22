@@ -124,8 +124,10 @@ impl ContactsState {
                 return None;
             }
         }
-        // The card is new or has a new identity: follow the addresses.
-        only(&|p: &Person| old.emails.iter().all(|e| p.emails.contains(e)))
+        // The card is new or has a new identity: follow the addresses. When a card is gone, a
+        // person with another name at the same address (a family, a shop) is somebody else.
+        let had_card = !old.sources.is_empty() || old.own.is_some();
+        only(&|p: &Person| old.emails.iter().all(|e| p.emails.contains(e)) && (!had_card || p.name == old.name))
     }
 
     fn clamp(&mut self) {
@@ -302,6 +304,23 @@ pub(crate) mod tests {
             .unwrap();
         store.upsert_contact(acc, "c2", "e", "Bob Peeters", &["bob@example.org".into()]).unwrap();
         store
+    }
+
+    #[test]
+    fn a_deleted_card_does_not_hand_the_selection_to_a_namesake_address() {
+        // Ann and Tom share one address. With Ann's card gone only Tom has it.
+        let store = store_with_people();
+        let acc = store.list_accounts().unwrap()[0].id;
+        store.upsert_contact(acc, "ann-home", "e", "Ann Home", &["home@example.org".into()]).unwrap();
+        store.upsert_contact(acc, "tom", "e", "Tom Home", &["home@example.org".into()]).unwrap();
+        let mut s = ContactsState::new(store.clone());
+        s.set_query("Ann Home");
+        assert_eq!(s.selected().unwrap().name, "Ann Home");
+        s.set_query("home@example.org");
+        s.selected = s.shown.iter().position(|p| p.name == "Ann Home");
+        store.delete_contacts(acc, &["ann-home".into()]).unwrap();
+        s.reload();
+        assert_eq!(s.selected().map(|p| p.name.clone()), None, "Enter would write to Tom");
     }
 
     #[test]

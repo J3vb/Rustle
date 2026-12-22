@@ -2,7 +2,9 @@
 
 use std::time::{Duration, Instant};
 
-use super::{Message, MessageBody, PartKind, attachment_list, from_lines, html_lines, invite_in, plain_lines};
+use super::{
+    Message, MessageBody, PartKind, Pictures, attachment_list, from_lines, html_lines, invite_in, plain_lines,
+};
 
 /// A mail can hold any number of HTML parts, each read within its own limits. When reading
 /// them has taken this long, the parts that are left are not read.
@@ -71,10 +73,11 @@ pub(super) fn read(msg: &Message<'_>) -> (MessageBody, Option<Vec<String>>) {
         if plain.iter().any(|line| !line.is_blank() && !super::text::is_decoration(&line.text())) {
             // Check each CID once in document order, just as the reader loads it.
             let mut seen = std::collections::HashSet::new();
-            let images = cids.iter().filter(|cid| seen.insert(*cid)).filter_map(|cid| {
-                super::inline_image_in_capped(msg, cid, super::MAX_INLINE_IMAGE_BYTES)
-                    .map(|(_, bytes)| (cid.as_str(), bytes))
-            });
+            let pictures = Pictures::of(msg);
+            let images = cids
+                .iter()
+                .filter(|cid| seen.insert(*cid))
+                .filter_map(|cid| pictures.get(cid).map(|(_, bytes)| (cid.as_str(), bytes)));
             has_html = crate::original::readable_cids(images).next().is_some();
             if !has_html {
                 lines = plain;

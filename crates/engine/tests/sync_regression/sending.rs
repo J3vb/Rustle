@@ -594,6 +594,26 @@ fn a_copy_cut_off_by_closing_reaches_sent_at_the_next_start() {
     assert_eq!(s.server.sent().len(), 1, "the mail itself is not sent again");
 }
 
+/// A large copy can take longer to upload than closing waits. The mail that was replied to
+/// lost its answered mark then, and nothing set it later.
+#[tokio::test(start_paused = true)]
+async fn the_answered_mark_does_not_wait_for_the_copy_in_sent() {
+    let s = setup();
+    let uid = s.server.deliver("INBOX", "Question", "anna@example.be", 100);
+    s.sync().await;
+    let original = s.first_inbox_message();
+    let mut reply = draft("anna@example.be");
+    reply.replying_to = Some(original.id);
+    s.server.stall_next_append();
+    let pool = s.pool();
+    let sending = pool.send(s.account.id, reply);
+    assert!(tokio::time::timeout(Duration::from_secs(5), sending).await.is_err(), "the copy is still on its way");
+    assert_eq!(s.server.sent().len(), 1);
+    assert!(s.server.uids("Sent").is_empty());
+    assert!(s.server.flags("INBOX", uid).unwrap().answered);
+    assert!(s.store.message_flags(original.id).unwrap().answered);
+}
+
 /// Review D2: a server that could not take the copy was never asked again.
 #[test]
 fn a_copy_the_server_would_not_take_is_tried_again() {

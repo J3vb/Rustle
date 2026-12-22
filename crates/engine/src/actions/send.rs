@@ -34,9 +34,11 @@ pub(crate) async fn read_files(
     for path in paths {
         let filename =
             path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "attachment".into());
-        let meta = tokio::fs::metadata(path)
-            .await
-            .map_err(|e| EngineError::Invalid(format!("Could not read {filename}: {e}")))?;
+        let unreadable = |e: std::io::Error| {
+            warn!(kind = ?e.kind(), "could not read a picked file");
+            EngineError::Invalid(format!("Could not read {filename}: {e}"))
+        };
+        let meta = tokio::fs::metadata(path).await.map_err(unreadable)?;
         if meta.len() > remaining as u64 {
             let over = (max_bytes - remaining) as u64 + meta.len();
             return Err(EngineError::Invalid(format!(
@@ -44,15 +46,10 @@ pub(crate) async fn read_files(
                 over.div_ceil(1_048_576)
             )));
         }
-        let file = tokio::fs::File::open(path)
-            .await
-            .map_err(|e| EngineError::Invalid(format!("Could not read {filename}: {e}")))?;
+        let file = tokio::fs::File::open(path).await.map_err(unreadable)?;
         let mut data = Vec::with_capacity((meta.len() as usize).min(remaining));
         let limit = (remaining as u64).saturating_add(1);
-        file.take(limit)
-            .read_to_end(&mut data)
-            .await
-            .map_err(|e| EngineError::Invalid(format!("Could not read {filename}: {e}")))?;
+        file.take(limit).read_to_end(&mut data).await.map_err(unreadable)?;
         if data.len() > remaining {
             let over = (max_bytes - remaining).saturating_add(data.len());
             return Err(EngineError::Invalid(format!(
@@ -175,6 +172,14 @@ impl SessionPool {
             let provider_saves = matches!(acc.config.provider, Provider::Gmail | Provider::Microsoft);
             let waiting = gone_out((!provider_saves).then_some(raw.as_slice()));
             // From here on nothing is an error any more: the mail went out.
+            // The mark goes first: a large copy can take longer than closing or locking waits,
+            // and only the copy is tried again later.
+            if let Some(original) = draft.replying_to
+                && let Err(e) =
+                    self.set_flags(original, FlagChange { answered: Some(true), ..Default::default() }).await
+            {
+                warn!(error = %e, "could not mark the original as answered");
+            }
             let mut saved_copy = false;
             if !provider_saves {
                 let noted = match self.append_to_sent(account, &raw, false).await {
@@ -191,13 +196,6 @@ impl SessionPool {
                 if let Some(Err(e)) = noted {
                     warn!(error = %e, "could not update the waiting copy");
                 }
-            }
-
-            if let Some(original) = draft.replying_to
-                && let Err(e) =
-                    self.set_flags(original, FlagChange { answered: Some(true), ..Default::default() }).await
-            {
-                warn!(error = %e, "could not mark the original as answered");
             }
             let copy_failed = !provider_saves && !saved_copy;
             Ok(SendReport { saved_copy, copy_failed })

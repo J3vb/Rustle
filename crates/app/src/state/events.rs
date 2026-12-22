@@ -212,7 +212,10 @@ impl MailState {
                 // Its name or servers may have changed with it.
                 self.reload();
             }
-            Event::AccountRemoved { .. } => {
+            Event::AccountRemoved { account } => {
+                if self.rule_card().is_some_and(|(of, _)| of == *account) {
+                    self.close_rule_card();
+                }
                 self.status = Status::Ok("Account removed".into());
                 self.reload();
             }

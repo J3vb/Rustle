@@ -6,7 +6,7 @@
 //! that out of the page. The converter gets a page without styles, without cells that span,
 //! without bold in bold in bold a hundred deep and without addresses of many kilobytes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use html5ever::{Attribute, QualName};
@@ -135,13 +135,16 @@ struct Compound {
     id: Option<String>,
     classes: Vec<String>,
     attributes: Vec<(String, Option<String>)>,
+    /// How long it is as written: a check of it costs by its length.
+    written: usize,
 }
 
 /// What a selector can ask of one element in the page.
 struct Keys {
     tag: String,
     id: Option<String>,
-    classes: Vec<String>,
+    classes: HashSet<String>,
+    attributes: usize,
     node: Handle,
 }
 
@@ -154,12 +157,18 @@ impl Keys {
             tag: str::to_ascii_lowercase(&name.local),
             id: value("id"),
             classes: value("class").map(|c| c.split_whitespace().map(str::to_string).collect()).unwrap_or_default(),
+            attributes: attrs.len(),
             node: node.clone(),
         })
     }
 }
 
 impl Compound {
+    /// What one check against this element may cost. An ordinary selector counts as one.
+    fn cost(&self, keys: &Keys) -> usize {
+        1 + self.written / 16 + self.attributes.len() * keys.attributes / 8
+    }
+
     fn fits(&self, keys: &Keys) -> bool {
         self.tag.as_ref().is_none_or(|tag| *tag == keys.tag)
             && self.id.as_ref().is_none_or(|id| keys.id.as_ref() == Some(id))
@@ -258,6 +267,7 @@ fn selector(text: &str) -> Option<(Compound, Vec<(bool, Compound)>)> {
         if rest.len() == start {
             return None;
         }
+        compound.written = start - rest.len();
         parts.push((direct, compound));
         let after = rest.trim_start();
         direct = after.starts_with('>');
@@ -300,7 +310,12 @@ impl Rules {
         // selector (which then no longer reads, as in a browser).
         let mut open: Vec<u8> = Vec::new();
         let (mut start, mut block, mut at) = (0usize, 0usize, 0usize);
+        // Whether what is being read starts with an `@`. `None` as long as it is only white space.
+        let mut at_rule: Option<bool> = None;
         while at < bytes.len() {
+            if at_rule.is_none() && !bytes[at].is_ascii_whitespace() {
+                at_rule = Some(bytes[at] == b'@');
+            }
             let next = past_quiet(bytes, at);
             if next > at {
                 at = next;
@@ -319,15 +334,11 @@ impl Rules {
                         if let (Some(prelude), Some(body)) = (css.get(start..block - 1), css.get(block..at)) {
                             self.add(prelude, body);
                         }
-                        start = at + 1;
+                        (start, at_rule) = (at + 1, None);
                     }
                 }
                 // `@import ...;` ends at its `;`. In front of a rule a `;` is part of its selector.
-                b';' if open.is_empty()
-                    && css.get(start..at).is_some_and(|before| before.trim_start().starts_with('@')) =>
-                {
-                    start = at + 1;
-                }
+                b';' if open.is_empty() && at_rule == Some(true) => (start, at_rule) = (at + 1, None),
                 _ => {}
             }
             at += 1;
@@ -381,12 +392,12 @@ impl Rules {
         candidates.sort_unstable();
         candidates.dedup();
         for index in candidates {
-            self.work += 1;
+            let rule = &self.rules[index];
+            self.work += rule.target.cost(keys);
             if self.work > MAX_WORK {
                 tracing::warn!("too many style rules against too many elements: the rest of the sheet is ignored");
                 break;
             }
-            let rule = &self.rules[index];
             let (fits, work) = fits(rule, keys, path);
             self.work += work;
             if fits {
@@ -416,7 +427,7 @@ fn fits(rule: &Rule, keys: &Keys, path: &[Keys]) -> (bool, usize) {
         for at in 0..highest {
             let placed = if *direct { ends[at + 1] } else { true };
             if placed {
-                work += 1;
+                work += compound.cost(&path[at]);
                 if compound.fits(&path[at]) {
                     next[at] = true;
                     found = Some(at);
@@ -469,6 +480,13 @@ fn floor_boundary(text: &str, mut at: usize) -> usize {
     at
 }
 
+/// A sheet for paper or for a phone (`<style media="print">`) says nothing about this view.
+fn is_for_a_screen(style: &Handle) -> bool {
+    let NodeData::Element { attrs, .. } = &style.data else { return false };
+    let attrs = attrs.borrow();
+    attrs.iter().find(|a| &*a.name.local == "media").is_none_or(|a| crate::original::matches_media(&a.value, "screen"))
+}
+
 fn tag_of(node: &Handle) -> Option<&str> {
     match &node.data {
         NodeData::Element { name, .. } => Some(&*name.local),
@@ -515,7 +533,7 @@ pub(super) fn for_text(dom: &RcDom) -> usize {
     let mut todo = vec![dom.document.clone()];
     let mut css = 0;
     while let Some(node) = todo.pop() {
-        if tag_of(&node) == Some("style") && css < MAX_CSS {
+        if tag_of(&node) == Some("style") && css < MAX_CSS && is_for_a_screen(&node) {
             let text: String = node
                 .children
                 .borrow()

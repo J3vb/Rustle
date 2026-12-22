@@ -14,7 +14,7 @@
 //! goes to another, hides its site behind an `@`, goes to a bare IP address on the
 //! internet, or uses look-alike letters.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 
 use rustle_domain::{MessageBody, ScamSign};
@@ -409,7 +409,8 @@ fn link_signs(body: &MessageBody) -> Vec<ScamSign> {
     // Link address → the texts shown for it, in the order they come.
     let mut links: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     let mut order: Vec<&str> = Vec::new();
-    let mut empty_text_hosts: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut empty_text_hosts: HashSet<String> = HashSet::new();
+    let mut known: HashSet<(&str, String)> = HashSet::new();
     for line in &body.lines {
         // A link's text can be split over styled spans ("bank." + bold "com"): spans next
         // to each other with the same link are one text. Two links apart stay two texts.
@@ -450,7 +451,7 @@ fn link_signs(body: &MessageBody) -> Vec<ScamSign> {
                 order.push(url);
             }
             let texts = links.entry(url).or_default();
-            if !trimmed.is_empty() && !texts.contains(&text) {
+            if !trimmed.is_empty() && known.insert((url, text.clone())) {
                 texts.push(text);
             }
         }
@@ -463,7 +464,7 @@ fn link_signs(body: &MessageBody) -> Vec<ScamSign> {
 /// Adds the signs of links that only the mail's own page has (a picture button with a
 /// `data:` picture, an image map `<area>`), which the text view leaves out. `links` is
 /// the page's link address → shown texts. Signs already in `signs` are not added twice.
-pub(crate) fn add_page_link_signs(signs: &mut Vec<ScamSign>, links: &std::collections::HashMap<String, Vec<String>>) {
+pub(crate) fn add_page_link_signs(signs: &mut Vec<ScamSign>, links: &HashMap<String, Vec<String>>) {
     let mut page: Vec<(&str, &[String])> = links.iter().map(|(url, texts)| (url.as_str(), texts.as_slice())).collect();
     page.sort_unstable_by_key(|(url, _)| *url);
     page.truncate(MAX_LINKS);

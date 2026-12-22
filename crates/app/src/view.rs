@@ -871,6 +871,7 @@ impl Render for MailView {
         if let Some(handle) = self.pending_focus.take() {
             window.focus(&handle, cx);
         }
+        self.focus_close_question(window, cx);
         self.use_colours(window, cx);
         // Pictures first: their checks decide what the web view may show.
         self.sync_page_pictures();
@@ -908,7 +909,6 @@ impl Render for MailView {
             .key_context(self.key_context())
             .on_action(cx.listener(Self::answer_delete_yes))
             .on_action(cx.listener(Self::answer_delete_no))
-            .on_action(cx.listener(|this, _: &KeepRustleOpen, _, cx| this.answer_close_question(false, cx)))
             .track_focus(&self.focus)
             .on_mouse_move(cx.listener(|view, _, _, cx| view.mouse_seen(cx)))
             .on_scroll(cx.listener(|view, _, _, cx| view.mouse_seen(cx)))

@@ -862,6 +862,10 @@ async fn a_decline_a_read_only_calendar_refuses_is_not_tried_again() {
 
 /// A decline that was mailed in an earlier run, as the store holds it then.
 fn delivered_decline(s: &Setup, uid: &str, answered_at: i64) -> rustle_domain::OutboxId {
+    delivered_decline_as(s, uid, &answer_key(uid), answered_at)
+}
+
+fn delivered_decline_as(s: &Setup, uid: &str, key: &str, answered_at: i64) -> rustle_domain::OutboxId {
     use rustle_calendar::{Answer, Person, read_invite, reply_ics};
     use rustle_domain::{CalendarPart, OutgoingDraft};
 
@@ -876,7 +880,7 @@ fn delivered_decline(s: &Setup, uid: &str, answered_at: i64) -> rustle_domain::O
     };
     let choice = rustle_storage::InviteAnswer { answer: "declined".into(), sequence: request.sequence, answered_at };
     let calendar = Some((invite.as_str(), "me@example.org"));
-    let id = s.store.queue_invite_reply(s.account.id, &draft, &answer_key(uid), &choice, calendar).unwrap().unwrap();
+    let id = s.store.queue_invite_reply(s.account.id, &draft, key, &choice, calendar).unwrap().unwrap();
     assert!(s.store.outbox_claim(id).unwrap());
     s.store.outbox_sent(id).unwrap();
     id
@@ -918,5 +922,43 @@ async fn a_decline_that_keeps_failing_says_so_once_and_stops_after_a_week() {
         let waiting = s.store.delivered_calendar_replies().unwrap();
         assert_eq!(waiting.is_empty(), old, "a week after the answer the retries stop: {waiting:?}");
         assert_eq!(s.server.calendar_writes(), 0);
+    }
+}
+
+/// 0.3.2 saved an answer without the organizer in its key. A decline from then that still
+/// waits for the calendar must not undo an accept given after the update.
+#[tokio::test]
+async fn a_decline_from_before_the_update_does_not_undo_a_later_accept() {
+    use rustle_engine::calendar::event_url;
+
+    for accepted_later in [true, false] {
+        let s = setup();
+        let account = s.account.id;
+        let uid = "changed-my-mind";
+        let url = event_url(WORK, uid);
+        let stored = invite(uid).replace("METHOD:REQUEST\r\n", "");
+        s.server.serve_calendars(HOME);
+        s.server.add_calendar(WORK, "Work");
+        s.server.put_event(WORK, &url, &stored);
+        s.sync_at(1000).await.unwrap();
+        let now = chrono::Utc::now().timestamp();
+        delivered_decline_as(&s, uid, uid, now - 60);
+        if accepted_later {
+            s.store.set_invite_answer(account, &answer_key(uid), 0, "accepted", now).unwrap();
+        }
+
+        let handle = calendar_engine(&s);
+        handle.send(Command::SyncAccount(account));
+        while !matches!(next_event(&handle).await, Event::CalendarSynced { .. }) {}
+        for _ in 0..500 {
+            if s.store.delivered_calendar_replies().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        handle.shutdown();
+        assert!(s.store.delivered_calendar_replies().unwrap().is_empty(), "the old decline is settled");
+        let declined = s.server.event_file(WORK, &url).unwrap().contains("PARTSTAT=DECLINED");
+        assert_eq!(declined, !accepted_later);
     }
 }

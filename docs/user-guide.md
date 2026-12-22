@@ -86,7 +86,7 @@ Type a search you use often (for example `from:bank has:attachment`), then click
 
 ## The buttons above a mail
 
-Above an open mail sits one row of buttons, each with an icon, in three groups: answer (**Reply**, **Reply all**, **Forward**), mark (**Mark read**, **Flag**, **Copy text**) and file (**Archive**, **Spam**, **Move to…**, **Delete**). The row always stays on one line. When the reading pane gets narrow the words go and the icons stay, first in the mark group, then in the file group, then in the answer group. In a very narrow pane only Reply, Reply all, Forward and Delete stay, and **⋯** (More) opens a menu with all the rest. Hold the mouse over a button to see its name and its key. The flag is orange on a flagged mail. With several mails selected the row has the buttons that work on all of them.
+Above an open mail sits one row of buttons, each with an icon, in groups: **Save to file**, answer (**Reply**, **Reply all**, **Forward**), mark (**Mark read**, **Flag**, **Copy text**) and file (**Archive**, **Spam**, **Move to…**, **Delete**). The row always stays on one line. When the reading pane gets narrow the words go and the icons stay, first in the mark group, then in the file group, then in the answer group. In a very narrow pane only Save to file, Reply, Reply all, Forward and Delete stay, and **⋯** (More) opens a menu with all the rest. Hold the mouse over a button to see its name and its key. The flag is orange on a flagged mail. With several mails selected the row has the buttons that work on all of them.
 
 ## Mail rules
 
@@ -120,7 +120,7 @@ The **B**, **I**, **U** and **• List** buttons sit above the text you write. M
 
 When you press Send the message goes into the Outbox and the screen is free again at once. Rustle sends it in the background. If the mail server cannot be reached (no internet, server down) the message stays in the Outbox and Rustle tries again by itself: after 30 seconds, then 1, 2 and 5 minutes, then every 15 minutes, and right away when a sync works again. This also goes on after you close and open Rustle. The **Outbox** button at the top only shows when something waits; it lists each message with the reason, and **Send now**, **Change** (opens it as a draft again) and **Delete**. A message the server refuses for good (for example an address that does not exist) is not tried again: change or delete it. A message that waits for a new sign-in is sent as soon as you have signed in. If you close Rustle while a message is going out, it gets up to 10 seconds to finish.
 
-**Mail that was not sent** and will not go by itself (refused, needs a new sign-in, or stopped by an update) turns the **Outbox** button red, and a card bottom right says so, with **Open Outbox** and **Later**.
+**Mail that was not sent** and will not go by itself (refused, needs a new sign-in, or stopped by an update) turns the **Outbox** button red, and a card bottom right says so, with **Open Outbox** and **Later**. If you are writing a message, that goes on in its own window.
 
 **Closing with mail waiting** (Send later, the Undo time, or a message waiting for its next try): Rustle lists it and asks **Keep Rustle open** or **Close anyway**. It goes out when Rustle runs again. Closing to the tray does not ask, because Rustle keeps running. When Rustle locks itself, the unlock screen says how many messages wait.
 
@@ -249,7 +249,7 @@ Mail from a mailing list (a newsletter, a shop) shows a small bar: **Unsubscribe
 
 ## Pictures from the web
 
-A sender can see that you opened a message when it loads pictures from the web, so Rustle waits. **Show pictures** loads them for that message; **Always show from …** also does it for all later mail from that sender. Pictures sent inside the mail always show. You can change this under Settings. Mail in Junk always asks first.
+A sender can see that you opened a message when it loads pictures from the web, so Rustle waits. **Show pictures** loads them for that message; **Always show from …** also does it for all later mail from that sender, when your mail server confirms that the mail really comes from them. If it can't, Rustle keeps asking. Pictures sent inside the mail always show. You can change this under Settings. Mail in Junk always asks first.
 
 ## Bcc
 
@@ -265,7 +265,7 @@ If you change the incoming mail server while a forward is waiting to upload, reo
 
 ## Account settings
 
-Click the small wheel behind an account's name. There you can change **Your name** (press **Save name**; it is shown in front of your address in mail you send), the signature and the send-as addresses. For an account with its own servers (not Gmail, Outlook or a known provider) the incoming and outgoing server and port are there too: change them, type your password and press **Sign in again**. Rustle only keeps the new servers when signing in there works.
+Click the small wheel behind an account's name. There you can change **Your name** (press **Save name**; it is shown in front of your address in mail you send), the signature and the send-as addresses. **Colour** has ten colours for the account's name in the folder list and in All inboxes; a click changes it right away. For an account with its own servers (not Gmail, Outlook or a known provider) the incoming and outgoing server and port are there too: change them, type your password and press **Sign in again**. Rustle only keeps the new servers when signing in there works.
 
 If you change the incoming IMAP server or port, Rustle asks you to confirm first. The change clears cached mail and permanently removes local snoozes. Rustle downloads the mail again. Move rules remain paused until you choose their destination folders on the new server. If a folder deletion was interrupted, sync the account first so Rustle can try to recover the folder.
 
@@ -331,7 +331,7 @@ A delete **for good** (inside Trash, or in an account without a Trash folder) fi
 
 **Rustle cannot open your mail**: when the mail cannot be opened at start (disk full, damaged file, a newer Rustle used it), a window says why and what to do, with **Open log folder** and **Try again**. Nothing is deleted.
 
-**More than one address** in To, Cc or Bcc: they are also listed under the field, each with a cross to remove it. The line is red when a reply or a mail link filled them in. Check it: a long list can hide an address in the field itself.
+**More than one address** in To, Cc or Bcc: they are also listed under the field, each with a cross to remove it. The line is red when they were filled in before you typed anything: by a reply, a mail link, a contact group, or because you opened a saved draft or took a message back. Check it: a long list can hide an address in the field itself. **Reply all** fills in several by design, so there it is not red.
 
 When something goes wrong (a server says no, a sign-in ran out, a file would not save), the status bar at the bottom says so in red. It stays there while other accounts keep syncing. Every problem is also kept in a list: click **⚠** in the status bar to see the recent ones with their time, and **Clear** to empty it.
 

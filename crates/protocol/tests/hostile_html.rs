@@ -177,3 +177,112 @@ fn spaces_and_line_ends_a_style_asks_to_keep_are_kept() {
     assert!(text.contains("if x:\n    go()"), "{text:?}");
     assert!(text.contains("a   b") && text.contains("c d"), "{text:?}");
 }
+
+// The mails below come from the second look on 22 Dec 2026: what the first fixes left open.
+
+#[test]
+fn a_class_word_said_half_a_million_times_does_not_fill_the_memory() {
+    // Every `a` in the class was looked up again and brought its 5,000 rules along: 20 GB.
+    let html = format!(
+        "<style>{}.a{{display:none}}</style><p class=\"{}\">gone</p><p>shown</p>",
+        ".a,".repeat(5_000),
+        "a ".repeat(500_000)
+    );
+    assert_eq!(opened(mail(&html)).body.text.trim(), "shown");
+}
+
+#[test]
+fn a_style_sheet_of_spaces_and_semicolons_stays_quick() {
+    // At every `;` all the white space before it was read again.
+    let html = format!("<style>{}{}</style><p>hi</p>", " ".repeat(250_000), ";".repeat(250_000));
+    assert_eq!(opened(mail(&html)).body.text.trim(), "hi");
+}
+
+#[test]
+fn one_very_long_selector_counts_for_its_length() {
+    // One check of this rule is 120,000 checks of a class, and it counted as one.
+    let html =
+        format!("<style>.a{}.x{{display:none}}</style>{}", ".b".repeat(120_000), "<p class='a b'>x".repeat(20_000));
+    assert!(opened(mail(&html)).body.text.contains('x'));
+    // The same for a mail in parts and on paper, where another reader goes over the rules.
+    let paper = opened(two_parts(&html, "<p>second</p>"));
+    assert!(page_of(&paper).contains("second"));
+    let chain = format!("<style>{}.x{{display:none}}</style>{}", ".b>".repeat(80_000), "<p class='x'>x".repeat(20_000));
+    assert!(opened(two_parts(&chain, "<p>second</p>")).body.text.contains("second"));
+}
+
+#[test]
+fn a_style_that_says_content_a_hundred_thousand_times_stays_quick() {
+    let html = format!("<style>a{{{}</style><p>hi</p>", "content:".repeat(100_000));
+    assert_eq!(opened(mail(&html)).body.text.trim(), "hi");
+    let html = format!("<p style=\"{}\">hi</p>", "content:".repeat(100_000));
+    assert_eq!(opened(mail(&html)).body.text.trim(), "hi");
+}
+
+#[test]
+fn tens_of_thousands_of_different_pictures_stay_quick() {
+    let pictures: String = (0..60_000).map(|n| format!("<img src='https://example.org/{n:06}'>")).collect();
+    let opened = opened(two_parts(&format!("<p>Hi</p>{pictures}"), &format!("<p>second</p>{pictures}")));
+    assert_eq!(opened.original.expect("a page").pictures.len(), 60_000);
+}
+
+#[test]
+fn pictures_that_are_not_there_do_not_go_over_the_attachments_each_time() {
+    let line = "QUJD".repeat(19);
+    let data = format!("{line}\r\n").repeat(2_600);
+    let files: String = (0..20)
+        .map(|n| {
+            format!(
+                "--b1\r\nContent-Type: image/png; name=\"{n}.png\"\r\nContent-ID: <{n}@x>\r\n\
+                 Content-Transfer-Encoding: base64\r\n\r\n{data}\r\n"
+            )
+        })
+        .collect();
+    let pictures: String = (0..80_000).map(|n| format!("<img src='cid:no{n}'>")).collect();
+    let raw = format!(
+        "From: a@example.org\r\nTo: b@example.org\r\nSubject: x\r\nMIME-Version: 1.0\r\n\
+         Content-Type: multipart/related; boundary=\"b1\"\r\n\r\n\
+         --b1\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Hi</p><img src='cid:3@x'>{pictures}\r\n{files}--b1--\r\n"
+    );
+    let opened = opened(raw.into_bytes());
+    assert_eq!(opened.inline.len(), 1, "the picture that is there is still found");
+}
+
+#[test]
+fn a_link_that_names_sites_of_kilobytes_stays_quick() {
+    // Sixteen such names were kept as they were, so every next letter made the text of the
+    // link too long again.
+    let long = |n: usize| format!("https://{}x{n}.be ", "a.".repeat(4_000));
+    let sites: String = (0..16).map(long).collect();
+    let html = format!("<a href='https://example.org/'>{sites}{}</a>", "<i>x</i>".repeat(30_000));
+    assert!(opened(mail(&html)).body.text.contains("xxx"));
+}
+
+#[test]
+fn a_link_that_names_thousands_of_sites_stays_quick() {
+    let sites: String = (0..150_000).map(|n| format!("s{n}.be ")).collect();
+    let opened = opened(mail(&format!("<a href='https://example.org/'>{sites}</a>")));
+    assert_eq!(opened.original.expect("a page").links["https://example.org/"].len(), 1);
+    assert!(!opened.body.scam.is_empty(), "a link that names other sites is still a sign");
+}
+
+#[test]
+fn links_side_by_side_do_not_each_get_a_copy_of_all_the_text() {
+    // Inside 40 other links they share the text around them.
+    let around: String = (0..40).map(|n| format!("<a href='https://o{n}.example/'><table><tr><td>")).collect();
+    let inside: String = (0..20_000).map(|n| format!("<a href='https://example.org/{n}'>x</a>")).collect();
+    let html = format!("{around}www.bank.be {}{inside}", "word ".repeat(12_000));
+    let page = opened(mail(&html)).original.expect("a page");
+    let bytes: usize = page.links.values().flatten().map(String::len).sum();
+    assert!(bytes < 64 * 1024 * 1024, "{bytes} bytes of text for the links");
+    assert!(page.links["https://example.org/7"][0].contains("www.bank.be"), "the check still sees the site");
+}
+
+#[test]
+fn styles_for_paper_or_a_phone_hide_nothing_in_the_text() {
+    let html = "<style media=print>.a{display:none}</style><style media='only screen and (max-width:600px)'>.b{display:none}</style>\
+                <style media=''>.c{display:none}</style><style media='screen'>.d{display:none}</style>\
+                <p class=a>on screen</p><p class=b>on a PC</p><p class=c>three</p><p class=d>four</p>";
+    let text = opened(mail(html)).body.text;
+    assert_eq!(text.split_whitespace().collect::<Vec<_>>().join(" "), "on screen on a PC");
+}

@@ -21,7 +21,7 @@ fn queue(store: &Store, subject: &str) -> OutboxId {
 }
 
 /// A mail set to be sent in an hour.
-fn queue_later(store: &Store) -> OutboxId {
+pub(super) fn queue_later(store: &Store) -> OutboxId {
     let account = store.list_accounts().unwrap()[0].id;
     let mail = OutgoingDraft {
         to: vec!["anna@example.be".into()],
@@ -90,6 +90,45 @@ fn a_rule_that_gave_up_is_on_screen_once(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_card_of_a_rule_goes_with_its_account(cx: &mut TestAppContext) {
+    let store = store_with_mail_and_trash();
+    let other = preset(Provider::Custom, "work@example.com", "Work");
+    let other = store.insert_account(&other).unwrap();
+    let (view, rec, cx) = open_with(cx, store);
+    let (account, trash) = view.read_with(cx, |v, _| {
+        let tree = &v.state.accounts[0];
+        (tree.account.id, tree.folders.iter().find(|f| f.role == Some(FolderRole::Trash)).unwrap().id)
+    });
+    assert_ne!(account, other);
+    rec.events.try_send(Event::RuleFailed { account, trouble: RuleTrouble::GaveUp(trash) }).unwrap();
+    rec.events.try_send(Event::AccountRemoved { account: other }).unwrap();
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("rule-card").is_some(), "another account was removed");
+    rec.events.try_send(Event::AccountRemoved { account }).unwrap();
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("rule-card").is_none(), "its button would open the rules of an account that is gone");
+}
+
+#[gpui::test]
+fn a_long_line_on_a_card_keeps_clear_of_the_mail_page(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail_and_trash());
+    let account = view.read_with(cx, |v, _| v.state.accounts[0].account.id);
+    let long =
+        "A folder with a name that is so long that it needs far more than two rows on such a small card ".repeat(3);
+    let folder = view.read_with(cx, |v, _| v.state.store().upsert_folder(account, &long, Some("/"), None).unwrap());
+    view.update(cx, |v, _| v.state.reload());
+    rec.events.try_send(Event::RuleFailed { account, trouble: RuleTrouble::GaveUp(folder) }).unwrap();
+    cx.run_until_parked();
+    let card = cx.debug_bounds("rule-card").unwrap();
+    let room = view.read_with(cx, |v, _| {
+        let pane = if v.layout.show_activity { v.layout.activity_h + crate::view::HANDLE } else { 0. };
+        v.corner_card_room() + pane
+    });
+    let status_top = cx.update(|window, _| window.viewport_size().height) - px(crate::view::STATUS_BAR_H);
+    assert!(card.top() >= status_top - px(room), "the card {card:?} stays in its {room} pixels above {status_top:?}");
+}
+
+#[gpui::test]
 fn closing_with_mail_waiting_asks_first(cx: &mut TestAppContext) {
     let store = store_with_mail();
     queue_later(&store);
@@ -119,7 +158,7 @@ fn the_restart_for_an_update_does_not_ask_about_waiting_mail(cx: &mut TestAppCon
     queue_later(&store);
     let (view, _rec, cx) = open_with(cx, store);
     view.update(cx, |v, cx| {
-        v.installing.replaced = Some("rustle-new".into());
+        v.installing.replaced = Some(("rustle-new".into(), "9.9.9".into()));
         let ready = crate::state::Update::Ready { version: "9.9.9".into(), path: "download".into() };
         v.state.update = ready.clone();
         v.update_clicked(&ready, cx);

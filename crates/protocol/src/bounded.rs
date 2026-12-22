@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use html5ever::interface::{ElementFlags, NodeOrText, QuirksMode, TreeSink};
 use html5ever::serialize::{SerializeOpts, serialize};
 use html5ever::tendril::{StrTendril, TendrilSink};
+use html5ever::tokenizer::TokenizerOpts;
 use html5ever::tree_builder::TreeBuilderOpts;
 use html5ever::{Attribute, ParseOpts, QualName, parse_document};
 use markup5ever_rcdom::{Handle, Node, NodeData, RcDom, SerializableHandle};
@@ -111,6 +112,9 @@ struct Limited<S: TreeSink> {
     /// A node and how deep it is: the last parent and the last child that were added to.
     /// Forgotten as soon as anything moves.
     known: RefCell<Known<S::Handle>>,
+    /// Elements that were not put inside a `<template>`. The reader still works on what is
+    /// in them, and a tree that is let go takes itself apart: then the reader trips over it.
+    left_out: RefCell<Vec<S::Handle>>,
 }
 
 impl<S: TreeSink> Limited<S>
@@ -148,8 +152,8 @@ where
         if self.stopped() {
             return false;
         }
-        let Some(depth) = self.depth_of(parent) else { return false };
-        if depth >= MAX_DEPTH {
+        let depth = self.depth_of(parent);
+        if depth.is_some_and(|depth| depth >= MAX_DEPTH) {
             self.counters.cut.set(Some(Cut::Depth));
             return false;
         }
@@ -163,9 +167,13 @@ where
                 self.counters.cut.set(Some(Cut::Nodes));
                 return false;
             }
+            let Some(depth) = depth else {
+                self.left_out.borrow_mut().push(node.clone());
+                return false;
+            };
             *self.known.borrow_mut() = [Some((parent.clone(), depth)), Some((node.clone(), depth + 1))];
         }
-        true
+        depth.is_some()
     }
 }
 
@@ -351,11 +359,19 @@ where
     counters
         .attribute_limit
         .set(html.len().saturating_mul(ATTRIBUTE_BYTES_FACTOR).saturating_add(ATTRIBUTE_BYTES_ROOM));
+    // The reader takes the mark for the start of a file (U+FEFF) off every piece it is given.
+    // Newsletters use it as an invisible space, so only the first one of the mail goes.
+    let html = html.strip_prefix('\u{FEFF}').unwrap_or(html);
     let opts = ParseOpts {
+        tokenizer: TokenizerOpts { discard_bom: false, ..Default::default() },
         tree_builder: TreeBuilderOpts { scripting_enabled: false, ..Default::default() },
-        ..Default::default()
     };
-    let limited = Limited { inner: sink, counters: counters.clone(), known: RefCell::new([None, None]) };
+    let limited = Limited {
+        inner: sink,
+        counters: counters.clone(),
+        known: RefCell::new([None, None]),
+        left_out: RefCell::default(),
+    };
     let mut parser = parse_document(limited, opts);
     let started = Instant::now();
     let mut rest = html;
@@ -548,6 +564,41 @@ mod tests {
             }
             todo.extend(node.children.borrow().iter().cloned());
         }
+    }
+
+    #[test]
+    fn misnested_tags_inside_a_template_do_not_crash() {
+        let html = "<p>Start</p><template><a><address><form><h1><table><a></template><p>End</p>";
+        assert!(html_of(&dom(html)).unwrap().contains("<p>Start</p>"));
+        assert!(html2text_reads(html));
+        // The same for a lot of other tag soup, the same soup on every run.
+        let tags = [
+            "a", "address", "b", "button", "caption", "div", "form", "h1", "i", "li", "nobr", "option", "p", "select",
+            "svg", "table", "tbody", "td", "template", "tr",
+        ];
+        let mut seed = 0x2545_f491u32;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as usize % n
+        };
+        for _ in 0..20_000 {
+            let mut html = String::from("<template>");
+            for _ in 0..12 {
+                let slash = if next(4) == 0 { "/" } else { "" };
+                html.push_str(&format!("<{slash}{}>", tags[next(tags.len())]));
+                if next(5) == 0 {
+                    html.push('x');
+                }
+            }
+            let read = std::panic::catch_unwind(|| (html_of(&dom(&html)).is_some(), html2text_reads(&html)));
+            assert!(read.is_ok(), "{html}");
+        }
+    }
+
+    fn html2text_reads(html: &str) -> bool {
+        !dom_for_text(html).document.children.borrow().is_empty()
     }
 
     #[test]

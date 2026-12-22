@@ -9,9 +9,11 @@ use rustle_domain::{Address, AttachmentInfo, BodyLine, MessageBody, OutgoingAtta
 mod body;
 mod file;
 mod html;
+mod pictures;
 mod text;
 pub use file::{AttachmentSource, eml_as_text, every_file_part, shown_name};
 use html::html_lines;
+use pictures::Pictures;
 use text::{plain_lines, tidy};
 
 /// Parse a full message. Never fails: unreadable input gives the raw bytes as text.
@@ -93,6 +95,7 @@ fn opened(raw: &[u8], preview_limit: usize) -> OpenedMail {
     let mut seen_srcs: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut alias_counts: HashMap<String, usize> = HashMap::new();
     let mut inline_total = 0usize;
+    let mut pictures: Option<Pictures<'_>> = None;
     let mut collect_inline = |src: &str, inline: &mut Vec<_>| {
         let Some(canon) = canonical_cid(src) else { return };
         if !seen_srcs.insert(src.to_string()) {
@@ -102,7 +105,7 @@ fn opened(raw: &[u8], preview_limit: usize) -> OpenedMail {
         if *count >= MAX_ALIASES_PER_CID {
             return;
         }
-        if let Some((mime, data)) = inline_image_in_capped(&msg, &canon, MAX_INLINE_IMAGE_BYTES)
+        if let Some((mime, data)) = pictures.get_or_insert_with(|| Pictures::of(&msg)).get(&canon)
             && inline_total.saturating_add(data.len()) <= MAX_INLINE_TOTAL_BYTES
         {
             inline_total += data.len();
@@ -376,32 +379,7 @@ pub fn inline_image(raw: &[u8], cid: &str) -> Option<(String, Vec<u8>)> {
         let t = cid.trim();
         t.strip_prefix('<').and_then(|s| s.strip_suffix('>')).unwrap_or(t).trim().to_ascii_lowercase()
     });
-    inline_image_in_capped(&MessageParser::default().parse(raw)?, &canon, MAX_INLINE_IMAGE_BYTES)
-}
-
-fn inline_image_in_capped(msg: &Message<'_>, want_lower: &str, max_bytes: usize) -> Option<(String, Vec<u8>)> {
-    if want_lower.is_empty() {
-        return None;
-    }
-    let parts = msg.html_body().chain(msg.attachments());
-    for part in parts {
-        let mime = mime_of(&part);
-        if !mime.starts_with("image/") || part.decoded_len() > max_bytes {
-            continue;
-        }
-        let matched = part.content_id().is_some_and(|c| {
-            let t = c.trim();
-            let inner = t.strip_prefix('<').and_then(|s| s.strip_suffix('>')).unwrap_or(t).trim();
-            inner.eq_ignore_ascii_case(want_lower)
-        });
-        if matched {
-            let bytes = part.decoded().into_owned();
-            if bytes.len() <= max_bytes {
-                return Some((mime, bytes));
-            }
-        }
-    }
-    None
+    Pictures::of(&MessageParser::default().parse(raw)?).get(&canon)
 }
 
 fn is_web_link(url: &str) -> bool {
