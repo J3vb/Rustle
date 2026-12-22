@@ -106,6 +106,9 @@ pub(crate) fn insert_outbox(
 ) -> Result<OutboxId> {
     let json = |e: serde_json::Error| StoreError::Corrupt { column: "outbox.draft", value: e.to_string() };
     let send_at = draft.send_at.unwrap_or(0).max(0);
+    if let (Some(written_in), Some(source)) = (draft.local_draft, source) {
+        crate::sent_leftovers::remember_sent_draft(conn, written_in, source)?;
+    }
     let draft = serde_json::to_string(draft).map_err(json)?;
     let source = source.map(serde_json::to_string).transpose().map_err(json)?;
     conn.execute(
@@ -427,7 +430,14 @@ impl Store {
 
     /// The mail server has the message: it leaves the outbox.
     pub fn outbox_sent(&self, id: OutboxId) -> Result<()> {
-        self.durable(|conn| {
+        self.outbox_sent_keeping(id, None).map(|_| ())
+    }
+
+    /// [`Self::outbox_sent`], keeping `copy` to be put in Sent, in the same step: there is
+    /// no moment at which the mail is gone from here and not yet written down for Sent.
+    /// Gives the id of the waiting copy (see [`Self::sent_copy`]).
+    pub fn outbox_sent_keeping(&self, id: OutboxId, copy: Option<&[u8]>) -> Result<Option<i64>> {
+        let kept = self.durable(|conn| {
             let tx = crate::durable_write_tx(conn)?;
             tx.execute(
                 "INSERT INTO invite_answers
@@ -442,12 +452,20 @@ impl Store {
                  WHERE invite_answers.sequence <= excluded.sequence",
                 [id.0],
             )?;
+            let mut kept = None;
+            if let Some(raw) = copy {
+                let added = tx.execute(
+                    "INSERT INTO sent_copies (account_id, raw) SELECT account_id, ?2 FROM outbox WHERE id = ?1",
+                    params![id.0, raw],
+                )?;
+                kept = (added == 1).then(|| tx.last_insert_rowid());
+            }
             tx.execute("DELETE FROM outbox WHERE id = ?1", [id.0])?;
             tx.commit()?;
-            Ok(())
+            Ok(kept)
         })?;
         debug!(outbox = id.0, "message left the outbox");
-        Ok(())
+        Ok(kept)
     }
 
     /// A try failed. `state` says what happens next; `next_try_at` counts for `Waiting`.

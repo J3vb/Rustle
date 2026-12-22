@@ -9,10 +9,7 @@ use std::sync::{Arc, PoisonError};
 use futures::future::BoxFuture;
 use rustle_accounts::CredentialSource;
 use rustle_domain::folder_label;
-use rustle_domain::{
-    AccountId, FolderId, FolderRole, MessageId, MessageLocation, OutgoingAttachment, OutgoingDraft, Provider,
-    ServerConfig,
-};
+use rustle_domain::{AccountId, FolderId, FolderRole, MessageId, MessageLocation, ServerConfig};
 use rustle_storage::Store;
 use tokio::sync::Mutex;
 use tracing::{Instrument, debug, info, info_span, warn};
@@ -23,6 +20,9 @@ use crate::backend::{MailBackend, MailSession};
 mod flags;
 pub(crate) mod folders;
 mod rule_moves;
+mod send;
+pub(crate) use send::read_files;
+pub use send::{MAX_ATTACHMENTS, SendReport};
 
 use flags::FlagQueue;
 pub use flags::{BulkFlagReport, FlagChange, StartedBulkFlags, StartedFlags};
@@ -552,16 +552,6 @@ impl SessionPool {
     }
 }
 
-/// What happened after a message went out.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SendReport {
-    /// A copy was put in the Sent folder by Rustle (Gmail and Outlook do this themselves).
-    pub saved_copy: bool,
-    /// Rustle had to save the copy and could not (or found no Sent folder): the mail went
-    /// out, but there is no copy of it in Sent.
-    pub copy_failed: bool,
-}
-
 /// Most providers (Gmail, Outlook, Telenet) refuse mail over about 25 MB, and
 /// attachments grow by a third when encoded, so stop well before that.
 pub use rustle_protocol::imap::MAX_MESSAGE;
@@ -572,202 +562,6 @@ fn too_big(bytes: usize) -> EngineError {
         bytes.div_ceil(1_048_576),
         MAX_MESSAGE / 1_048_576
     ))
-}
-
-pub const MAX_ATTACHMENTS: usize = 18 * 1_048_576;
-
-/// Read the files picked in the compose screen without ever reading more than `max_bytes`
-/// total into memory.
-pub(crate) async fn read_files(
-    paths: &[std::path::PathBuf],
-    max_bytes: usize,
-) -> Result<Vec<OutgoingAttachment>, EngineError> {
-    use tokio::io::AsyncReadExt;
-    let mut out = Vec::new();
-    let mut remaining = max_bytes;
-    for path in paths {
-        let filename =
-            path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "attachment".into());
-        let meta = tokio::fs::metadata(path)
-            .await
-            .map_err(|e| EngineError::Invalid(format!("Could not read {filename}: {e}")))?;
-        if meta.len() > remaining as u64 {
-            let over = (max_bytes - remaining) as u64 + meta.len();
-            return Err(EngineError::Invalid(format!(
-                "The attachments are {} MB together. Most mail servers take at most 25 MB.",
-                over.div_ceil(1_048_576)
-            )));
-        }
-        let file = tokio::fs::File::open(path)
-            .await
-            .map_err(|e| EngineError::Invalid(format!("Could not read {filename}: {e}")))?;
-        let mut data = Vec::with_capacity((meta.len() as usize).min(remaining));
-        let limit = (remaining as u64).saturating_add(1);
-        file.take(limit)
-            .read_to_end(&mut data)
-            .await
-            .map_err(|e| EngineError::Invalid(format!("Could not read {filename}: {e}")))?;
-        if data.len() > remaining {
-            let over = (max_bytes - remaining).saturating_add(data.len());
-            return Err(EngineError::Invalid(format!(
-                "The attachments are {} MB together. Most mail servers take at most 25 MB.",
-                over.div_ceil(1_048_576)
-            )));
-        }
-        remaining -= data.len();
-        let mime = rustle_protocol::mime::mime_for_name(&filename).to_string();
-        out.push(OutgoingAttachment { filename, mime, data });
-    }
-    Ok(out)
-}
-
-impl SessionPool {
-    /// Validate the addresses and attachments before accepting the message.
-    pub async fn check_outgoing(&self, account: AccountId, draft: &OutgoingDraft) -> Result<(), EngineError> {
-        self.prepare_outgoing(account, draft).await.map(|_| ())
-    }
-
-    /// Take a bounded copy before acknowledging the send. A scheduled message
-    /// and every retry use these bytes even if a file or the original mail moves.
-    pub(crate) async fn prepare_outgoing(
-        &self,
-        account: AccountId,
-        draft: &OutgoingDraft,
-    ) -> Result<Vec<OutgoingAttachment>, EngineError> {
-        let acc = self.store.get_account(account)?;
-        rustle_protocol::smtp::compose(&acc.config.display_name, &acc.config.email, draft, &[])
-            .map_err(|e| EngineError::Invalid(e.to_string().replace("smtp: ", "")))?;
-        let mut attachments = match draft.attachments_from {
-            Some(src) => {
-                match self.fetch_body(src).await {
-                    Ok(()) => {}
-                    Err(EngineError::Store(rustle_storage::StoreError::NotFound(_))) => {
-                        return Err(EngineError::Invalid(
-                            "The original message whose attachments were forwarded was deleted.".into(),
-                        ));
-                    }
-                    Err(EngineError::Server(msg)) if msg.contains("no longer on the server") => {
-                        return Err(EngineError::Invalid(
-                            "The original message whose attachments were forwarded is no longer on the server.".into(),
-                        ));
-                    }
-                    Err(e) => return Err(e),
-                }
-                let Some(raw) = self.store.get_body(src)? else {
-                    return Err(EngineError::Invalid(
-                        "The original message whose attachments were forwarded is no longer available.".into(),
-                    ));
-                };
-                let parts = rustle_protocol::mime::all_attachments(&raw);
-                if parts.is_empty() {
-                    return Err(EngineError::Invalid("The original attachments could not be read.".into()));
-                }
-                parts
-            }
-            None => Vec::new(),
-        };
-        let saved = self.store.draft_attachments(&draft.saved_attachments)?;
-        let existing: usize = attachments.iter().chain(&saved).map(|a| a.data.len()).sum();
-        if existing > MAX_ATTACHMENTS {
-            return Err(EngineError::Invalid(format!(
-                "The attachments are {} MB together. Most mail servers take at most 25 MB.",
-                existing.div_ceil(1_048_576)
-            )));
-        }
-        let files = read_files(&draft.files, MAX_ATTACHMENTS - existing).await?;
-        attachments.extend(rustle_domain::merge_attachments(saved, files, &draft.file_placements));
-        Ok(attachments)
-    }
-
-    /// Send a message, keep a copy in Sent, and mark the original as answered.
-    pub async fn send(&self, account: AccountId, draft: OutgoingDraft) -> Result<SendReport, EngineError> {
-        self.send_then(account, draft, || {}).await
-    }
-
-    /// [`Self::send`], with `gone_out` called the moment the mail server has taken the
-    /// message. The copy in Sent and the answered mark come after that and can wait for a
-    /// connection that is in use; whoever keeps track of the message must not wait with them.
-    pub async fn send_then(
-        &self,
-        account: AccountId,
-        draft: OutgoingDraft,
-        gone_out: impl FnOnce() + Send,
-    ) -> Result<SendReport, EngineError> {
-        let attachments = self.prepare_outgoing(account, &draft).await?;
-        self.send_prepared(account, draft, attachments, gone_out).await
-    }
-
-    pub(crate) async fn send_prepared(
-        &self,
-        account: AccountId,
-        draft: OutgoingDraft,
-        attachments: Vec<OutgoingAttachment>,
-        gone_out: impl FnOnce() + Send,
-    ) -> Result<SendReport, EngineError> {
-        let span = info_span!("send", %account, to = draft.to.len(), cc = draft.cc.len(), bcc = draft.bcc.len());
-        async {
-            let acc = self.store.get_account(account)?;
-            let composed =
-                rustle_protocol::smtp::compose(&acc.config.display_name, &acc.config.email, &draft, &attachments)
-                    .map_err(|e| EngineError::Invalid(e.to_string().replace("smtp: ", "")))?;
-            let (message, raw) = (composed.message, composed.sent_copy);
-            let creds = self.credentials.credentials(&acc).await?;
-            if let Err(e) = self.backend.send(&acc, &creds, message).await {
-                if e.is_auth() {
-                    self.credentials.invalidate(account);
-                }
-                return Err(e);
-            }
-            info!(bytes = raw.len(), attachments = attachments.len(), "message sent");
-            gone_out();
-
-            let provider_saves = matches!(acc.config.provider, Provider::Gmail | Provider::Microsoft);
-            // From here on nothing is an error any more: the mail went out.
-            let sent_folder = self
-                .store
-                .list_folders(account)
-                .unwrap_or_else(|e| {
-                    warn!(error = %e, "sent, but the folders could not be read; no copy saved");
-                    Vec::new()
-                })
-                .into_iter()
-                .find(|f| f.role == Some(FolderRole::Sent))
-                .map(|f| f.path);
-            let saved_copy = match (provider_saves, sent_folder) {
-                (false, Some(path)) => {
-                    let result = self
-                        .run_once(account, |s| {
-                            let (path, raw) = (path.clone(), raw.clone());
-                            Box::pin(async move { s.append(&path, &raw, &["\\Seen"]).await })
-                        })
-                        .await;
-                    match result {
-                        Ok(()) => true,
-                        Err(e) => {
-                            warn!(error = %e, "sent, but could not save a copy in Sent");
-                            false
-                        }
-                    }
-                }
-                (false, None) => {
-                    warn!("no Sent folder found; no copy saved");
-                    false
-                }
-                (true, _) => false,
-            };
-
-            if let Some(original) = draft.replying_to
-                && let Err(e) =
-                    self.set_flags(original, FlagChange { answered: Some(true), ..Default::default() }).await
-            {
-                warn!(error = %e, "could not mark the original as answered");
-            }
-            let copy_failed = !provider_saves && !saved_copy;
-            Ok(SendReport { saved_copy, copy_failed })
-        }
-        .instrument(span)
-        .await
-    }
 }
 
 /// Where a delete or move goes on the server.

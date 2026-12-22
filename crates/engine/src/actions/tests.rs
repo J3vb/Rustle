@@ -1,6 +1,7 @@
 //! Unit tests for the session pool that need its private parts.
 
 use super::*;
+use rustle_domain::Provider;
 
 /// Review finding: a sync that ran across a new sign-in (or removal, or closing)
 /// put its old connection back, and the next sync used it.
