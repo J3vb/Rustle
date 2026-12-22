@@ -987,4 +987,6 @@ pub const MIGRATIONS: &[&str] = &[
     "#,
     // 64: Preserve a recoverable event file while another calendar could still hold a moved copy.
     include_str!("migrations/calendar_pending_removals.sql"),
+    // 65: What is left to do after Send survives closing and locking.
+    include_str!("migrations/sent_leftovers.sql"),
 ];

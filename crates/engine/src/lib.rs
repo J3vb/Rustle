@@ -130,7 +130,9 @@ impl EngineError {
             || matches!(
                 self,
                 EngineError::Accounts(
-                    AccountsError::MissingSecret { .. } | AccountsError::OAuth(OAuthError::Expired(_))
+                    AccountsError::MissingSecret { .. }
+                        | AccountsError::ServersChanged
+                        | AccountsError::OAuth(OAuthError::Expired(_))
                 )
             )
     }
