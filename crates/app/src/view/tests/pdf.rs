@@ -57,7 +57,10 @@ fn pdf_pages_are_small_and_side_by_side(cx: &mut TestAppContext) {
 fn a_click_on_a_page_shows_it_big_and_esc_closes_it(cx: &mut TestAppContext) {
     let (view, cx, id) = open_pdf_mail(cx);
     click(cx, "pdf-0-page-1");
-    assert_eq!(view.read_with(cx, |v, _| v.pdf_big), Some(pdf_big::PdfBig { message: id, attachment: 0, page: 1 }));
+    assert_eq!(
+        view.read_with(cx, |v, _| v.pdf_big),
+        Some(pdf_big::PdfBig { message: id, attachment: 0, page: 1, zoom: Default::default() })
+    );
     let page = cx.debug_bounds("pdf-big-page").expect("the page is drawn big");
     assert_eq!(f32::from(page.size.width), PDF_PAGE_W + 2.);
     assert!(page.size.height > page.size.width, "an upright page at its full size: {page:?}");
@@ -261,6 +264,74 @@ fn in_a_narrow_window_the_big_page_is_made_to_fit(cx: &mut TestAppContext) {
     }
 }
 
+fn wheel_over_page(cx: &mut VisualTestContext, control: bool, shift: bool, lines: (f32, f32)) {
+    let all = cx.debug_bounds("pdf-big").unwrap();
+    cx.simulate_event(gpui::ScrollEvent {
+        position: all.center(),
+        delta: gpui::ScrollDelta::Lines(gpui::point(lines.0, lines.1)),
+        modifiers: gpui::Modifiers { control, shift, ..Default::default() },
+        ..Default::default()
+    });
+    cx.run_until_parked();
+}
+
+fn page_bounds(cx: &mut VisualTestContext) -> gpui::Bounds<gpui::Pixels> {
+    cx.debug_bounds("pdf-big-page").expect("the big page is drawn")
+}
+
+/// The width of the picture, without the border around it.
+fn page_width(cx: &mut VisualTestContext) -> f32 {
+    f32::from(page_bounds(cx).size.width) - 2.
+}
+
+/// Jeroen: with the PDF open in the app, scrolling should also zoom it.
+#[gpui::test]
+fn ctrl_and_the_wheel_zoom_the_big_page(cx: &mut TestAppContext) {
+    let (view, cx, _) = open_pdf_mail(cx);
+    click(cx, "pdf-0-page-0");
+    let full = page_width(cx);
+    let top = page_bounds(cx).top();
+
+    wheel_over_page(cx, true, false, (0., 3.));
+    assert!((page_width(cx) - full * 1.1).abs() < 1., "one notch up is one step bigger");
+    wheel_over_page(cx, true, false, (0., -3.));
+    wheel_over_page(cx, true, false, (0., -3.));
+    assert!((page_width(cx) - full * 0.9).abs() < 1.);
+    cx.simulate_keystrokes("ctrl-0");
+    assert_eq!(page_width(cx), full);
+
+    wheel_over_page(cx, false, false, (0., -3.));
+    assert_eq!(page_width(cx), full, "the wheel alone does not zoom");
+    assert!(page_bounds(cx).top() < top, "it scrolls");
+
+    cx.simulate_keystrokes("ctrl-= ctrl-+");
+    assert!((page_width(cx) - full * 1.2).abs() < 1., "the keys zoom too");
+    view.read_with(cx, |v, _| assert_eq!(v.zoom.percent(), 100, "the mail under it is left alone"));
+    click(cx, "pdf-big-next");
+    assert!((page_width(cx) - full * 1.2).abs() < 1., "the next page keeps the zoom");
+    assert_eq!(page_bounds(cx).top(), top, "and starts at its top");
+    cx.simulate_keystrokes("escape");
+    click(cx, "pdf-0-page-0");
+    assert_eq!(page_width(cx), full, "opened again, it is back to normal");
+}
+
+#[gpui::test]
+fn a_page_zoomed_wider_than_the_window_can_be_scrolled_sideways(cx: &mut TestAppContext) {
+    let (_view, cx, _) = open_pdf_mail(cx);
+    click(cx, "pdf-0-page-0");
+    for _ in 0..20 {
+        cx.simulate_keystrokes("ctrl-=");
+    }
+    let all = cx.debug_bounds("pdf-big").unwrap();
+    assert!(page_bounds(cx).size.width > all.size.width, "wider than the window");
+
+    // Shift and the wheel arrive from Windows as a sideways scroll.
+    wheel_over_page(cx, false, true, (1000., 0.));
+    assert_eq!(page_bounds(cx).left(), all.left() + px(16.), "the left edge can be reached");
+    wheel_over_page(cx, false, true, (-1000., 0.));
+    assert_eq!(page_bounds(cx).right(), all.right() - px(16.), "and the right edge");
+}
+
 /// Found by CI on Windows, where Rustle draws its own title bar: the strip that
 /// moves the window lay over the Previous and Close buttons of the big page.
 #[gpui::test]
@@ -276,7 +347,10 @@ fn the_big_page_buttons_work_under_rustles_own_title_bar(cx: &mut TestAppContext
     let all = cx.debug_bounds("pdf-big").unwrap();
     assert!(all.top() >= bar.bottom(), "the big page starts under the top row: {all:?}");
     click(cx, "pdf-big-previous");
-    assert_eq!(view.read_with(cx, |v, _| v.pdf_big), Some(pdf_big::PdfBig { message: id, attachment: 0, page: 0 }));
+    assert_eq!(
+        view.read_with(cx, |v, _| v.pdf_big),
+        Some(pdf_big::PdfBig { message: id, attachment: 0, page: 0, zoom: Default::default() })
+    );
     click(cx, "pdf-big-close");
     assert_eq!(view.read_with(cx, |v, _| v.pdf_big), None);
 }
