@@ -18,6 +18,7 @@ use tracing::{info, warn};
 use zeroize::Zeroizing;
 
 use crate::account_form::button;
+use crate::icons::{Icon, icon};
 use crate::input::TextInput;
 use crate::theme::{Theme, scaled};
 
@@ -208,6 +209,8 @@ pub struct UnlockView {
     confirm_quit: bool,
     /// A line under the text, such as what a lock could not keep.
     note: Option<SharedString>,
+    /// "1 mail waits until you unlock".
+    mail_waits: Option<SharedString>,
     /// Why unlocking takes a moment (the old engine is still finishing).
     waiting: Option<SharedString>,
 }
@@ -235,6 +238,7 @@ impl UnlockView {
             confirm_fresh: false,
             confirm_quit: false,
             note: None,
+            mail_waits: None,
             waiting: None,
         }
     }
@@ -243,6 +247,11 @@ impl UnlockView {
     pub fn set_waiting(&mut self, waiting: Option<&'static str>, cx: &mut Context<Self>) {
         self.waiting = waiting.map(Into::into);
         cx.notify();
+    }
+
+    pub fn with_mail_waiting(mut self, line: Option<String>) -> Self {
+        self.mail_waits = line.map(Into::into);
+        self
     }
 
     pub fn with_note(mut self, note: Option<String>) -> Self {
@@ -394,6 +403,24 @@ impl Render for UnlockView {
                     .child(div().font_weight(FontWeight::SEMIBOLD).text_color(Theme::bright()).child(title))
                     .child(div().child(text))
                     .children(self.recovery_note(cx))
+                    .when_some(self.mail_waits.clone(), |d, line| {
+                        d.child(
+                            div()
+                                .debug_selector(|| "unlock-mail-waits".into())
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .px_2()
+                                .py_1()
+                                .rounded(px(4.))
+                                .border_1()
+                                .border_color(Theme::scam_border())
+                                .bg(Theme::scam_bg())
+                                .text_color(Theme::scam_text())
+                                .child(icon(Icon::Warning, 14., Theme::error()))
+                                .child(div().flex_1().min_w_0().child(line)),
+                        )
+                    })
                     .when_some(self.waiting.clone(), |d, waiting| {
                         d.child(
                             div().debug_selector(|| "unlock-waiting".into()).text_color(Theme::muted()).child(waiting),

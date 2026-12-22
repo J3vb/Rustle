@@ -248,7 +248,7 @@ impl MailView {
         if !self.quit_wanted || self.away.away.locking {
             return;
         }
-        if !self.keep_drafts_before_closing(cx) {
+        if !self.keep_drafts_before_closing(cx) || self.holds_close(cx) {
             self.quit_wanted = false;
             return;
         }

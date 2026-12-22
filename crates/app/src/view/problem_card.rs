@@ -1,0 +1,285 @@
+//! Problems the user has to hear about: the card in the bottom right corner for mail that
+//! was not sent, and the question before closing with mail still waiting.
+
+use std::collections::HashSet;
+
+use gpui::prelude::*;
+use gpui::{AnyElement, Context, Div, FontWeight, Hsla, SharedString, div, px};
+use rustle_domain::{OutboxId, OutboxItem};
+
+use super::MailView;
+use super::frame::STATUS_BAR_H;
+use crate::account_form::button;
+use crate::icons::{Icon, icon};
+use crate::problems;
+use crate::theme::{Theme, scaled};
+
+/// How far above the status bar a corner card reaches (its height and its gap), at Normal
+/// text size, so the mail's web view can stop above it.
+const CARD_ROOM_NORMAL: f32 = 158.;
+/// OpenDyslexic uses taller line metrics, so the card needs extra vertical clearance.
+const CARD_ROOM_EASY_FONT: f32 = 192.;
+/// The question before closing lists this many mails, then says how many more.
+const LISTED: usize = 5;
+
+#[derive(Default)]
+pub(super) struct Problems {
+    /// Unsent mail whose card was closed. The Outbox button stays marked.
+    seen: HashSet<OutboxId>,
+    /// The question before closing: subject and time of each waiting mail.
+    close_ask: Option<Vec<(String, String)>>,
+    close_confirmed: bool,
+}
+
+/// The coloured square with a picture at the start of a card.
+pub(crate) fn card_tile(picture: Icon, fill: Hsla) -> Div {
+    div().flex().flex_none().items_center().justify_center().size(scaled(36.)).rounded(px(8.)).bg(fill).child(icon(
+        picture,
+        20.,
+        Theme::bg(),
+    ))
+}
+
+/// The card in the bottom right corner: picture, title, one line and its buttons.
+pub(super) fn corner_card(
+    id: &'static str,
+    title_id: &'static str,
+    tile: Div,
+    title: &'static str,
+    line: String,
+    buttons: Div,
+) -> AnyElement {
+    let card = div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .role(gpui::Role::Alert)
+        .aria_label(SharedString::from(title))
+        .occlude()
+        .w(scaled(340.))
+        .p_4()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .rounded(px(8.))
+        .border_1()
+        .border_color(Theme::input_border())
+        .bg(Theme::hover())
+        .shadow_lg()
+        .child(
+            div().flex().items_start().gap_3().child(tile).child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .debug_selector(move || title_id.into())
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(Theme::bright())
+                            .child(title),
+                    )
+                    .child(div().text_sm().text_color(Theme::muted()).child(line)),
+            ),
+        )
+        .child(buttons);
+    div().absolute().right(px(16.)).bottom(scaled(STATUS_BAR_H + 12.)).child(card).into_any_element()
+}
+
+impl MailView {
+    /// Unsent mail the user has not closed the card for yet.
+    fn unsent(&self) -> Vec<&OutboxItem> {
+        self.outbox.iter().filter(|i| problems::needs_attention(i) && !self.problems.seen.contains(&i.id)).collect()
+    }
+
+    fn unsent_card_shown(&self) -> bool {
+        !self.show_outbox && !self.unsent().is_empty()
+    }
+
+    /// Forget closed cards of mail that left the Outbox or is on its way again, so a
+    /// later failure of the same mail is told again.
+    pub(super) fn prune_problems(&mut self) {
+        let outbox = &self.outbox;
+        self.problems.seen.retain(|id| outbox.iter().any(|i| i.id == *id && problems::needs_attention(i)));
+    }
+
+    /// True when a floating card is drawn in this window. One-mail windows never show one,
+    /// and the brief Undo Send bar takes priority so the card cannot block "Undo".
+    pub(super) fn corner_card_visible(&self) -> bool {
+        !self.reader && !self.undo_send_showing() && (self.unsent_card_shown() || self.state.update_card().is_some())
+    }
+
+    /// Extra vertical room (in logical pixels) needed below `#page-slot` so the native
+    /// WebView2 window stops above the floating card without wasting space already
+    /// occupied by the Activity pane.
+    pub(super) fn corner_card_room(&self) -> f32 {
+        if !self.corner_card_visible() {
+            return 0.;
+        }
+        let easy_font = self.settings.font.to_ascii_lowercase().contains("opendyslexic");
+        let above_status = if easy_font { CARD_ROOM_EASY_FONT } else { CARD_ROOM_NORMAL } * self.text_scale();
+        let below_pane = if self.layout.show_activity { self.layout.activity_h + super::HANDLE } else { 0. };
+        (above_status - below_pane).max(0.)
+    }
+
+    /// One card at a time: unsent mail goes before the update.
+    pub(super) fn render_corner_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.corner_card_visible() {
+            return None;
+        }
+        if !self.unsent_card_shown() {
+            return self.render_update_card(cx);
+        }
+        let line = problems::unsent_line(&self.unsent());
+        let buttons = div()
+            .flex()
+            .justify_end()
+            .gap_2()
+            .child(button("unsent-later", "Later", false).on_click(cx.listener(|this, _, _, cx| {
+                this.close_unsent_card(cx);
+            })))
+            .child(button("unsent-open", "Open Outbox", true).on_click(cx.listener(|this, _, _, cx| {
+                this.close_unsent_card(cx);
+                if !this.show_outbox {
+                    this.toggle_outbox(cx);
+                }
+            })));
+        let tile = card_tile(Icon::Warning, Theme::error());
+        Some(corner_card("unsent-card", "unsent-card-title", tile, "Mail not sent", line, buttons))
+    }
+
+    fn close_unsent_card(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<OutboxId> = self.unsent().iter().map(|i| i.id).collect();
+        self.problems.seen.extend(ids);
+        cx.notify();
+    }
+
+    /// Ask before closing when mail waits to be sent. True while the question is open.
+    pub(super) fn holds_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.reader || self.problems.close_confirmed {
+            return false;
+        }
+        let items = match self.state.store().outbox_list() {
+            Ok(items) => items,
+            Err(e) => {
+                tracing::error!(error = %e, "could not read the outbox before closing");
+                return false;
+            }
+        };
+        let now = chrono::Utc::now().timestamp_millis();
+        let waiting: Vec<(String, String)> = problems::waits_while_closed(&items, now)
+            .into_iter()
+            .map(|i| (problems::subject(i), problems::due(i, now)))
+            .collect();
+        if waiting.is_empty() {
+            return false;
+        }
+        tracing::info!(waiting = waiting.len(), "asked before closing: mail waits to be sent");
+        self.problems.close_ask = Some(waiting);
+        cx.notify();
+        // Quit from the tray: the question must be on screen.
+        cx.defer(|cx| {
+            for window in cx.windows().into_iter().filter_map(|w| w.downcast::<MailView>()) {
+                let _ = window.update(cx, |view, window, _| {
+                    if !view.reader {
+                        crate::tray::bring_back(window);
+                    }
+                });
+            }
+        });
+        true
+    }
+
+    pub(super) fn close_question_open(&self) -> bool {
+        self.problems.close_ask.is_some()
+    }
+
+    /// The restart after an update closes without asking: the mail goes out right after.
+    pub(super) fn close_without_asking(&mut self) {
+        self.problems.close_confirmed = true;
+    }
+
+    pub(super) fn answer_close_question(&mut self, close: bool, cx: &mut Context<Self>) {
+        if self.problems.close_ask.take().is_none() {
+            return;
+        }
+        if close {
+            self.close_without_asking();
+            self.quit_app(cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn render_close_question(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let waiting = self.problems.close_ask.as_ref()?;
+        let rows = waiting.iter().take(LISTED).map(|(subject, due)| {
+            div()
+                .flex()
+                .gap_2()
+                .px_2()
+                .py_1()
+                .rounded(px(4.))
+                .border_1()
+                .border_color(Theme::border())
+                .child(div().flex_1().min_w_0().truncate().child(subject.clone()))
+                .child(div().flex_none().text_color(Theme::muted()).child(due.clone()))
+        });
+        let more = waiting.len().saturating_sub(LISTED);
+        let card = div()
+            .id("close-question")
+            .debug_selector(|| "close-question".into())
+            .role(gpui::Role::AlertDialog)
+            .aria_label("Not sent while Rustle is closed")
+            .w(scaled(400.))
+            .max_w_full()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(Theme::input_border())
+            .bg(Theme::bar())
+            .shadow_lg()
+            .text_sm()
+            .child(
+                div().flex().items_center().gap_3().child(card_tile(Icon::Warning, Theme::accent())).child(
+                    div()
+                        .text_base()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(Theme::bright())
+                        .child("Not sent while Rustle is closed"),
+                ),
+            )
+            .children(rows)
+            .when(more > 0, |d| d.child(div().text_color(Theme::muted()).child(format!("and {more} more"))))
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .pt_1()
+                    .child(
+                        button("close-anyway", "Close anyway", false)
+                            .on_click(cx.listener(|this, _, _, cx| this.answer_close_question(true, cx))),
+                    )
+                    .child(
+                        button("close-keep", "Keep Rustle open", true)
+                            .on_click(cx.listener(|this, _, _, cx| this.answer_close_question(false, cx))),
+                    ),
+            );
+        Some(
+            div()
+                .id("close-question-overlay")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_4()
+                .bg(gpui::hsla(0., 0., 0., 0.55))
+                .child(card)
+                .into_any_element(),
+        )
+    }
+}

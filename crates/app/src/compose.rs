@@ -22,6 +22,7 @@ use crate::textarea::TextArea;
 use crate::theme::{Theme, scaled};
 
 mod bars;
+mod chips;
 mod drafts;
 mod editing;
 mod later;
@@ -816,6 +817,7 @@ impl Render for ComposeView {
                     .child(if many { format!("{from}  ▾") } else { from }),
             ))
             .child(row("To", self.to.clone()))
+            .children(self.recipient_chips(Field::To, cx))
             .when(suggestions && self.suggest_field == Some(Field::To), |d| d.child(self.render_suggestions(cx)))
             .child(row(
                 "Cc",
@@ -837,10 +839,12 @@ impl Render for ComposeView {
                     },
                 ),
             ))
+            .children(self.recipient_chips(Field::Cc, cx))
             .when(suggestions && self.suggest_field == Some(Field::Cc), |d| d.child(self.render_suggestions(cx)))
             .when(bcc_shown, |d| {
                 d.child(div().debug_selector(|| "compose-bcc".into()).child(row("Bcc", self.bcc.clone())))
             })
+            .children(bcc_shown.then(|| self.recipient_chips(Field::Bcc, cx)).flatten())
             .when(suggestions && self.suggest_field == Some(Field::Bcc), |d| d.child(self.render_suggestions(cx)))
             .child(row("Subject", self.subject.clone()));
         if !self.seed.attachment_names.is_empty() || !self.files.is_empty() || !self.saved_attachments.is_empty() {

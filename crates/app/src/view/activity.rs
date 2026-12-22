@@ -242,7 +242,11 @@ impl MailView {
                         // GPUI drops every window/Store/WebView2, tray/badge/COM workers stop, and
                         // stopping engines finish releasing `rustle.db`.
                         crate::installer::schedule_restart(exe, version);
-                        if this.update(cx, |view, cx| view.quit_app(cx)).is_err() {
+                        let quit = this.update(cx, |view, cx| {
+                            view.close_without_asking();
+                            view.quit_app(cx);
+                        });
+                        if quit.is_err() {
                             cx.update(|cx| cx.quit());
                         }
                     })

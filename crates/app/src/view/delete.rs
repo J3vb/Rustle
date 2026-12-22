@@ -165,6 +165,10 @@ impl MailView {
     /// delete or move mail need the mail itself on screen (`MailScreen`).
     pub(super) fn key_context(&self) -> KeyContext {
         let mut keys = KeyContext::default();
+        if self.close_question_open() {
+            keys.add("CloseQuestion");
+            return keys;
+        }
         if self.state.delete_question().is_some() {
             keys.add("DeleteQuestion");
             return keys;

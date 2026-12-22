@@ -62,7 +62,7 @@ impl MailView {
     /// A failed save vetoes the close before the engine or any other window goes away.
     pub fn prepare_main_close(&mut self, cx: &mut Context<Self>) -> bool {
         self.save_before_closing();
-        if !self.keep_drafts_before_closing(cx) {
+        if !self.keep_drafts_before_closing(cx) || self.holds_close(cx) {
             return false;
         }
         self.send_held_delete();

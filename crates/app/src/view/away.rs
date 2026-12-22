@@ -17,6 +17,8 @@ pub struct Locked {
     pub why: Why,
     /// What was open and could not be kept, to tell the user on the unlock screen.
     pub not_kept: Option<String>,
+    /// Mail that cannot go out while Rustle is locked, to tell the user on the unlock screen.
+    pub mail_waits: Option<String>,
     /// Snoozed and shown reminders, so they do not go off again after unlocking.
     pub reminders: crate::reminders::KeptReminders,
     pub drafts: Vec<rustle_storage::vault::LockedDraft>,
@@ -312,9 +314,16 @@ impl MailView {
         if let Some(what) = &not_kept {
             tracing::info!(what = %what, "closed by the lock without being kept");
         }
+        let mail_waits = match self.state.store().outbox_list() {
+            Ok(items) => crate::problems::lock_line(&items, chrono::Utc::now().timestamp_millis()),
+            Err(e) => {
+                tracing::error!(error = %e, "could not read the outbox at the lock");
+                None
+            }
+        };
         self.away.stopping = self.engine.stop_in_background();
         let reminders = self.reminders.keep_over_lock();
-        cx.emit(Locked { why, not_kept, reminders, drafts, contact });
+        cx.emit(Locked { why, not_kept, mail_waits, reminders, drafts, contact });
     }
 
     fn keep_locked_drafts(&self, cx: &mut Context<Self>) -> (Vec<rustle_storage::vault::LockedDraft>, bool) {

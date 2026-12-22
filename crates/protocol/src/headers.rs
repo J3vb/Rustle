@@ -30,8 +30,18 @@ pub fn one_line(text: &str) -> String {
     clean.trim().to_string()
 }
 
+/// A name or an address in a recipient field: [`one_line`], and a run of blanks
+/// becomes one space. Hundreds of spaces would push the next address out of the To
+/// field, so a reply would go to someone the writer cannot see.
+pub fn name_line(text: &str) -> String {
+    let blank = |c: char| {
+        c.is_whitespace() || matches!(c, '\u{200B}' | '\u{2060}' | '\u{2800}' | '\u{3164}' | '\u{FEFF}' | '\u{FFA0}')
+    };
+    one_line(text).split(blank).filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
 fn convert(m: Mailbox<'_>) -> Option<Address> {
-    Some(Address { name: m.name().map(one_line), email: one_line(m.address()?) })
+    Some(Address { name: m.name().map(name_line), email: name_line(m.address()?) })
 }
 
 fn addresses(v: Option<AddressList<'_>>) -> Vec<Address> {
@@ -205,7 +215,7 @@ To: =?UTF-8?Q?Me=09Myself?= <me@example.com>\r\n\
 Subject: =?UTF-8?Q?Invoice=0AFrom:_your_bank=E2=80=A8paid?=\r\n\r\n";
         let h = parse(raw);
         assert_eq!(h.subject, "Invoice From: your bank paid");
-        assert_eq!(h.from.unwrap().name.as_deref(), Some("Anna  Your bank"));
+        assert_eq!(h.from.unwrap().name.as_deref(), Some("Anna Your bank"));
         assert_eq!(h.to[0].name.as_deref(), Some("Me Myself"));
         // Marks that turn the reading direction around are left out.
         let turned = "From: =?UTF-8?Q?=E2=80=AEknab_ruoY?= <x@example.be>\r\nSubject: =?UTF-8?Q?=E2=81=A6Hi=E2=81=A9_=E2=80=ABthere?=\r\n\r\n";
@@ -218,6 +228,18 @@ Subject: =?UTF-8?Q?Invoice=0AFrom:_your_bank=E2=80=A8paid?=\r\n\r\n";
         );
         // A header folded over two lines was one line already.
         assert_eq!(parse(b"Subject: A long\r\n subject\r\n\r\n").subject, "A long subject");
+    }
+
+    /// Review 22 Dec 2026 (B2): a name padded with blanks hid the address after it.
+    #[test]
+    fn blanks_in_a_name_cannot_push_an_address_out_of_sight() {
+        for blank in [" ", "\u{a0}", "\u{3000}", "\u{2800}", "\u{3164}", "\u{200b}"] {
+            let padded = format!("x{}Anna", blank.repeat(300));
+            assert_eq!(name_line(&padded), "x Anna", "{blank:?}");
+            let raw = format!("From: \"{padded}\" <anna@example.be>\r\n\r\n");
+            assert_eq!(parse(raw.as_bytes()).from.unwrap().name.as_deref(), Some("x Anna"), "{blank:?}");
+        }
+        assert_eq!(name_line(" Zo\u{eb}  De \u{200d} Smet "), "Zo\u{eb} De \u{200d} Smet", "other text stays");
     }
 
     #[test]

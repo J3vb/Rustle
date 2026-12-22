@@ -166,15 +166,15 @@ fn opened(raw: &[u8], preview_limit: usize) -> OpenedMail {
 fn with_header_checks(raw: &[u8], msg: &Message<'_>, body: MessageBody) -> MessageBody {
     let fields = crate::headers::top_fields(raw);
     let from = msg.from().and_then(|list| list.mailboxes().next()).and_then(|m| {
-        Some(Address { name: m.name().map(crate::headers::one_line), email: crate::headers::one_line(m.address()?) })
+        Some(Address { name: m.name().map(crate::headers::name_line), email: crate::headers::name_line(m.address()?) })
     });
     let cc = msg
         .cc()
         .into_iter()
         .flat_map(|list| list.mailboxes())
         .filter_map(|m| {
-            let email = crate::headers::one_line(m.address()?);
-            (!email.is_empty()).then(|| Address { name: m.name().map(crate::headers::one_line), email })
+            let email = crate::headers::name_line(m.address()?);
+            (!email.is_empty()).then(|| Address { name: m.name().map(crate::headers::name_line), email })
         })
         .collect();
     let mut body = MessageBody { cc, unsubscribe: crate::unsubscribe::from_fields(&fields), ..body };
@@ -451,11 +451,11 @@ pub fn thread_info(raw: &[u8]) -> ThreadInfo {
         a.map(|a| {
             a.mailboxes()
                 .filter_map(|m| {
-                    let email = crate::headers::one_line(m.address()?);
+                    let email = crate::headers::name_line(m.address()?);
                     if email.is_empty() {
                         return None;
                     }
-                    Some(match m.name().map(crate::headers::one_line) {
+                    Some(match m.name().map(crate::headers::name_line) {
                         Some(n) if !n.is_empty() && !n.eq_ignore_ascii_case(&email) => {
                             if n.chars().any(|c| {
                                 matches!(c, ',' | ';' | '@' | '<' | '>' | '"' | '\\' | ':' | '(' | ')' | '[' | ']')

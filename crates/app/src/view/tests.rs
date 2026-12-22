@@ -481,6 +481,7 @@ mod own_contacts;
 mod own_window;
 mod pdf;
 mod picture_check;
+mod problems;
 mod quick_filter;
 mod quick_keys;
 mod reading;

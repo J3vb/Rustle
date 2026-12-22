@@ -70,6 +70,8 @@ use pdf_preview::PdfView;
 use pdf_preview::{PDF_PAGE_W, PDF_THUMB_W, PdfShown};
 mod picture_check;
 mod print;
+mod problem_card;
+pub(crate) use problem_card::card_tile;
 mod quick_filter;
 mod read_aloud;
 mod reader;
@@ -164,6 +166,7 @@ actions!(
         UndoDelete,
         AnswerDeleteYes,
         AnswerDeleteNo,
+        KeepRustleOpen,
         ArchiveMessage,
         OpenMoveMenu,
         OpenSnoozeMenu,
@@ -242,6 +245,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("a", ArchiveMessage, mail),
         KeyBinding::new("enter", AnswerDeleteYes, Some("DeleteQuestion && !TextInput && !TextArea")),
         KeyBinding::new("escape", AnswerDeleteNo, Some("DeleteQuestion")),
+        KeyBinding::new("escape", KeepRustleOpen, Some("CloseQuestion")),
         KeyBinding::new("e", ArchiveMessage, mail),
         KeyBinding::new("m", OpenMoveMenu, mail),
         KeyBinding::new("b", OpenSnoozeMenu, mail),
@@ -430,6 +434,7 @@ pub struct MailView {
     /// Tests: web links land here instead of in the browser.
     #[cfg(test)]
     opened_links: Option<Vec<String>>,
+    problems: problem_card::Problems,
     /// The Unsubscribe card: for which mail, and how.
     unsubscribe_ask: Option<(MessageId, unsubscribe::Way)>,
     /// Mail whose scam warning the user hid with "Not a scam" (until Rustle restarts).
@@ -668,6 +673,7 @@ impl MailView {
             #[cfg(test)]
             opened_links: Some(Vec::new()),
             unsubscribe_ask: None,
+            problems: Default::default(),
             scam_dismissed: Default::default(),
             rules_dialog: None,
             security: None,
@@ -896,6 +902,7 @@ impl Render for MailView {
             .key_context(self.key_context())
             .on_action(cx.listener(Self::answer_delete_yes))
             .on_action(cx.listener(Self::answer_delete_no))
+            .on_action(cx.listener(|this, _: &KeepRustleOpen, _, cx| this.answer_close_question(false, cx)))
             .track_focus(&self.focus)
             .on_mouse_move(cx.listener(|view, _, _, cx| view.mouse_seen(cx)))
             .on_scroll(cx.listener(|view, _, _, cx| view.mouse_seen(cx)))
