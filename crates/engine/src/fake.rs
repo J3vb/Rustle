@@ -77,6 +77,7 @@ struct State {
     lose_delete_answer: bool,
     disconnect_after_rename: Option<bool>,
     lose_append_answer: bool,
+    stall_append: bool,
     lose_copy_answer: bool,
     move_applied: Option<tokio::sync::oneshot::Sender<()>>,
     arrives_after_copy: Option<(String, String)>,
@@ -148,6 +149,10 @@ struct FakeContacts {
     cards: BTreeMap<String, RemoteContact>,
     next_etag: u32,
     fetched: u32,
+    /// Listed, but left out of a download.
+    withheld: BTreeSet<String>,
+    /// Listed, but handed over as something that is no contact.
+    spoiled: BTreeSet<String>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -166,6 +171,7 @@ struct FakeDav {
     broken_homes: BTreeSet<String>,
     reject: bool,
     fail_writes: bool,
+    read_only: bool,
     held_put: Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>,
     writes: u32,
     calendars: BTreeMap<String, FakeCalendar>,
@@ -174,6 +180,8 @@ struct FakeDav {
     fetched: u32,
     starts: Vec<String>,
     broken: std::collections::BTreeSet<String>,
+    /// Event files that are listed but never come with a download.
+    withheld: BTreeSet<String>,
     /// The hosts the last calendar client was allowed to send the login to.
     trusted: Vec<String>,
 }
@@ -354,6 +362,11 @@ impl FakeBackend {
         let cal = st.dav.calendars.get_mut(calendar).expect("add_calendar first");
         cal.ctag += 1;
         cal.events.remove(file);
+    }
+
+    /// This event file stays listed, but a download leaves it out.
+    pub fn withhold_event(&self, file: &str) {
+        self.state.lock().unwrap().dav.withheld.insert(file.into());
     }
 
     /// Saving or deleting events fails with a server error.
@@ -686,6 +699,11 @@ impl FakeBackend {
 
     pub fn lose_answer_of_next_append(&self) {
         self.state.lock().unwrap().lose_append_answer = true;
+    }
+
+    /// The next APPEND never gets an answer and puts nothing in the folder.
+    pub fn stall_next_append(&self) {
+        self.state.lock().unwrap().stall_append = true;
     }
 
     /// Signal that MOVE took effect, then leave the command waiting for its reply.

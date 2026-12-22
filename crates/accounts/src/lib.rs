@@ -24,4 +24,7 @@ pub enum AccountsError {
     /// Something the user must set up first; the text says what.
     #[error("{0}")]
     Setup(String),
+    /// The saved password belongs to other servers (a server change was cut off).
+    #[error("The saved servers changed. Please sign in again.")]
+    ServersChanged,
 }

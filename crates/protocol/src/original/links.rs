@@ -1,0 +1,282 @@
+//! The links of a cleaned page and the texts the page shows for each, for the check that a
+//! link's text and its address name the same site ([`crate::safelink`]).
+//!
+//! The page is walked once and every text is read, however much there is and however deep
+//! it sits: a check that stops at a limit can be blinded by filling the link up to that
+//! limit. A link with more text than fits is not cut off. Its text is made shorter by
+//! keeping only the sites it names, which is all the check looks at.
+
+use std::collections::{HashMap, HashSet};
+
+use markup5ever_rcdom::{Handle, NodeData, RcDom};
+
+use crate::safelink;
+
+/// A link's text may grow to this before it is made shorter.
+const MAX_TEXT_BYTES: usize = 64 * 1024;
+/// Sites kept when a text is made shorter. Two that differ already make a warning.
+const MAX_KEPT_SITES: usize = 16;
+/// The end of a text that has no white space yet: the next piece may finish its last word.
+const MAX_WORD_END: usize = 512;
+/// Links inside links that each get their own text. One more level deep, a link shares
+/// the text of the link around it: more text than its own, never less.
+const MAX_OPEN_LINKS: usize = 32;
+
+/// Normalized form of a link URL so `"HTTPS://Bank.be"` and `"https://bank.be/"` match.
+pub fn normalized_link_key(url: &str) -> Option<String> {
+    url::Url::parse(url.trim()).ok().map(|u| u.to_string())
+}
+
+/// The texts the page shows for links to `url`, for the safe-links check. The address is
+/// compared the way a browser reads it, so "HTTPS://Bank.be" in the page matches the
+/// "https://bank.be/" that a click hands over.
+pub fn link_texts(page: &str, url: &str) -> Vec<String> {
+    let Some(wanted) = normalized_link_key(url) else { return Vec::new() };
+    extract_links_from_dom(&crate::bounded::dom(page)).remove(&wanted).unwrap_or_default()
+}
+
+/// The text gathered for one link so far.
+#[derive(Default)]
+struct Shown(String);
+
+impl Shown {
+    fn add(&mut self, text: &str) {
+        self.0.push_str(text);
+        if self.0.len() > MAX_TEXT_BYTES {
+            self.shorten();
+        }
+    }
+
+    /// Text that stands on its own (a picture's alt text, a button's label).
+    fn add_apart(&mut self, text: &str) {
+        if text.trim().is_empty() {
+            return;
+        }
+        if !self.0.is_empty() && !self.0.ends_with(char::is_whitespace) {
+            self.0.push(' ');
+        }
+        self.add(text);
+        self.0.push(' ');
+    }
+
+    /// Keeps the sites the text names, and the word it ends in when that is not finished.
+    fn shorten(&mut self) {
+        let mut kept: Vec<String> = Vec::new();
+        for site in safelink::shown_sites(&self.0) {
+            if kept.len() < MAX_KEPT_SITES && !kept.iter().any(|k| safelink::same_site(k, &site)) {
+                kept.push(site);
+            }
+        }
+        let last_word = self.0.rsplit(char::is_whitespace).next().unwrap_or_default();
+        let last_word: String = last_word.chars().filter(|c| !safelink::is_invisible(*c)).collect();
+        let mut from = last_word.len().saturating_sub(MAX_WORD_END);
+        while !last_word.is_char_boundary(from) {
+            from += 1;
+        }
+        // With `https://` in front a site is read as a site again, whatever its ending.
+        let mut short: String = kept.iter().map(|site| format!("https://{site} ")).collect();
+        short.push_str(&last_word[from..]);
+        self.0 = short;
+    }
+}
+
+/// A link that is being read: its text goes to every address in `keys`.
+struct Open {
+    keys: Vec<String>,
+    shown: Shown,
+}
+
+enum Step {
+    Enter(Handle),
+    /// The innermost open link ends here.
+    Leave,
+}
+
+/// Every link of the page (`<a href>`, `<area href>`) by its normalized address, with the
+/// texts the page shows for it: its own text, alt texts of pictures in it, labels of
+/// buttons in it, and attributes that the mail's style sheet prints (`content: attr(..)`).
+pub(super) fn extract_links_from_dom(dom: &RcDom) -> HashMap<String, Vec<String>> {
+    let printed = printed_attributes(dom);
+    let mut found: HashMap<String, Vec<String>> = HashMap::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut open: Vec<Open> = Vec::new();
+    let mut todo = vec![Step::Enter(dom.document.clone())];
+    while let Some(step) = todo.pop() {
+        let node = match step {
+            Step::Enter(node) => node,
+            Step::Leave => {
+                let Some(done) = open.pop() else { continue };
+                // A link inside a link: its text is part of the outer link too.
+                if let Some(outer) = open.last_mut() {
+                    outer.shown.add(&done.shown.0);
+                }
+                let text = done.shown.0.split_whitespace().collect::<Vec<_>>().join(" ");
+                for key in done.keys {
+                    let list = found.entry(key.clone()).or_default();
+                    // A link with no text (a picture button) is kept too: the scam check needs it.
+                    if !text.is_empty() && seen.insert((key, text.clone())) {
+                        list.push(text.clone());
+                    }
+                }
+                continue;
+            }
+        };
+        match &node.data {
+            NodeData::Text { contents } => {
+                if let Some(link) = open.last_mut() {
+                    link.shown.add(&contents.borrow());
+                }
+            }
+            NodeData::Element { name, attrs, .. } => {
+                let attrs = attrs.borrow();
+                let tag = &*name.local;
+                if matches!(tag, "a" | "area")
+                    && let Some(key) = link_key(&attrs)
+                {
+                    let full = open.len() >= MAX_OPEN_LINKS;
+                    match open.last_mut() {
+                        Some(inner) if full => inner.keys.push(key),
+                        _ => {
+                            open.push(Open { keys: vec![key], shown: Shown::default() });
+                            todo.push(Step::Leave);
+                        }
+                    }
+                }
+                if let Some(link) = open.last_mut() {
+                    let labels: &[&str] = match tag {
+                        "img" | "area" => &["alt"],
+                        "input" | "button" => &["value", "alt", "placeholder"],
+                        _ => &[],
+                    };
+                    for a in attrs.iter() {
+                        let key = &*a.name.local;
+                        if labels.contains(&key) || printed.contains(&key.to_ascii_lowercase()) {
+                            link.shown.add_apart(&a.value);
+                        }
+                    }
+                }
+                todo.extend(node.children.borrow().iter().rev().cloned().map(Step::Enter));
+            }
+            _ => todo.extend(node.children.borrow().iter().rev().cloned().map(Step::Enter)),
+        }
+    }
+    found
+}
+
+/// The address of a link element, normalized. The plain `href` wins over `xlink:href`, as
+/// in the browser.
+fn link_key(attrs: &[html5ever::Attribute]) -> Option<String> {
+    let href = attrs.iter().filter(|a| &*a.name.local == "href").min_by_key(|a| !a.name.ns.is_empty())?;
+    normalized_link_key(href.value.trim())
+}
+
+/// The attributes whose value the mail's style sheets can print on the page
+/// (`content: attr(data-x)`), in lower case. The page then shows text that is in no text
+/// node, so these values count as text of the link they stand in.
+fn printed_attributes(dom: &RcDom) -> HashSet<String> {
+    let mut names = HashSet::new();
+    let mut todo = vec![dom.document.clone()];
+    while let Some(node) = todo.pop() {
+        if matches!(&node.data, NodeData::Element { name, .. } if &*name.local == "style") {
+            for child in node.children.borrow().iter() {
+                let NodeData::Text { contents } = &child.data else { continue };
+                let css = contents.borrow().to_ascii_lowercase();
+                for after in css.split("attr(").skip(1) {
+                    let name: String = after
+                        .trim_start()
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                        .collect();
+                    if !name.is_empty() {
+                        names.insert(name);
+                    }
+                }
+            }
+        }
+        todo.extend(node.children.borrow().iter().cloned());
+    }
+    names
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn links(html: &str) -> HashMap<String, Vec<String>> {
+        extract_links_from_dom(&crate::bounded::dom(html))
+    }
+
+    fn warns(html: &str, url: &str) -> bool {
+        let texts = links(html).remove(url).unwrap_or_else(|| panic!("no link to {url}"));
+        !safelink::check(url, &texts).is_fine()
+    }
+
+    #[test]
+    fn text_behind_thousands_of_empty_tags_is_still_read() {
+        let html = format!("<a href=\"https://evil.example/\">{}www.bank.be</a>", "<i></i>".repeat(20_001));
+        assert_eq!(links(&html)["https://evil.example/"], ["www.bank.be"]);
+        assert!(warns(&html, "https://evil.example/"));
+    }
+
+    #[test]
+    fn a_site_named_behind_a_lot_of_text_still_counts() {
+        let filler = "word ".repeat(30_000);
+        let html = format!("<a href=\"https://evil.example/\">{filler}www.bank.be {filler}</a>");
+        assert!(warns(&html, "https://evil.example/"));
+        // The same with invisible characters as the filling, in one long word.
+        let html = format!("<a href=\"https://evil.example/\">www.bank.be{}</a>", "\u{200B}".repeat(40_000));
+        assert!(warns(&html, "https://evil.example/"));
+        // A word that is cut where the text is made shorter is put together again.
+        let filler = "x ".repeat(MAX_TEXT_BYTES / 2 - 2);
+        let html = format!("<a href=\"https://evil.example/\">{filler}www.ba<b>nk.be</b></a>");
+        let texts = &links(&html)["https://evil.example/"];
+        assert!(texts[0].ends_with("www.bank.be"), "{}", &texts[0][texts[0].len().saturating_sub(40)..]);
+    }
+
+    #[test]
+    fn a_long_text_that_names_only_the_links_own_site_is_fine() {
+        let filler = "word ".repeat(30_000);
+        let html = format!("<a href=\"https://shop.example/\">{filler}www.shop.example {filler}</a>");
+        assert!(!warns(&html, "https://shop.example/"));
+    }
+
+    #[test]
+    fn a_link_in_a_link_gives_its_text_to_both() {
+        let html = "<a href=\"https://outer.example/\">see <table><tr><td>\
+                    <a href=\"https://inner.example/\">www.bank.be</a></td></tr></table> now</a>";
+        let found = links(html);
+        assert_eq!(found["https://inner.example/"], ["www.bank.be"]);
+        assert_eq!(found["https://outer.example/"], ["see www.bank.be now"]);
+    }
+
+    #[test]
+    fn links_nested_deeper_than_the_limit_get_the_text_around_them() {
+        let mut html = String::new();
+        for n in 0..40 {
+            html.push_str(&format!("<a href=\"https://site{n}.example/\"><table><tr><td>"));
+        }
+        html.push_str("www.bank.be");
+        let found = links(&html);
+        for n in 0..40 {
+            assert_eq!(found[&format!("https://site{n}.example/")], ["www.bank.be"], "link {n}");
+        }
+    }
+
+    #[test]
+    fn labels_and_printed_attributes_count_as_text() {
+        let html = "<style>.y::before{content:attr( DATA-T )}</style>\
+                    <a href=\"https://evil.example/a\"><span class=\"y\" data-t=\"www.bank.be\"></span></a>\
+                    <a href=\"https://evil.example/b\"><input type=\"button\" value=\"www.bank.be\"></a>\
+                    <a href=\"https://evil.example/c\" data-other=\"www.bank.be\">Open</a>";
+        assert!(warns(html, "https://evil.example/a"));
+        assert!(warns(html, "https://evil.example/b"));
+        assert_eq!(links(html)["https://evil.example/c"], ["Open"], "an attribute no style prints is not text");
+    }
+
+    #[test]
+    fn the_same_text_is_kept_once_per_link() {
+        let html = "<a href=\"https://shop.example/\">Shop</a><a href=\"https://shop.example/\">Shop</a>\
+                    <a href=\"https://shop.example/\"><img src=\"cid:x\" alt=\"Logo\"></a><a href=\"https://shop.example/\"></a>";
+        assert_eq!(links(html)["https://shop.example/"], ["Shop", "Logo"]);
+    }
+}

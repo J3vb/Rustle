@@ -67,6 +67,7 @@ impl MailState {
         self.pictures.clear();
         self.sent_pictures.clear();
         self.original = None;
+        self.sender_unconfirmed = false;
         self.pictures_blocked = false;
     }
 
@@ -317,8 +318,8 @@ impl MailState {
         let id = *id;
         // "Always show pictures from this sender" trusts the From line, which a forger can
         // write too: not when the receiving server could not confirm who sent it.
-        let sender_unconfirmed =
-            body.scam.iter().any(|s| matches!(s, rustle_domain::ScamSign::SenderNotVerified { .. }));
+        let sender_unconfirmed = self.sender_unconfirmed
+            || body.scam.iter().any(|s| matches!(s, rustle_domain::ScamSign::SenderNotVerified { .. }));
         let mut seen_srcs = HashSet::new();
         let mut srcs = Vec::new();
         for src in body.lines.iter().filter_map(|l| l.image.as_ref().map(|i| &i.src)) {
@@ -437,6 +438,7 @@ impl MailState {
             pictures: page.pictures,
             links: page.links,
         });
+        self.sender_unconfirmed = opened.sender_unconfirmed;
         self.correct_paperclip(id, &opened.body);
         self.body = BodyView::Ready(id, opened.body);
         true

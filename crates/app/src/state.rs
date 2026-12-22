@@ -182,6 +182,8 @@ pub struct MailState {
     /// The own HTML of the mail in `body` as a safe page (for the original look), with
     /// the pictures and pre-extracted link texts that page holds. `None` without an HTML part.
     original: Option<body::OriginalMail>,
+    /// The mail server checked the sender of the mail in `body` and could not confirm it.
+    sender_unconfirmed: bool,
     /// The original look is in use: the pictures of the page are loaded as well.
     page_pictures: bool,
     /// Web pictures are not loaded for mail in Junk until asked, so spammers can't see it was opened.
@@ -322,6 +324,7 @@ impl MailState {
             pictures: std::collections::HashMap::new(),
             sent_pictures: std::collections::HashMap::new(),
             original: None,
+            sender_unconfirmed: false,
             page_pictures: false,
             pictures_blocked: false,
             pictures_unblocked: None,

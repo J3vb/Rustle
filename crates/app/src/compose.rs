@@ -639,6 +639,10 @@ impl ComposeView {
                 self.busy = true;
                 self.error = None;
                 self.sending = Some(self.content(cx));
+                // Saved as it is sent, so the engine knows which draft the outbox now holds.
+                if self.try_save(None, cx) == Some(true) {
+                    draft.local_draft = self.draft_id;
+                }
                 let source = self.sending.clone().map(Box::new);
                 cx.emit(ComposeEvent::Send(Box::new(Command::Send { account: sender.account, draft, source })));
                 cx.notify();

@@ -198,6 +198,12 @@ pub fn invite_to_store(invite: &str, emails: &[String], answer: Answer) -> Optio
     if !one_meeting || !one_organizer {
         return None;
     }
+    // A sync refuses a calendar file with a date or repeat rule it cannot read
+    // in full. So Rustle must never write one itself: it would come back as a
+    // file that is skipped on every other computer.
+    if !crate::ics::complete_calendar_file(&text) {
+        return None;
+    }
     with_my_answer(&text, emails, answer)
 }
 
@@ -224,6 +230,21 @@ mod tests {
         assert_eq!(crate::ics::method(&text).as_deref(), Some("REQUEST"));
         assert_eq!(with_my_answer(&text, &me(), Answer::Accept), with_my_answer(INVITE, &me(), Answer::Accept));
         assert_eq!(invite_to_store(&text, &me(), Answer::Accept), invite_to_store(INVITE, &me(), Answer::Accept));
+    }
+
+    /// Review of 22 December 2026 (C2): accepting such an invitation wrote a
+    /// file to the server that the next full download could not read.
+    #[test]
+    fn an_invitation_the_sync_could_not_read_back_is_not_written() {
+        assert!(invite_to_store(INVITE, &me(), Answer::Accept).is_some());
+        for odd in [
+            INVITE.replace("SUMMARY:Planning", "EXDATE:x\r\nSUMMARY:Planning"),
+            INVITE.replace("SUMMARY:Planning", "RRULE:FREQ=DAILY;INTERVAL=0\r\nSUMMARY:Planning"),
+            INVITE.replace("DTEND:20261216T100000Z", "DTEND:20260230T100000Z"),
+        ] {
+            assert!(crate::read_invite(&odd).is_some(), "still shown as an invitation: {odd}");
+            assert_eq!(invite_to_store(&odd, &me(), Answer::Accept), None, "{odd}");
+        }
     }
 
     #[test]

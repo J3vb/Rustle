@@ -26,6 +26,8 @@ pub struct CalendarReply {
     pub invite: String,
     pub answer: String,
     pub started: bool,
+    /// Unix seconds: when the user answered.
+    pub answered_at: i64,
 }
 
 impl InviteAnswer {
@@ -104,7 +106,7 @@ impl Store {
         Ok(self
             .conn()
             .query_row(
-                "SELECT account_id, uid, calendar_sender, calendar_request, answer, calendar_started
+                "SELECT account_id, uid, calendar_sender, calendar_request, answer, calendar_started, answered_at
                  FROM invite_answers WHERE reply_id = ?1 AND calendar_request IS NOT NULL",
                 [id.0],
                 |r| {
@@ -115,6 +117,7 @@ impl Store {
                         invite: r.get(3)?,
                         answer: r.get(4)?,
                         started: r.get(5)?,
+                        answered_at: r.get(6)?,
                     })
                 },
             )

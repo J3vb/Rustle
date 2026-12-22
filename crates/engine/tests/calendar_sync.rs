@@ -16,6 +16,8 @@ use rustle_storage::Store;
 
 #[path = "calendar_sync/invites.rs"]
 mod invites;
+#[path = "calendar_sync/partial.rs"]
+mod partial;
 #[path = "calendar_sync/propfind.rs"]
 mod propfind;
 #[path = "calendar_sync/webcal_dates.rs"]
@@ -93,36 +95,6 @@ async fn a_partial_download_keeps_existing_events_and_the_last_good_ctag() {
     let report = s.sync_at(1200).await.unwrap();
     assert_eq!((report.fetched, report.removed), (1, 1));
     assert_eq!(s.work_events(), vec![ics("2", "Review")]);
-}
-
-#[tokio::test]
-async fn an_unreadable_event_keeps_the_last_good_file_and_tags_until_retry() {
-    let s = setup();
-    s.server.serve_calendars(HOME);
-    s.server.add_calendar(WORK, "Work");
-    let url = "https://dav.example.org/cal/me/work/1.ics";
-    s.server.put_event(WORK, url, &ics("1", "Standup"));
-    s.sync_at(1000).await;
-    let id = s.work_id();
-    let previous = s.store.calendar_object(id, url).unwrap().unwrap();
-    let tag = s.store.calendar_ctag(id).unwrap();
-    for body in [
-        "BEGIN:VEVENT\nUID:1\nEND:VEVENT",
-        "BEGIN:VEVENT\nDTSTART:20261214T090000Z\nEND:VEVENT",
-        "BEGIN:VEVENT\nUID:1\nBEGIN:VALARM\nDTSTART:20261214T090000Z\nEND:VALARM\nEND:VEVENT",
-        "BEGIN:VEVENT\nUID:1\nDTSTART:20260230T090000Z\nEND:VEVENT",
-        "BEGIN:VEVENT\nUID:1\nDTSTART:20261214T090000Z\nRRULE:FREQ=DAILY\nEND:VEVENT\n\
-         BEGIN:VEVENT\nUID:1\nRECURRENCE-ID:20261215T090000Z\nDTSTART:bad\nEND:VEVENT",
-    ] {
-        s.server.put_event(WORK, url, &format!("BEGIN:VCALENDAR\n{body}\nEND:VCALENDAR\n"));
-        assert_eq!(s.sync_at(1100).await.unwrap().failed, 1);
-        assert_eq!(s.store.calendar_object(id, url).unwrap().unwrap(), previous);
-        assert_eq!(s.store.calendar_ctag(id).unwrap(), tag);
-    }
-    let fixed = ics("1", "Rescheduled");
-    s.server.put_event(WORK, url, &fixed);
-    assert_eq!(s.sync_at(1200).await.unwrap().fetched, 1);
-    assert_eq!(s.work_events(), vec![fixed]);
 }
 
 #[tokio::test]
@@ -571,7 +543,7 @@ fn engine_saves_an_event_then_syncs_the_calendar() {
         answer: rustle_calendar::Answer::Accept,
     });
     assert!(matches!(next(), Event::SendFailed { kept: rustle_engine::Kept::No, .. }));
-    assert!(s.store.invite_answer(s.account.id, "no-recipient").unwrap().is_none());
+    assert!(s.store.invite_answer(s.account.id, &answer_key("no-recipient")).unwrap().is_none());
     assert_eq!(s.server.calendar_writes(), writes);
     handle.shutdown();
 }
@@ -619,7 +591,7 @@ fn closing_during_calendar_sync_keeps_the_last_reply_in_the_outbox() {
         };
         tokio::time::timeout(Duration::from_secs(5), queued).await.expect("queued while sync is blocked");
     });
-    assert_eq!(s.store.invite_answer(account, "while-syncing").unwrap().unwrap().answer, "declined");
+    assert_eq!(s.store.invite_answer(account, &answer_key("while-syncing")).unwrap().unwrap().answer, "declined");
     release.send(()).unwrap();
     handle.shutdown();
     let waiting = s.store.outbox_list().unwrap();
@@ -635,6 +607,11 @@ fn invite(uid: &str) -> String {
          ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:me@example.org\r\n\
          BEGIN:VALARM\r\nACTION:EMAIL\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
     )
+}
+
+/// What the answer to `invite(uid)` is stored under.
+fn answer_key(uid: &str) -> String {
+    rustle_calendar::answer_key(&rustle_calendar::read_invite(&invite(uid)).unwrap().event)
 }
 
 #[tokio::test]

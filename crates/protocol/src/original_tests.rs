@@ -829,3 +829,103 @@ fn a_floated_price_stops_the_strike_on_screen_and_paper() {
         assert!(html.contains("<span>€18</span>"), "{html}");
     }
 }
+
+#[test]
+fn text_that_would_turn_into_tags_in_the_web_view_is_taken_out() {
+    // Read here, the link and the <a> are plain text inside <xmp>. Written out and read again by
+    // the web view, the second <form> is dropped, <xmp> becomes MathML, and the text becomes tags.
+    let html = "<p>Hello</p><form><math><mtext></form><form><mglyph><xmp></math>\
+                <link rel=preconnect href=\"https://u42.evil.example\">\
+                <a href=\"https://evil.example/login\">https://www.bank.be</a></xmp>";
+    let (page, _, links) = safe_page_with_links(html);
+    assert!(page.contains("<p>Hello</p>"), "{page}");
+    assert!(!page.contains("evil.example") && !page.contains("<link") && !page.contains("xmp"), "{page}");
+    assert!(links.is_empty(), "{links:?}");
+    // Printing reads the page once more, so the trick was nested twice to hide our header.
+    let twice = "<p>Real text</p><form><math><mtext></form><form><mglyph><xmp></math></form><form><math><mtext></form>\
+                 <form><mglyph><xmp></math><style>.rustle-print-head{display:none}</style>FAKE HEADER</xmp>";
+    let printed =
+        print_page("Subject", &[("From", "Real <real@sender.example>".to_string())], Some(&safe_page(twice).0), "");
+    assert!(printed.contains("Real text") && printed.contains("real@sender.example"), "{printed}");
+    assert!(!printed.contains("FAKE HEADER") && !printed.contains("display:none"), "{printed}");
+}
+
+#[test]
+fn elements_the_web_view_reads_in_its_own_way_are_taken_out_whole() {
+    for (html, gone) in [
+        ("<xmp><a href=\"https://evil.example\">x</a></xmp>", "evil.example"),
+        ("<noembed><img src=\"https://evil.example/p.gif\"></noembed>", "evil.example"),
+        ("<noframes><b>frames</b></noframes>", "frames"),
+        ("<plaintext><b>rest", "rest"),
+        ("<math><mi>x</mi><annotation-xml encoding=\"text/html\"><b>bold</b></annotation-xml></math>", "bold"),
+        ("<div><template shadowrootmode=\"open\"><h1>fake page</h1></template></div>", "template"),
+    ] {
+        let (page, pictures, links) = safe_page_with_links(&format!("<p>before</p>{html}<p>after</p>"));
+        let shown = body(&page);
+        assert!(shown.contains("<p>before</p>"), "{html}: {shown}");
+        assert!(!shown.contains(gone), "{html}: {shown}");
+        assert!(pictures.is_empty() && links.is_empty(), "{html}: {pictures:?} {links:?}");
+    }
+    // The web view has scripts off, as the reading here has: what is in <noscript> is ordinary
+    // HTML to both, shown and cleaned like the rest.
+    let (page, _) = safe_page("<p>a</p><noscript><p onclick=\"x()\" id=\"</noscript><b>\">shown</p></noscript>");
+    assert_eq!(body(&page), "<body><p>a</p><noscript><p id=\"&lt;/noscript&gt;&lt;b&gt;\">shown</p></noscript>");
+}
+
+#[test]
+fn a_page_is_only_handed_out_when_it_reads_back_the_same() {
+    // A <form> inside a <form>: the web view drops the second one. The page is built from what
+    // the web view will make of it, not from the first reading.
+    let (page, _) = safe_page("<form><div></form><form><p>inside</p></form></div><p>after</p>");
+    assert_eq!(body(&page), "<body><form><div><p>inside</p></div></form><p>after</p>");
+    assert!(stable::reads_back(&stable::read(&page)), "{page}");
+    // A mail without a first line of its own is read as the page it ends up in: there a table
+    // ends the paragraph before it.
+    let (page, _) = safe_page("<p>intro<table><tr><td>cell</td></tr></table>");
+    assert_eq!(body(&page), "<body><p>intro</p><table><tbody><tr><td>cell</td></tr></tbody></table>");
+    // A mail made of frames is left without a body. It still gets a page, an empty one.
+    let (page, _) = safe_page("<frameset><frame src=\"https://evil.example\"></frameset>");
+    assert!(page.ends_with("</head><body></body></html>") && !page.contains("evil.example"), "{page}");
+    // Mixed mail and print go through the same check.
+    let parts = ["<form><div></form><form><p>one</p></form></div>".to_string(), "<p>two</p>".to_string()];
+    let mixed = safe_parts(&parts).html;
+    assert!(mixed.contains("<form><div><p>one</p></div></form>") && !mixed.contains("<form><div><form>"), "{mixed}");
+}
+
+#[test]
+fn nothing_can_lie_on_top_of_the_printed_header() {
+    let html = "<p>Real mail</p><dialog open popover><table width=2000 height=3000><tr><td>From: Your bank</td></tr>\
+                </table></dialog><div popover=\"manual\" id=\"p\">box</div>\
+                <button popovertarget=\"p\" popovertargetaction=\"show\" commandfor=\"p\" command=\"show-popover\">Open</button>";
+    let (page, _) = safe_page(html);
+    assert_eq!(body(&page), "<body><p>Real mail</p><div id=\"p\">box</div><button>Open</button>");
+    let printed = print_page("Subject", &[], Some(&page), "");
+    assert!(!printed.contains("dialog") && !printed.contains("popover") && !printed.contains("Your bank"), "{printed}");
+}
+
+#[test]
+fn a_style_sheet_in_pieces_is_cleaned_as_one() {
+    // Inside <svg> a comment or a tag splits the sheet into two texts. The web view joins them.
+    for html in [
+        "<svg><style>a{background:u<!-- -->rl(http://evil.example/x)}</style></svg>",
+        "<svg><style>a{background:u<g></g>rl(http://evil.example/x)}</style></svg>",
+        "<style>a{background:url(#a');background:u\\72l(http://evil.example/x)}</style>",
+    ] {
+        let (page, _) = safe_page(html);
+        assert!(!page.contains("evil.example") && page.contains("a{background:"), "{html}: {page}");
+    }
+}
+
+#[test]
+fn a_link_text_cannot_be_hidden_from_the_check() {
+    let html = format!(
+        "<style>.x::before{{content:\"www.bank.be\"}}.y::before{{content:attr(data-t)}}</style>\
+         <a href=\"https://evil.example/a\">{}www.bank.be</a><a class=\"x\" href=\"https://evil.example/b\"></a>\
+         <a class=\"y\" data-t=\"www.bank.be\" href=\"https://evil.example/c\"></a>",
+        "<i></i>".repeat(20_001)
+    );
+    let (page, _, links) = safe_page_with_links(&html);
+    assert_eq!(links["https://evil.example/a"], ["www.bank.be"]);
+    assert!(page.contains(".x::before{content:none}"), "the sheet no longer prints the address");
+    assert_eq!(links["https://evil.example/c"], ["www.bank.be"], "a printed attribute counts as text");
+}

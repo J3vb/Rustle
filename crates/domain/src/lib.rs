@@ -841,6 +841,9 @@ pub struct OutgoingDraft {
     pub from: Option<Address>,
     /// Stable Message-ID persisted when queued in the outbox so retries never mint duplicates.
     pub message_id: Option<String>,
+    /// The draft on this computer the message was written in, as it was when Send was pressed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_draft: Option<DraftId>,
     /// Identifies one editor close, including while its files are still being read.
     /// Only needed to admit a server draft job. Never part of saved mail or retries.
     #[serde(skip)]

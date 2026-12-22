@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use rustle_accounts::{MemorySecrets, OAuthClients, SecretKind, SecretStore, StoredCredentials, preset};
 use rustle_domain::{Account, Provider};
+use rustle_engine::calendar::INCOMPLETE_HOLD_SECS;
 use rustle_engine::contacts::{CARDDAV, CONTACTS_EVERY_SECS, RETRY_MISSING_SECS, sync_contacts_at};
 use rustle_engine::fake::FakeBackend;
 use rustle_storage::Store;
@@ -160,4 +161,79 @@ async fn a_moved_address_book_keeps_cached_contacts_until_its_new_home_is_read()
     assert_eq!((report.fetched, report.removed), (0, 1));
     assert!(s.store.contact_etags(account).unwrap().is_empty());
     assert!(s.suggested("ann").is_empty());
+}
+
+/// Review of 22 December 2026, C2: one contact Rustle cannot read failed the
+/// whole contact sync, every time. Now only that contact keeps its old copy.
+#[tokio::test]
+async fn an_unreadable_contact_is_skipped_and_the_rest_still_syncs() {
+    let s = setup();
+    s.server.serve_contacts("https://dav.example.org/contacts/");
+    s.server.put_contact("1", "Ann Janssens", &["ann@example.net"]);
+    s.server.put_contact("2", "Bart Peeters", &["bart@example.net"]);
+    s.sync_at(1000).await.unwrap().unwrap();
+
+    s.server.put_contact("1", "Ann Janssens", &["ann.j@example.net"]);
+    s.server.spoil_contact("1", true);
+    s.server.delete_contact("2");
+    s.server.put_contact("3", "Cas Maes", &["cas@example.net"]);
+    let mut now = 1000 + CONTACTS_EVERY_SECS;
+    let r = s.sync_at(now).await.unwrap().unwrap();
+    assert_eq!((r.fetched, r.removed, r.unreadable, r.missing), (1, 1, 1, 0));
+    assert_eq!(s.suggested("ann"), vec!["ann@example.net"], "the last good copy stays");
+    assert_eq!(s.suggested("cas"), vec!["cas@example.net"]);
+    assert!(s.suggested("bart").is_empty(), "a removed contact still goes");
+    assert!(s.sync_at(now + 60).await.unwrap().is_none(), "the usual half hour, not an error retry");
+
+    s.server.spoil_contact("1", false);
+    now += CONTACTS_EVERY_SECS;
+    let r = s.sync_at(now).await.unwrap().unwrap();
+    assert_eq!((r.fetched, r.removed, r.unreadable), (1, 0, 0));
+    assert_eq!(s.suggested("ann"), vec!["ann.j@example.net"]);
+}
+
+/// A listed contact that the server does not hand over: the others are kept,
+/// nothing is removed on the word of that list, and it is asked again sooner.
+/// After a week of this Rustle follows the list anyway, so it has an end.
+#[tokio::test]
+async fn a_contact_that_never_arrives_holds_removals_back_for_a_week_at_most() {
+    let s = setup();
+    s.server.serve_contacts("https://dav.example.org/contacts/");
+    s.server.put_contact("1", "Ann Janssens", &["ann@example.net"]);
+    s.server.put_contact("2", "Bart Peeters", &["bart@example.net"]);
+    s.sync_at(1000).await.unwrap().unwrap();
+
+    s.server.put_contact("1", "Ann Janssens", &["ann.j@example.net"]);
+    s.server.withhold_contact("1", true);
+    s.server.delete_contact("2");
+    s.server.put_contact("3", "Cas Maes", &["cas@example.net"]);
+    let start = 1000 + CONTACTS_EVERY_SECS;
+    let r = s.sync_at(start).await.unwrap().unwrap();
+    assert_eq!((r.fetched, r.removed, r.unreadable, r.missing), (1, 0, 0, 1));
+    assert_eq!(s.suggested("cas"), vec!["cas@example.net"], "what came is kept");
+    assert_eq!(s.suggested("ann"), vec!["ann@example.net"]);
+    assert_eq!(s.suggested("bart"), vec!["bart@example.net"], "nothing is removed yet");
+    assert!(s.sync_at(start + 60).await.unwrap().is_none());
+    let r = s.sync_at(start + 15 * 60).await.unwrap().expect("asked again after a quarter of an hour");
+    assert_eq!((r.fetched, r.removed, r.missing), (0, 0, 1));
+
+    let r = s.sync_at(start + INCOMPLETE_HOLD_SECS - 1).await.unwrap().unwrap();
+    assert_eq!((r.removed, r.missing), (0, 1));
+    let r = s.sync_at(start + INCOMPLETE_HOLD_SECS + 15 * 60).await.unwrap().unwrap();
+    assert_eq!((r.removed, r.missing), (1, 1), "after a week the list is followed");
+    assert!(s.suggested("bart").is_empty());
+    assert_eq!(s.suggested("ann"), vec!["ann@example.net"], "the contact that never came keeps its copy");
+
+    // Once it comes, the week starts over for a next time.
+    s.server.withhold_contact("1", false);
+    let later = start + INCOMPLETE_HOLD_SECS + 15 * 60 + CONTACTS_EVERY_SECS;
+    let r = s.sync_at(later).await.unwrap().unwrap();
+    assert_eq!((r.fetched, r.missing), (1, 0));
+    assert_eq!(s.suggested("ann"), vec!["ann.j@example.net"]);
+    s.server.withhold_contact("3", true);
+    s.server.put_contact("3", "Cas Maes", &["cas.m@example.net"]);
+    s.server.delete_contact("1");
+    let r = s.sync_at(later + CONTACTS_EVERY_SECS).await.unwrap().unwrap();
+    assert_eq!((r.removed, r.missing), (0, 1));
+    assert_eq!(s.suggested("ann"), vec!["ann.j@example.net"]);
 }

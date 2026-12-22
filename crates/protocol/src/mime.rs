@@ -52,6 +52,9 @@ pub struct OpenedMail {
     /// The mail's own HTML as a page that is safe to show in a web view ("original look").
     /// `None` for a mail without an HTML part.
     pub original: Option<OriginalPage>,
+    /// The receiving server checked the sender and could not confirm the From line
+    /// ([`crate::scam::sender_unconfirmed`]).
+    pub sender_unconfirmed: bool,
 }
 
 /// A mail's own HTML, made safe (see [`crate::original::safe_page`]).
@@ -158,7 +161,7 @@ fn opened(raw: &[u8], preview_limit: usize) -> OpenedMail {
         })
         .take(MAX_PREVIEWS)
         .collect();
-    OpenedMail { body, inline, attached, original }
+    OpenedMail { body, inline, attached, original, sender_unconfirmed: crate::scam::sender_unconfirmed(raw) }
 }
 
 /// Adds what the top headers say: how to unsubscribe, and the scam checks (which also

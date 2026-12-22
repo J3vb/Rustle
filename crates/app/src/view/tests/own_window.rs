@@ -679,3 +679,41 @@ fn the_undo_button_outlives_the_original_of_a_reader_reply(cx: &mut TestAppConte
     assert_eq!(cx.windows().len(), 1);
     assert!(cx.debug_bounds("undo-send").is_none());
 }
+
+/// Review D5: closing the window a reply was sent from took the Undo button with it.
+#[gpui::test]
+fn closing_a_reader_moves_its_undo_button_to_the_main_window(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    cache_for_reading(&view, cx, 0);
+    double_click(cx, "message-0");
+    let mut windows = own_windows(&view, cx);
+    let (_, reader, own) = &mut windows[0];
+    reader.update(own, |r, _| r.settings.undo_send_seconds = 30);
+    own.simulate_keystrokes("ctrl-r");
+    own.simulate_input("On my way");
+    own.simulate_keystrokes("ctrl-enter");
+    let (account, draft) = match rec.take().into_iter().rev().find(|c| matches!(c, Command::Send { .. })) {
+        Some(Command::Send { account, draft, .. }) => (account, draft),
+        other => panic!("{other:?}"),
+    };
+    // What the engine does: put it in the outbox, then say so.
+    let store = view.read_with(cx, |v, _| v.state.store().clone());
+    let id = store.outbox_add(account, &draft, None).unwrap();
+    rec.events.try_send(Event::SendQueued { account, id }).unwrap();
+    cx.run_until_parked();
+    assert!(own.debug_bounds("undo-send").is_some());
+    assert!(cx.debug_bounds("undo-send").is_none());
+
+    own.simulate_keystrokes("escape");
+    // The test's own handle would keep the closed window's view alive.
+    drop(windows);
+    cx.run_until_parked();
+    // Released views are let go at the next update.
+    view.update(cx, |_, _| ());
+    cx.run_until_parked();
+    assert!(view.read_with(cx, |v, _| v.undo_send_showing()), "the main window has the button now");
+    assert!(cx.debug_bounds("undo-send").is_some());
+    click(cx, "undo-send-button");
+    assert!(store.outbox_list().unwrap().is_empty(), "taken back from the outbox");
+    view.read_with(cx, |v, _| assert!(v.compose.is_some()));
+}

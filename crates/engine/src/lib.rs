@@ -18,6 +18,8 @@ pub mod search;
 pub mod server_drafts;
 pub mod setup;
 pub mod sync;
+#[cfg(test)]
+mod test_server;
 pub mod unsubscribe;
 pub mod update;
 pub mod watch;
@@ -128,7 +130,9 @@ impl EngineError {
             || matches!(
                 self,
                 EngineError::Accounts(
-                    AccountsError::MissingSecret { .. } | AccountsError::OAuth(OAuthError::Expired(_))
+                    AccountsError::MissingSecret { .. }
+                        | AccountsError::ServersChanged
+                        | AccountsError::OAuth(OAuthError::Expired(_))
                 )
             )
     }

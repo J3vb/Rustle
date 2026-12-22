@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use rustle_domain::{Account, AccountConfig, AccountId, AuthKind, Provider, Secret, ServerConfig};
-use tracing::{debug, instrument};
+use tracing::{debug, instrument, warn};
 
 use crate::AccountsError;
 use crate::oauth::{self, OAuthSource, TokenSet};
@@ -59,6 +59,9 @@ struct TokenCache {
     mail: HashMap<AccountId, TokenSet>,
     calendar: HashMap<AccountId, TokenSet>,
     generations: HashMap<AccountId, u64>,
+    /// A rotated refresh token that could not be saved yet: (the one still stored, the new one).
+    /// It is only used while that old one is still stored, so a new sign-in replaces it.
+    unsaved: HashMap<AccountId, (zeroize::Zeroizing<String>, zeroize::Zeroizing<String>)>,
 }
 
 impl TokenCache {
@@ -153,14 +156,53 @@ impl StoredCredentials {
         if let Some(new_rt) = &tokens.refresh_token
             && new_rt != old_refresh_token
         {
-            let current = self.secrets.get(account, SecretKind::RefreshToken)?.map(zeroize::Zeroizing::new);
-            if current.as_deref().map(String::as_str) == Some(old_refresh_token) {
-                self.secrets.set(account, SecretKind::RefreshToken, new_rt)?;
-                debug!("refresh token rotated");
-            }
+            self.save_rotated(&mut cache, account, old_refresh_token, new_rt);
         }
         cache.insert(account, calendar, tokens);
         Ok(access_token)
+    }
+
+    /// Put `new` in place of `old` in the secret store. When that fails the new one is
+    /// kept here and saved at a later refresh: the access token that came with it is good.
+    fn save_rotated(&self, cache: &mut TokenCache, account: AccountId, old: &str, new: &str) {
+        let save = || -> Result<(), AccountsError> {
+            let current = self.secrets.get(account, SecretKind::RefreshToken)?.map(zeroize::Zeroizing::new);
+            // `old` may be a token that itself never reached the store.
+            let stored_before = cache.unsaved.get(&account).filter(|(_, held)| held.as_str() == old).map(|(s, _)| s);
+            let replaces = current.as_deref().map(String::as_str);
+            if replaces == Some(old) || (replaces.is_some() && replaces == stored_before.map(|s| s.as_str())) {
+                self.secrets.set(account, SecretKind::RefreshToken, new)?;
+                debug!("refresh token rotated");
+            }
+            Ok(())
+        };
+        match save() {
+            Ok(()) => {
+                cache.unsaved.remove(&account);
+            }
+            Err(e) => {
+                warn!(%account, error = %e, "could not save the renewed sign-in; trying again later");
+                let stored = match cache.unsaved.remove(&account) {
+                    Some((stored, held)) if held.as_str() == old => stored,
+                    _ => old.to_owned().into(),
+                };
+                cache.unsaved.insert(account, (stored, new.to_owned().into()));
+            }
+        }
+    }
+
+    /// The refresh token to use: the stored one, or the newer one that could not be saved.
+    fn refresh_token(&self, account: AccountId) -> Result<zeroize::Zeroizing<String>, AccountsError> {
+        let stored = zeroize::Zeroizing::new(
+            self.secrets
+                .get(account, SecretKind::RefreshToken)?
+                .ok_or(AccountsError::MissingSecret { account: account.0, kind: SecretKind::RefreshToken })?,
+        );
+        let cache = self.tokens.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(match cache.unsaved.get(&account) {
+            Some((before, newer)) if *before == stored => newer.clone(),
+            _ => stored,
+        })
     }
 
     /// A fresh access token for `scopes`, from the stored refresh token.
@@ -181,11 +223,7 @@ impl StoredCredentials {
             }
             cache.generation(account.id)
         };
-        let refresh_token = zeroize::Zeroizing::new(
-            self.secrets
-                .get(account.id, SecretKind::RefreshToken)?
-                .ok_or(AccountsError::MissingSecret { account: account.id.0, kind: SecretKind::RefreshToken })?,
-        );
+        let refresh_token = self.refresh_token(account.id)?;
         let provider = self.oauth.clients()?.provider(account.config.provider)?;
         let scopes = if calendar { &provider.calendar_scopes } else { &provider.mail_scopes };
         let tokens = oauth::refresh_with(&provider, &refresh_token, scopes).await?;
@@ -203,9 +241,10 @@ impl CredentialSource for StoredCredentials {
                     && let Some(record) = self.secrets.get(account.id, SecretKind::ServerPassword)?.map(Secret::new)
                 {
                     // A stale account, an interrupted commit or even a failed rollback must fail closed.
-                    let pw = record.expose().strip_prefix(&server_prefix(&account.config)).ok_or_else(|| {
-                        AccountsError::Setup("The saved servers changed. Please sign in again.".into())
-                    })?;
+                    let pw = record
+                        .expose()
+                        .strip_prefix(&server_prefix(&account.config))
+                        .ok_or(AccountsError::ServersChanged)?;
                     return Ok(Credentials::Password(pw.to_owned()));
                 }
                 let pw = self
@@ -382,6 +421,73 @@ mod tests {
         secrets.set(AccountId(1), SecretKind::RefreshToken, "signed-in-rt").unwrap();
         refreshing.join().unwrap();
         assert_eq!(secrets.get(AccountId(1), SecretKind::RefreshToken).unwrap().as_deref(), Some("signed-in-rt"));
+    }
+
+    /// A secret store that cannot be written to until told otherwise.
+    #[derive(Default)]
+    struct Full {
+        inner: MemorySecrets,
+        full: std::sync::atomic::AtomicBool,
+    }
+
+    impl SecretStore for Full {
+        fn get(&self, account: AccountId, kind: SecretKind) -> Result<Option<String>, AccountsError> {
+            self.inner.get(account, kind)
+        }
+        fn set(&self, account: AccountId, kind: SecretKind, value: &str) -> Result<(), AccountsError> {
+            if self.full.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(AccountsError::Secret("full".into()));
+            }
+            self.inner.set(account, kind, value)
+        }
+        fn delete(&self, account: AccountId, kind: SecretKind) -> Result<(), AccountsError> {
+            self.inner.delete(account, kind)
+        }
+    }
+
+    /// Review D13: a renewed token that could not be saved took the good access token with it.
+    #[test]
+    fn a_token_that_cannot_be_saved_is_still_used_and_saved_later() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let secrets = Arc::new(Full::default());
+        let id = AccountId(1);
+        secrets.set(id, SecretKind::RefreshToken, "rt-1").unwrap();
+        secrets.full.store(true, SeqCst);
+        let src = StoredCredentials::new(secrets.clone(), OAuthClients::default());
+        let renewed = |access: &str, rt: &str| TokenSet {
+            access_token: access.into(),
+            refresh_token: Some(rt.into()),
+            expires_at: None,
+        };
+        let gen_before = src.tokens.lock().unwrap().generation(id);
+        let access = src.commit_refreshed(id, false, gen_before, "rt-1", renewed("access-2", "rt-2")).unwrap();
+        assert_eq!(access, "access-2");
+        assert_eq!(src.tokens.lock().unwrap().get(id, false).unwrap().access_token, "access-2");
+        assert_eq!(src.refresh_token(id).unwrap().as_str(), "rt-2", "the next renewal uses the new one");
+
+        // Still full at the next renewal, then there is room again.
+        src.commit_refreshed(id, false, gen_before, "rt-2", renewed("access-3", "rt-3")).unwrap();
+        assert_eq!(src.refresh_token(id).unwrap().as_str(), "rt-3");
+        secrets.full.store(false, SeqCst);
+        src.commit_refreshed(id, false, gen_before, "rt-3", renewed("access-4", "rt-4")).unwrap();
+        assert_eq!(secrets.get(id, SecretKind::RefreshToken).unwrap().as_deref(), Some("rt-4"));
+        assert!(src.tokens.lock().unwrap().unsaved.is_empty());
+    }
+
+    /// A sign-in after a failed save wins over the token that was still waiting.
+    #[test]
+    fn a_waiting_token_never_replaces_a_newer_sign_in() {
+        let secrets = Arc::new(Full::default());
+        let id = AccountId(1);
+        secrets.set(id, SecretKind::RefreshToken, "rt-1").unwrap();
+        secrets.full.store(true, std::sync::atomic::Ordering::SeqCst);
+        let src = StoredCredentials::new(secrets.clone(), OAuthClients::default());
+        let tokens = TokenSet { access_token: "a".into(), refresh_token: Some("rt-2".into()), expires_at: None };
+        src.commit_refreshed(id, false, 0, "rt-1", tokens).unwrap();
+        secrets.full.store(false, std::sync::atomic::Ordering::SeqCst);
+        // Signed in again from another run of the program: the store moved on.
+        secrets.set(id, SecretKind::RefreshToken, "signed-in").unwrap();
+        assert_eq!(src.refresh_token(id).unwrap().as_str(), "signed-in");
     }
 
     #[test]
