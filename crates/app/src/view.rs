@@ -371,6 +371,8 @@ pub struct MailView {
     office_task: Option<office::OfficeTask>,
     /// The PDF page that is shown big, over the window.
     pdf_big: Option<pdf_big::PdfBig>,
+    /// How far the big PDF page is scrolled.
+    pdf_big_scroll: gpui::ScrollHandle,
     /// Holds the keyboard while a PDF page is shown big.
     pdf_big_focus: FocusHandle,
     search: Entity<TextInput>,
@@ -424,7 +426,7 @@ pub struct MailView {
     /// The list of keys (`?`) is shown.
     keys_open: bool,
     /// How big the open mail is drawn (Ctrl and + / -).
-    zoom: zoom::MailZoom,
+    zoom: zoom::Zoom,
     folder_dialog: Option<Open<FolderDialog>>,
     /// A web link held back by the safe-links check, waiting for the user's choice.
     link_warning: Option<safe_link::LinkWarning>,
@@ -628,6 +630,7 @@ impl MailView {
             office: HashMap::new(),
             office_task: None,
             pdf_big: None,
+            pdf_big_scroll: gpui::ScrollHandle::new(),
             pdf_big_focus: cx.focus_handle(),
             saved_searches: Self::load_saved_searches(&store),
             search_panel: search_panel::SearchPanel { empty: true, ..Default::default() },
@@ -663,7 +666,7 @@ impl MailView {
             menu_targets: Vec::new(),
             notices_open: false,
             keys_open: false,
-            zoom: zoom::MailZoom::default(),
+            zoom: zoom::Zoom::default(),
             folder_dialog: None,
             link_warning: None,
             #[cfg(test)]
