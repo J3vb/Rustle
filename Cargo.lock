@@ -6025,7 +6025,7 @@ name = "rustle-protocol"
 version = "0.4.0"
 dependencies = [
  "async-imap",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "html2text",
  "html5ever",
