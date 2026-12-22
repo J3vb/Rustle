@@ -2,6 +2,7 @@
 
 mod answer;
 mod bounded;
+mod brands;
 pub mod caldav;
 pub mod contacts;
 pub mod graph;
