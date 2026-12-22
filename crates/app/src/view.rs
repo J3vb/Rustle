@@ -520,7 +520,7 @@ impl MailView {
             Self::follow_main_lock(cx);
         }
         let layout = layout_file.0.as_deref().map(Layout::load).unwrap_or_default();
-        let search = cx.new(|cx| TextInput::new("Search all mail", 0, cx).named("Search all mail"));
+        let search = cx.new(|cx| TextInput::new("Search all mail", 0, cx).named("Search all mail").bare());
         let (quick_text, quick_sub) = quick_filter::text_box(cx);
         let search_sub = cx.subscribe(&search, |this: &mut Self, input, _: &Changed, cx| {
             let query = input.read(cx).text().to_string();
@@ -956,7 +956,7 @@ impl Render for MailView {
             .flex_col()
             .size_full()
             .bg(Theme::bg())
-            .child(self.render_title_bar(cx))
+            .child(self.render_title_bar(window, cx))
             .children(self.render_reminders(window, cx))
             .when(self.screen == Screen::Mail, |d| {
                 d.child(

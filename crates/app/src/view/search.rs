@@ -1,6 +1,8 @@
 //! The search box: waiting for a pause in typing, searching, and ending a search.
 
 use super::*;
+use crate::icons::{Icon, icon};
+use crate::theme::scaled;
 
 /// A search starts this long after the last key, so typing a word is one search and not one per letter.
 pub const SEARCH_DELAY: Duration = Duration::from_millis(150);
@@ -34,7 +36,78 @@ impl MailView {
         window.focus(&self.focus, cx);
     }
 
-    /// Leave the search box and walk the results with the arrow keys.
+    /// The box of the top bar: the text, then the cross that empties it, or its key
+    /// while there is nothing to empty.
+    pub(super) fn render_search_field(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let focus = self.search.focus_handle(cx);
+        let typed = !self.search.read(cx).text().is_empty();
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .h(scaled(30.))
+            .pl(px(10.))
+            .pr(px(4.))
+            .bg(Theme::bg())
+            .border_1()
+            .border_color(if focus.is_focused(window) { Theme::accent() } else { Theme::input_border() })
+            .rounded(px(4.))
+            .cursor(gpui::CursorStyle::IBeam)
+            // A click on the box around the text is a click in the text box too.
+            .on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
+                window.focus(&focus, cx);
+                window.prevent_default();
+            })
+            .child(div().flex().flex_1().min_w_0().h_full().items_center().child(self.search.clone()))
+            .when(typed, |d| {
+                d.child(
+                    div()
+                        .id("search-empty")
+                        .debug_selector(|| "search-empty".into())
+                        .role(gpui::Role::Button)
+                        .aria_label("Empty the search box")
+                        // The box below opens the search panel on a click; this click must not.
+                        .occlude()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .size(scaled(22.))
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(Theme::hover()))
+                        .child(icon(Icon::WinClose, 12., Theme::muted()))
+                        .on_click(cx.listener(|this, _, window, cx| this.empty_search(window, cx))),
+                )
+            })
+            .when(!typed, |d| {
+                d.child(
+                    div()
+                        .debug_selector(|| "search-key".into())
+                        .flex_none()
+                        .mr(px(3.))
+                        .px(px(5.))
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(Theme::input_border())
+                        .font_family(Theme::mono_family())
+                        .text_xs()
+                        .text_color(Theme::muted())
+                        .child("Ctrl E"),
+                )
+            })
+    }
+
+    /// The cross in the box: back to the folder, ready to type again. Ctrl+Z in the
+    /// box brings the text back.
+    fn empty_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        tracing::debug!("search box emptied with its button");
+        self.search.update(cx, |input, cx| input.clear(window, cx));
+        self.close_search_panel(cx);
+        self.quiet_suggestions(cx);
+        window.focus(&self.search.focus_handle(cx), cx);
+    }
+
     /// The search text changed. Wait for a pause in typing, then search off the UI
     /// thread, so the window never stalls on a big mailbox.
     pub(super) fn search_typed(&mut self, query: String, cx: &mut Context<Self>) {
@@ -115,6 +188,7 @@ impl MailView {
         self.state.set_search(&query);
     }
 
+    /// Leave the search box and walk the results with the arrow keys.
     pub(super) fn search_to_list(&mut self, _: &SearchToList, window: &mut Window, cx: &mut Context<Self>) {
         if self.use_picked_suggestion(cx) {
             return;

@@ -126,7 +126,7 @@ fn app_icon() -> Arc<gpui::Image> {
 }
 
 impl MailView {
-    pub(super) fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_title_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let font = self.font_family();
         let own = self.own_title_bar;
         let switch = div()
@@ -163,7 +163,7 @@ impl MailView {
             .on_action(cx.listener(Self::suggest_up))
             .on_action(cx.listener(Self::suggest_down))
             .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| this.open_search_panel(cx)))
-            .child(self.search.clone())
+            .child(self.render_search_field(window, cx))
             .when(self.search_panel_shown(), |d| {
                 d.child(div().absolute().left_0().top_full().child(gpui::deferred(
                     gpui::anchored().snap_to_window_with_margin(px(8.)).child(self.render_search_panel(cx)),
@@ -173,20 +173,7 @@ impl MailView {
                 d.child(div().absolute().left_0().top_full().child(gpui::deferred(
                     gpui::anchored().snap_to_window_with_margin(px(8.)).child(self.render_suggestions(cx)),
                 )))
-            })
-            .child(
-                div().absolute().top_0().bottom_0().right(px(8.)).flex().items_center().child(
-                    div()
-                        .px(px(5.))
-                        .rounded(px(4.))
-                        .border_1()
-                        .border_color(Theme::input_border())
-                        .font_family(Theme::mono_family())
-                        .text_xs()
-                        .text_color(Theme::muted())
-                        .child("Ctrl E"),
-                ),
-            );
+            });
         let activity = if self.layout.show_activity { "Hide activity" } else { "Activity" };
         div()
             .id("title-bar")
