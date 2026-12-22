@@ -1,6 +1,7 @@
 //! Zoom in the open mail: Ctrl and + / - / 0, or Ctrl and the mouse wheel over the
 //! text. Only the mail grows, not the rest of the window, and the zoom stays for
-//! the next mail until Rustle closes.
+//! the next mail until Rustle closes. A big PDF page counts its own zoom the same
+//! way (see `pdf_big`).
 
 use gpui::{Context, ScrollDelta, ScrollEvent, Window, px};
 
@@ -13,21 +14,21 @@ pub(super) const MAX: f32 = 3.0;
 /// Pixels of smooth (touchpad) scrolling that make one step.
 const WHEEL_PX_PER_STEP: f32 = 60.;
 
-/// How big the open mail is drawn, as a factor on top of the text size setting.
+/// How big the open mail (on top of the text size setting) or a big PDF page is drawn.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct MailZoom {
+pub struct Zoom {
     factor: f32,
-    /// Touchpad scrolling not yet turned into a step.
+    /// Small touchpad movements not yet turned into a step.
     wheel: f32,
 }
 
-impl Default for MailZoom {
+impl Default for Zoom {
     fn default() -> Self {
         Self { factor: 1.0, wheel: 0. }
     }
 }
 
-impl MailZoom {
+impl Zoom {
     pub fn factor(&self) -> f32 {
         self.factor
     }
@@ -44,26 +45,33 @@ impl MailZoom {
     }
 
     /// Ctrl and the wheel: a mouse wheel notch is one step, a touchpad needs a
-    /// longer swipe. Up (away from you) makes the mail bigger.
+    /// longer swipe or pinch. Up (away from you) makes it bigger.
     pub fn wheel(&mut self, delta: ScrollDelta) -> bool {
         match delta {
-            ScrollDelta::Lines(lines) if lines.y != 0. => self.step(lines.y > 0.),
-            ScrollDelta::Lines(_) => false,
-            ScrollDelta::Pixels(pixels) => {
-                let y = f32::from(pixels.y);
-                if self.wheel != 0. && self.wheel.signum() != y.signum() {
-                    self.wheel = 0.;
-                }
-                self.wheel += y;
-                let mut changed = false;
-                while self.wheel.abs() >= WHEEL_PX_PER_STEP {
-                    let up = self.wheel > 0.;
-                    self.wheel -= WHEEL_PX_PER_STEP.copysign(self.wheel);
-                    changed |= self.step(up);
-                }
-                changed
+            // A notch is a line or more. Windows sends a touchpad pinch as many
+            // small parts of a line.
+            ScrollDelta::Lines(lines) if lines.y.abs() >= 1. => {
+                self.wheel = 0.;
+                self.step(lines.y > 0.)
             }
+            ScrollDelta::Lines(lines) => self.collect(lines.y, 1.),
+            ScrollDelta::Pixels(pixels) => self.collect(f32::from(pixels.y), WHEEL_PX_PER_STEP),
         }
+    }
+
+    /// Add up small movements until they are worth a step.
+    fn collect(&mut self, y: f32, per_step: f32) -> bool {
+        if self.wheel != 0. && self.wheel.signum() != y.signum() {
+            self.wheel = 0.;
+        }
+        self.wheel += y;
+        let mut changed = false;
+        while self.wheel.abs() >= per_step {
+            let up = self.wheel > 0.;
+            self.wheel -= per_step.copysign(self.wheel);
+            changed |= self.step(up);
+        }
+        changed
     }
 
     fn set(&mut self, factor: f32) -> bool {
@@ -136,7 +144,7 @@ mod tests {
 
     #[test]
     fn steps_stay_between_half_and_three_times() {
-        let mut z = MailZoom::default();
+        let mut z = Zoom::default();
         assert!(z.step(true));
         assert_eq!(z.percent(), 110);
         assert!(z.step(false) && z.step(false));
@@ -157,7 +165,7 @@ mod tests {
 
     #[test]
     fn many_steps_do_not_drift() {
-        let mut z = MailZoom::default();
+        let mut z = Zoom::default();
         for _ in 0..7 {
             z.step(true);
         }
@@ -167,9 +175,21 @@ mod tests {
         assert_eq!(z.factor(), 1.0);
     }
 
+    /// A pinch on a Windows touchpad arrives as small parts of a line; each part
+    /// used to be a whole step, so the zoom jumped to the end at once.
+    #[test]
+    fn a_touchpad_pinch_does_not_jump_a_step_per_event() {
+        let mut z = Zoom::default();
+        for _ in 0..3 {
+            assert!(!z.wheel(ScrollDelta::Lines(point(0., 0.25))));
+        }
+        assert!(z.wheel(ScrollDelta::Lines(point(0., 0.25))));
+        assert_eq!(z.percent(), 110);
+    }
+
     #[test]
     fn a_wheel_notch_is_one_step_and_a_touchpad_needs_a_longer_swipe() {
-        let mut z = MailZoom::default();
+        let mut z = Zoom::default();
         assert!(z.wheel(ScrollDelta::Lines(point(0., 1.))));
         assert_eq!(z.percent(), 110);
         assert!(z.wheel(ScrollDelta::Lines(point(0., -3.))));
