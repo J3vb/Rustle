@@ -214,27 +214,42 @@ pub async fn download(url: &str) -> Result<Vec<u8>, EngineError> {
     let client = match CLIENT.get() {
         Some(c) => c,
         None => {
-            let built = reqwest::Client::builder()
-                .timeout(Duration::from_secs(30))
-                .no_proxy()
-                .dns_resolver(std::sync::Arc::new(rustle_protocol::net::PublicOnly))
-                .user_agent("Rustle calendar")
-                .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                    if attempt.previous().len() >= 5 {
-                        attempt.error("too many redirects")
-                    } else if attempt.url().scheme() != "https" {
-                        attempt.error("redirect to an insecure address")
-                    } else if !rustle_protocol::net::is_public_url(attempt.url(), true) {
-                        attempt.error("redirect to a local address")
-                    } else {
-                        attempt.follow()
-                    }
-                }))
-                .build()
-                .map_err(|e| EngineError::Server(e.to_string()))?;
+            let built = feed_client(false)?;
             CLIENT.get_or_init(|| built)
         }
     };
+    download_with(client, parsed).await
+}
+
+/// The client for feeds. `local_ok` is only for tests, which serve a feed from this
+/// computer without TLS.
+fn feed_client(local_ok: bool) -> Result<reqwest::Client, EngineError> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .user_agent("Rustle calendar")
+        // The link of a private calendar is its password. It is not told to the server
+        // that a redirect points to.
+        .referer(false)
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 5 {
+                attempt.error("too many redirects")
+            } else if local_ok {
+                attempt.follow()
+            } else if attempt.url().scheme() != "https" {
+                attempt.error("redirect to an insecure address")
+            } else if !rustle_protocol::net::is_public_url(attempt.url(), true) {
+                attempt.error("redirect to a local address")
+            } else {
+                attempt.follow()
+            }
+        }));
+    if !local_ok {
+        builder = builder.no_proxy().dns_resolver(std::sync::Arc::new(rustle_protocol::net::PublicOnly));
+    }
+    builder.build().map_err(|e| EngineError::Server(e.to_string()))
+}
+
+async fn download_with(client: &reqwest::Client, parsed: reqwest::Url) -> Result<Vec<u8>, EngineError> {
     let mut resp = client.get(parsed).send().await.map_err(|e| EngineError::Server(e.without_url().to_string()))?;
     if !resp.status().is_success() {
         return Err(EngineError::Server(format!("the calendar link answered HTTP {}", resp.status().as_u16())));
@@ -331,6 +346,21 @@ mod tests {
         assert!(check_feed_url("https://169.254.169.254/latest/meta-data/").is_err());
         assert!(check_feed_url("https://router.local/h.ics").is_err());
         assert!(check_feed_url("").is_err());
+    }
+
+    /// Review finding: after a redirect the next server was told the address the request
+    /// came from, and the address of a private calendar is its password.
+    #[tokio::test]
+    async fn a_redirect_does_not_pass_on_the_private_link() {
+        let (base, mut requests) = crate::test_server::redirecting("BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n").await;
+        let link = reqwest::Url::parse(&format!("{base}/from/private-3f9c/basic.ics")).unwrap();
+        let data = download_with(&feed_client(true).unwrap(), link).await.unwrap();
+        assert_eq!(data, b"BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n");
+        let first = requests.recv().await.unwrap();
+        let second = requests.recv().await.unwrap();
+        assert!(first.starts_with("GET /from/private-3f9c/basic.ics "), "{first}");
+        assert!(second.starts_with("GET /to "), "{second}");
+        assert!(!second.to_ascii_lowercase().contains("referer") && !second.contains("private-3f9c"), "{second}");
     }
 
     #[test]

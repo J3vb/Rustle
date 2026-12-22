@@ -76,6 +76,7 @@ fn update_client() -> Result<&'static reqwest::Client, EngineError> {
                 attempt.follow()
             }
         }))
+        .referer(false)
         .user_agent("Rustle-updater")
         .build()
         .map_err(|e| EngineError::Server(e.to_string()))?;
