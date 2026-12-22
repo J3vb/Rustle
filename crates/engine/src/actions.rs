@@ -49,6 +49,8 @@ pub struct SessionPool {
     pub(crate) draft_line: crate::server_drafts::DraftLine,
     /// Mail taken out here whose move or delete is still on its way to the server.
     leaving: Arc<crate::Leaving>,
+    /// New mail a rule could not move yet.
+    pub(crate) rule_retries: crate::rules::RuleRetries,
 }
 
 /// Sync-kept connections plus their generation/closed state guarded by a single lock.
@@ -149,6 +151,7 @@ impl SessionPool {
             sync_sessions: Mutex::new(SyncSessions::default()),
             draft_line: Default::default(),
             leaving: Default::default(),
+            rule_retries: Default::default(),
         }
     }
 

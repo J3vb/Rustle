@@ -4,15 +4,28 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rustle_domain::{Folder, FolderId, MessageId, MessageLocation};
-use rustle_storage::Store;
+use rustle_storage::{Store, StoreError};
 
 use super::{MoveGroup, SessionPool, Target, UIDS_PER_COMMAND, folders};
 use crate::{EngineError, MailSession};
 
 pub(crate) enum RuleMove {
     Applied,
-    /// No MOVE was sent. The mail is still eligible for later rules.
+    /// No MOVE was sent: the destination is not the folder the rule was made for. The
+    /// rule counts as switched off, and the mail is still eligible for later rules.
     Unavailable(EngineError),
+    /// No MOVE was sent, for any other reason (the connection, a refusal). The rule keeps
+    /// its mail: a later rule must not take it, and another try is safe.
+    NotSent(EngineError),
+    /// A MOVE went out and did not report success.
+    Failed(EngineError),
+}
+
+/// Only what is known about the destination itself switches a rule off: the folder is
+/// gone or was replaced, or this server cannot move mail safely. A connection that broke
+/// or a server that refused to open the folder says nothing about that.
+fn about_destination(error: &EngineError) -> bool {
+    matches!(error, EngineError::Invalid(_) | EngineError::Store(StoreError::NotFound(_)))
 }
 
 impl SessionPool {
@@ -23,13 +36,29 @@ impl SessionPool {
         ids: &mut Vec<MessageId>,
         to: FolderId,
         generation: u32,
+    ) -> RuleMove {
+        let sent = Arc::new(AtomicBool::new(false));
+        match self.try_rule_move(from, ids, to, generation, &sent).await {
+            Ok(done) => done,
+            Err(e) if sent.load(Ordering::SeqCst) => RuleMove::Failed(e),
+            Err(e) => RuleMove::NotSent(e),
+        }
+    }
+
+    async fn try_rule_move(
+        &self,
+        from: &Folder,
+        ids: &mut Vec<MessageId>,
+        to: FolderId,
+        generation: u32,
+        sent: &Arc<AtomicBool>,
     ) -> Result<RuleMove, EngineError> {
         self.wait_for_flags(from.account_id).await;
         folders::check_source(&self.store, from)?;
         let dest = match self.store.folder(to) {
             Ok(dest) => dest,
             // LIST removed the destination during the wait. No MOVE was sent.
-            Err(e @ rustle_storage::StoreError::NotFound(_)) => return Ok(RuleMove::Unavailable(e.into())),
+            Err(e @ StoreError::NotFound(_)) => return Ok(RuleMove::Unavailable(e.into())),
             Err(e) => return Err(e.into()),
         };
         if dest.account_id != from.account_id {
@@ -49,8 +78,8 @@ impl SessionPool {
             let _leaving = self.leaving.start_in(from.id, from.uid_validity, &uids);
             let unavailable = Arc::new(AtomicBool::new(false));
             let target = Target::Rule(dest, unavailable.clone());
-            if let Err(e) = self.send_move(MoveGroup { source, messages }, &uids, &target, &Arc::default()).await {
-                if unavailable.load(Ordering::Relaxed) {
+            if let Err(e) = self.send_move(MoveGroup { source, messages }, &uids, &target, sent).await {
+                if unavailable.load(Ordering::SeqCst) {
                     return Ok(RuleMove::Unavailable(e));
                 }
                 return Err(e);
@@ -73,8 +102,10 @@ impl MoveGroup {
         // One result per command. The caller accounts for each completed batch
         // before trying another against a possibly different destination.
         debug_assert!(uids.len() <= UIDS_PER_COMMAND);
+        // A try on a new login starts with a clean sheet.
+        unavailable.store(false, Ordering::SeqCst);
         if let Err(e) = check_destination(s, store, dest).await {
-            unavailable.store(true, Ordering::Relaxed);
+            unavailable.store(about_destination(&e), Ordering::SeqCst);
             return Err(e);
         }
         self.open_source(s, store, None).await?;
@@ -86,7 +117,7 @@ impl MoveGroup {
             Err(error) => Err(error),
         };
         if let Err(error) = capability.and_then(|()| Self::check_move_destination(store, dest)) {
-            unavailable.store(true, Ordering::Relaxed);
+            unavailable.store(about_destination(&error), Ordering::SeqCst);
             return Err(error);
         }
         self.check_open_source(store, None)?;

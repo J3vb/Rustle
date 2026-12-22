@@ -188,12 +188,11 @@ impl Watcher {
                     match sync_folder(&self.store, session.as_mut(), *folder, &path, &self.sync_options).await {
                         Ok(mut refreshed) if *folder == inbox.id => {
                             refreshed.collect_arrivals(&self.store, &[inbox.id])?;
-                            pending.extend(
-                                refreshed
-                                    .take_arrivals()
-                                    .into_iter()
-                                    .filter(|m| !keep.iter().any(|k| k.message == m.message)),
-                            );
+                            // A mail whose rule waits for another try is still queued. Only
+                            // a new delivery asks for another pass here.
+                            pending.extend(refreshed.take_arrivals().into_iter().filter(|m| {
+                                !keep.iter().any(|k| k.message == m.message) && !done.waiting.contains(&m.message)
+                            }));
                         }
                         Ok(_) => {}
                         Err(e) if e.is_auth() || e.connection_lost() => {

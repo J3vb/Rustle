@@ -896,6 +896,8 @@ mod leaving;
 mod mail_rules;
 #[path = "sync_regression/pictures.rs"]
 mod pictures;
+#[path = "sync_regression/rule_retries.rs"]
+mod rule_retries;
 #[path = "sync_regression/unsubscribe.rs"]
 mod unsubscribe;
 #[path = "sync_regression/updates.rs"]
