@@ -3,6 +3,10 @@
 use super::*;
 use crate::view::actions::Shape;
 
+/// A window wide enough for every word, also on Windows, where the row has one button
+/// more (Read aloud) than on Linux.
+const WIDE: i32 = 2400;
+
 const ALL: [&str; 12] = [
     "save-file",
     "reply",
@@ -68,7 +72,7 @@ fn assert_one_line(cx: &mut VisualTestContext, row: &'static str, buttons: &[&'s
 /// so they don't overflow to a new line if you squeeze down the window."
 #[gpui::test]
 fn in_a_wide_window_every_button_shows_its_icon_and_its_words(cx: &mut TestAppContext) {
-    let (view, _rec, cx) = open_at(cx, 2000.);
+    let (view, _rec, cx) = open_at(cx, WIDE as f32);
     view.read_with(cx, |v, _| assert_eq!(v.action_shape, Shape::Words(3)));
     assert_eq!(drawn(cx, &ALL), ALL);
     assert_eq!(with_words(cx).len(), 12);
@@ -89,9 +93,9 @@ fn in_a_wide_window_every_button_shows_its_icon_and_its_words(cx: &mut TestAppCo
 
 #[gpui::test]
 fn in_a_narrower_window_the_words_go_group_by_group_and_nothing_wraps(cx: &mut TestAppContext) {
-    let (view, _rec, cx) = open_at(cx, 2000.);
+    let (view, _rec, cx) = open_at(cx, WIDE as f32);
     let mut seen = vec![Shape::Words(3)];
-    for width in (700..=2000).rev().step_by(20) {
+    for width in (700..=WIDE).rev().step_by(20) {
         cx.simulate_resize(gpui::size(px(width as f32), px(700.)));
         cx.run_until_parked();
         let shape = view.read_with(cx, |v, _| v.action_shape);
@@ -183,7 +187,7 @@ fn copy_text_is_in_the_menu_of_an_open_mail(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn the_buttons_do_what_they_did_before(cx: &mut TestAppContext) {
-    let (view, rec, cx) = open_at(cx, 2000.);
+    let (view, rec, cx) = open_at(cx, WIDE as f32);
     let id = view.read_with(cx, |v, _| v.state.selected().unwrap().id);
 
     click(cx, "toggle-flag");
@@ -208,7 +212,7 @@ fn the_buttons_do_what_they_did_before(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn several_selected_mails_get_the_same_row_without_reply(cx: &mut TestAppContext) {
-    let (view, _rec, cx) = open_at(cx, 2000.);
+    let (view, _rec, cx) = open_at(cx, WIDE as f32);
     let third = center(cx, "message-2");
     cx.simulate_click(third, Modifiers::shift());
     cx.run_until_parked();
@@ -226,9 +230,9 @@ fn several_selected_mails_get_the_same_row_without_reply(cx: &mut TestAppContext
 
 #[gpui::test]
 fn bigger_text_folds_the_row_sooner(cx: &mut TestAppContext) {
-    let (view, _rec, cx) = open_at(cx, 2000.);
+    let (view, _rec, cx) = open_at(cx, WIDE as f32);
     let width_where_words_end = |cx: &mut VisualTestContext| {
-        (700..=2000)
+        (700..=WIDE)
             .rev()
             .step_by(20)
             .find(|width| {
@@ -391,14 +395,14 @@ fn coming_back_to_a_button_starts_the_wait_again(cx: &mut TestAppContext) {
 /// mail changes, and that wider word must not cost the row its words.
 #[gpui::test]
 fn a_word_that_changes_does_not_change_the_row(cx: &mut TestAppContext) {
-    let (view, _rec, cx) = open_at(cx, 2000.);
+    let (view, _rec, cx) = open_at(cx, WIDE as f32);
     let shape_at = |cx: &mut VisualTestContext, width: i32| {
         cx.simulate_resize(gpui::size(px(width as f32), px(700.)));
         cx.run_until_parked();
         view.read_with(cx, |v, _| v.action_shape)
     };
     // The narrowest window where all the words still show.
-    let mut width = 2000;
+    let mut width = WIDE;
     while shape_at(cx, width - 20) == Shape::Words(3) {
         width -= 20;
     }
