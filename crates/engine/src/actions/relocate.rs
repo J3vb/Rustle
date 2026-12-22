@@ -93,7 +93,13 @@ impl SessionPool {
                 group.messages.dedup_by_key(|m| m.0);
                 let uids: Vec<_> = group.messages.iter().map(|m| m.0).collect();
                 let _leaving = self.leaving.start_in(loc.folder, loc.uid_validity, &uids);
-                let _hidden = self.store.hide_for_move(loc.folder, loc.uid_validity, &uids)?;
+                // A mail another move or delete already holds is left to that one. Sending a
+                // second command for it could leave two copies on a server without MOVE.
+                let (_hidden, uids) = self.store.hide_for_move(loc.folder, loc.uid_validity, &uids)?;
+                group.messages.retain(|m| uids.binary_search(&m.0).is_ok());
+                if uids.is_empty() {
+                    continue;
+                }
                 self.send_move(group, &uids, &target).await?;
             }
             Ok(account)

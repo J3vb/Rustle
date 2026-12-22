@@ -101,7 +101,9 @@ impl SessionPool {
         async {
             let local = self.store.list_uids(folder)?;
             let _leaving = self.leaving.start_in(folder, f.uid_validity, &local);
-            let _hidden = self.store.hide_for_move(folder, f.uid_validity, &local)?;
+            // The server is asked for everything in the folder, also for mail that a
+            // delete of its own is already taking away.
+            let (_hidden, _) = self.store.hide_for_move(folder, f.uid_validity, &local)?;
             let count = self
                 .run_once(f.account_id, |s| {
                     let (store, source) = (self.store.clone(), f.clone());

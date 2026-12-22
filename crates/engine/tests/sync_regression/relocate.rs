@@ -777,3 +777,56 @@ async fn a_lost_copy_reply_without_a_message_id_preserves_the_notice_and_blocks_
     assert!(rules.moved.is_empty());
     assert_eq!(s.server.uids("INBOX"), [1]);
 }
+
+/// Review 22 Dec 2026 (C7): Empty Trash stopped with a raw database error, and emptied
+/// nothing, when one of its mails was already being deleted (the undo timer of a
+/// "delete for good" ran out at that moment).
+#[tokio::test]
+async fn empty_trash_works_while_one_of_its_mails_is_already_being_deleted() {
+    let s = with_trash();
+    s.server.deliver("Trash", "one", "x@example.com", 1);
+    s.server.deliver("Trash", "two", "x@example.com", 2);
+    s.sync().await;
+    let trash = folder(&s, "Trash");
+    let uids = s.server.uids("Trash");
+    // The other delete holds its mail while its command is on the way.
+    let held = s.store.hide_for_move(trash.id, trash.uid_validity, &uids[..1]).unwrap();
+    assert_eq!(held.1, uids[..1]);
+    let (_, count) = s.pool().empty_folder(trash.id).await.unwrap();
+    assert_eq!(count, 2);
+    assert!(s.server.uids("Trash").is_empty());
+    drop(held);
+    assert_eq!(s.store.count_messages(trash.id).unwrap(), 0);
+}
+
+/// The same for a selection that holds a mail another move already has in hand (a
+/// second click on Delete, or a rule that is moving it). That mail is left to the first
+/// move: a second command could leave two copies on a server without MOVE.
+#[tokio::test]
+async fn a_delete_leaves_mail_another_move_already_holds_to_that_move() {
+    let s = with_trash();
+    let first = s.server.deliver("INBOX", "first", "x@example.com", 1);
+    s.server.deliver("INBOX", "second", "x@example.com", 2);
+    s.sync().await;
+    let inbox = s.inbox();
+    let mail = s.store.list_messages(inbox.id, 10, 0).unwrap();
+    let both: Vec<_> = mail.iter().map(|m| m.id).collect();
+    let first_id = mail.iter().find(|m| m.uid == first).unwrap().id;
+    let held = s.store.hide_for_move(inbox.id, inbox.uid_validity, &[first]).unwrap();
+    // A second hold gets nothing: not the held mail, and not a mail that is gone.
+    let again = s.store.hide_for_move(inbox.id, inbox.uid_validity, &[first, 999]).unwrap();
+    assert!(again.1.is_empty());
+    drop(again);
+    assert_eq!(s.store.count_messages(inbox.id).unwrap(), 1, "the second hold released nothing of the first");
+
+    s.pool().delete_messages(&both).await.unwrap();
+    assert_eq!(s.server.uids("INBOX"), [first], "no second command for the held mail");
+    assert_eq!(s.server.uids("Trash").len(), 1);
+    assert_eq!(s.store.count_messages(inbox.id).unwrap(), 0, "still hidden by the first move");
+    // A delete of only the held mail has nothing to do. That is not an error.
+    s.pool().delete_messages(&[first_id]).await.unwrap();
+    assert_eq!(s.server.uids("INBOX"), [first]);
+    // The first move ends without having moved its mail: it is shown again.
+    drop(held);
+    assert_eq!(s.first_inbox_message().subject, "first");
+}
