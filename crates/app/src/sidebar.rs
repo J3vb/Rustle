@@ -205,7 +205,12 @@ pub fn arrange(email: &str, folders: Vec<Folder>, order: &Order) -> Vec<Folder> 
             }
         }
         let mut todo: Vec<usize> = inside.get("").map(|top| top.iter().rev().copied().collect()).unwrap_or_default();
+        let mut seen = vec![false; folders.len()];
         while let Some(ix) = todo.pop() {
+            // Each folder once. One with an empty name would sit inside itself, without end.
+            if std::mem::replace(&mut seen[ix], true) {
+                continue;
+            }
             walk.push(ix);
             if let Some(list) = inside.get(folders[ix].path.as_str()) {
                 todo.extend(list.iter().rev());
@@ -466,6 +471,23 @@ mod tests {
         assert!(order.reset_folders());
         assert!(!order.reset_folders(), "nothing left to forget");
         assert_eq!(paths(&arrange("me@example.com", tree(), &order)), paths(&standard));
+    }
+
+    /// Review 22 Dec 2026 (A6): a folder with an empty name counted as the folder it sits
+    /// in itself, and putting the list in your own order then never ended.
+    #[test]
+    fn a_folder_with_an_empty_name_does_not_make_the_order_run_forever() {
+        let mut order = Order::default();
+        assert!(order.move_folder("me@example.com", &tree(), "Spam", "INBOX"));
+        let mut odd = tree();
+        odd.push(folder(8, "", None, 0, 0));
+        odd.push(folder(9, "/", None, 0, 0));
+        let arranged = arrange("me@example.com", odd, &order);
+        let mut now = paths(&arranged);
+        assert_eq!(now.len(), 9, "every folder once: {now:?}");
+        now.sort_unstable();
+        now.dedup();
+        assert_eq!(now.len(), 9);
     }
 
     /// Jeroen, Dec 2026: "if I want the Outlook email at the top, then I want to be able to do that."
