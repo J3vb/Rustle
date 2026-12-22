@@ -338,8 +338,9 @@ impl<'a> Reader<'a> {
                 write_name(&self.said, false, out);
             }
             Piece::Hash => {
+                // `#\31 a` is the name of an element, `#1a` only a colour.
                 out.push('#');
-                write_name(&self.said, true, out);
+                write_name(&self.said, !self.name_starts(self.from + 1), out);
             }
             Piece::Number => {
                 out.push_str(&self.css[self.from..self.unit_at]);

@@ -148,9 +148,11 @@ fn rules_for_a_date_that_hardly_or_never_comes_do_not_freeze_the_window() {
 #[test]
 fn a_rule_that_tries_every_second_of_days_that_never_come_shows_the_first_time() {
     // One such search took the repeat library 9 seconds, and no limit gets in between.
+    let sixty = (0..60).map(|n| n.to_string()).collect::<Vec<_>>().join(",");
     for rule in [
         "FREQ=SECONDLY;INTERVAL=59;BYMONTH=2;BYMONTHDAY=30;BYHOUR=23;BYMINUTE=59;BYSECOND=59",
         "FREQ=MINUTELY;INTERVAL=7;BYMONTH=2;BYMONTHDAY=30;BYHOUR=23;BYMINUTE=59",
+        &format!("FREQ=HOURLY;BYMINUTE={sixty};BYSECOND={sixty};BYMONTH=2;BYMONTHDAY=30"),
     ] {
         let events = parse(&calendar(&event("a", &format!("DTSTART:20261201T235959Z\r\nRRULE:{rule}\r\n"))));
         let (from, to) = december();
@@ -163,6 +165,7 @@ fn a_rule_that_tries_every_second_of_days_that_never_come_shows_the_first_time()
     for (rule, count) in [
         ("FREQ=MINUTELY;INTERVAL=20;BYHOUR=9,10;COUNT=12", 12),
         ("FREQ=MINUTELY;INTERVAL=1;BYHOUR=9;COUNT=30", 30),
+        ("FREQ=MINUTELY;INTERVAL=1;BYHOUR=9;BYDAY=MO,TU,WE,TH,FR;COUNT=30", 30),
         ("FREQ=HOURLY;BYHOUR=9,17;BYDAY=TU", 5 * 2),
     ] {
         let events = parse(&calendar(&event("a", &format!("DTSTART:20261201T090000Z\r\nRRULE:{rule}\r\n"))));

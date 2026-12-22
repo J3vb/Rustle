@@ -23,6 +23,7 @@ const DOCTYPE: &str = "<!DOCTYPE html>";
 /// The tree of `html`, read the way the web view reads the page it ends up in: as a page
 /// that starts with our own doctype line, whatever the mail's own first line says.
 pub(super) fn read(html: &str) -> RcDom {
+    let html = html.strip_prefix('\u{FEFF}').unwrap_or(html);
     let ours = html.get(..DOCTYPE.len()).is_some_and(|start| start.eq_ignore_ascii_case(DOCTYPE));
     if ours { crate::bounded::dom(html) } else { crate::bounded::dom(&format!("{DOCTYPE}{html}")) }
 }
@@ -141,6 +142,20 @@ mod tests {
             "<p>line&#13;break</p><div data-x=\"a&#13;b\">text</div>",
         ] {
             assert!(stable(html), "{html}");
+        }
+    }
+
+    #[test]
+    fn a_newsletter_with_invisible_spaces_reads_back_the_same() {
+        // Such a mail opened empty when one of these stood where the reader starts a new piece.
+        let spaces = "\u{34F}\u{200C}\u{A0}\u{2007}\u{AD}\u{FEFF}".repeat(1_500);
+        for shift in 0..20 {
+            let html = format!("\u{FEFF}<html><head><title>x</title></head><body>{}{spaces}</body>", "x".repeat(shift));
+            let dom = read(&html);
+            assert!(reads_back(&dom), "{shift}");
+            let page = crate::bounded::html_of(&dom).unwrap();
+            assert_eq!(page.matches('\u{FEFF}').count(), 1_500, "only the first one, in front of the page, goes");
+            assert!(page.starts_with("<!DOCTYPE html><html><head><title>"), "{page:.60}");
         }
     }
 

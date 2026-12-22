@@ -6,6 +6,7 @@
 //! what is checked here is what the browser sees.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use markup5ever_rcdom::{Handle, Node, NodeData};
@@ -47,24 +48,30 @@ pub(super) fn normalize_css_for_scan(css: &str) -> String {
     out
 }
 
-/// The names in every `attr(...)` of a cleaned sheet, in lower case: the page can print the
-/// attributes with these names.
-pub(super) fn attributes_named(css: &str) -> Vec<String> {
-    let mut names = Vec::new();
+/// Adds the name in every `attr(...)` of a cleaned sheet, in lower case: the page can print
+/// the attributes with these names.
+pub(super) fn add_attributes_named(css: &str, names: &mut HashSet<String>) {
     if !css.to_ascii_lowercase().contains("attr(") {
-        return names;
+        return;
     }
     let mut reader = Reader::new(css);
-    let mut inside = false;
+    let mut name_comes = false;
     while let Some(piece) = reader.read() {
         match piece {
-            Piece::Function => inside = reader.says("attr"),
-            Piece::Mark(b')') => inside = false,
-            Piece::Name if inside => names.push(reader.said.to_ascii_lowercase()),
-            _ => {}
+            Piece::White | Piece::Comment => {}
+            Piece::Function => name_comes = reader.says("attr"),
+            // `attr(xlink|href)`
+            Piece::Mark(b'|') => name_comes = true,
+            Piece::Name if name_comes => {
+                name_comes = false;
+                let name = reader.said.to_ascii_lowercase();
+                if !names.contains(&name) {
+                    names.insert(name);
+                }
+            }
+            _ => name_comes = false,
         }
     }
-    names
 }
 
 /// A declaration whose value has to be looked at as a whole.
@@ -84,8 +91,8 @@ struct Cleaner<'a> {
     round: usize,
     /// The declaration we are in, where it starts in `out`, and whether its `:` was read.
     watched: Option<(Watched, usize, bool)>,
-    /// `position:` has a value that is not known to be harmless.
-    lifts: bool,
+    /// What is written for a `position:` with a value that is not known to be harmless.
+    other_position: Option<&'static str>,
     /// The strings of `content:` together. A page can print one word in pieces.
     printed: String,
     /// In `@namespace "...";`.
@@ -104,7 +111,7 @@ pub(super) fn clean_style(css: &str) -> String {
         square: 0,
         round: 0,
         watched: None,
-        lifts: false,
+        other_position: None,
         printed: String::new(),
         namespace: false,
         importing: false,
@@ -245,11 +252,11 @@ impl Cleaner<'_> {
             (_, Piece::White | Piece::Comment) => {}
             (Some((what, from, false)), Piece::Mark(b':')) => {
                 self.watched = Some((what, from, true));
-                self.lifts = false;
+                self.other_position = None;
                 self.printed.clear();
             }
             (Some((Watched::Content, _, true)), Piece::Text) => self.printed.push_str(&self.reader.said),
-            (Some((Watched::Position, _, true)), _) => self.lifts |= !self.stays_in_place(piece),
+            (Some((Watched::Position, _, true)), _) => self.check_position(piece),
             (Some((Watched::Content, _, true)), _) => {}
             _ => {
                 let what = match piece {
@@ -262,23 +269,27 @@ impl Cleaner<'_> {
         }
     }
 
-    /// A value of `position` that keeps the element in the mail. Everything else goes, also
-    /// what gets its value from elsewhere (`var(--x)`).
-    fn stays_in_place(&self, piece: Piece) -> bool {
+    /// Only values of `position` that keep the element in the mail stay. One that lifts it out,
+    /// or comes from elsewhere (`var(--x)`), becomes `relative`. Any other word (`center`) means
+    /// nothing to a browser and has to stay without meaning: `relative` would move the element.
+    fn check_position(&mut self, piece: Piece) {
         const KNOWN: [&str; 9] =
             ["static", "relative", "absolute", "inherit", "initial", "unset", "revert", "revert-layer", "important"];
-        match piece {
-            Piece::Name => KNOWN.iter().any(|word| self.reader.says(word)),
-            _ => piece == Piece::Mark(b'!'),
+        let says_one_of = |words: &[&str]| piece == Piece::Name && words.iter().any(|word| self.reader.says(word));
+        if piece == Piece::Function || says_one_of(&["fixed", "sticky", "-webkit-sticky"]) {
+            self.other_position = Some("position: relative");
+        } else if piece != Piece::Mark(b'!') && !says_one_of(&KNOWN) {
+            self.other_position.get_or_insert("position:none");
         }
     }
 
     fn end_declaration(&mut self) {
         let instead = match self.watched.take() {
-            Some((Watched::Position, from, true)) if self.lifts => (from, "position: relative"),
-            Some((Watched::Content, from, true)) if names_a_site(&self.printed) => (from, "content:none"),
-            _ => return,
+            Some((Watched::Position, from, true)) => self.other_position.map(|text| (from, text)),
+            Some((Watched::Content, from, true)) if names_a_site(&self.printed) => Some((from, "content:none")),
+            _ => None,
         };
+        let Some(instead) = instead else { return };
         self.out.truncate(instead.0);
         self.out.push_str(instead.1);
     }
@@ -452,9 +463,13 @@ mod tests {
             ("<!-- p{top:0} -->", "  p{top:0}  "),
             ("p{max-width:9px\\9}", "p{max-width:9px\\9 }"),
             ("p{width:5\\65 3}", "p{width:5\\65 3}"),
-            (".\\31 a,.\\-1,#\\31 {top:0}", ".\\31 a,.\\2d 1,#1{top:0}"),
+            (".\\31 a,.\\-1,#\\31 {top:0}", ".\\31 a,.\\2d 1,#\\31 {top:0}"),
+            ("#1\\32 3{color:#\\31 23}", "#123{color:#\\31 23}"),
             ("p{position : absolute!important;color:#FFF}", "p{position : absolute!important;color:#FFF}"),
             ("p{position:sticky}position:hover{top:-.5em}", "p{position: relative}position:hover{top:-.5em}"),
+            // A mistake in a mail does nothing in a browser, and must keep doing nothing.
+            ("p{position:center;top:9px}", "p{position:none;top:9px}"),
+            ("p{position:absolute;position:relative\\9}", "p{position:absolute;position:none}"),
             ("@import 'x' screen;p{top:0}", "@blocked \"\" screen;p{top:0}"),
             ("a{@import 'x'}p{top:0}", "a{@blocked \"\"}p{top:0}"),
             ("a{@import 'x'}p{font:'x'}", "a{@blocked \"\"}p{font:'x'}"),
@@ -475,10 +490,11 @@ mod tests {
         ] {
             assert_eq!(clean_style(css), clean, "{css}");
         }
-        assert_eq!(
-            attributes_named("a{content:ATTR(data-é string,'x') attr( Data-B )}"),
-            ["data-é", "string", "data-b"]
-        );
+        let mut names = HashSet::new();
+        add_attributes_named("a{content:ATTR(data-é string,'x') attr( Data-B ) attr(ns|c d) attr(a.b)}", &mut names);
+        let mut names: Vec<String> = names.into_iter().collect();
+        names.sort_unstable();
+        assert_eq!(names, ["a", "c", "data-b", "data-é", "ns"]);
     }
 
     #[test]

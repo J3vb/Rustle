@@ -223,6 +223,18 @@ fn svg_data_uris_inline_styles_css_escapes_and_svg_hrefs_are_stripped() {
 }
 
 #[test]
+fn the_colours_and_shapes_of_a_drawing_load_nothing_from_outside() {
+    let html = "<svg><rect fill=\"url(#g)\" stroke=\"rgb(1, 2, 3)\" filter=\"url(https://evil.example/f#x)\" \
+        mask=\"u\\72l('https://evil.example/m')\" cursor=\"url(https://evil.example/c),auto\" \
+        marker-end=\"url(//evil.example/e)\" clip-path=\"circle(5px)\" d=\"(1)\"/></svg>";
+    let (page, _) = safe_page(html);
+    assert!(!page.contains("evil.example"), "{page}");
+    for kept in ["fill=\"url(#g)\"", "stroke=\"rgb(1, 2, 3)\"", "clip-path=\"circle(5px)\"", "filter=\"none\""] {
+        assert!(page.contains(kept), "{kept}: {page}");
+    }
+}
+
+#[test]
 fn style_css_escapes_cannot_break_out_of_style_tag_or_bypass_with_newline_quote() {
     // Critical mXSS check: CSS hex escapes \3c /style\3e must never decode to </style>.
     let mxss = "<style>\\3c /style\\3e \\3c meta http-equiv=\"refresh\" content=\"0;url=https://evil.example\"\\3e \

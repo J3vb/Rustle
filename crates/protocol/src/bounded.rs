@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use html5ever::interface::{ElementFlags, NodeOrText, QuirksMode, TreeSink};
 use html5ever::serialize::{SerializeOpts, serialize};
 use html5ever::tendril::{StrTendril, TendrilSink};
+use html5ever::tokenizer::TokenizerOpts;
 use html5ever::tree_builder::TreeBuilderOpts;
 use html5ever::{Attribute, ParseOpts, QualName, parse_document};
 use markup5ever_rcdom::{Handle, Node, NodeData, RcDom, SerializableHandle};
@@ -358,9 +359,12 @@ where
     counters
         .attribute_limit
         .set(html.len().saturating_mul(ATTRIBUTE_BYTES_FACTOR).saturating_add(ATTRIBUTE_BYTES_ROOM));
+    // The reader takes the mark for the start of a file (U+FEFF) off every piece it is given.
+    // Newsletters use it as an invisible space, so only the first one of the mail goes.
+    let html = html.strip_prefix('\u{FEFF}').unwrap_or(html);
     let opts = ParseOpts {
+        tokenizer: TokenizerOpts { discard_bom: false, ..Default::default() },
         tree_builder: TreeBuilderOpts { scripting_enabled: false, ..Default::default() },
-        ..Default::default()
     };
     let limited = Limited {
         inner: sink,

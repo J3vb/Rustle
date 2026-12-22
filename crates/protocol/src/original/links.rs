@@ -219,12 +219,12 @@ fn printed_attributes(dom: &RcDom) -> HashSet<String> {
         if let NodeData::Element { name, attrs, .. } = &node.data {
             // A `style` attribute can hand the text to a sheet (`--x: attr(data-x)`).
             for style in attrs.borrow().iter().filter(|a| &*a.name.local == "style") {
-                names.extend(super::css::attributes_named(&style.value));
+                super::css::add_attributes_named(&style.value, &mut names);
             }
             if &*name.local == "style" {
                 for child in node.children.borrow().iter() {
                     let NodeData::Text { contents } = &child.data else { continue };
-                    names.extend(super::css::attributes_named(&contents.borrow()));
+                    super::css::add_attributes_named(&contents.borrow(), &mut names);
                 }
             }
         }

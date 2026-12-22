@@ -17,13 +17,15 @@ const MAX_TIMES_A_STEP: usize = 100_000;
 /// For each day it looks at, the library tries every second or minute of the rule until one
 /// has the hour, minute and second that the rule names. With days that never come it looks
 /// at a hundred thousand of them in one go, and nothing can stop it: up to 9 seconds. Every
-/// five minutes is 288 steps.
+/// five minutes is 288 steps. For an hourly rule it works out all minutes and seconds the rule
+/// names instead.
 const MAX_STEPS_A_DAY: u32 = 300;
 
-fn steps_a_day(freq: Frequency, interval: i32) -> u32 {
+fn steps_a_day(freq: Frequency, interval: i32, times: usize) -> u32 {
     let day: u32 = match freq {
         Frequency::Secondly => 86_400,
         Frequency::Minutely => 1_440,
+        Frequency::Hourly => return u32::try_from(times).unwrap_or(u32::MAX),
         _ => return 1,
     };
     // The same time of day comes back after this many steps.
@@ -80,7 +82,8 @@ impl RepeatRule {
                     if matches!(key, "BYHOUR" | "BYMINUTE" | "BYSECOND") {
                         times_a_day = times_a_day.saturating_mul(value.split(',').count());
                         names_times = true;
-                    } else {
+                    } else if key != "BYDAY" {
+                        // A day of the week always comes, within a week.
                         names_days = true;
                     }
                     simple = false;
@@ -98,7 +101,8 @@ impl RepeatRule {
         if times_a_day.saturating_mul(days) > MAX_TIMES_A_STEP {
             return Err("more times in one step than a calendar can show".to_string());
         }
-        if names_times && names_days && steps_a_day(parsed.get_freq(), interval) > MAX_STEPS_A_DAY {
+        let steps = steps_a_day(parsed.get_freq(), interval, times_a_day);
+        if names_times && names_days && steps > MAX_STEPS_A_DAY {
             return Err("too many steps for each day it looks at".to_string());
         }
         Ok(Self { parsed, until, interval: i64::from(interval), simple })

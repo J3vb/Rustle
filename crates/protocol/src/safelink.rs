@@ -251,10 +251,10 @@ pub fn shown_sites(text: &str) -> Vec<String> {
 pub fn shown_site(text: &str) -> Option<String> {
     let clean: String = text.chars().filter(|c| !is_invisible(*c)).collect();
     // A name starts and ends with a letter or a digit. A `*`, an arrow or a quote around it
-    // is still that name to the reader; `@bol.com` and `#bol.com` are something else.
+    // is still that name to the reader; `***@gmail.com` and `#bol.com` are something else.
     let around = |c: char| !c.is_alphanumeric() && !matches!(c, '@' | '#');
     let mut t = clean.trim_start_matches(around).trim_end_matches(around);
-    if t.is_empty() || t.chars().any(char::is_whitespace) {
+    if t.is_empty() || t.starts_with('@') || t.chars().any(char::is_whitespace) {
         return None;
     }
     let lower = t.to_lowercase();
@@ -469,7 +469,7 @@ mod tests {
         {
             assert!(!check("https://evil.example/", &shown(&[marked])).is_fine(), "{marked}");
         }
-        for other in ["#bol.com", "...", "->", "3.50*"] {
+        for other in ["#bol.com", "@bol.com", "***@gmail.com", "j…@bank.be", "...", "->", "3.50*"] {
             assert!(check("https://evil.example/", &shown(&[other])).is_fine(), "{other}");
         }
         let c = check("https://evil.example/", &shown(&["https://paypal.com/verify?email=me@x.com"]));

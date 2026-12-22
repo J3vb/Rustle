@@ -369,13 +369,12 @@ fn cleaned_once(html: &str, view: View, budget: &rule_budget::RuleBudget) -> (Rc
                     || svg_external_ref
                     || (plain && matches!(key.as_str(), "style" | "class" | "id")))
             });
-            if !plain {
-                for a in attrs.iter_mut() {
-                    if str::eq_ignore_ascii_case(&a.name.local, "style") {
-                        let cleaned_css = clean_style(&a.value);
-                        if cleaned_css.as_str() != &*a.value {
-                            a.value = cleaned_css.into();
-                        }
+            for a in attrs.iter_mut() {
+                let key = &*a.name.local;
+                if key.eq_ignore_ascii_case("style") || (is_drawing_style(key) && a.value.contains('(')) {
+                    let cleaned_css = clean_style(&a.value);
+                    if cleaned_css.as_str() != &*a.value {
+                        a.value = cleaned_css.into();
                     }
                 }
             }
@@ -427,6 +426,13 @@ fn cleaned_once(html: &str, view: View, budget: &rule_budget::RuleBudget) -> (Rc
     }
     stable::with_body(&dom);
     (dom, pictures)
+}
+
+/// Attributes of a drawing (`<svg>`) that hold a style with an address: `fill="url(#a)"`.
+fn is_drawing_style(key: &str) -> bool {
+    let name = key.to_ascii_lowercase();
+    matches!(name.as_str(), "fill" | "stroke" | "filter" | "mask" | "clip-path" | "cursor")
+        || name.starts_with("marker")
 }
 
 /// Same list as the web view's `safe_image_mime` (icons are refused there, so they go here too).
