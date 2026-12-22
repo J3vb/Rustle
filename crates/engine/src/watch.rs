@@ -170,6 +170,9 @@ impl Watcher {
                 )
                 .await;
                 retry.clear();
+                for &trouble in &done.troubles {
+                    let _ = self.events.send(Event::RuleFailed { account, trouble }).await;
+                }
                 let mut fatal_err: Option<EngineError> = None;
                 // On the watch's own connection: no extra login. When rules refreshed another
                 // folder, loop back to re-sync the Inbox before IDLE so mail arriving in the

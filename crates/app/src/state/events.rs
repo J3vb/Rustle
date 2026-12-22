@@ -255,6 +255,7 @@ impl MailState {
                 self.status = self.scheduled_status(*id).unwrap_or_else(|| self.queued_status(*id, "Sending…"));
             }
             Event::OutboxChanged => {}
+            Event::RuleFailed { account, trouble } => self.rule_failed(*account, *trouble),
             Event::ItemsSkipped { account, what, count } => {
                 let name = self.accounts.iter().find(|t| t.account.id == *account);
                 let name = name.map_or("Account", |t| t.account.config.display_name.as_str());

@@ -52,6 +52,17 @@ impl RuleRetries {
     }
 }
 
+/// What an automatic rule could not do and will not try again by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RuleTrouble {
+    /// Rustle gave up moving new mail to this folder. The mail is still in the Inbox.
+    GaveUp(FolderId),
+    /// This folder cannot take the mail, so the rule that moves there does not run.
+    Unavailable(FolderId),
+    /// A rule could not mark mail read or flag it.
+    Mark,
+}
+
 /// What the rules did.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct RulesReport {
@@ -70,6 +81,10 @@ pub struct RulesReport {
     pub retry: Vec<MessageId>,
     /// New mail left in the queue of arrivals: its rule runs again at a later look.
     pub waiting: Vec<MessageId>,
+    /// What to tell the user about, each once.
+    pub troubles: Vec<RuleTrouble>,
+    /// Where the mail of a move that did not happen was going.
+    pub headed: HashMap<MessageId, FolderId>,
     /// First server error while applying the rules, if any.
     pub error: Option<String>,
 }
@@ -82,6 +97,10 @@ impl RulesReport {
         self.failed.extend(batch.failed);
         self.retry.extend(batch.retry);
         self.waiting.extend(batch.waiting);
+        self.headed.extend(batch.headed);
+        for trouble in batch.troubles {
+            self.trouble(trouble);
+        }
         for folder in batch.refresh {
             self.look_again(folder);
         }
@@ -100,15 +119,27 @@ impl RulesReport {
         if error.move_may_have_applied() {
             self.look_again(to);
         } else {
+            self.head(to, &ids);
             self.retry.extend(ids.iter().copied());
         }
         self.failed.extend(ids);
     }
 
     /// Nothing went to the server for this mail, so its rule can run again later.
-    fn not_sent(&mut self, ids: Vec<MessageId>) {
+    fn not_sent(&mut self, to: FolderId, ids: Vec<MessageId>) {
+        self.head(to, &ids);
         self.retry.extend(ids.iter().copied());
         self.failed.extend(ids);
+    }
+
+    fn head(&mut self, to: FolderId, ids: &[MessageId]) {
+        self.headed.extend(ids.iter().map(|id| (*id, to)));
+    }
+
+    fn trouble(&mut self, trouble: RuleTrouble) {
+        if !self.troubles.contains(&trouble) {
+            self.troubles.push(trouble);
+        }
     }
 
     fn look_again(&mut self, folder: FolderId) {
@@ -205,6 +236,7 @@ async fn run(pool: &SessionPool, inbox: &Folder, active: &ActiveRules, mail: &[M
                 Some(e) => {
                     warn!(%account, error = %e, "a rule could not mark mail read");
                     report.error.get_or_insert_with(|| e.to_string());
+                    report.trouble(RuleTrouble::Mark);
                     failed = true;
                 }
                 None => {
@@ -219,6 +251,7 @@ async fn run(pool: &SessionPool, inbox: &Folder, active: &ActiveRules, mail: &[M
                 Some(e) => {
                     warn!(%account, error = %e, "a rule could not flag mail");
                     report.error.get_or_insert_with(|| e.to_string());
+                    report.trouble(RuleTrouble::Mark);
                     failed = true;
                 }
                 None => {
@@ -230,7 +263,7 @@ async fn run(pool: &SessionPool, inbox: &Folder, active: &ActiveRules, mail: &[M
         for (to, mut matches) in moves {
             let Some(&generation) = active.destinations.get(&to) else { continue };
             if blocked.contains(&to) {
-                report.not_sent(matches.iter().map(|m| m.1).collect());
+                report.not_sent(to, matches.iter().map(|m| m.1).collect());
                 continue;
             }
             matches.sort_unstable_by_key(|m| m.0);
@@ -250,19 +283,20 @@ async fn run(pool: &SessionPool, inbox: &Folder, active: &ActiveRules, mail: &[M
                         rules.retain(|rule| rule.action != RuleAction::Move(to));
                         remaining.extend(ids);
                         remaining.extend(later());
+                        report.trouble(RuleTrouble::Unavailable(to));
                         e
                     }
                     // The rule keeps its mail. A rule that moves is the last one for
                     // that mail, also when the move has to wait: no later rule takes it.
                     RuleMove::NotSent(e) => {
-                        report.not_sent(ids);
-                        report.not_sent(later());
+                        report.not_sent(to, ids);
+                        report.not_sent(to, later());
                         blocked.insert(to);
                         e
                     }
                     RuleMove::Failed(e) => {
                         report.move_failed(to, ids, &e);
-                        report.not_sent(later());
+                        report.not_sent(to, later());
                         blocked.insert(to);
                         e
                     }
@@ -363,6 +397,9 @@ pub(crate) async fn on_arrivals(
     // After its last try a mail is no longer the rule's: it is news like other mail.
     let (again, gave_up): (Vec<_>, Vec<_>) =
         std::mem::take(&mut report.retry).into_iter().partition(|id| pool.rule_retries.try_later(*id));
+    for to in gave_up.iter().filter_map(|id| report.headed.get(id).copied()).collect::<Vec<_>>() {
+        report.trouble(RuleTrouble::GaveUp(to));
+    }
     waiting.extend(again.iter().copied());
     report.retry = again;
     let (wait, done): (Vec<_>, Vec<_>) = new.iter().map(|n| n.message).partition(|id| waiting.contains(id));
@@ -457,6 +494,9 @@ impl crate::runtime::Engine {
         let (keep, report) = on_new_mail(&self.cfg.store, &self.pool, account, new_mail).await;
         if report.acted > 0 || !report.failed.is_empty() {
             let _ = self.events.send(crate::Event::FoldersRefreshed { account }).await;
+        }
+        for trouble in report.troubles {
+            let _ = self.events.send(crate::Event::RuleFailed { account, trouble }).await;
         }
         self.clone().spawn_refresh(account, report.refresh);
         keep

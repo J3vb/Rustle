@@ -520,6 +520,8 @@ async fn a_replaced_destination_keeps_later_rules_and_the_unread_notice() {
         assert_eq!(notices.len(), 1);
         assert_eq!(notices[0].message, s.first_inbox_message().id);
         assert!(s.server.flags("INBOX", uid).unwrap().flagged);
+        let trash = folder_id(&s, "Trash");
+        assert_eq!(report.troubles, [rustle_engine::rules::RuleTrouble::Unavailable(trash)]);
         assert!(s.sync().await.new_mail.is_empty());
     }
 }

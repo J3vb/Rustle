@@ -5,7 +5,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use rustle_domain::{OutboxId, OutboxState, OutgoingDraft};
+use rustle_domain::{FolderRole, OutboxId, OutboxState, OutgoingDraft};
+use rustle_engine::{Event, RuleTrouble};
 use rustle_storage::{KeySlot, MemorySlot, Vault};
 
 use super::*;
@@ -54,6 +55,38 @@ fn mail_that_stopped_shows_a_card_and_marks_the_outbox(cx: &mut TestAppContext) 
     click(cx, "unsent-open");
     assert!(cx.debug_bounds("outbox").is_some());
     assert!(cx.debug_bounds("unsent-card").is_none());
+}
+
+#[gpui::test]
+fn a_rule_that_gave_up_is_on_screen_once(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail_and_trash());
+    let (account, trash) = view.read_with(cx, |v, _| {
+        let tree = &v.state.accounts[0];
+        let trash = tree.folders.iter().find(|f| f.role == Some(FolderRole::Trash)).unwrap();
+        (tree.account.id, trash.id)
+    });
+    assert!(cx.debug_bounds("rule-card").is_none());
+    let trouble = RuleTrouble::GaveUp(trash);
+    rec.events.try_send(Event::RuleFailed { account, trouble }).unwrap();
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("rule-card").is_some());
+    view.read_with(cx, |v, _| {
+        let line = v.state.rule_card().unwrap().1;
+        assert_eq!(line, "A rule could not move a mail to \"Trash\". It is still in your Inbox.");
+        assert_eq!(v.state.notices.len(), 1, "kept in the problem list too");
+    });
+
+    click(cx, "rule-later");
+    assert!(cx.debug_bounds("rule-card").is_none());
+    rec.events.try_send(Event::RuleFailed { account, trouble }).unwrap();
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("rule-card").is_none(), "the next mail hits the same trouble");
+
+    rec.events.try_send(Event::RuleFailed { account, trouble: RuleTrouble::Unavailable(trash) }).unwrap();
+    cx.run_until_parked();
+    click(cx, "rule-show");
+    assert!(cx.debug_bounds("rules-dialog").is_some());
+    assert!(cx.debug_bounds("rule-card").is_none());
 }
 
 #[gpui::test]

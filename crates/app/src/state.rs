@@ -219,6 +219,10 @@ pub struct MailState {
     syncing: HashSet<AccountId>,
     /// Recent problems, so one is not lost when the status line moves on.
     pub notices: crate::notices::Notices,
+    /// The "Rule did not run" card on screen: the account and what to say.
+    rule_card: Option<(AccountId, String)>,
+    /// Rule troubles already told since Rustle started. The next mail hits the same one.
+    rules_told: HashSet<(AccountId, rustle_engine::RuleTrouble)>,
     /// How many messages the list may hold right now. Grows a page at a time.
     limit: u32,
     /// The store holds more messages for this list than `limit` let in.
@@ -345,6 +349,8 @@ impl MailState {
             pending: Vec::new(),
             syncing: HashSet::new(),
             notices: Default::default(),
+            rule_card: None,
+            rules_told: HashSet::new(),
             limit: MESSAGE_PAGE,
             has_more: false,
             older_on_server: 0,

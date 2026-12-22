@@ -213,6 +213,11 @@ pub enum Skipped {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
+    /// An automatic rule did not do its work on new mail.
+    RuleFailed {
+        account: AccountId,
+        trouble: crate::rules::RuleTrouble,
+    },
     ItemsSkipped {
         account: AccountId,
         what: Skipped,

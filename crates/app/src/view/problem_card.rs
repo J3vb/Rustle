@@ -1,5 +1,6 @@
 //! Problems the user has to hear about: the card in the bottom right corner for mail that
-//! was not sent, and the question before closing with mail still waiting.
+//! was not sent or a rule that did not run, and the question before closing with mail still
+//! waiting.
 
 use std::collections::HashSet;
 
@@ -105,7 +106,9 @@ impl MailView {
     /// True when a floating card is drawn in this window. One-mail windows never show one,
     /// and the brief Undo Send bar takes priority so the card cannot block "Undo".
     pub(super) fn corner_card_visible(&self) -> bool {
-        !self.reader && !self.undo_send_showing() && (self.unsent_card_shown() || self.state.update_card().is_some())
+        !self.reader
+            && !self.undo_send_showing()
+            && (self.unsent_card_shown() || self.state.rule_card().is_some() || self.state.update_card().is_some())
     }
 
     /// Extra vertical room (in logical pixels) needed below `#page-slot` so the native
@@ -121,13 +124,13 @@ impl MailView {
         (above_status - below_pane).max(0.)
     }
 
-    /// One card at a time: unsent mail goes before the update.
+    /// One card at a time: unsent mail, then a rule, then the update.
     pub(super) fn render_corner_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.corner_card_visible() {
             return None;
         }
         if !self.unsent_card_shown() {
-            return self.render_update_card(cx);
+            return self.render_rule_card(cx).or_else(|| self.render_update_card(cx));
         }
         let line = problems::unsent_line(&self.unsent());
         let buttons = div()
@@ -145,6 +148,26 @@ impl MailView {
             })));
         let tile = card_tile(Icon::Warning, Theme::error());
         Some(corner_card("unsent-card", "unsent-card-title", tile, "Mail not sent", line, buttons))
+    }
+
+    fn render_rule_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (account, line) = self.state.rule_card()?;
+        let buttons = div()
+            .flex()
+            .justify_end()
+            .gap_2()
+            .child(button("rule-later", "Later", false).on_click(cx.listener(|this, _, _, cx| {
+                this.state.close_rule_card();
+                cx.notify();
+            })))
+            .child(button("rule-show", "Show rules", true).on_click(cx.listener(move |this, _, _, cx| {
+                this.open_rules(account, None, cx);
+                if this.rules_dialog.is_some() {
+                    this.state.close_rule_card();
+                }
+            })));
+        let tile = card_tile(Icon::Warning, Theme::accent());
+        Some(corner_card("rule-card", "rule-card-title", tile, "Rule did not run", line.to_string(), buttons))
     }
 
     fn close_unsent_card(&mut self, cx: &mut Context<Self>) {
