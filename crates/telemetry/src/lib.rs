@@ -92,6 +92,55 @@ fn mask_with_sep<'a>(text: &'a str, sep: &str) -> std::borrow::Cow<'a, str> {
 }
 
 /// Wraps where log lines go (the console, the log file) and masks the addresses in each line.
+/// Blank the words a mail server put in its own error (`info: Some("…")`): servers repeat
+/// folder names there. A leading code such as `[NONEXISTENT]` stays. Also finds the text
+/// after it was escaped for a quoted field or for JSON.
+pub fn mask_server_text(text: &str) -> std::borrow::Cow<'_, str> {
+    const START: &str = "info: Some(";
+    if !text.contains(START) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(START) {
+        let (before, after) = rest.split_at(at + START.len());
+        out.push_str(before);
+        let slashes = after.len() - after.trim_start_matches('\\').len();
+        let Some(said) = after[slashes..].strip_prefix('"') else {
+            rest = after;
+            continue;
+        };
+        out.push_str(&after[..slashes + 1]);
+        if let Some(code) = said.strip_prefix('[').and_then(|s| s.split_once(']')).map(|(code, _)| code)
+            && code.len() <= 40
+            && code.chars().all(|c| c.is_ascii_uppercase() || c == '-')
+        {
+            out.push_str(&format!("[{code}] "));
+        }
+        out.push_str("[removed]");
+        // The closing quote has as many backslashes as the opening one, plus whole escaped
+        // backslashes of the text itself. Without one (a cut line) everything goes.
+        let closes = |i: usize| {
+            let run = said[..i].len() - said[..i].trim_end_matches('\\').len();
+            run % (2 * (slashes + 1)) == slashes && said[i + 1..].starts_with(')')
+        };
+        match said.match_indices('"').map(|(i, _)| i).find(|i| closes(*i)) {
+            Some(end) => rest = &said[end - slashes..],
+            None => rest = "",
+        }
+    }
+    out.push_str(rest);
+    std::borrow::Cow::Owned(out)
+}
+
+/// Everything that never reaches a log: mail addresses and the server's own words.
+fn mask(text: &str) -> std::borrow::Cow<'_, str> {
+    match mask_server_text(text) {
+        std::borrow::Cow::Borrowed(text) => mask_addresses(text),
+        std::borrow::Cow::Owned(cut) => std::borrow::Cow::Owned(mask_addresses(&cut).into_owned()),
+    }
+}
+
 #[derive(Clone)]
 pub struct Masked<M>(pub M);
 
@@ -101,7 +150,7 @@ impl<W: std::io::Write> std::io::Write for MaskedWriter<W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         // A log line arrives whole, in one call. Bytes that are not text pass as they are.
         match std::str::from_utf8(buf) {
-            Ok(text) => self.0.write_all(mask_addresses(text).as_bytes())?,
+            Ok(text) => self.0.write_all(mask(text).as_bytes())?,
             Err(_) => self.0.write_all(buf)?,
         }
         Ok(buf.len())
@@ -156,7 +205,7 @@ impl LogBuffer {
             return;
         }
         for text in [&mut entry.spans, &mut entry.message, &mut entry.fields] {
-            if let std::borrow::Cow::Owned(masked) = mask_addresses(text) {
+            if let std::borrow::Cow::Owned(masked) = mask(text) {
                 *text = masked;
             }
         }
@@ -668,5 +717,27 @@ mod tests {
         let (all, total_all) = buf.tail(20);
         assert_eq!(total_all, 7);
         assert_eq!(all.len(), 7);
+    }
+
+    #[test]
+    fn what_the_server_said_never_reaches_a_log() {
+        let errors = [async_error("Mailbox Secret Plans is full"), async_error(r#"No folder "Secret Plans") (here\"#)];
+        for said in errors {
+            let debug = format!("{said:?}");
+            for line in [said.clone(), debug.clone(), format!("{debug:?}")] {
+                let masked = mask_server_text(&line);
+                assert!(!masked.contains("Secret") && !masked.contains("Plans"), "{masked}");
+                assert!(masked.contains("[removed]") && masked.contains("code: None"), "{masked}");
+            }
+        }
+        let kept = mask_server_text(r#"NO: code: None, info: Some("[TRYCREATE] no Secret here") (attempt 2)"#);
+        assert_eq!(kept, r#"NO: code: None, info: Some("[TRYCREATE] [removed]") (attempt 2)"#);
+        let cut = mask_server_text(r#"code: None, info: Some("Secret Pl"#);
+        assert_eq!(cut, r#"code: None, info: Some("[removed]"#);
+    }
+
+    /// The shape async-imap gives a refused command.
+    fn async_error(info: &str) -> String {
+        format!("code: None, info: {:?}", Some(info))
     }
 }

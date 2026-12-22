@@ -368,7 +368,8 @@ impl ImapConnection {
                 };
                 match line.parsed() {
                     Response::Done { tag: of, status, outcome } if *of == tag => {
-                        let said = outcome.information.as_deref().unwrap_or_default().to_string();
+                        // The same shape as async-imap's own errors: the log mask finds `info:`.
+                        let said = format!("code: {:?}, info: {:?}", outcome.code, outcome.information);
                         return match status {
                             Status::Ok => {
                                 // COPYUID can be on the final tagged OK (RFC 4315).

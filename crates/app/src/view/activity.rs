@@ -4,6 +4,21 @@ use super::*;
 
 pub(super) const ACTIVITY_ROWS: usize = 400;
 
+/// How an update is put in place of the running program.
+pub(super) struct Installing {
+    /// `None` in tests: replacing the test program is not what they are after.
+    pub(super) replace: Option<fn(&std::path::Path, &str) -> anyhow::Result<std::path::PathBuf>>,
+    /// The new program that is in place already, when the restart was called off.
+    pub(super) replaced: Option<std::path::PathBuf>,
+}
+
+impl Default for Installing {
+    fn default() -> Self {
+        let replace: fn(&std::path::Path, &str) -> _ = crate::installer::replace_binary;
+        Self { replace: (!cfg!(test)).then_some(replace), replaced: None }
+    }
+}
+
 pub(super) fn log_row(e: &LogEntry) -> impl IntoElement {
     let color = match e.level {
         Level::ERROR => Theme::error(),
@@ -174,6 +189,15 @@ impl MailView {
         )
     }
 
+    /// Binary swap succeeded: the restart runs in `main.rs` only after GPUI drops every
+    /// window/Store/WebView2, tray/badge/COM workers stop, and stopping engines release
+    /// `rustle.db`.
+    fn restart_into(&mut self, exe: std::path::PathBuf, version: String, cx: &mut Context<Self>) {
+        self.updating = true;
+        crate::installer::schedule_restart(exe, version);
+        self.quit_app(cx);
+    }
+
     pub(super) fn update_install_failed(&mut self, version: &str, error: &anyhow::Error, cx: &mut Context<Self>) {
         self.updating = false;
         if error.is::<crate::installer::InvalidDownload>()
@@ -216,9 +240,10 @@ impl MailView {
                     })
                 {
                     self.state.status = Status::Error("Send or discard your message first, then restart.".into());
-                } else if cfg!(test) {
-                    tracing::info!("update install skipped in tests");
-                } else {
+                } else if let Some(exe) = self.installing.replaced.clone() {
+                    // Replaced already, the restart was called off: only restart.
+                    self.restart_into(exe, version, cx);
+                } else if let Some(replace) = self.installing.replace {
                     self.updating = true;
                     // Verify and replace the executable BEFORE stopping the engine or closing
                     // child windows, so a failure (e.g. non-writable install directory) leaves
@@ -227,7 +252,7 @@ impl MailView {
                         let replaced = cx
                             .background_spawn({
                                 let version = version.clone();
-                                async move { crate::installer::replace_binary(&path, &version) }
+                                async move { replace(&path, &version) }
                             })
                             .await;
                         let exe = match replaced {
@@ -238,15 +263,16 @@ impl MailView {
                                 return;
                             }
                         };
-                        // Binary swap succeeded: schedule restart to run in `main.rs` only after
-                        // GPUI drops every window/Store/WebView2, tray/badge/COM workers stop, and
-                        // stopping engines finish releasing `rustle.db`.
-                        crate::installer::schedule_restart(exe, version);
-                        if this.update(cx, |view, cx| view.quit_app(cx)).is_err() {
-                            cx.update(|cx| cx.quit());
-                        }
+                        // With the window gone (locked), do not quit: the unlock window may hold
+                        // drafts in memory. The new version starts with the next launch.
+                        let _ = this.update(cx, |view, cx| {
+                            view.installing.replaced = Some(exe.clone());
+                            view.restart_into(exe, version, cx);
+                        });
                     })
                     .detach();
+                } else {
+                    tracing::info!("update install skipped in tests");
                 }
             }
             _ => {}

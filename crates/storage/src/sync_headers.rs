@@ -412,6 +412,9 @@ impl Store {
             )?;
         }
         for folder in old.values() {
+            // Renamed or removed somewhere else (or our rename's answer was lost): the rules
+            // that move mail there are kept, switched off, for the user to point again.
+            crate::rules::detach_moves(&tx, FolderId(*folder))?;
             tx.execute("DELETE FROM folders WHERE id = ?1", [folder])?;
         }
         tx.commit()?;

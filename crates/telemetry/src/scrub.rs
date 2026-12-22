@@ -121,7 +121,9 @@ impl Scrubber {
     }
 
     pub fn scrub(&mut self, text: &str) -> String {
-        let text = self.values(text);
+        // Log files written before the log itself left these out.
+        let text = crate::mask_server_text(text);
+        let text = self.values(&text);
         let text = self.addresses(&text);
         // Blank known user/computer names before generic path matching so multi-word
         // Windows profile names are redacted whole before path heuristics split on spaces.

@@ -5,7 +5,11 @@ use super::*;
 impl MailView {
     /// Use the settings stored in this file, and save later changes there.
     pub fn use_settings(&mut self, file: SettingsFile, cx: &mut Context<Self>) {
-        self.settings = file.load();
+        let (settings, problem) = file.load_checked();
+        self.settings = settings;
+        if let Some(problem) = problem {
+            self.state.show_settings_problem(problem);
+        }
         crate::spellcheck::use_language(&self.settings.spell_language);
         self.settings_file = file;
         let cmds = self.state.set_ask_before_web_pictures(self.settings.ask_before_web_pictures);

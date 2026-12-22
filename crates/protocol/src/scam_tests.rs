@@ -336,3 +336,12 @@ fn page_links_do_not_repeat_signs_or_pass_the_limit() {
     assert_eq!(signs.len(), MAX_LINK_SIGNS, "{signs:?}");
     assert_eq!(signs.iter().filter(|s| **s == ScamSign::IpLink { site: "203.0.113.1".into() }).count(), 1);
 }
+
+#[test]
+fn decoy_links_in_front_do_not_hide_the_one_that_lies() {
+    let mut html: String = (0..1500).map(|i| format!(r#"<a href="https://d{i}.example/">x</a>"#)).collect();
+    html.push_str(r#"<a href="https://evil.example/">www.bank.example</a>"#);
+    let raw = mail("From: a@news.example", &html);
+    let signs = parse_body(&raw).scam;
+    assert!(signs.iter().any(|sign| format!("{sign:?}").contains("evil.example")), "{signs:?}");
+}

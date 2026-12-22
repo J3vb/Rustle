@@ -301,7 +301,7 @@ impl MailView {
                         Status::Ok(crate::scan::saved_status(&path, checked))
                     }
                     Err(e) => {
-                        tracing::warn!(error = %e, "could not save the mail as a file");
+                        tracing::warn!(kind = ?e.kind(), "could not save the mail as a file");
                         Status::Error(format!("Could not save the mail: {e}"))
                     }
                 };
@@ -363,7 +363,7 @@ impl MailView {
                     }
                     Ok(_) => {}
                     Err(e) => {
-                        tracing::warn!(error = %e, "could not open a mail file");
+                        tracing::warn!(kind = ?e.kind(), "could not open a mail file");
                         view.state.status = Status::Error(format!("Could not open {name}: {e}"));
                         cx.notify();
                     }

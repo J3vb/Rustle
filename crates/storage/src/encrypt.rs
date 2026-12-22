@@ -149,28 +149,41 @@ pub fn prepare(path: &Path, key: &DbKey) -> Result<()> {
 
     // The old plain file is only wiped once the encrypted copy is known to open with this
     // key. A key that was lost meanwhile (and made again) must not cost the only readable copy:
-    // then the plain file comes back and is encrypted again with the new key.
-    let opens = |p: &Path| crate::Store::open_raw(p, key).is_ok();
+    // then the plain file comes back and is encrypted again with the new key. A copy that
+    // only cannot be opened right now (busy, an IO error) says nothing about the key, and an
+    // old file that is half wiped already is no copy to go back to: then nothing is touched.
     // Cut off after step 4: wipe the old file and any stray journals left beside it.
     if any_with_journals_exists(&old) && path.exists() && !enc.exists() {
-        if old.exists() && !opens(path) {
-            warn!("the encrypted database does not open with this key; going back to the old file");
-            fs::rename(path, &enc).map_err(io)?;
-            fs::rename(&old, path).map_err(io)?;
-        } else {
-            info!("finishing the wipe of the old unencrypted database");
-            wipe_with_journals(&old).map_err(io)?;
+        let probe = if old.exists() { probe_key(path, key) } else { KeyProbe::Opens };
+        match probe {
+            KeyProbe::Opens => {
+                info!("finishing the wipe of the old unencrypted database");
+                wipe_with_journals(&old).map_err(io)?;
+            }
+            KeyProbe::WrongKey if is_plain_database(&old) => {
+                warn!("the encrypted database does not open with this key; going back to the old file");
+                fs::rename(path, &enc).map_err(io)?;
+                fs::rename(&old, path).map_err(io)?;
+            }
+            KeyProbe::WrongKey => warn!("the database does not open with this key; both files are kept"),
+            KeyProbe::Unavailable(why) => warn!(%why, "cannot check the database now; both files are kept"),
         }
     }
     // Cut off between steps 3 and 4.
     if !path.exists() && enc.exists() && old.exists() {
-        if opens(&enc) {
-            info!("finishing the move of the encrypted copy");
-            fs::rename(&enc, path).map_err(io)?;
-            wipe_with_journals(&old).map_err(io)?;
-        } else {
-            warn!("the encrypted copy does not open with this key; going back to the old file");
-            fs::rename(&old, path).map_err(io)?;
+        match probe_key(&enc, key) {
+            KeyProbe::Opens => {
+                info!("finishing the move of the encrypted copy");
+                fs::rename(&enc, path).map_err(io)?;
+                wipe_with_journals(&old).map_err(io)?;
+            }
+            KeyProbe::WrongKey if is_plain_database(&old) => {
+                warn!("the encrypted copy does not open with this key; going back to the old file");
+                fs::rename(&old, path).map_err(io)?;
+            }
+            // Going on would wipe the copy below, or make an empty database beside it.
+            KeyProbe::WrongKey => return Err(StoreError::WrongKey),
+            KeyProbe::Unavailable(why) => return Err(StoreError::Io(why)),
         }
     }
     // Cut off before step 3: the copy may be half done, start it again.

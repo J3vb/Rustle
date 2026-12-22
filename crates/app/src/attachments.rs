@@ -90,6 +90,21 @@ pub fn safe_to_open(path: &Path) -> bool {
     }
 }
 
+/// What the log may say about a failed save or open: the kind of failure, never the file
+/// name or the path (the error itself has both).
+pub fn failure_for_log(e: &anyhow::Error) -> String {
+    if let Some(flagged) = e.downcast_ref::<crate::scan::Flagged>() {
+        return format!("flagged by {}", flagged.by);
+    }
+    match e.chain().find_map(|cause| cause.downcast_ref::<std::io::Error>()) {
+        Some(io) => match io.raw_os_error() {
+            Some(code) => format!("{:?} (os error {code})", io.kind()),
+            None => format!("{:?}", io.kind()),
+        },
+        None => "other, shown on screen".into(),
+    }
+}
+
 /// Tell Windows the file came from outside, like a browser download does. Windows
 /// and Office then warn or open it in protected view. Does nothing on other systems.
 pub fn mark_as_downloaded(path: &Path) {
@@ -221,6 +236,14 @@ pub fn replace_download(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_log_gets_the_kind_of_failure_and_never_the_file_name() {
+        let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "C:\\Users\\Ann\\payslip.pdf");
+        let chain = anyhow::Error::new(denied).context("could not save payslip.pdf");
+        assert_eq!(failure_for_log(&chain), "PermissionDenied");
+        assert_eq!(failure_for_log(&anyhow::anyhow!("no room for payslip.pdf")), "other, shown on screen");
+    }
 
     #[test]
     fn cancelled_and_failed_saves_keep_the_old_file_and_leave_no_temp_files() {

@@ -189,7 +189,8 @@ impl MailView {
             None => (String::new(), Vec::new()),
         };
         let thread = raw.as_deref().map(rustle_protocol::mime::thread_info).unwrap_or_default();
-        // Mail sent to one of the account's other addresses (in To or Cc) is answered from that address.
+        // Mail sent to one of the account's other addresses (in To or Cc) is answered from that address,
+        // and a follow-up on your own mail goes from the address it was sent from.
         // A brand-new message starts from the account's primary address, not whichever mail happens to be selected.
         let to_alias = (kind != ComposeKind::New)
             .then(|| {
@@ -199,7 +200,10 @@ impl MailView {
                         m.to.iter().any(|a| a.email.trim().to_lowercase() == alias)
                             || thread.cc.iter().any(|c| crate::compose_logic::email_of(c) == alias)
                     };
-                    senders.iter().find(|s| s.account == account && s.alias && got(&s.email)).map(|s| s.email.clone())
+                    let from = m.from.as_ref().map(|a| a.email.trim().to_lowercase());
+                    let sent_as = senders.iter().find(|s| s.account == account && Some(s.email.to_lowercase()) == from);
+                    let to = || senders.iter().find(|s| s.account == account && s.alias && got(&s.email));
+                    sent_as.or_else(to).map(|s| s.email.clone())
                 })
             })
             .flatten();

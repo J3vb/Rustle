@@ -888,19 +888,25 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     }
     for (i, sql) in MIGRATIONS.iter().enumerate().skip(current as usize) {
         let version = i as u32 + 1;
-        tx.execute_batch(sql)?;
-        if version == 46 {
-            contacts::rebuild_scores(&tx)?;
-        }
-        if version == 56 {
-            queue_invite::migrate_queued_replies(&tx)?;
-        }
+        apply_migration(&tx, version, sql)?;
         tx.pragma_update(None, "user_version", version)?;
         info!(version, "database migrated");
     }
     // Also repair databases that reached version 35 before the old backfill finished.
     invites::backfill_calendar_uids(&tx)?;
     tx.commit()?;
+    Ok(())
+}
+
+/// One migration with the work in Rust that goes with it.
+fn apply_migration(tx: &rusqlite::Transaction<'_>, version: u32, sql: &str) -> Result<()> {
+    tx.execute_batch(sql)?;
+    if version == 46 {
+        contacts::rebuild_scores(tx)?;
+    }
+    if version == 56 {
+        queue_invite::migrate_queued_replies(tx)?;
+    }
     Ok(())
 }
 
@@ -948,3 +954,5 @@ fn read_account_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Account>> 
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod upgrade_tests;

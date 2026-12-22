@@ -202,6 +202,10 @@ fn names_fit(a: &[String], b: &[String]) -> bool {
     short.iter().all(|w| long.iter().any(|l| same_word(w, l)))
 }
 
+/// Entries on one address that each new entry is compared with. A broken address book can
+/// put thousands of cards on one address; comparing all of them freezes the window.
+const COMPARED_PER_ADDRESS: usize = 50;
+
 /// Join address book entries that are the same person: the same address with names that fit,
 /// or the same full name (two words or more, in any order). Nothing is thrown away: the
 /// joined person keeps every address. The order of the first entries stays.
@@ -215,22 +219,26 @@ fn join_duplicates(cards: Vec<Card>) -> Vec<Person> {
     }
     let words: Vec<Vec<String>> = cards.iter().map(|c| name_words(&c.name)).collect();
     let mut parent: Vec<usize> = (0..cards.len()).collect();
-    // Per head: the entries joined so far.
-    let mut members: Vec<Vec<usize>> = (0..cards.len()).map(|ix| vec![ix]).collect();
+    // Per head: the different names joined so far.
+    let mut names: Vec<Vec<&[String]>> =
+        words.iter().map(|w| if w.is_empty() { Vec::new() } else { vec![w.as_slice()] }).collect();
     let mut join = |parent: &mut [usize], a: usize, b: usize, check_names: bool| {
         let (a, b) = (root(parent, a), root(parent, b));
         if a == b {
             return;
         }
         // An entry without a name must not glue two different named people together.
-        if check_names && !members[a].iter().all(|x| members[b].iter().all(|y| names_fit(&words[*x], &words[*y]))) {
+        if check_names && !names[a].iter().all(|x| names[b].iter().all(|y| names_fit(x, y))) {
             return;
         }
         // The earliest entry stays the head, so the order of the list does not jump.
         let (head, tail) = (a.min(b), a.max(b));
         parent[tail] = head;
-        let moved = std::mem::take(&mut members[tail]);
-        members[head].extend(moved);
+        for name in std::mem::take(&mut names[tail]) {
+            if !names[head].contains(&name) {
+                names[head].push(name);
+            }
+        }
     };
     let mut by_email: HashMap<&str, Vec<usize>> = HashMap::new();
     let mut by_name: HashMap<String, usize> = HashMap::new();
@@ -252,7 +260,9 @@ fn join_duplicates(cards: Vec<Card>) -> Vec<Person> {
             for other in same.iter() {
                 join(&mut parent, ix, *other, true);
             }
-            same.push(ix);
+            if same.len() < COMPARED_PER_ADDRESS {
+                same.push(ix);
+            }
         }
     }
     let mut place: HashMap<usize, usize> = HashMap::new();
@@ -543,6 +553,21 @@ mod tests {
     use super::*;
     use crate::tests::sample_config;
     use rustle_domain::{Flags, FolderRole, MessageHeaders};
+
+    #[test]
+    fn a_book_with_thousands_of_cards_on_one_address_is_joined_quickly() {
+        let card = |ix: usize| Card {
+            source: None,
+            own: None,
+            name: format!("Person Nr{ix}"),
+            emails: vec!["info@example.org".into()],
+        };
+        let start = std::time::Instant::now();
+        let people = join_duplicates((0..50_000).map(card).collect());
+        assert_eq!(people.len(), 50_000, "different names stay apart");
+        // Comparing every card with every other one takes minutes here.
+        assert!(start.elapsed() < std::time::Duration::from_secs(30), "{:?}", start.elapsed());
+    }
 
     #[test]
     fn merged_addresses_keep_their_book_unless_shared_across_accounts() {

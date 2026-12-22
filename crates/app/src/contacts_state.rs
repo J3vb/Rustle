@@ -85,37 +85,47 @@ impl ContactsState {
         if unselected {
             self.selected = None;
         }
-        let Some(old) = keep else { return };
+        if let Some(old) = keep {
+            self.selected = self.find_again(&old);
+        }
+    }
+
+    /// The row that is `old` after a reload, or none: a neighbour must never take its place,
+    /// because Enter writes to the selected person.
+    fn find_again(&self, old: &Person) -> Option<usize> {
+        let only = |same: &dyn Fn(&Person) -> bool| {
+            let mut rows = self.shown.iter().enumerate().filter(|(_, p)| same(p));
+            match (rows.next(), rows.next()) {
+                (Some((ix, _)), None) => Some(ix),
+                _ => None,
+            }
+        };
         if !old.sources.is_empty() {
-            self.restore_server_selection(&old);
+            let whole = |p: &Person| old.sources.iter().all(|source| p.sources.contains(source));
+            if let Some(ix) = self.shown.iter().position(whole) {
+                return Some(ix);
+            }
+            // A joined person can lose a card. Keep the remaining part only when the row is unique.
+            let overlaps = |p: &Person| p.sources.iter().any(|source| old.sources.contains(source));
+            if self.people.all.iter().any(overlaps) {
+                return only(&overlaps);
+            }
         } else {
             let same = |p: &Person| match old.own {
                 Some(id) => p.own == Some(id),
                 None => p.own.is_none() && p.books.is_empty() && p.emails == old.emails,
             };
-            let matches = self.shown.iter().enumerate().filter(|(_, p)| same(p));
-            if let Some((ix, _)) = matches.min_by_key(|(_, p)| p.name != old.name) {
-                self.selected = Some(ix);
+            let rows = self.shown.iter().enumerate().filter(|(_, p)| same(p));
+            if let Some((ix, _)) = rows.min_by_key(|(_, p)| p.name != old.name) {
+                return Some(ix);
+            }
+            // Still there but filtered out: nobody else takes the selection.
+            if self.people.all.iter().any(same) {
+                return None;
             }
         }
-    }
-
-    fn restore_server_selection(&mut self, old: &Person) {
-        let overlaps = |p: &Person| p.sources.iter().any(|source| old.sources.contains(source));
-        if let Some(ix) = self.shown.iter().position(|p| old.sources.iter().all(|source| p.sources.contains(source))) {
-            self.selected = Some(ix);
-            return;
-        }
-
-        // A joined person can lose a card. Keep the remaining part only when the row is unique.
-        // If a filter hides the card, leave the list unselected so Enter cannot address another row.
-        let mut rows = self.shown.iter().enumerate().filter(|(_, p)| overlaps(p));
-        match (rows.next(), rows.next()) {
-            (Some((ix, _)), None) => self.selected = Some(ix),
-            (Some(_), Some(_)) => self.selected = None,
-            (None, _) if self.people.all.iter().any(overlaps) => self.selected = None,
-            _ => {}
-        }
+        // The card is new or has a new identity: follow the addresses.
+        only(&|p: &Person| old.emails.iter().all(|e| p.emails.contains(e)))
     }
 
     fn clamp(&mut self) {
@@ -464,11 +474,32 @@ pub(crate) mod tests {
         s.reload();
         assert_eq!(names(&s)[0], "Aaron");
         assert_eq!(s.selected().unwrap().label(), "Bob Peeters");
-        // The selected person is deleted: the selection stays in range.
+        // The selected person is deleted: nobody else is selected in their place.
         store.delete_contacts(acc, &["c2".to_string()]).unwrap();
         s.reload();
-        assert!(s.selected().is_some());
+        assert!(s.selected().is_none());
         assert!(!names(&s).contains(&"Bob Peeters"));
+    }
+
+    #[test]
+    fn a_person_from_mail_who_gets_a_card_stays_selected() {
+        let store = store_with_people();
+        let mut s = ContactsState::new(store.clone());
+        s.set_show(Show::All);
+        let zoe = names(&s).iter().position(|n| *n == "Zoe Maes").unwrap();
+        s.select(zoe);
+        let acc = store.list_accounts().unwrap()[0].id;
+        store.upsert_contact(acc, "c0", "e", "Ada", &["ada@example.org".into()]).unwrap();
+        store.upsert_contact(acc, "z", "e", "Zoe Maes", &["zoe@example.org".into()]).unwrap();
+        s.reload();
+        assert_eq!(s.selected().unwrap().label(), "Zoe Maes");
+
+        // The server makes the card again with another id.
+        store.delete_contacts(acc, &["z".to_string()]).unwrap();
+        store.upsert_contact(acc, "z2", "e", "Zoe Maes", &["zoe@example.org".into()]).unwrap();
+        store.upsert_contact(acc, "c00", "e", "Abe", &["abe@example.org".into()]).unwrap();
+        s.reload();
+        assert_eq!(s.selected().unwrap().label(), "Zoe Maes");
     }
 
     #[test]

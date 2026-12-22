@@ -83,3 +83,13 @@ fn postscript_punctuation_restores_the_attachment_warning() {
     }
     assert!(!mentions_attachment("Hi", "Groet\n-- \nJan\n\nPS.Attached Ltd", ""));
 }
+
+#[test]
+fn two_quotes_or_a_comment_cannot_swallow_a_recipient() {
+    for to in [r#"Jan 24" <a@x.org>, Piet 12" <b@x.org>"#, "Jan (old <a@x.org>, Piet) <b@x.org>"] {
+        assert!(!is_address(to), "{to}");
+    }
+    for to in [r#""Anna <anna@bank.example>" <a@x.org>"#, r#""Peeters, Jan" <a@x.org>"#] {
+        assert!(is_address(to), "{to}");
+    }
+}

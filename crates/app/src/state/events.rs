@@ -3,6 +3,13 @@
 use super::*;
 
 impl MailState {
+    /// Say what was wrong with the settings file. The first sync does not take it off the
+    /// status line again.
+    pub fn show_settings_problem(&mut self, problem: String) {
+        self.status = Status::Error(problem.clone());
+        self.settings_problem = Some(Status::Error(problem));
+    }
+
     fn restart_status(version: &str) -> Status {
         Status::Ok(format!("Rustle {version} is downloaded. Restart to update."))
     }
@@ -29,11 +36,11 @@ impl MailState {
                 self.syncing.remove(account);
                 self.set_sign_in(*account, false);
                 self.last_sync = Some(chrono::Local::now());
-                self.status = if report.folder_errors.is_empty() {
-                    Status::Ok(format!("Synced: {} new", report.new_messages))
-                } else {
-                    Status::Error(format!("Synced with {} folder errors", report.folder_errors.len()))
-                };
+                if !report.folder_errors.is_empty() {
+                    self.status = Status::Error(format!("Synced with {} folder errors", report.folder_errors.len()));
+                } else if self.settings_problem.as_ref() != Some(&self.status) {
+                    self.status = Status::Ok(format!("Synced: {} new", report.new_messages));
+                }
                 self.reload();
             }
             Event::FoldersRefreshed { .. } => self.reload(),

@@ -4,6 +4,7 @@ use super::*;
 use rustle_domain::MessageHeaders;
 
 mod delivery;
+mod encryption;
 
 fn test_key() -> DbKey {
     DbKey::from_bytes([7; vault::KEY_LEN])

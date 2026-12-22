@@ -399,6 +399,29 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_that_is_gone_from_the_server_leaves_its_move_rules_switched_off() {
+        let store = Store::open_in_memory().unwrap();
+        let account = store.insert_account(&sample_config("me@example.com")).unwrap();
+        let work = store.upsert_folder(account, "Work", Some("/"), None).unwrap();
+        let rule = Rule {
+            id: None,
+            account,
+            field: RuleField::Subject,
+            contains: "plan".into(),
+            action: RuleAction::Move(work),
+            enabled: true,
+        };
+        store.save_rule(&rule).unwrap();
+        // The answer to a rename got lost: the next listing only has the new name.
+        let account_now = store.get_account(account).unwrap();
+        store.apply_folder_listing(&account_now, [("Projects", Some("/"), None, true)].into_iter()).unwrap();
+        let rules = store.rules(account).unwrap();
+        assert_eq!(rules.len(), 1, "the rule is kept");
+        assert!(!rules[0].enabled);
+        assert_eq!(rules[0].action, RuleAction::DetachedMove);
+    }
+
+    #[test]
     fn only_a_reviewed_destination_can_reattach_a_move_after_sync() {
         let store = Store::open_in_memory().unwrap();
         let account = store.insert_account(&sample_config("me@example.com")).unwrap();

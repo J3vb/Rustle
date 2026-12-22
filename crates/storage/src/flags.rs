@@ -134,14 +134,26 @@ impl Store {
         {
             // A shared Message-ID alone can identify different deliveries. Include
             // the same headers as Inbox returns before sharing flags or confirming a wake.
-            const COPIES: &str = "id != ?1 AND message_id_header IS NOT NULL
-                AND folder_id != (SELECT folder_id FROM messages WHERE id = ?1)
-                AND message_id_header = (SELECT message_id_header FROM messages WHERE id = ?1)
-                AND cc_json = (SELECT cc_json FROM messages WHERE id = ?1)
-                AND (subject, from_name, from_email, to_json, date, size) IS
-                    (SELECT subject, from_name, from_email, to_json, date, size FROM messages WHERE id = ?1)
-                AND folder_id IN (SELECT id FROM folders WHERE account_id =
-                    (SELECT f.account_id FROM messages m JOIN folders f ON f.id = m.folder_id WHERE m.id = ?1))";
+            // Mail cached before Cc was stored has no Cc on either side: share only when
+            // the other headers pick one delivery per folder.
+            const COPIES: &str = "id IN (
+                SELECT copy.id FROM messages src
+                  JOIN messages copy ON copy.message_id_header = src.message_id_header
+                  JOIN folders cf ON cf.id = copy.folder_id
+                  JOIN folders sf ON sf.id = src.folder_id
+                 WHERE src.id = ?1 AND copy.id != src.id
+                   AND cf.account_id = sf.account_id AND cf.id != sf.id
+                   AND (copy.subject, copy.from_name, copy.from_email, copy.to_json, copy.date, copy.size) IS
+                       (src.subject, src.from_name, src.from_email, src.to_json, src.date, src.size)
+                   AND (copy.cc_json = src.cc_json OR (
+                       copy.cc_json IS NULL AND src.cc_json IS NULL AND trim(src.message_id_header) != ''
+                       AND NOT EXISTS (
+                           SELECT 1 FROM messages d
+                            WHERE d.folder_id IN (src.folder_id, copy.folder_id) AND d.id NOT IN (src.id, copy.id)
+                              AND d.message_id_header = src.message_id_header
+                              AND (d.subject, d.from_name, d.from_email, d.to_json, d.date, d.size) IS
+                                  (src.subject, src.from_name, src.from_email, src.to_json, src.date, src.size)
+                       ))))";
             let mut stmt = tx.prepare(&format!(
                 "UPDATE messages SET flags = (flags & ~?3) | ?2, flags_changed_at = unixepoch()
                  WHERE {COPIES} AND flags != ((flags & ~?3) | ?2)"
@@ -156,9 +168,6 @@ impl Store {
                 changed += stmt.execute(params![id.0, set, clear])?;
                 if (set | clear) & 1 != 0 {
                     finish.execute([id.0])?;
-                }
-                if set & 1 != 0 {
-                    changed += settle_legacy_label_wakes(&tx, *id)?;
                 }
             }
         }
@@ -286,40 +295,6 @@ impl Store {
     }
 }
 
-fn settle_legacy_label_wakes(tx: &rusqlite::Transaction<'_>, id: MessageId) -> Result<usize> {
-    // Keep the pre-Cc match for two legacy headers if the old fields pick one
-    // delivery per folder. A missing Cc on just one side could hide a different
-    // recipient list, so wait for both headers to have Cc before matching them.
-    let mut read = tx.prepare_cached(
-        "UPDATE messages SET flags = flags | 1, flags_changed_at = unixepoch()
-         WHERE id IN (
-             SELECT copy.id FROM pending_wakes w
-             JOIN messages copy ON copy.id = w.message_id
-             JOIN folders cf ON cf.id = copy.folder_id
-             JOIN messages src ON src.id = ?1
-             JOIN folders sf ON sf.id = src.folder_id
-             WHERE cf.account_id = sf.account_id AND cf.id != sf.id
-               AND trim(src.message_id_header) != '' AND copy.message_id_header = src.message_id_header
-               AND copy.cc_json IS NULL AND src.cc_json IS NULL
-               AND (copy.subject, copy.from_name, copy.from_email, copy.to_json, copy.date, copy.size) IS
-                   (src.subject, src.from_name, src.from_email, src.to_json, src.date, src.size)
-               AND NOT EXISTS (
-                   SELECT 1 FROM messages d
-                   WHERE d.folder_id IN (src.folder_id, copy.folder_id) AND d.id NOT IN (src.id, copy.id)
-                     AND d.message_id_header = src.message_id_header
-                     AND (d.subject, d.from_name, d.from_email, d.to_json, d.date, d.size) IS
-                         (src.subject, src.from_name, src.from_email, src.to_json, src.date, src.size)
-               )
-         ) RETURNING id",
-    )?;
-    let ids = read.query_map([id.0], |r| r.get::<_, i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut finish = tx.prepare_cached("DELETE FROM pending_wakes WHERE message_id = ?1")?;
-    for id in &ids {
-        finish.execute([id])?;
-    }
-    Ok(ids.len())
-}
-
 #[cfg(test)]
 mod tests {
     use rustle_domain::{Address, FolderRole, MessageHeaders};
@@ -417,5 +392,40 @@ mod tests {
             assert!(store.has_pending_wake(inbox_id).unwrap(), "two matching Inbox deliveries are ambiguous");
             assert!(!store.message_flags(inbox_id).unwrap().seen);
         }
+    }
+
+    #[test]
+    fn marking_old_mail_updates_its_label_copy_at_once() {
+        let store = Store::open_in_memory().unwrap();
+        let account = store.insert_account(&sample_config("me@example.org")).unwrap();
+        let inbox = store.upsert_folder(account, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+        let all = store.upsert_folder(account, "All", Some("/"), Some(FolderRole::All)).unwrap();
+        let header = MessageHeaders {
+            uid: 1,
+            subject: "Old delivery".into(),
+            from: Some(Address { name: None, email: "sender@example.org".into() }),
+            to: Vec::new(),
+            cc: Vec::new(),
+            date: 100,
+            flags: Flags::default(),
+            size: 1024,
+            message_id_header: Some("<old@example.org>".into()),
+            has_attachments: false,
+            references: Vec::new(),
+        };
+        let inbox_id = store.upsert_messages(inbox, std::slice::from_ref(&header)).unwrap()[0].1;
+        let all_id = store.upsert_messages(all, std::slice::from_ref(&header)).unwrap()[0].1;
+        store.conn().execute("UPDATE messages SET cc_json = NULL", []).unwrap();
+
+        // Read and starred, with no snooze or wake waiting.
+        assert_eq!(store.apply_label_flags(&[all_id], 3, 0).unwrap(), 1);
+        assert!(store.message_flags(inbox_id).unwrap().seen);
+        assert!(store.message_flags(inbox_id).unwrap().flagged);
+
+        // Two deliveries in one folder with the same headers: nobody knows which copy is meant.
+        store.upsert_messages(inbox, &[MessageHeaders { uid: 2, ..header }]).unwrap();
+        store.conn().execute("UPDATE messages SET cc_json = NULL", []).unwrap();
+        assert_eq!(store.apply_label_flags(&[all_id], 0, 3).unwrap(), 0);
+        assert!(store.message_flags(inbox_id).unwrap().seen);
     }
 }
