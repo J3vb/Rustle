@@ -488,6 +488,7 @@ pub struct MailView {
     look_choice: Option<(MessageId, crate::settings::MailLook)>,
     /// True while an update binary swap is running in the background.
     updating: bool,
+    installing: activity::Installing,
 }
 
 impl MailView {
@@ -702,6 +703,7 @@ impl MailView {
             dark_page: None,
             look_choice: None,
             updating: false,
+            installing: Default::default(),
         }
     }
 

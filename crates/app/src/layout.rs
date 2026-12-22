@@ -87,13 +87,12 @@ impl Layout {
     }
 
     pub fn load(path: &Path) -> Self {
-        match std::fs::read_to_string(path) {
-            Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
-                warn!(error = %e, "layout.json unreadable, using defaults");
-                Self::default()
-            }),
-            Err(_) => Self::default(),
+        let Ok(bytes) = std::fs::read(path) else { return Self::default() };
+        let (layout, bad) = crate::settings::field_by_field::<Self>(&bytes);
+        if let Some(bad) = bad {
+            warn!(fields = ?bad, "layout.json not fully readable");
         }
+        layout
     }
 
     /// Write the file. Fields this version does not know stay as they were (a newer

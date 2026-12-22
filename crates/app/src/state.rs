@@ -157,6 +157,8 @@ pub struct MailState {
     pub list_error: Option<String>,
     pub selected_message: Option<usize>,
     pub status: Status,
+    /// What was wrong with the settings file at start, as shown on the status line.
+    settings_problem: Option<Status>,
     /// The row, optional Send later time and exact text behind this window's Outbox status.
     outbox_status: Option<(rustle_domain::OutboxId, Option<i64>, Status)>,
     /// Only the window requesting an unsubscribe may display its result.
@@ -309,6 +311,7 @@ impl MailState {
             list_error: None,
             selected_message: None,
             status: Status::Idle,
+            settings_problem: None,
             outbox_status: None,
             pending_unsubscribe: HashSet::new(),
             unsubscribe_error: None,

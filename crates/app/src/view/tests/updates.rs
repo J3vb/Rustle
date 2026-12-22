@@ -353,3 +353,28 @@ fn restart_explains_why_unconfirmed_group_input_blocks_it(cx: &mut TestAppContex
     open_about(&view, cx);
     assert!(about_status(&view, cx).contains("Restart to finish"));
 }
+
+#[gpui::test]
+fn a_restart_that_is_called_off_is_not_left_waiting(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_keystrokes("ctrl-n");
+    let editor = compose_of(&view, cx).unwrap();
+    view.update(cx, |v, cx| {
+        v.state.update = Update::Ready { version: "0.9.0".into(), path: "test.exe".into() };
+        v.installing.replace = Some(|_, _| Ok("new.exe".into()));
+        let shown = v.state.update.clone();
+        v.update_clicked(&shown, cx);
+    });
+    // Typed while the program is being replaced, and it cannot be saved.
+    editor.update(cx, |c, cx| {
+        c.disconnect_store();
+        c.set_body_for_test("Typed during the update", cx);
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert!(!v.has_quit, "the draft could not be saved");
+        assert!(!v.updating, "the button works again");
+        assert_eq!(v.installing.replaced.as_deref(), Some(std::path::Path::new("new.exe")));
+    });
+    assert!(!crate::installer::restart_is_pending(), "a later quit must not start Rustle again");
+}

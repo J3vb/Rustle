@@ -252,6 +252,9 @@ impl MailView {
         }
         if !self.keep_drafts_before_closing(cx) {
             self.quit_wanted = false;
+            // Also when this quit was the restart for an update: the button works again.
+            self.updating = false;
+            crate::installer::cancel_restart();
             return;
         }
         // Like closing with X, a veto leaves the delete and its Undo timer intact.

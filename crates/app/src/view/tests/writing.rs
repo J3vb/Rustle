@@ -425,3 +425,22 @@ fn a_reader_owns_its_draft_until_it_closes(cx: &mut TestAppContext) {
     assert!(compose_of(&view, cx).is_none());
     assert_eq!(stored_drafts(&view, cx).len(), 1);
 }
+
+#[gpui::test]
+fn a_follow_up_on_your_own_mail_goes_from_the_alias_it_was_sent_from(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let account = store.list_accounts().unwrap()[0].id;
+    let alias = Address { name: None, email: "info@shop.example".into() };
+    store.set_aliases(account, &[alias]).unwrap();
+    let (view, _rec, cx) = open_with(cx, store);
+    cx.simulate_keystrokes("down");
+    view.update(cx, |v, cx| {
+        let row = v.state.selected_message.unwrap();
+        v.state.messages[row].from = Some(Address { name: None, email: "Info@Shop.example".into() });
+        let raw = b"From: info@shop.example\r\nTo: customer@example.org\r\n\r\nHi";
+        v.state.store().save_body(v.state.messages[row].id, raw).unwrap();
+        v.start_compose(ComposeKind::Reply, cx);
+    });
+    let editor = compose_of(&view, cx).unwrap();
+    editor.read_with(cx, |c, _| assert_eq!(c.sender().unwrap().email, "info@shop.example"));
+}

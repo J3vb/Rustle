@@ -250,13 +250,36 @@ impl Settings {
     }
 
     pub fn load(path: &Path) -> Self {
-        match std::fs::read_to_string(path) {
-            Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
-                warn!(error = %e, "settings.json unreadable, using defaults");
-                Self::default()
-            }),
-            Err(_) => Self::default(),
-        }
+        Self::load_checked(path).0
+    }
+
+    /// As [`Self::load`], plus what to tell the user when the file could not be used as it is.
+    /// Such a file is copied aside first: the next change writes over it.
+    pub fn load_checked(path: &Path) -> (Self, Option<String>) {
+        let bytes = match read_patiently(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Self::default(), None),
+            Err(e) => {
+                warn!(kind = ?e.kind(), "settings.json cannot be read, using defaults");
+                return (Self::default(), Some("Could not read settings.json: standard settings are used.".into()));
+            }
+        };
+        let (settings, bad) = field_by_field::<Self>(&bytes);
+        let Some(bad) = bad else { return (settings, None) };
+        let copy = path.with_extension("unreadable.json");
+        let kept = match std::fs::write(&copy, &bytes) {
+            Ok(()) => "The old file is kept as settings.unreadable.json.",
+            Err(e) => {
+                warn!(kind = ?e.kind(), "could not keep a copy of settings.json");
+                "No copy of the old file could be made."
+            }
+        };
+        warn!(fields = ?bad, "settings.json not fully readable");
+        let what = match bad.is_empty() {
+            true => "settings.json is damaged: standard settings are used.".to_string(),
+            false => format!("Some settings are not known and are back to standard: {}.", bad.join(", ")),
+        };
+        (settings, Some(format!("{what} {kept}")))
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
@@ -272,6 +295,44 @@ impl Settings {
     }
 }
 
+/// A file another program holds for a moment (a virus scanner, a backup) is tried again.
+fn read_patiently(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut result = std::fs::read(path);
+    for _ in 0..3 {
+        if !matches!(&result, Err(e) if e.kind() != std::io::ErrorKind::NotFound) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        result = std::fs::read(path);
+    }
+    result
+}
+
+/// Read a JSON settings file one field at a time, so one value this version does not know
+/// does not reset all the others. The second value is `None` when the whole file was fine,
+/// else the fields that stayed standard (empty: the file is not a JSON object at all).
+pub(crate) fn field_by_field<T>(bytes: &[u8]) -> (T, Option<Vec<String>>)
+where
+    T: Default + Serialize + serde::de::DeserializeOwned,
+{
+    if let Ok(whole) = serde_json::from_slice(bytes) {
+        return (whole, None);
+    }
+    let mut read = T::default();
+    let mut bad = Vec::new();
+    if let Ok(serde_json::Value::Object(fields)) = serde_json::from_slice(bytes) {
+        for (key, value) in fields {
+            let Ok(serde_json::Value::Object(mut next)) = serde_json::to_value(&read) else { break };
+            next.insert(key.clone(), value);
+            match serde_json::from_value(serde_json::Value::Object(next)) {
+                Ok(with) => read = with,
+                Err(_) => bad.push(key),
+            }
+        }
+    }
+    (read, Some(bad))
+}
+
 /// Where the settings live. `None` (demo mode, tests) means don't save.
 #[derive(Debug, Clone, Default)]
 pub struct SettingsFile(pub Option<PathBuf>);
@@ -285,6 +346,10 @@ impl SettingsFile {
         self.0.as_deref().map(Settings::load).unwrap_or_default()
     }
 
+    pub fn load_checked(&self) -> (Settings, Option<String>) {
+        self.0.as_deref().map(Settings::load_checked).unwrap_or_default()
+    }
+
     pub fn save(&self, settings: &Settings) -> std::io::Result<()> {
         self.0.as_deref().map_or(Ok(()), |path| settings.save(path))
     }
@@ -293,6 +358,26 @@ impl SettingsFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_unknown_value_keeps_the_other_settings_and_the_old_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let old = r#"{"lock_after_minutes": 5, "appearance": "contrast", "notice_details": "hide"}"#;
+        std::fs::write(&path, old).unwrap();
+        let (settings, told) = Settings::load_checked(&path);
+        assert_eq!((settings.lock_after_minutes, settings.notice_details), (5, NoticeDetails::Hide));
+        assert_eq!(settings.appearance, Appearance::default());
+        assert!(told.unwrap().contains("appearance"));
+        assert_eq!(std::fs::read_to_string(dir.path().join("settings.unreadable.json")).unwrap(), old);
+
+        std::fs::write(&path, "{ half").unwrap();
+        let (settings, told) = Settings::load_checked(&path);
+        assert_eq!(settings, Settings::default());
+        assert!(told.unwrap().contains("damaged"));
+
+        assert_eq!(Settings::load_checked(&dir.path().join("missing.json")).1, None);
+    }
 
     /// Security review, Dec 2026 (finding 12): Windows keeps the text of notices and can show
     /// it on the lock screen, also when Rustle itself is locked with a password.

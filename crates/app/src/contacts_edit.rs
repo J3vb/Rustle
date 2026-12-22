@@ -381,9 +381,17 @@ impl ContactsView {
             return cx.notify();
         }
         self.own.confirm = None;
+        let row = self.state.selected;
         match self.own.store.delete_own_contact(id) {
             Ok(()) => {
                 self.state.reload();
+                // The user deleted this one: the next row takes its place.
+                if let Some(row) = row
+                    && self.state.selected.is_none()
+                    && let Some(last) = self.state.len().checked_sub(1)
+                {
+                    self.state.select(row.min(last));
+                }
                 self.own.reload_groups(cx);
                 cx.emit(ContactsEvent::BookChanged);
             }

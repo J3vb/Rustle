@@ -23,8 +23,9 @@ use crate::safelink::{self, Concern};
 
 /// More link signs than this say nothing new; the rest are left out.
 const MAX_LINK_SIGNS: usize = 5;
-/// A mail with more links than this has only the first ones checked.
-const MAX_LINKS: usize = 1000;
+/// A mail with more links than this has only the first ones checked. High on purpose: a low
+/// limit lets a mail put decoy links in front of the one that lies about where it goes.
+const MAX_LINKS: usize = 50_000;
 
 /// Every sign that this mail may be a scam: sender signs first, then link signs.
 pub fn signs(raw: &[u8], body: &MessageBody) -> Vec<ScamSign> {
