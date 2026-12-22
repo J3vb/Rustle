@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use rustle_accounts::CredentialSource;
 use rustle_calendar::{Answer, EventFields, new_event_ics, update_event_ics};
-use rustle_domain::{Account, AccountId, AuthKind, CalendarId, Provider, folder_label};
+use rustle_domain::{Account, AccountId, AuthKind, CalendarId, Provider};
 use rustle_protocol::caldav::{DavClient, DavObject, RemoteCalendar};
 use rustle_protocol::graph::{GRAPH_BASE, GraphClient};
 use rustle_storage::Store;
@@ -18,9 +18,12 @@ use crate::backend::MailBackend;
 
 mod download;
 mod invite_target;
+mod round;
 
 pub(crate) use download::CalendarSnapshot;
 use invite_target::Target;
+pub use round::INCOMPLETE_HOLD_SECS;
+pub(crate) use round::waited_long_enough;
 
 /// Key for the calendar server in the store's endpoint table.
 pub const CALDAV: &str = "caldav";
@@ -165,6 +168,7 @@ pub fn set_calendar_address(store: &Store, account: AccountId, text: &str) -> Re
         // Forget what discovery found and the calendars of the old server, so
         // the next sync starts from the new address.
         store.forget_dav_endpoint(account, CALDAV)?;
+        store.forget_dav_endpoint(account, round::INCOMPLETE_SINCE)?;
         store.remove_calendars_except(account, &[])?;
         Ok(())
     };
@@ -348,8 +352,11 @@ pub struct CalendarReport {
     /// Event files downloaded because they were new or changed.
     pub fetched: usize,
     pub removed: usize,
-    /// Number of listed calendars that could not be read.
+    /// Number of listed calendars that could not be read, or only in part.
     pub failed: usize,
+    /// Event files left out because they hold an event Rustle cannot read.
+    /// Their last good copy stays; the rest of the calendar is stored.
+    pub unreadable: usize,
     /// Only a cached home was checked, so other calendars may be missing.
     pub discovery_failed: bool,
 }
@@ -409,174 +416,12 @@ async fn sync_calendar_snapshot_at(
     // The user saved another calendar address while this round ran: start
     // over from the new one (a few times at most).
     for _ in 0..3 {
-        match sync_calendars_round(store, backend, credentials, account, now).await? {
-            Round::Done(report) => return Ok(report),
-            Round::AddressChanged => info!("calendar address changed during sync; starting over"),
+        match round::sync_calendars_round(store, backend, credentials, account, now).await? {
+            round::Round::Done(report) => return Ok(report),
+            round::Round::AddressChanged => info!("calendar address changed during sync; starting over"),
         }
     }
     Ok(None)
-}
-
-enum Round {
-    Done(Option<CalendarSnapshot>),
-    AddressChanged,
-}
-
-async fn sync_calendars_round(
-    store: &Store,
-    backend: &dyn MailBackend,
-    credentials: &dyn CredentialSource,
-    account: &Account,
-    now: i64,
-) -> Result<Round, EngineError> {
-    let manual = calendar_address(store, account.id)?;
-    let known = store.dav_endpoint(account.id, CALDAV)?;
-    if let Some(e) = &known
-        && e.url.is_none()
-        && now - e.checked_at < RETRY_MISSING_SECS
-    {
-        return Ok(Round::Done(None));
-    }
-    let Some(start) = start_url_with(account, manual.as_deref()) else { return Ok(Round::Done(None)) };
-    let manual = manual.filter(|_| takes_calendar_address(account));
-    // The user may save another address while this sync waits on the network:
-    // then nothing this sync found may be stored.
-    let address_changed = || -> Result<bool, EngineError> {
-        Ok(takes_calendar_address(account) && calendar_address(store, account.id)? != manual)
-    };
-    let oauth = account.config.auth == AuthKind::OAuth2;
-    let creds = match credentials.calendar_credentials(account).await {
-        Ok(c) => c,
-        // Only missing/expired OAuth credentials require signing in again; transient network
-        // errors propagate as ordinary failures without falsely prompting re-sign-in.
-        Err(e) if oauth && is_oauth_sign_in_error(&e) => {
-            return Err(EngineError::Auth(format!("no calendar access: {e}")));
-        }
-        Err(e) => return Err(e.into()),
-    };
-    let dav = backend.dav(account, creds, trusted_hosts_with(account, manual.as_deref())).await?;
-
-    let cached = known.as_ref().and_then(|e| e.url.as_deref());
-    let mut complete = true;
-    let homes = match dav.find_calendar_homes(&start, cached).await {
-        _ if address_changed()? => return Ok(Round::AddressChanged),
-        Ok(homes) if !homes.is_empty() => homes,
-        _ if cached.is_some() => {
-            // Discovery can have its own access rules. Only a rejection by the
-            // known endpoint itself should invalidate this session.
-            // A cached home can supply updates, but cannot confirm what was removed elsewhere.
-            complete = false;
-            cached.into_iter().map(str::to_owned).collect()
-        }
-        Ok(_) if manual.is_some() => {
-            return Err(EngineError::Server("no calendars found at the calendar address you typed".into()));
-        }
-        Ok(_) if !takes_calendar_address(account) => return Ok(Round::Done(None)),
-        Err(e) if oauth || manual.is_some() => {
-            if e.is_auth() {
-                credentials.invalidate(account.id);
-            }
-            return Err(e);
-        }
-        Err(e) if !e.is_auth() => {
-            debug!(error = %e, "calendar server discovery failed temporarily; will retry");
-            return Ok(Round::Done(None));
-        }
-        _ => {
-            debug!("no calendar server");
-            store.set_dav_endpoint(account.id, CALDAV, None, now)?;
-            return Ok(Round::Done(None));
-        }
-    };
-    let mut remote = Vec::new();
-    let mut seen = std::collections::HashMap::new();
-    for home in &homes {
-        let listing = dav.list_calendars(home).await.inspect_err(|e| {
-            if e.is_auth() {
-                credentials.invalidate(account.id);
-            }
-        })?;
-        if address_changed()? {
-            return Ok(Round::AddressChanged);
-        }
-        for cal in listing {
-            if let Some(index) = seen.get(&cal.url) {
-                if remote[*index] != cal {
-                    return Err(EngineError::Server("conflicting calendar listings".into()));
-                }
-                continue;
-            }
-            seen.insert(cal.url.clone(), remote.len());
-            remote.push(cal);
-        }
-    }
-    let first = homes.first().map(String::as_str);
-    if first != cached {
-        store.set_dav_endpoint(account.id, CALDAV, first, now)?;
-        if address_changed()? {
-            store.forget_dav_endpoint(account.id, CALDAV)?;
-            return Ok(Round::AddressChanged);
-        }
-    }
-    let before = store.list_calendars(account.id)?;
-    let mut read = Vec::new();
-    // Discovery must account for the original calendars before a partial round
-    // can publish per-calendar removals. Across multiple homes, preserve visible
-    // copies until each unreadable calendar has supplied an initial snapshot.
-    let mut may_hide = complete && before.iter().filter(|cal| !cal.web).all(|cal| seen.contains_key(&cal.url));
-    let mut report = CalendarReport { calendars: remote.len(), discovery_failed: !complete, ..Default::default() };
-    for cal in &remote {
-        if address_changed()? {
-            return Ok(Round::AddressChanged);
-        }
-        match download::sync_one(store, dav.as_ref(), account.id, cal, &address_changed).await {
-            Ok(None) => return Ok(Round::AddressChanged),
-            Ok(Some(snapshot)) => {
-                report.fetched += snapshot.fetched;
-                read.push(snapshot);
-            }
-            // The login is the same for every calendar: stop and ask to sign in again.
-            Err(e) if e.is_auth() => {
-                credentials.invalidate(account.id);
-                return Err(e);
-            }
-            // One broken calendar must not stop the others; it is tried again next round.
-            Err(e) => {
-                report.failed += 1;
-                if may_hide && homes.len() > 1 {
-                    may_hide = match before.iter().find(|old| !old.web && old.url == cal.url) {
-                        Some(old) => store.calendar_has_snapshot(old.id)?,
-                        None => false,
-                    };
-                }
-                warn!(calendar = %folder_label(&cal.name), error = %e, "calendar skipped");
-            }
-        }
-    }
-    if address_changed()? {
-        return Ok(Round::AddressChanged);
-    }
-    // A readable source confirms that its file is gone. An unreadable destination
-    // can still hold a moved event, so retain recoverable copies through partial rounds.
-    let all_read = report.all_read();
-    for snapshot in &read {
-        report.removed += snapshot.apply(store, !all_read, all_read || may_hide)?;
-    }
-    if all_read {
-        let keep: Vec<&str> = remote.iter().map(|c| c.url.as_str()).collect();
-        store.remove_calendars_except(account.id, &keep)?;
-        report.calendars_changed = store.clear_calendar_pending_removals(account.id)? > 0;
-    }
-    report.calendars_changed |= before != store.list_calendars(account.id)?;
-    info!(
-        calendars = report.calendars,
-        fetched = report.fetched,
-        removed = report.removed,
-        failed = report.failed,
-        discovery_failed = report.discovery_failed,
-        "calendars synced"
-    );
-    Ok(Round::Done(Some(CalendarSnapshot { report, read })))
 }
 
 /// True when an OAuth credential error means the user must sign in again (not a temporary network error).

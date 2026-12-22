@@ -338,3 +338,29 @@ async fn outlook_contacts_include_nested_folders_and_stop_on_incomplete_pages() 
         }
     }
 }
+
+/// Review of 22 December 2026, C2: one odd row failed the whole contact list,
+/// every time. An account without "other contacts" answers `{}` at Google, and
+/// that empty second list also threw away the full first one.
+#[tokio::test]
+async fn an_empty_google_list_and_an_odd_outlook_address_do_not_fail_the_contacts() {
+    let people =
+        r#"{"connections":[{"resourceName":"people/1","emailAddresses":[{"value":"a@example.org"}]}],"totalItems":1}"#;
+    let (base, _) =
+        serve(vec![("/v1.0/people/me/connections", people.into()), ("/v1.0/otherContacts", "{}".into())]).await;
+    let contacts = PeopleClient::new("tok", &base).unwrap().list_contacts().await.unwrap();
+    assert_eq!(contacts.len(), 1);
+    assert_eq!(contacts[0].emails, ["a@example.org"]);
+
+    let page = r#"{"value":[
+        {"id":"c1","emailAddresses":[{"name":"Fax"},{"address":null},{"address":"a@example.org"}]},
+        {"id":"c2","displayName":"No list"},
+        {"id":"c3","emailAddresses":[{"name":"Only a name"}]}]}"#;
+    let (base, _) = serve(vec![("/v1.0/me/contacts", page.into())]).await;
+    let contacts = GraphClient::new("tok", &base).unwrap().list_contacts().await.unwrap();
+    assert_eq!(contacts.len(), 1);
+    assert_eq!(
+        (contacts[0].source.as_str(), contacts[0].emails.as_slice()),
+        ("c1", &["a@example.org".to_string()][..])
+    );
+}

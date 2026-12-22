@@ -156,14 +156,16 @@ impl GraphClient {
     pub async fn list_contacts(&self) -> Result<Vec<crate::contacts::RemoteContact>, ProtocolError> {
         let fields = &[("$select", "id,changeKey,displayName,emailAddresses"), ("$top", "500")];
         let first = self.url(&["me", "contacts"], fields);
+        // An entry without an address (Outlook keeps some with a name only) is
+        // skipped; it must not fail the whole list.
         let map_contact = |c: &Value| {
             let emails: Vec<String> = c
-                .get("emailAddresses")?
-                .as_array()?
-                .iter()
-                .map(|e| e.get("address")?.as_str().map(|a| a.trim().to_string()))
-                .collect::<Option<Vec<_>>>()?
+                .get("emailAddresses")
+                .and_then(Value::as_array)
                 .into_iter()
+                .flatten()
+                .filter_map(|e| e.get("address").and_then(Value::as_str))
+                .map(|a| a.trim().to_string())
                 .filter(|a| a.contains('@'))
                 .collect();
             if emails.is_empty() {

@@ -2,6 +2,7 @@
 //! sports club). Read-only. Downloaded without any login, at most every few
 //! hours, and only over https.
 
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use rustle_domain::{AccountId, CalendarId};
@@ -69,6 +70,63 @@ pub const MAX_EVENTS: usize = 3000;
 /// Maximum explicit RDATE timestamps kept on a single event in a web calendar feed.
 const MAX_RDATES_PER_EVENT: usize = 500;
 
+/// One piece of a feed, in the order it was read.
+enum Part {
+    /// Lines outside any event: calendar properties and time zones.
+    Lines(String),
+    Event {
+        uid: String,
+        block: String,
+    },
+}
+
+/// An event while its lines are being read.
+#[derive(Default)]
+struct EventDraft {
+    block: String,
+    uid: Option<String>,
+    too_often: bool,
+    rdates: usize,
+}
+
+/// A calendar text holding just this event, to check it on its own.
+fn alone(block: &str) -> String {
+    format!("BEGIN:VCALENDAR\r\n{block}END:VCALENDAR\r\n")
+}
+
+fn readable(block: &str) -> bool {
+    rustle_calendar::complete_calendar_file(&alone(block))
+}
+
+/// The event blocks of a feed Rustle stored earlier, by UID.
+fn stored_events(feed: &str) -> HashMap<String, Vec<String>> {
+    let mut events: HashMap<String, Vec<String>> = HashMap::new();
+    let mut current: Option<(String, Option<String>)> = None;
+    for line in rustle_calendar::unfold_lines(feed) {
+        let (name, value) = rustle_calendar::name_and_value(&line).unwrap_or_default();
+        let kind = value.trim().to_ascii_uppercase();
+        match current.as_mut() {
+            None if name == "BEGIN" && kind == "VEVENT" => current = Some(("BEGIN:VEVENT\r\n".into(), None)),
+            None => {}
+            Some((block, uid)) => {
+                if name == "END" && kind == "VEVENT" {
+                    block.push_str("END:VEVENT\r\n");
+                    if let Some((block, Some(uid))) = current.take() {
+                        events.entry(uid).or_default().push(block);
+                    }
+                    continue;
+                }
+                if name == "UID" {
+                    *uid = Some(value.to_string());
+                }
+                block.push_str(&line);
+                block.push_str("\r\n");
+            }
+        }
+    }
+    events
+}
+
 /// The text of a downloaded feed, made safe to keep: whoever runs the web
 /// server writes it. Read line by line the way the calendar reader does,
 /// then: every reminder block (VALARM) is left out, so a feed can't pop up
@@ -76,7 +134,13 @@ const MAX_RDATES_PER_EVENT: usize = 500;
 /// many RDATEs are left out; malformed nested blocks inside VEVENT are
 /// refused; more than `MAX_EVENTS` events is refused; and the result is
 /// cross-checked with `rustle_calendar::parse`.
-fn check_feed(data: Vec<u8>) -> Result<String, EngineError> {
+///
+/// Each event is judged on its own. One that the calendar reader cannot read
+/// in full (an odd date or repeat rule) is left out together with the other
+/// events of its series, and the version of that series in `previous` (the
+/// feed as Rustle stored it last time) stays in its place. An event without a
+/// UID gets one made up from its text.
+fn check_feed(data: Vec<u8>, previous: Option<&str>) -> Result<String, EngineError> {
     let text = String::from_utf8(data).map_err(|_| EngineError::Server("the link did not give a calendar".into()))?;
     let lines = rustle_calendar::unfold_lines(text.trim_start_matches('\u{feff}'));
     // Name and value exactly as the calendar reader splits them, value in capitals.
@@ -88,10 +152,10 @@ fn check_feed(data: Vec<u8>) -> Result<String, EngineError> {
     if lines.first().map(|l| name_and_value(l)) != Some(("BEGIN".into(), "VCALENDAR".into())) {
         return Err(EngineError::Server("the link did not give a calendar (no BEGIN:VCALENDAR)".into()));
     }
-    let mut out = String::with_capacity(text.len());
+    let mut parts: Vec<Part> = Vec::new();
     let mut stack: Vec<String> = Vec::new();
-    let mut event: Option<(String, bool, usize)> = None;
-    let mut has_kept_event = false;
+    let mut event: Option<EventDraft> = None;
+    let mut made_up: HashMap<u64, usize> = HashMap::new();
     let (mut alarm_depth, mut events) = (0usize, 0usize);
     for line in &lines {
         let (name, value) = name_and_value(line);
@@ -121,7 +185,7 @@ fn check_feed(data: Vec<u8>) -> Result<String, EngineError> {
                 if events > MAX_EVENTS {
                     return Err(EngineError::Server(format!("the calendar has more than {MAX_EVENTS} events")));
                 }
-                event = Some((String::new(), false, 0));
+                event = Some(EventDraft::default());
             }
             stack.push(value.clone());
         } else if name == "END" {
@@ -137,46 +201,106 @@ fn check_feed(data: Vec<u8>) -> Result<String, EngineError> {
             continue;
         }
 
-        match event.as_mut() {
-            Some((buf, too_often, rdates)) => {
-                if matches!(name.as_str(), "RRULE" | "EXRULE") && runs_too_often(&value) {
-                    *too_often = true;
-                } else if name == "RDATE" {
-                    *rdates = rdates.saturating_add(value.split(',').filter(|s| !s.trim().is_empty()).count());
-                    if *rdates > MAX_RDATES_PER_EVENT {
-                        *too_often = true;
-                    }
+        let Some(draft) = event.as_mut() else {
+            match parts.last_mut() {
+                Some(Part::Lines(kept)) => {
+                    kept.push_str(line);
+                    kept.push_str("\r\n");
                 }
-                if name == "BEGIN" && value == "VEVENT" {
-                    buf.push_str("BEGIN:VEVENT\r\n");
-                } else if name == "END" && value == "VEVENT" {
-                    buf.push_str("END:VEVENT\r\n");
-                    let (block, too_often, _) = event.take().unwrap_or_default();
-                    if too_often {
-                        debug!("event that repeats too often left out");
-                    } else {
-                        has_kept_event = true;
-                        out.push_str(&block);
-                    }
-                } else {
-                    buf.push_str(line);
-                    buf.push_str("\r\n");
-                }
+                _ => parts.push(Part::Lines(format!("{line}\r\n"))),
             }
-            None => {
-                out.push_str(line);
-                out.push_str("\r\n");
+            continue;
+        };
+        if matches!(name.as_str(), "RRULE" | "EXRULE") && runs_too_often(&value) {
+            draft.too_often = true;
+        } else if name == "RDATE" {
+            draft.rdates = draft.rdates.saturating_add(value.split(',').filter(|s| !s.trim().is_empty()).count());
+            if draft.rdates > MAX_RDATES_PER_EVENT {
+                draft.too_often = true;
             }
         }
+        if name == "BEGIN" && value == "VEVENT" {
+            continue;
+        }
+        if name == "UID" {
+            // An empty UID is no UID: the event gets a made-up one below.
+            if !value.is_empty() {
+                draft.uid = rustle_calendar::name_and_value(line).map(|(_, raw)| raw.to_string());
+                draft.block.push_str(line);
+                draft.block.push_str("\r\n");
+            }
+            continue;
+        }
+        if name != "END" || value != "VEVENT" {
+            draft.block.push_str(line);
+            draft.block.push_str("\r\n");
+            continue;
+        }
+        let Some(done) = event.take() else { continue };
+        if done.too_often {
+            debug!("event that repeats too often left out");
+            continue;
+        }
+        let (uid, id_line) = match done.uid {
+            Some(uid) => (uid, String::new()),
+            None => {
+                let hash = text_hash(&done.block);
+                let copy = made_up.entry(hash).or_default();
+                *copy += 1;
+                let uid = format!("rustle-feed-{hash:016x}-{copy}");
+                (uid.clone(), format!("UID:{uid}\r\n"))
+            }
+        };
+        let block = format!("BEGIN:VEVENT\r\n{id_line}{}END:VEVENT\r\n", done.block);
+        parts.push(Part::Event { uid, block });
     }
     if !stack.is_empty() || event.is_some() || alarm_depth > 0 {
         return Err(EngineError::Server("the calendar is incomplete (unclosed block)".into()));
     }
+    finish_feed(&parts, previous, text.len())
+}
+
+/// Put the feed together again from its parts, without the events Rustle
+/// cannot read, and check the result once more as a whole.
+fn finish_feed(parts: &[Part], previous: Option<&str>, size: usize) -> Result<String, EngineError> {
+    // The ordinary reader skips what it cannot read, which can bring a cancelled
+    // day back or lose a moved one. So an event with anything unreadable is left
+    // out, with the rest of its series.
+    let unreadable: HashSet<&str> = parts
+        .iter()
+        .filter_map(|part| match part {
+            Part::Event { uid, block } if !readable(block) => Some(uid.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut old = previous.filter(|_| !unreadable.is_empty()).map(stored_events).unwrap_or_default();
+    let mut out = String::with_capacity(size);
+    let (mut kept, mut left_out, mut carried) = (0usize, 0usize, 0usize);
+    for part in parts {
+        match part {
+            Part::Lines(lines) => out.push_str(lines),
+            Part::Event { uid, block } if !unreadable.contains(uid.as_str()) => {
+                kept += 1;
+                out.push_str(block);
+            }
+            Part::Event { uid, .. } => {
+                left_out += 1;
+                // The series as it was last time, once, where its first event stood.
+                for block in old.remove(uid).filter(|blocks| blocks.iter().all(|b| readable(b))).unwrap_or_default() {
+                    carried += 1;
+                    out.push_str(&block);
+                }
+            }
+        }
+    }
+    if left_out > 0 {
+        warn!(kept, left_out, carried, "web calendar events that cannot be read were left out");
+    }
+    if left_out > 0 && kept + carried == 0 {
+        return Err(EngineError::Server("the calendar has no event that can be read".into()));
+    }
     // Cross-check with the real calendar parser so parser differentials cannot slip through.
-    // The ordinary reader skips invalid dates. Check the retained events
-    // before replacing a good subscription, but allow genuinely empty feeds
-    // and feeds whose events were deliberately filtered above.
-    if has_kept_event && !rustle_calendar::complete_calendar_file(&out) {
+    if kept + carried > 0 && !rustle_calendar::complete_calendar_file(&out) {
         return Err(EngineError::Server("the calendar contains an unreadable event".into()));
     }
     let parsed = rustle_calendar::parse(&out);
@@ -190,6 +314,12 @@ fn check_feed(data: Vec<u8>) -> Result<String, EngineError> {
         return Err(EngineError::Server("the calendar failed safety verification".into()));
     }
     Ok(out)
+}
+
+/// FNV-1a: the same answer on every computer and in every version, so a
+/// made-up UID stays the same from one download to the next.
+fn text_hash(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3))
 }
 
 /// A repeat rule that runs more than once a day: every second, minute or
@@ -281,7 +411,7 @@ pub async fn subscribe(
     if store.all_calendars()?.iter().any(|c| c.account_id == account && c.url == url) {
         return Err(EngineError::Server("you already have this calendar".into()));
     }
-    let ics = check_feed(backend.fetch_feed(&url).await?)?;
+    let ics = check_feed(backend.fetch_feed(&url).await?, None)?;
     let name = feed_name(&ics, &url);
     let id = store.add_web_calendar(account, &url, &name)?;
     store.replace_web_calendar(id, &ics, now)?;
@@ -303,14 +433,14 @@ pub async fn refresh(
         if fetched.is_some_and(|t| now - t < REFRESH_SECS && t <= now) {
             continue;
         }
+        let old = store.calendar_files(cal.id).ok().and_then(|f| f.into_iter().next()).map(|(_, ics)| ics);
         let got = match backend.fetch_feed(&cal.url).await {
-            Ok(data) => check_feed(data),
+            Ok(data) => check_feed(data, old.as_deref()),
             Err(e) => Err(e),
         };
         // One feed's trouble (also removed meanwhile) never stops the others.
         let stored = match got {
             Ok(ics) => {
-                let old = store.calendar_files(cal.id).ok().and_then(|f| f.into_iter().next()).map(|(_, ics)| ics);
                 let new = old.as_deref() != Some(ics.as_str());
                 store.replace_web_calendar(cal.id, &ics, now).map(|()| new)
             }
@@ -368,9 +498,9 @@ mod tests {
         let ics = "BEGIN:VCALENDAR\r\nX-WR-CALNAME:Feestdagen België\r\nEND:VCALENDAR\r\n";
         assert_eq!(feed_name(ics, "https://x.example/a.ics"), "Feestdagen België");
         assert_eq!(feed_name("BEGIN:VCALENDAR\r\nEND:VCALENDAR", "https://x.example/a.ics"), "x.example");
-        assert!(check_feed(b"\xEF\xBB\xBFBEGIN:VCALENDAR\r\nEND:VCALENDAR".to_vec()).is_ok());
-        assert!(check_feed(b"<html>login</html>".to_vec()).is_err());
-        assert!(check_feed(vec![0xff, 0xfe]).is_err());
+        assert!(check_feed(b"\xEF\xBB\xBFBEGIN:VCALENDAR\r\nEND:VCALENDAR".to_vec(), None).is_ok());
+        assert!(check_feed(b"<html>login</html>".to_vec(), None).is_err());
+        assert!(check_feed(vec![0xff, 0xfe], None).is_err());
     }
 
     /// Review: a hostile feed could pop up reminders or make the calendar
@@ -382,7 +512,7 @@ mod tests {
                     END:VEVENT\r\nBEGIN:VEVENT\r\nUID:2\r\nSUMMARY:Spam\r\nDTSTART:20261214T090000Z\r\nRRULE:FREQ=MIN\r\n UTELY\r\n\
                     END:VEVENT\r\nBEGIN:VEVENT\r\nUID:3\r\nSUMMARY:Weekly\r\nDTSTART:20261214T090000Z\r\nRRULE:FREQ=WEEKLY\r\n\
                     END:VEVENT\r\nEND:VCALENDAR\r\n";
-        let kept = check_feed(feed.as_bytes().to_vec()).unwrap();
+        let kept = check_feed(feed.as_bytes().to_vec(), None).unwrap();
         assert!(!kept.contains("VALARM") && !kept.contains("Call this number"));
         assert!(!kept.contains("Spam"), "folded MINUTELY rule found too");
         assert!(kept.contains("SUMMARY:Ok") && kept.contains("SUMMARY:Weekly"));
@@ -394,7 +524,7 @@ mod tests {
                       BEGIN;X=1:valarm\r\nTRIGGER:-PT1M\r\nDESCRIPTION:Pop2\r\nEND:VALARM\r\nEND:VEVENT\r\n\
                       BEGIN:VEV\r\n ENT\r\nUID:2\r\nSUMMARY:B\r\nDTSTART:20261214T090000Z\r\n\
                       RRULE:FREQ=DAILY;BYHOUR=0,1,2;BYMINUTE=0,1\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
-        let kept = check_feed(sneaky.as_bytes().to_vec()).unwrap();
+        let kept = check_feed(sneaky.as_bytes().to_vec(), None).unwrap();
         assert!(!kept.contains("Pop"), "{kept}");
         let parsed = rustle_calendar::parse(&kept);
         assert_eq!(parsed.len(), 1, "the folded BEGIN:VEVENT with a many-times-a-day rule is gone");
@@ -403,30 +533,30 @@ mod tests {
         // Review: a ':' inside a quoted parameter is read like the calendar reader reads it.
         let quoted = "BEGIN:VCALENDAR\r\nBEGIN;X=\"a:b\":VEVENT\r\nUID:1\r\nSUMMARY:Q\r\nDTSTART:20261214T090000Z\r\n\
                       RRULE;X=\"a:b\":FREQ=MINUTELY\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
-        let kept = check_feed(quoted.as_bytes().to_vec()).unwrap();
+        let kept = check_feed(quoted.as_bytes().to_vec(), None).unwrap();
         assert!(rustle_calendar::parse(&kept).is_empty(), "{kept}");
         let many = format!(
             "BEGIN:VCALENDAR\r\n{}END:VCALENDAR\r\n",
             "BEGIN;X=\"a:b\":VEVENT\r\nUID:x\r\nEND:VEVENT\r\n".repeat(MAX_EVENTS + 1)
         );
-        assert!(check_feed(many.into_bytes()).is_err());
+        assert!(check_feed(many.into_bytes(), None).is_err());
 
         let many = format!(
             "BEGIN:VCALENDAR\r\n{}END:VCALENDAR\r\n",
             "BEGIN:VEVENT\r\nUID:x\r\nEND:VEVENT\r\n".repeat(MAX_EVENTS + 1)
         );
-        assert!(check_feed(many.into_bytes()).is_err());
+        assert!(check_feed(many.into_bytes(), None).is_err());
 
         // Malformed nested block inside VEVENT and mismatched END tags are rejected.
         let nested_event = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:1\r\nBEGIN:VEVENT\r\nUID:2\r\nEND:VEVENT\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
-        assert!(check_feed(nested_event.as_bytes().to_vec()).is_err());
+        assert!(check_feed(nested_event.as_bytes().to_vec(), None).is_err());
         let mismatched = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:1\r\nEND:VCALENDAR\r\n";
-        assert!(check_feed(mismatched.as_bytes().to_vec()).is_err());
+        assert!(check_feed(mismatched.as_bytes().to_vec(), None).is_err());
         let excessive_rdates = format!(
             "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:r\r\nSUMMARY:Many\r\nDTSTART:20261214T090000Z\r\nRDATE:{}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
             vec!["20261215T090000Z"; MAX_RDATES_PER_EVENT + 1].join(",")
         );
-        let kept = check_feed(excessive_rdates.into_bytes()).unwrap();
+        let kept = check_feed(excessive_rdates.into_bytes(), None).unwrap();
         assert!(rustle_calendar::parse(&kept).is_empty(), "event with too many RDATEs dropped");
     }
 }
