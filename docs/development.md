@@ -14,7 +14,7 @@ There is also a command-line tool, `rustle-cli`, for scripting and debugging (`c
 - `RUSTLE_NO_WATCH=1` turns off the open connection per Inbox. New mail then comes with the sync every 5 minutes.
 - `RUSTLE_DRAW_ALL_LINES=1` draws every line of a long mail again, instead of only the lines near the screen. Try it if a long mail shows empty space or jumps while scrolling.
 - `RUSTLE_NO_WEBVIEW=1` turns the original look of mail off. No web view (WebView2) is started and every mail is shown in the clean view. Try it if Rustle crashes or hangs when you open a mail. If the card of a mail stays empty instead, try `GPUI_DISABLE_DIRECT_COMPOSITION=1` (another way for the window to draw itself) and report which of the two helped.
-- `RUSTLE_HOME=C:\some\folder` keeps the database, logs and config together in one folder, handy for testing.
+- `RUSTLE_HOME=C:\some\folder` keeps the database, logs and config together in one folder, handy for testing. A folder first used with 0.1 or 0.2 has a known limit with an unlock password, see `SECURITY.md`.
 
 ## Tests
 
