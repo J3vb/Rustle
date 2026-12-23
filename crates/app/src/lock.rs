@@ -111,7 +111,7 @@ pub fn apply(ask: PasswordAsk, security: &Security, typed: &Typed) -> Result<&'s
 }
 
 /// What the second click on "Start fresh" does, with everything that is lost by it.
-const FRESH_WARNING: &str = "Click again to start fresh: mail downloads again from the server. Lost for good: drafts, unsent mail, signatures, your own contacts and groups, tasks, rules, templates, saved searches, snoozes, web calendar links and colour tags kept on this PC. Your accounts must be added again, and there is no unlock password until you set one in Settings.";
+const FRESH_WARNING: &str = "Click again to start fresh: mail downloads again from the server. Lost for good: drafts, unsent mail, signatures, send-as addresses, your own contacts and groups, tasks, rules, templates, saved searches, snoozes, calendar links and colour tags kept on this PC. Your accounts must be added again, and there is no unlock password until you set one in Settings.";
 
 /// Account ids "start fresh" clears secrets for. The old database cannot be read,
 /// so the ids are not known; accounts get small ids, counted from 1.
@@ -887,7 +887,8 @@ mod recovery_tests {
             "saved searches",
             "snoozes",
             "signatures",
-            "web calendar links",
+            "send-as addresses",
+            "calendar links",
             "colour tags kept on this PC",
         ] {
             assert!(FRESH_WARNING.contains(lost), "{lost}");

@@ -434,6 +434,16 @@ pub struct Refreshed {
     pub left_out: Vec<(String, usize)>,
 }
 
+/// How long until the next try. Soon after a first failure, so that a try made before the
+/// network was up does not keep the calendar waiting.
+fn wait_secs(failures: u32) -> i64 {
+    match failures {
+        1 => 15 * 60,
+        2 => 60 * 60,
+        _ => REFRESH_SECS,
+    }
+}
+
 /// Download the account's web calendars that are due.
 /// A feed that fails is logged and tried again after the next wait.
 #[instrument(skip_all, fields(account = %account))]
@@ -444,8 +454,8 @@ pub async fn refresh(
     now: i64,
 ) -> Result<Refreshed, EngineError> {
     let mut done = Refreshed::default();
-    for (cal, fetched) in store.web_calendars(account)? {
-        if fetched.is_some_and(|t| now - t < REFRESH_SECS && t <= now) {
+    for (cal, tried, failures) in store.web_calendars(account)? {
+        if tried.is_some_and(|t| now - t < wait_secs(failures) && t <= now) {
             continue;
         }
         done.tried = true;

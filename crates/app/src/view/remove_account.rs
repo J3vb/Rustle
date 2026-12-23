@@ -127,6 +127,10 @@ impl MailView {
 
     /// Before a frame is drawn: the question takes the keyboard.
     pub(super) fn focus_remove_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The close question, on top of this one, keeps the keyboard until it is answered.
+        if self.close_question_open() {
+            return;
+        }
         let Some(ask) = &mut self.removal.ask else { return };
         if !ask.focus.is_focused(window) {
             ask.before = window.focused(cx).or(ask.before.take());

@@ -275,16 +275,17 @@ impl Store {
         Ok(CalendarId(conn.last_insert_rowid()))
     }
 
-    /// The account's web calendars, with when each was last downloaded.
-    pub fn web_calendars(&self, account: AccountId) -> Result<Vec<(Calendar, Option<i64>)>> {
+    /// The account's web calendars, with when each was last tried and how many tries failed since
+    /// the last download.
+    pub fn web_calendars(&self, account: AccountId) -> Result<Vec<(Calendar, Option<i64>, u32)>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(&format!(
-            "SELECT {COLUMNS}, ctag FROM calendars WHERE account_id = ?1 AND source = 'web' ORDER BY id"
+            "SELECT {COLUMNS}, ctag, web_failures FROM calendars WHERE account_id = ?1 AND source = 'web' ORDER BY id"
         ))?;
         let rows = stmt
             .query_map([account.0], |r| {
                 let fetched: Option<String> = r.get("ctag")?;
-                Ok((read_calendar(r)?, fetched.and_then(|t| t.parse().ok())))
+                Ok((read_calendar(r)?, fetched.and_then(|t| t.parse().ok()), r.get("web_failures")?))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)

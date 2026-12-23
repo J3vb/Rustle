@@ -54,6 +54,33 @@ async fn failures_within_three_days_are_not_told() {
     assert_eq!(stale(&s).len(), 1);
 }
 
+/// A try made before the network was up is repeated soon, not six hours later.
+#[tokio::test]
+async fn a_failed_download_is_tried_again_soon() {
+    let s = setup();
+    s.server.serve_web(FEED, "text/calendar", &feed("Kerstmis"));
+    subscribe(&s.store, &s.server, s.account.id, FEED, START).await.unwrap();
+
+    for day in 1..=3 {
+        let wake = START + day * DAY;
+        s.server.serve_web(FEED, "text/html", b"offline");
+        assert!(tried_at(&s, wake).await);
+        s.server.serve_web(FEED, "text/calendar", &feed("Kerstmis"));
+        assert!(!tried_at(&s, wake + 60).await, "not at once");
+        assert!(tried_at(&s, wake + 15 * 60).await, "day {day}");
+    }
+    assert!(stale(&s).is_empty());
+
+    // A link that stays broken goes back to every six hours.
+    s.server.serve_web(FEED, "text/html", b"gone");
+    let first = START + 4 * DAY;
+    for at in [first, first + 15 * 60, first + 75 * 60] {
+        assert!(tried_at(&s, at).await);
+    }
+    assert!(!tried_at(&s, first + 75 * 60 + REFRESH_SECS - 60).await);
+    assert!(tried_at(&s, first + 75 * 60 + REFRESH_SECS).await);
+}
+
 /// An account without a calendar server hears about a failed try too.
 #[test]
 fn a_failed_download_is_passed_on() {

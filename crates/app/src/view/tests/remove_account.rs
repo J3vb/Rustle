@@ -198,3 +198,24 @@ fn removing_the_only_account_leaves_no_editor(cx: &mut TestAppContext) {
     assert!(compose_of(&view, cx).is_none(), "there is nowhere left to keep it");
     assert!(can_close(&view, cx));
 }
+
+/// Quit (tray, Ctrl+Q) while the question is open and mail waits: both questions can be
+/// answered with the keyboard, and it still works afterwards.
+#[gpui::test]
+fn the_close_question_on_top_leaves_the_keyboard_working(cx: &mut TestAppContext) {
+    let (store, home, _) = two_accounts();
+    super::problems::queue_later(&store);
+    let (view, _rec, cx) = open_with(cx, store.clone());
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("anna@example.be");
+    click_remove_twice(&view, home, cx);
+    view.update(cx, |v, cx| v.quit_app(cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("close-question").is_some());
+    cx.simulate_keystrokes("escape");
+    assert!(cx.debug_bounds("close-question").is_none());
+    cx.simulate_keystrokes("escape");
+    assert!(cx.debug_bounds("remove-question").is_none(), "Escape answers the second one too");
+    cx.simulate_keystrokes("escape");
+    assert!(view.read_with(cx, |v, _| v.form.is_none()), "Escape still closes the account dialog");
+}
