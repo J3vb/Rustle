@@ -62,6 +62,9 @@ impl MailView {
             self.menu_targets = self.state.selection();
             self.move_menu = !self.move_menu;
             self.snooze_menu = false;
+            if self.move_menu {
+                self.scroll_to_picker();
+            }
             cx.notify();
         }
     }
@@ -211,6 +214,7 @@ impl MailView {
                 self.menu_targets = targets;
                 self.snooze_menu = item == MenuItem::Snooze;
                 self.move_menu = item == MenuItem::Move;
+                self.scroll_to_picker();
             }
             MenuItem::Delete => self.delete_message(&DeleteMessage, window, cx),
             MenuItem::OpenWindow => self.pop_out_selected(cx),
@@ -265,6 +269,11 @@ impl MailView {
         self.confirm_draft_delete = None;
         self.confirm_outbox_delete = None;
         true
+    }
+
+    /// The folder list and the snooze times sit above the text of the mail: go back up to them.
+    pub(super) fn scroll_to_picker(&self) {
+        self.reading_scroll.set_offset(gpui::point(px(0.), px(0.)));
     }
 
     /// Close the folder list and the snooze times: what they belong to leaves the screen.

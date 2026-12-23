@@ -28,6 +28,9 @@ impl MailView {
             self.menu_targets = self.state.selection();
             self.snooze_menu = !self.snooze_menu;
             self.move_menu = false;
+            if self.snooze_menu {
+                self.scroll_to_picker();
+            }
             cx.notify();
         }
     }

@@ -6,6 +6,7 @@ use rustle_webpane::{FromPage, Page, RawWindowHandle, Tip, WebPane};
 use super::*;
 use crate::settings::MailLook;
 
+mod picker;
 mod printing;
 mod refused;
 
