@@ -159,16 +159,6 @@ impl async_imap::Authenticator for XOAuth2 {
     }
 }
 
-/// Only a "no" from the server means the password or token is wrong. A dropped or
-/// silent connection during login is a network problem, not a reason to sign in again.
-fn login_error(e: async_imap::error::Error) -> ProtocolError {
-    use async_imap::error::Error;
-    match e {
-        Error::No(_) | Error::Bad(_) => ProtocolError::Auth(e.to_string()),
-        other => other.into(),
-    }
-}
-
 /// Reject IMAP flags/keywords that could inject protocol syntax (CR/LF, parens, quotes, NUL, spaces).
 pub(crate) fn validate_imap_flag(flag: &str) -> Result<(), ProtocolError> {
     let body = flag.strip_prefix('\\').unwrap_or(flag);
@@ -228,11 +218,13 @@ impl ImapConnection {
         tracing::trace!(greeting = ?greeting.as_ref().map(|g| format!("{:?}", g.parsed())), "server greeting text");
 
         let mut session = match creds {
-            Credentials::Password(pw) => client.login(username, pw).await.map_err(|(e, _)| login_error(e))?,
+            Credentials::Password(pw) => {
+                client.login(username, pw).await.map_err(|(e, _)| server_words::login(e, server))?
+            }
             Credentials::OAuth2 { access_token } => client
                 .authenticate("XOAUTH2", XOAuth2(xoauth2_string(username, access_token)))
                 .await
-                .map_err(|(e, _)| login_error(e))?,
+                .map_err(|(e, _)| server_words::login(e, server))?,
         };
         session.as_mut().set_read_budget(Some(COMMAND_READ_BUDGET));
         info!("IMAP logged in");

@@ -292,3 +292,47 @@ async fn a_large_drafts_folder_without_modseq_tracks_late_deletions_and_restores
     assert_eq!(s.sync().await.flag_changes, 1);
     assert_eq!(s.store.count_messages(drafts).unwrap(), 501);
 }
+
+/// Review 23 Dec 2026 (PROTOCOL-R3-1): subjects stored by a version that could not read
+/// their character set stayed garbled, also once the program could. They are read again,
+/// once, and only those.
+#[tokio::test]
+async fn garbled_subjects_stored_earlier_are_read_again_once() {
+    let s = setup();
+    s.server.deliver("INBOX", "Plain", "a@example.com", 100);
+    s.server.deliver("INBOX", "请看发票", "a@example.com", 200);
+    s.server.deliver("INBOX", "請求書", "a@example.com", 300);
+    // The store as the older version left it.
+    let inbox = s.store.upsert_folder(s.account.id, "INBOX", Some("/"), Some(FolderRole::Inbox)).unwrap();
+    let old = |uid, subject: &str, date| rustle_domain::MessageHeaders {
+        uid,
+        subject: subject.into(),
+        from: Some(rustle_domain::Address { name: None, email: "a@example.com".into() }),
+        to: vec![],
+        cc: Vec::new(),
+        date,
+        flags: Flags::default(),
+        size: 1,
+        message_id_header: None,
+        has_attachments: false,
+        references: Vec::new(),
+    };
+    let garbled = [old(1, "Plain", 100), old(2, "\u{fffd}\u{fffd}", 200), old(3, "$@ASNa= (B", 300)];
+    s.store.upsert_messages(inbox, &garbled).unwrap();
+    // Paperclips and conversations are old news here: only the subjects are left to do.
+    s.store.set_attachment_marks(inbox, &[]).unwrap();
+    s.store.set_thread_links(inbox, &[]).unwrap();
+    let subjects =
+        || s.store.list_messages(s.inbox().id, 10, 0).unwrap().into_iter().map(|m| m.subject).collect::<Vec<_>>();
+
+    s.sync().await;
+    assert_eq!(subjects(), ["請求書", "请看发票", "Plain"]);
+    assert_eq!(s.server.take_headers_fetched(), 2, "only the garbled ones");
+    assert_eq!(s.store.garbled_headers(inbox).unwrap(), None, "the folder is done");
+
+    s.server.deliver("INBOX", "A mark \u{fffd} that the sender wrote", "a@example.com", 400);
+    s.sync().await;
+    s.server.take_headers_fetched();
+    s.sync().await;
+    assert_eq!(s.server.take_headers_fetched(), 0, "not asked again and again");
+}

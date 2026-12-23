@@ -47,7 +47,8 @@ html2text = { version = "0.17", features = ["css"] }
 html5ever = "0.40"
 keyring = "4.2"
 lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "builder", "pool", "tokio1", "tokio1-rustls", "ring", "rustls-platform-verifier"] }
-mail-parser = "1"
+# full_encoding: without it Chinese, Japanese and Korean mail that is not UTF-8 is unreadable.
+mail-parser = { version = "1", features = ["full_encoding"] }
 markup5ever_rcdom = "0.40"
 oauth2 = "5"
 roxmltree = "0.21"

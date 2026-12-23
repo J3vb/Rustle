@@ -98,6 +98,44 @@ async fn a_refused_login_is_an_auth_error() {
     assert!(err.is_auth(), "{err}");
 }
 
+/// Review 23 Dec 2026 (ENGINE-R3-1): a server that is busy or has too many connections
+/// answers NO at login. That counted as a wrong password, and the account asked to sign in.
+#[tokio::test]
+async fn a_login_refused_for_now_is_not_a_wrong_password() {
+    for said in [
+        "NO [UNAVAILABLE] Temporary authentication failure.",
+        "NO [LIMIT] Maximum number of connections from user+IP exceeded",
+        "NO [INUSE] The mailbox is in use",
+        "NO [ALERT] Too many simultaneous connections. (Failure)",
+        "NO [ALERT] Account exceeded command or bandwidth limits. (Failure)",
+        "NO Too many connections, try again later",
+        "BAD Server Busy",
+        "NO Server Unavailable. 15",
+    ] {
+        let err = connect_quickly(&quiet_server(Some("* OK ready\r\n"), Some(said)).await).await;
+        assert!(!err.is_auth() && err.connection_lost(), "{said}: {err:?}");
+        let shown = err.to_string();
+        assert!(shown.contains("busy or has too many connections"), "{shown}");
+    }
+}
+
+/// And a wrong password still asks to sign in.
+#[tokio::test]
+async fn a_wrong_password_still_asks_to_sign_in() {
+    for said in [
+        "NO [AUTHENTICATIONFAILED] Invalid credentials (Failure)",
+        "NO [AUTHORIZATIONFAILED] Not allowed",
+        "NO [EXPIRED] Password expired",
+        "NO LOGIN failed.",
+        "NO [ALERT] Application-specific password required",
+        "NO [ALERT] Please log in via your web browser (Failure)",
+        "BAD Command unknown",
+    ] {
+        let err = connect_quickly(&quiet_server(Some("* OK ready\r\n"), Some(said)).await).await;
+        assert!(err.is_auth(), "{said}: {err:?}");
+    }
+}
+
 /// What the fake server does once the client is waiting for news (IDLE).
 #[derive(Clone, Copy)]
 enum WhileWaiting {
