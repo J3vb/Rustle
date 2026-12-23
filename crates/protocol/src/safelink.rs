@@ -269,6 +269,9 @@ pub fn shown_site(text: &str) -> Option<String> {
     {
         t = rest;
     }
+    if is_initials_and_name(t) {
+        return None;
+    }
     let lower = t.to_lowercase();
     let has_scheme = lower.starts_with("http://") || lower.starts_with("https://");
     let full = if has_scheme { t.to_string() } else { format!("https://{t}") };
@@ -292,6 +295,21 @@ pub fn shown_site(text: &str) -> Option<String> {
     let ending = labels[labels.len() - 1];
     let sure = has_scheme || host.starts_with("www.") || KNOWN_ENDINGS.contains(&ending);
     sure.then_some(host)
+}
+
+/// A name written without its space ("J.De" from "J.De Smet", "Dr.De Vos"), not a site:
+/// initials or a title, each with its capital, then a word with a capital. A site is
+/// written "j.de", "X.com" or with `www.` or `https://` in front.
+fn is_initials_and_name(word: &str) -> bool {
+    const TITLES: &[&str] = &["dr", "mr", "mrs", "ms", "mw", "ir", "ing", "prof", "st", "fam"];
+    let capital = |part: &str| part.chars().next().is_some_and(char::is_uppercase);
+    let Some((before, name)) = word.rsplit_once('.') else { return false };
+    capital(name)
+        && name.chars().all(char::is_alphabetic)
+        && !["com", "net", "org"].iter().any(|ending| name.eq_ignore_ascii_case(ending))
+        && before
+            .split('.')
+            .all(|part| capital(part) && (part.chars().count() == 1 || TITLES.contains(&part.to_lowercase().as_str())))
 }
 
 /// True when both names belong to the same site: "www.bank.be" and "login.bank.be" do,

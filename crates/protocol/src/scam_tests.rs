@@ -445,3 +445,24 @@ fn a_companys_own_mail_may_link_anywhere() {
     let raw = mail("From: LastPass <news@lastpass.com>", r#"<p><a href="https://partner.example/">Read more</a></p>"#);
     assert_eq!(parse_body(&raw).scam, vec![]);
 }
+
+#[test]
+fn initials_in_a_name_are_not_a_web_address() {
+    for name in ["J.De Smet", "A.De Clercq", "J.P.De Smet", "Dr.De Vos", "Mr.Be", "(J.DE SMET)", "Smet, J.De"] {
+        assert_eq!(name_shows_other(name, "bedrijf-x.be"), None, "{name}");
+        assert_eq!(safelink::shown_sites(name), Vec::<String>::new(), "{name}");
+    }
+    // Real addresses still count.
+    for (name, shown) in [
+        ("j.de", "j.de"),
+        ("X.com", "x.com"),
+        ("T.co Support", "t.co"),
+        ("www.J.De", "www.j.de"),
+        ("https://J.De", "j.de"),
+        ("J.De/login", "j.de"),
+        ("PayPal.Be", "paypal.be"),
+        ("jan@J.De", "jan@j.de"),
+    ] {
+        assert_eq!(name_shows_other(name, "evil.example").as_deref(), Some(shown), "{name}");
+    }
+}
