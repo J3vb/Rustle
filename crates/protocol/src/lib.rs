@@ -5,6 +5,7 @@ mod bounded;
 pub mod bounded_xml;
 mod brands;
 pub mod caldav;
+mod charset;
 pub mod contacts;
 pub mod graph;
 pub mod headers;

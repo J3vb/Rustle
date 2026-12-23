@@ -57,7 +57,8 @@ fn addresses(v: Option<AddressList<'_>>) -> Vec<Address> {
 
 /// Parse a header block. Never fails: missing or broken headers become empty values.
 pub fn parse(raw: &[u8]) -> ParsedHeaders {
-    let Some(msg) = MessageParser::default().parse_headers(raw) else {
+    let raw = crate::charset::readable_head(raw);
+    let Some(msg) = MessageParser::default().parse_headers(raw.as_ref()) else {
         return ParsedHeaders::default();
     };
     let wrap = |id: &str| format!("<{}>", id.trim().trim_matches(|c| c == '<' || c == '>'));

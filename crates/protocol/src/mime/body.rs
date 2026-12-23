@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use super::{
     MAX_LINES, Message, MessageBody, PartKind, Pictures, attachment_list, from_lines, html_lines, invite_in,
-    plain_lines,
+    plain_lines, text_of,
 };
 
 /// A mail can hold any number of HTML parts, each read within its own limits. When reading
@@ -24,7 +24,7 @@ pub(super) fn read(msg: &Message<'_>) -> (MessageBody, Option<Vec<String>>) {
         for part in msg.html_body() {
             match part.kind() {
                 PartKind::Html => {
-                    let html = part.text().unwrap_or_default();
+                    let html = text_of(&part).unwrap_or_default();
                     if html.trim().is_empty() {
                         continue;
                     }
@@ -56,7 +56,7 @@ pub(super) fn read(msg: &Message<'_>) -> (MessageBody, Option<Vec<String>>) {
                     page.push(html.into_owned());
                 }
                 PartKind::Text => {
-                    let text = part.text().unwrap_or_default();
+                    let text = text_of(&part).unwrap_or_default();
                     if lines.len() <= MAX_LINES {
                         lines.extend(plain_lines(&text));
                     }
@@ -71,7 +71,7 @@ pub(super) fn read(msg: &Message<'_>) -> (MessageBody, Option<Vec<String>>) {
         // An empty HTML alternative must not suppress a readable plain version.
         let mut plain = Vec::new();
         for part in msg.text_body().filter(|p| matches!(p.kind(), PartKind::Text)) {
-            plain.extend(plain_lines(&part.text().unwrap_or_default()));
+            plain.extend(plain_lines(&text_of(&part).unwrap_or_default()));
             if plain.len() > MAX_LINES {
                 break;
             }

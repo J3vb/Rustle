@@ -1,6 +1,6 @@
 //! Mail in character sets other than UTF-8 is shown with the right letters.
 
-use rustle_protocol::mime::{all_attachments, parse_body};
+use rustle_protocol::mime::{all_attachments, eml_as_text, parse_body, thread_info};
 
 /// Review 23 Dec 2026 (PROTOCOL-R3-1): Chinese, Japanese and Korean mail that was not
 /// UTF-8 showed as rows of replacement marks, or as `$B@A5a` for Japanese mail.
@@ -39,4 +39,44 @@ fn asian_mail_is_readable() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Review 23 Dec 2026: old mail programs send 8-bit Western European text and name no
+/// character set. The accents showed as replacement marks.
+#[test]
+fn text_that_names_no_charset_is_read_as_windows_1252() {
+    // "Caf\u{e9} \u{80}5" in windows-1252: E9 is the e with accent, 80 the euro sign.
+    let want = "Caf\u{e9} \u{20ac}5";
+    let latin: &[u8] = b"Caf\xe9 \x805";
+    for content_type in [
+        "",
+        "Content-Type: text/plain\r\n",
+        "Content-Type: text/plain; charset=unknown-8bit\r\n",
+        "Content-Type: text/html\r\n",
+    ] {
+        let meta: &[u8] = if content_type.contains("html") { b"<meta charset=\"iso-8859-1\"><p>" } else { b"" };
+        let head = format!("{content_type}Cc: <c@example.org>\r\n\r\n");
+        let raw =
+            [b"Subject: ", latin, b"\r\nFrom: ", latin, b" <a@example.org>\r\n", head.as_bytes(), meta, latin].concat();
+        let parsed = rustle_protocol::headers::parse(&raw);
+        assert_eq!(parsed.subject, want, "{content_type}");
+        assert_eq!(parsed.from.and_then(|a| a.name).as_deref(), Some(want), "{content_type}");
+        assert_eq!(parse_body(&raw).text, want, "{content_type}");
+    }
+    // The names a reply takes over, and a mail file opened as text.
+    let raw = [b"From: a@example.org\r\nCc: ", latin, b" <c@example.org>\r\n\r\nHi"].concat();
+    assert_eq!(parse_body(&raw).cc[0].name.as_deref(), Some(want));
+    assert_eq!(thread_info(&raw).cc, [format!("{want} <c@example.org>")]);
+    assert!(eml_as_text(&raw).contains(&format!("Cc: {want} <c@example.org>")), "{}", eml_as_text(&raw));
+}
+
+/// UTF-8 without a name stays UTF-8, also when one byte of it is broken.
+#[test]
+fn broken_utf8_that_names_no_charset_stays_utf8() {
+    let raw: &[u8] = b"Subject: Caf\xc3\xa9 \xff\r\n\r\nCaf\xc3\xa9 \xff";
+    assert_eq!(rustle_protocol::headers::parse(raw).subject, "Caf\u{e9} \u{fffd}");
+    assert_eq!(parse_body(raw).text, "Caf\u{e9} \u{fffd}");
+    // A named charset is taken at its word.
+    let named: &[u8] = b"Content-Type: text/plain; charset=utf-8\r\n\r\nCaf\xe9";
+    assert_eq!(parse_body(named).text, "Caf\u{fffd}");
 }
