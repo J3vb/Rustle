@@ -8,6 +8,7 @@ use rrule::Tz as RTz;
 use tracing::debug;
 
 use crate::ics::{Alarm, EventTime, VEvent};
+use crate::zones::known_zone;
 
 #[path = "recur_interval.rs"]
 mod interval;
@@ -98,85 +99,6 @@ fn window_limit(span: Duration) -> usize {
 enum Frame {
     Real(chrono_tz::Tz),
     Clock,
-}
-
-pub(crate) fn known_zone(tzid: &str) -> Option<chrono_tz::Tz> {
-    if let Ok(z) = tzid.parse::<chrono_tz::Tz>() {
-        return Some(z);
-    }
-    // Some programs write `/mozilla.org/20050126_1/Europe/Brussels`.
-    let parts: Vec<&str> = tzid.split('/').filter(|p| !p.is_empty()).collect();
-    if parts.len() >= 2
-        && let Ok(z) = format!("{}/{}", parts[parts.len() - 2], parts[parts.len() - 1]).parse()
-    {
-        return Some(z);
-    }
-    // Outlook writes Windows zone names (CLDR windowsZones mapping).
-    let iana = match tzid {
-        "Romance Standard Time" => "Europe/Brussels",
-        "W. Europe Standard Time" => "Europe/Berlin",
-        "Central Europe Standard Time" => "Europe/Budapest",
-        "Central European Standard Time" => "Europe/Warsaw",
-        "GMT Standard Time" => "Europe/London",
-        "Greenwich Standard Time" => "Atlantic/Reykjavik",
-        "E. Europe Standard Time" => "Europe/Chisinau",
-        "FLE Standard Time" => "Europe/Kiev",
-        "GTB Standard Time" => "Europe/Bucharest",
-        "Russian Standard Time" => "Europe/Moscow",
-        "Turkey Standard Time" => "Europe/Istanbul",
-        "Israel Standard Time" => "Asia/Jerusalem",
-        "Egypt Standard Time" => "Africa/Cairo",
-        "South Africa Standard Time" => "Africa/Johannesburg",
-        "W. Central Africa Standard Time" => "Africa/Lagos",
-        "E. Africa Standard Time" => "Africa/Nairobi",
-        "Arab Standard Time" => "Asia/Riyadh",
-        "Arabian Standard Time" => "Asia/Dubai",
-        "Iran Standard Time" => "Asia/Tehran",
-        "Pakistan Standard Time" => "Asia/Karachi",
-        "West Asia Standard Time" => "Asia/Tashkent",
-        "India Standard Time" => "Asia/Kolkata",
-        "Sri Lanka Standard Time" => "Asia/Colombo",
-        "Nepal Standard Time" => "Asia/Kathmandu",
-        "Central Asia Standard Time" => "Asia/Almaty",
-        "Bangladesh Standard Time" => "Asia/Dhaka",
-        "SE Asia Standard Time" => "Asia/Bangkok",
-        "China Standard Time" => "Asia/Shanghai",
-        "Singapore Standard Time" => "Asia/Singapore",
-        "Taipei Standard Time" => "Asia/Taipei",
-        "W. Australia Standard Time" => "Australia/Perth",
-        "Tokyo Standard Time" => "Asia/Tokyo",
-        "Korea Standard Time" => "Asia/Seoul",
-        "Cen. Australia Standard Time" => "Australia/Adelaide",
-        "AUS Central Standard Time" => "Australia/Darwin",
-        "E. Australia Standard Time" => "Australia/Brisbane",
-        "AUS Eastern Standard Time" => "Australia/Sydney",
-        "Tasmania Standard Time" => "Australia/Hobart",
-        "New Zealand Standard Time" => "Pacific/Auckland",
-        "Fiji Standard Time" => "Pacific/Fiji",
-        "Azores Standard Time" => "Atlantic/Azores",
-        "Cape Verde Standard Time" => "Atlantic/Cape_Verde",
-        "Newfoundland Standard Time" => "America/St_Johns",
-        "Atlantic Standard Time" => "America/Halifax",
-        "Eastern Standard Time" | "US Eastern Standard Time" => "America/New_York",
-        "Central Standard Time" => "America/Chicago",
-        "Central Standard Time (Mexico)" => "America/Mexico_City",
-        "Mountain Standard Time" => "America/Denver",
-        "US Mountain Standard Time" => "America/Phoenix",
-        "Mountain Standard Time (Mexico)" => "America/Mazatlan",
-        "Pacific Standard Time" => "America/Los_Angeles",
-        "Pacific Standard Time (Mexico)" => "America/Tijuana",
-        "Alaskan Standard Time" => "America/Anchorage",
-        "Hawaiian Standard Time" => "Pacific/Honolulu",
-        "SA Pacific Standard Time" => "America/Bogota",
-        "SA Western Standard Time" => "America/La_Paz",
-        "Pacific SA Standard Time" => "America/Santiago",
-        "E. South America Standard Time" => "America/Sao_Paulo",
-        "Argentina Standard Time" => "America/Buenos_Aires",
-        "SA Eastern Standard Time" => "America/Cayenne",
-        "UTC" | "Coordinated Universal Time" => "UTC",
-        _ => return None,
-    };
-    iana.parse().ok()
 }
 
 fn frame_of(t: &EventTime) -> Frame {

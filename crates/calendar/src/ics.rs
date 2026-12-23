@@ -48,7 +48,7 @@ impl EventTime {
         }
     }
 
-    fn plus_ics(&self, d: IcsDuration) -> Option<EventTime> {
+    pub(crate) fn plus_ics(&self, d: IcsDuration) -> Option<EventTime> {
         let flat = d.as_chrono_duration()?;
         match self {
             EventTime::Date(x) => x.checked_add_signed(flat).map(EventTime::Date),
@@ -61,7 +61,7 @@ impl EventTime {
                 if d.exact_secs == 0 {
                     return Some(EventTime::Zoned { local: after_days, tzid: tzid.clone() });
                 }
-                if let Some(z) = crate::recur::known_zone(tzid) {
+                if let Some(z) = crate::zones::known_zone(tzid) {
                     let base = crate::recur::resolve_local_in_zone(after_days, z);
                     let end = base.with_timezone(&Utc).checked_add_signed(Duration::seconds(d.exact_secs))?;
                     let in_zone = end.with_timezone(&z);
@@ -297,8 +297,8 @@ fn parse_event_lines(lines: Vec<String>, allow_undated: bool) -> Vec<VEvent> {
     // Blocks inside a VEVENT. Only a VALARM is read; anything else is skipped.
     let mut nested = 0usize;
     let mut alarm: Option<AlarmDraft> = None;
-    for line in lines {
-        let Some((name, params, value)) = split_line(&line) else {
+    for line in &lines {
+        let Some((name, params, value)) = split_line(line) else {
             if nested == 0 && line.split(';').next().is_some_and(|n| n.trim().eq_ignore_ascii_case("RECURRENCE-ID")) {
                 current = None;
             }
@@ -411,6 +411,7 @@ fn parse_event_lines(lines: Vec<String>, allow_undated: bool) -> Vec<VEvent> {
             }
         }
     }
+    crate::zones::resolve(&lines, &mut events);
     events
 }
 

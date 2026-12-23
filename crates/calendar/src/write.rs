@@ -285,8 +285,13 @@ pub fn update_exception_ics(
             continue;
         }
         let block = lines[begin..=i].join("\r\n");
-        let Some(event) = crate::parse(&block).into_iter().next() else { continue };
-        if event.uid == uid && event.recurrence_id.as_ref() == Some(recurrence) {
+        let Some(mut event) = crate::parse(&block).into_iter().next() else { continue };
+        if event.uid != uid {
+            continue;
+        }
+        // The zone descriptions are outside the block: name its zones as `parse` does.
+        crate::zones::resolve(&lines, std::slice::from_mut(&mut event));
+        if event.recurrence_id.as_ref() == Some(recurrence) {
             if found.is_some() || event.recurrence_this_and_future || event.cancelled {
                 return None;
             }
@@ -366,7 +371,7 @@ pub fn update_event_ics(existing: &str, fields: &EventFields, change_times: bool
             _ => None,
         },
         Some(crate::EventTime::Zoned { tzid, .. }) if change_times && matches!(fields.when, When::Timed { .. }) => {
-            crate::recur::known_zone(&tzid).map(DisplayZone::Zone)
+            crate::zones::zone_in_file(&lines, &tzid).map(DisplayZone::Zone)
         }
         _ => None,
     };
