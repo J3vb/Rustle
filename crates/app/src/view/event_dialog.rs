@@ -9,6 +9,10 @@ use crate::event_form::{EventForm, EventFormEvent};
 
 impl MailView {
     pub fn open_event_form(&mut self, target: crate::event_form::Target, cx: &mut Context<Self>) {
+        // The open dialog holds what was typed: a second ask never throws that away.
+        if self.event_form.is_some() {
+            return;
+        }
         let (calendars, zone, today) = {
             let c = self.calendar.read(cx);
             (c.state.calendars.iter().filter(|cal| !cal.web).cloned().collect(), c.state.zone(), c.state.today)

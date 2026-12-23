@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use gpui::{
     App, Context, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, FontWeight, KeyBinding, SharedString,
-    Subscription, Window, actions, div, px,
+    Subscription, Task, Window, actions, div, px,
 };
 use rustle_domain::{AccountId, Address, DraftAttachment, DraftContent, DraftId, SavedDraft};
 use rustle_engine::Command;
@@ -18,6 +18,7 @@ use crate::compose_logic::{
 };
 use crate::input::{Changed, TextInput};
 use crate::rich::Spans;
+use crate::tab_inside::tab_inside;
 use crate::textarea::TextArea;
 use crate::theme::{Theme, scaled};
 
@@ -144,6 +145,8 @@ pub struct ComposeView {
     pub suggestions: Vec<Address>,
     suggest_field: Option<Field>,
     pub suggest_ix: usize,
+    /// The lookup that runs for the text typed last; `None` once its answer is in.
+    lookup: Option<(Field, Task<()>)>,
     /// The reply template list, while it is open.
     templates: Option<templates::Menu>,
     focus: FocusHandle,
@@ -306,6 +309,7 @@ impl ComposeView {
             suggestions: Vec::new(),
             suggest_field: None,
             suggest_ix: 0,
+            lookup: None,
             templates: None,
             focus: cx.focus_handle(),
             _subs: subs,
@@ -375,25 +379,46 @@ impl ComposeView {
         }
     }
 
+    /// Look up addresses for what is being typed. A big address book takes tens of
+    /// milliseconds, so not on the UI thread: that would hold up the next key.
     fn suggest(&mut self, f: Field, cx: &mut Context<Self>) {
-        let Some(store) = &self.store else { return };
+        self.lookup = None;
+        let Some(store) = self.store.clone() else { return };
         let text = self.field(f).read(cx).text().to_string();
         let term = crate::compose_logic::typed_term(&text).to_string();
-        let found = if term.chars().count() >= 2 {
-            store.suggest_addresses(&term).unwrap_or_else(|e| {
-                warn!(error = %e, "address suggestions failed");
-                Vec::new()
-            })
-        } else {
-            Vec::new()
-        };
-        self.suggestions = worth_suggesting(&text, found);
+        if term.chars().count() < 2 {
+            return self.show_suggestions(f, &text, Vec::new(), cx);
+        }
+        let search = cx.background_spawn(async move { addresses_for(&store, &term) });
+        let task = cx.spawn(async move |this, cx| {
+            let found = search.await;
+            // A newer key drops this task, so the answer is for the text in the field.
+            let _ = this.update(cx, |view, cx| {
+                view.lookup = None;
+                view.show_suggestions(f, &text, found, cx);
+            });
+        });
+        self.lookup = Some((f, task));
+    }
+
+    /// A key that acts on the suggestions came before the answer: get it now.
+    fn finish_lookup(&mut self, cx: &mut Context<Self>) {
+        let Some((f, _)) = self.lookup.take() else { return };
+        let Some(store) = &self.store else { return };
+        let text = self.field(f).read(cx).text().to_string();
+        let found = addresses_for(store, crate::compose_logic::typed_term(&text));
+        self.show_suggestions(f, &text, found, cx);
+    }
+
+    fn show_suggestions(&mut self, f: Field, text: &str, found: Vec<Address>, cx: &mut Context<Self>) {
+        self.suggestions = worth_suggesting(text, found);
         self.suggest_field = (!self.suggestions.is_empty()).then_some(f);
         self.suggest_ix = 0;
         cx.notify();
     }
 
     fn hide_suggestions(&mut self, cx: &mut Context<Self>) {
+        self.lookup = None;
         self.suggestions.clear();
         self.suggest_field = None;
         cx.notify();
@@ -411,12 +436,18 @@ impl ComposeView {
         self.hide_suggestions(cx);
     }
 
+    /// For a key: are there suggestions for what is typed in the field with the keyboard?
+    fn suggestions_for_key(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        self.finish_lookup(cx);
+        self.active_suggestions(window, cx)
+    }
+
     fn active_suggestions(&self, window: &Window, cx: &App) -> bool {
         self.suggest_field.is_some_and(|field| self.field(field).read(cx).focus_handle(cx).is_focused(window))
     }
 
     fn suggest_down(&mut self, _: &SuggestDown, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.active_suggestions(window, cx) {
+        if !self.suggestions_for_key(window, cx) {
             return cx.propagate();
         }
         self.suggest_ix = (self.suggest_ix + 1) % self.suggestions.len();
@@ -424,7 +455,7 @@ impl ComposeView {
     }
 
     fn suggest_up(&mut self, _: &SuggestUp, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.active_suggestions(window, cx) {
+        if !self.suggestions_for_key(window, cx) {
             return cx.propagate();
         }
         self.suggest_ix = (self.suggest_ix + self.suggestions.len() - 1) % self.suggestions.len();
@@ -432,7 +463,7 @@ impl ComposeView {
     }
 
     fn accept(&mut self, _: &AcceptSuggestion, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.active_suggestions(window, cx) {
+        if !self.suggestions_for_key(window, cx) {
             // Enter in the "Send later" box schedules.
             if self.later.as_ref().is_some_and(|l| l.read(cx).focus_handle(cx).is_focused(window)) {
                 return self.schedule_typed(cx);
@@ -512,6 +543,11 @@ impl ComposeView {
             body: self.body.read(cx).text().to_string(),
             marks: self.body.read(cx).spans().clone(),
         }
+    }
+
+    #[cfg(test)]
+    pub fn set_to_for_test(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.to.update(cx, |i, cx| i.set_text(text.to_string(), cx));
     }
 
     #[cfg(test)]
@@ -693,7 +729,7 @@ impl ComposeView {
         if self.busy {
             return;
         }
-        if self.active_suggestions(window, cx) {
+        if self.suggestions_for_key(window, cx) {
             return self.hide_suggestions(cx);
         }
         let Some((kept, copy)) = self.save_draft_for_close(cx) else { return };
@@ -748,14 +784,14 @@ impl ComposeView {
     }
 
     fn next_field(&mut self, _: &NextField, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_suggestions(window, cx) {
+        if self.suggestions_for_key(window, cx) {
             return self.accept_suggestion(self.suggest_ix, window, cx);
         }
-        window.focus_next(cx);
+        tab_inside(&self.focus, true, window, cx);
     }
 
     fn prev_field(&mut self, _: &PrevField, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus_prev(cx);
+        tab_inside(&self.focus, false, window, cx);
     }
 
     /// The title of its own window: the subject, or what kind of message it is.
@@ -773,6 +809,13 @@ impl ComposeView {
             ComposeKind::Forward => "Forward",
         }
     }
+}
+
+fn addresses_for(store: &Store, term: &str) -> Vec<Address> {
+    store.suggest_addresses(term).unwrap_or_else(|e| {
+        warn!(error = %e, "address suggestions failed");
+        Vec::new()
+    })
 }
 
 fn row(label: &'static str, field: impl IntoElement) -> impl IntoElement {

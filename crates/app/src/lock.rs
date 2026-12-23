@@ -20,15 +20,18 @@ use zeroize::Zeroizing;
 use crate::account_form::button;
 use crate::icons::{Icon, icon};
 use crate::input::TextInput;
+use crate::tab_inside::tab_inside;
 use crate::theme::{Theme, scaled};
 
-actions!(lock, [Submit, CancelDialog]);
+actions!(lock, [Submit, CancelDialog, NextBox, PrevBox]);
 
 pub fn key_bindings() -> Vec<KeyBinding> {
     vec![
         KeyBinding::new("enter", Submit, Some("Unlock")),
         KeyBinding::new("enter", Submit, Some("PasswordDialog")),
         KeyBinding::new("escape", CancelDialog, Some("PasswordDialog")),
+        KeyBinding::new("tab", NextBox, Some("PasswordDialog")),
+        KeyBinding::new("shift-tab", PrevBox, Some("PasswordDialog")),
     ]
 }
 
@@ -628,6 +631,8 @@ impl Render for PasswordDialog {
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::submit))
             .on_action(cx.listener(Self::cancel))
+            .on_action(cx.listener(|t, _: &NextBox, window, cx| tab_inside(&t.focus, true, window, cx)))
+            .on_action(cx.listener(|t, _: &PrevBox, window, cx| tab_inside(&t.focus, false, window, cx)))
             .w(scaled(440.))
             .flex()
             .flex_col()

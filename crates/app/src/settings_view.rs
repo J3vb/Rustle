@@ -22,7 +22,7 @@ mod support;
 
 pub use about::AboutUpdate;
 
-actions!(settings_view, [CloseSettings, NextTab, PrevTab, OpenFirstHit]);
+actions!(settings_view, [CloseSettings, NextTab, PrevTab, OpenFirstHit, NextBox, PrevBox]);
 
 pub fn key_bindings() -> Vec<KeyBinding> {
     let ctx = Some("Settings");
@@ -35,6 +35,8 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-pageup", PrevTab, ctx),
         KeyBinding::new("up", PrevTab, ctx),
         KeyBinding::new("enter", OpenFirstHit, ctx),
+        KeyBinding::new("tab", NextBox, ctx),
+        KeyBinding::new("shift-tab", PrevBox, ctx),
     ]
 }
 
@@ -809,6 +811,8 @@ impl Render for SettingsView {
             .on_action(cx.listener(Self::next_tab))
             .on_action(cx.listener(Self::prev_tab))
             .on_action(cx.listener(Self::open_first_hit))
+            .on_action(cx.listener(Self::next_box))
+            .on_action(cx.listener(Self::prev_box))
             // Most of the main window, so a whole tab fits without much scrolling; not wider
             // than reads well on a big screen.
             .w(relative(0.9))

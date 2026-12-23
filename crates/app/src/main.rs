@@ -52,6 +52,7 @@ mod spellcheck;
 mod start_failed;
 mod state;
 mod support_bundle;
+mod tab_inside;
 mod tasks_view;
 mod textarea;
 mod theme;

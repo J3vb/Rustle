@@ -256,6 +256,8 @@ impl MailView {
             self.updating = false;
             crate::installer::cancel_restart();
             self.ask_again_before_closing();
+            // Quit can come from the tray: what stopped it must be seen.
+            Self::bring_main_forward(cx);
             return;
         }
         // Like closing with X, a veto leaves the delete and its Undo timer intact.

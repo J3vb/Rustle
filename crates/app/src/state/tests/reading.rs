@@ -236,3 +236,82 @@ fn the_read_confirmation_can_also_be_the_first_refresh() {
     assert_eq!(s.reading().map(|m| (m.id, m.flags.seen)), Some((message, true)));
     assert!(s.mark_read_if_still_open(message).is_empty());
 }
+
+/// Six unread mails under the Unread filter, the third one selected and open.
+/// Returns the state and the ids of the rows, newest first.
+fn reading_the_third_unread() -> (MailState, Vec<MessageId>) {
+    let (store, _, inbox, _) = store_with_mail();
+    let more: Vec<_> = (3..=6).map(|uid| headers(uid, i64::from(uid) * 10)).collect();
+    store.upsert_messages(inbox, &more).unwrap();
+    let mut s = MailState::new(store.clone());
+    s.set_quick_filter(rustle_storage::QuickFilter { unread: true, ..Default::default() });
+    let ids: Vec<_> = s.messages.iter().map(|m| m.id).collect();
+    store.save_body(ids[2], b"Subject: test\r\n\r\nThird").unwrap();
+    s.select_message(2);
+    s.open_selected();
+    (s, ids)
+}
+
+/// The server confirms the read: the row leaves the Unread list.
+fn confirm_read(s: &mut MailState, message: MessageId) {
+    let flags = Flags { seen: true, ..Default::default() };
+    s.store().set_message_flags(message, flags).unwrap();
+    s.apply_event(&Event::FlagsUpdated { message, flags });
+    assert!(s.messages.iter().all(|m| m.id != message));
+    assert_eq!(s.selected_message, None);
+}
+
+/// Review 23 Dec 2026, APP-READER-1: Down went to the top of the list and Up to the bottom.
+#[test]
+fn arrows_go_on_from_the_place_of_a_read_mail_that_left_the_unread_list() {
+    for automatic in [true, false] {
+        for (delta, expected) in [(1, 3), (-1, 1)] {
+            let (mut s, ids) = reading_the_third_unread();
+            if automatic {
+                s.mark_read_if_still_open(ids[2]);
+            } else {
+                s.toggle_read();
+            }
+            confirm_read(&mut s, ids[2]);
+            // Another refresh with newer mail on top: the place moves along.
+            let inbox = s.selected_folder.unwrap();
+            s.store().upsert_messages(inbox, &[headers(7, 70)]).unwrap();
+            s.reload();
+            let row = s.move_selection(delta).unwrap();
+            assert_eq!(s.messages[row].id, ids[expected], "automatic: {automatic}, delta: {delta}");
+        }
+    }
+}
+
+#[test]
+fn next_unread_and_shift_arrows_go_on_from_the_same_place() {
+    let (mut s, ids) = reading_the_third_unread();
+    s.mark_read_if_still_open(ids[2]);
+    confirm_read(&mut s, ids[2]);
+    let row = s.select_next_unread().unwrap();
+    assert_eq!(s.messages[row].id, ids[3]);
+
+    for (delta, expected) in [(1, 3), (-1, 1)] {
+        let (mut s, ids) = reading_the_third_unread();
+        s.mark_read_if_still_open(ids[2]);
+        confirm_read(&mut s, ids[2]);
+        let row = s.extend_selection(delta).unwrap();
+        assert_eq!(s.messages[row].id, ids[expected]);
+    }
+}
+
+/// Another list has no old place: Down starts at its top, as before.
+#[test]
+fn the_place_of_a_read_mail_is_forgotten_in_another_list() {
+    let (mut s, ids) = reading_the_third_unread();
+    s.mark_read_if_still_open(ids[2]);
+    confirm_read(&mut s, ids[2]);
+    s.set_quick_filter(Default::default());
+    assert_eq!(s.move_selection(1), Some(0));
+
+    let (mut s, ids) = reading_the_third_unread();
+    s.mark_read_if_still_open(ids[2]);
+    confirm_read(&mut s, ids[2]);
+    s.set_search("s");
+    assert_eq!(s.move_selection(1), Some(0));
+}

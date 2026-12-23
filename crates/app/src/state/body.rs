@@ -1,5 +1,6 @@
 //! The open mail: fetching its body, read marks, pictures and the paperclip.
 
+use super::list::ListKey;
 use super::*;
 
 /// The open mail's safe HTML page, its picture addresses, and pre-extracted link texts.
@@ -13,11 +14,7 @@ pub(super) struct OriginalMail {
 /// unread results, but only in the same folder and with the same filters.
 pub(super) struct AutoRead {
     mail: MessageSummary,
-    folder: Option<FolderId>,
-    all_inboxes: bool,
-    quick: rustle_storage::QuickFilter,
-    search: Option<String>,
-    place: SearchPlace,
+    list: ListKey,
 }
 
 impl MailState {
@@ -35,11 +32,7 @@ impl MailState {
     pub(super) fn keep_reading(&mut self) -> bool {
         let Some(open) = &self.auto_read else { return false };
         if !self.marked.is_empty()
-            || self.selected_folder != open.folder
-            || self.all_inboxes != open.all_inboxes
-            || self.quick != open.quick
-            || self.search != open.search
-            || self.search_place != open.place
+            || self.list_key() != open.list
             || !matches!(&self.body, BodyView::Ready(id, _) if *id == open.mail.id)
         {
             return false;
@@ -181,14 +174,7 @@ impl MailState {
             Some(q) => rustle_storage::SearchQuery::parse(q).is_some_and(|query| query.unread == Some(true)),
             None => self.quick.unread && !self.quick_pending,
         };
-        self.auto_read = unread_only.then(|| AutoRead {
-            mail: mail.clone(),
-            folder: self.selected_folder,
-            all_inboxes: self.all_inboxes,
-            quick: self.quick.clone(),
-            search: self.search.clone(),
-            place: self.search_place,
-        });
+        self.auto_read = unread_only.then(|| AutoRead { mail: mail.clone(), list: self.list_key() });
     }
 
     /// Mark these read without opening them (a button on a new-mail notice).
