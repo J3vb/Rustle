@@ -15,6 +15,9 @@ use crate::theme::{Theme, scaled};
 
 /// Height of the top row, in pixels at normal size.
 pub(super) const TITLE_BAR_H: f32 = 48.0;
+/// Width of the search box where there is room, and the least it shrinks to.
+const SEARCH_W: f32 = 400.0;
+const SEARCH_MIN_W: f32 = 90.0;
 /// Width of one window button (minimise, maximise, close), like Windows' own.
 const WINDOW_BUTTON_W: f32 = 46.0;
 /// Rustle draws its own title bar on Windows. Elsewhere the system's stays.
@@ -156,8 +159,10 @@ impl MailView {
             .key_context("SearchBox")
             .occlude()
             .relative()
-            .flex_none()
-            .w(scaled(400.))
+            // In a narrow window the box gets narrower, and nothing else in the row does.
+            .w(scaled(SEARCH_W))
+            .flex_shrink(1.)
+            .min_w(scaled(SEARCH_MIN_W))
             .on_action(cx.listener(Self::clear_search))
             .on_action(cx.listener(Self::search_to_list))
             .on_action(cx.listener(Self::suggest_up))
