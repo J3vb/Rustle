@@ -14,7 +14,7 @@ use html5ever::{Attribute, QualName};
 use markup5ever_rcdom::{Handle, Node, NodeData, RcDom};
 
 use super::super::text::MAX_LINES;
-use rules::{Effect, Keys, MAX_CSS, Rules, Space, effect_of, is_for_a_screen, without_comments};
+use rules::{Keys, MAX_CSS, Rules, Space, said, sheet_of, without_comments};
 
 mod rules;
 
@@ -140,7 +140,10 @@ pub(super) fn for_text(dom: &RcDom) -> Prepared {
     let mut todo = vec![dom.document.clone()];
     let mut css = 0;
     while let Some(node) = todo.pop() {
-        if tag_of(&node) == Some("style") && css < MAX_CSS && is_for_a_screen(&node) {
+        if tag_of(&node) == Some("style")
+            && css < MAX_CSS
+            && let Some(only_shows) = sheet_of(&node)
+        {
             let text: String = node
                 .children
                 .borrow()
@@ -151,7 +154,7 @@ pub(super) fn for_text(dom: &RcDom) -> Prepared {
                 })
                 .collect();
             css += text.len();
-            walk.rules.read(&text);
+            walk.rules.read(&text, only_shows);
         }
         todo.extend(node.children.borrow().iter().rev().cloned());
     }
@@ -230,15 +233,9 @@ impl Walk {
             .borrow()
             .iter()
             .find(|a| &*a.name.local == "style")
-            .map(|a| effect_of(&without_comments(&a.value)))
+            .map(|a| said(&without_comments(&a.value)))
             .unwrap_or_default();
-        let mut effect = inline;
-        if !effect.hide
-            && let Some(keys) = Keys::of(child)
-        {
-            let sheet = self.rules.effect_on(&keys, path);
-            effect = Effect { hide: sheet.hide, space: inline.space.or(sheet.space) };
-        }
+        let effect = Keys::of(child).map(|keys| self.rules.effect_on(&keys, path, &inline)).unwrap_or_default();
         if effect.hide {
             return Fate::Drop;
         }

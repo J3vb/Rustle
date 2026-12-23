@@ -243,3 +243,75 @@ fn check_inline_tickets(broken: Vec<u8>) {
         assert!(html.contains(">Code 4832<") && !html.contains(&picture_address("cid:broken")), "{html}");
     }
 }
+
+/// The words of the reading view (and of search, replies and reading aloud).
+fn words(html: &str) -> String {
+    let raw = format!("Content-Type: text/html; charset=utf-8\r\n\r\n{html}\r\n");
+    open_mail(raw.as_bytes(), 0).body.text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn text_view_does_not_hide_what_a_browser_shows() {
+    let cases = [
+        // An inline style beats the sheet.
+        "<style>.x{display:none}</style><p>Hi</p><div class=x style='display:block'>Amount due</div>",
+        // A stronger or a later rule beats the hiding one.
+        "<style>p{display:none} p.total{display:block}</style><div>Hi</div><p class=total>Amount due</p>",
+        "<style>.x{display:none} .x{display:block}</style><p>Hi</p><div class=x>Amount due</div>",
+        "<style>div{display:none!important} .x{display:block!important}</style><p>Hi</p><div class=x>Amount due</div>",
+        "<style>.x{max-height:0;overflow:hidden} .x{max-height:none}</style><p>Hi</p><div class=x>Amount due</div>",
+        "<style>.x{height:0;overflow:hidden}</style><p>Hi</p><div class=x style='overflow:visible'>Amount due</div>",
+        "<style>.x{height:0;overflow:hidden;min-height:40px}</style><p>Hi</p><div class=x>Amount due</div>",
+        // Mobile-first mails show their text to a wide window in a media rule.
+        "<style>.x{display:none}@media (min-width:600px){.x{display:block!important}}</style>\
+         <p>Hi</p><div class=x>Amount due</div>",
+        "<style>.x{display:none}@media only screen and (min-width:1024px){.x{display:table!important}}</style>\
+         <p>Hi</p><div class=x>Amount due</div>",
+        "<style>.x{display:none}@media screen and (-webkit-min-device-pixel-ratio:0){.x{display:block}}</style>\
+         <p>Hi</p><div class=x>Amount due</div>",
+        "<style>.x{display:none}@supports (display:flex){@media screen{.x{display:flex}}}</style>\
+         <p>Hi</p><div class=x>Amount due</div>",
+        "<style>.x{display:none}</style><style media='(min-width:1024px)'>.x{display:block}</style>\
+         <p>Hi</p><div class=x>Amount due</div>",
+        // A rule with a selector this view does not follow may still show the element.
+        "<style>.x{display:none} .x:not(.gone){display:block}</style><p>Hi</p><div class=x>Amount due</div>",
+        "<style>.x{display:none} body [class~=x]{display:block}</style><p>Hi</p><div class=x>Amount due</div>",
+        "<style>.x{display:none} p + div.x:first-of-type, a:bogus(1){display:block}</style>\
+         <p>Hi</p><div class=x>Amount due</div>",
+        "<style>.x{display:none} .sm\\:block{display:block}</style><p>Hi</p><div class='x sm:block'>Amount due</div>",
+        // A browser closes what the end of a sheet leaves open.
+        "<style>.x{display:none}@media screen{.x{display:block}</style><p>Hi</p><div class=x>Amount due</div>",
+        // Two ids on one element cannot both be true.
+        "<style>#no#x{display:none}</style><p>Hi</p><div id=x>Amount due</div>",
+        // A browser does not read a sheet that is not CSS.
+        "<style type='text/plain'>p.t{display:none}</style><p>Hi</p><p class=t>Amount due</p>",
+    ];
+    for html in cases {
+        assert_eq!(words(html), "Hi Amount due", "{html}");
+    }
+}
+
+#[test]
+fn text_view_still_hides_what_a_browser_hides() {
+    let cases = [
+        "<style>.x{display:block} .x{display:none}</style>",
+        "<style>div.x{display:none} .x{display:block}</style>",
+        "<style>.x{display:none!important}</style><style>.x{display:block}</style>",
+        "<style type='TEXT/CSS'>.x{display:none}</style>",
+        "<style type=''>.x{display:none}</style>",
+        "<style>.x{max-height:0;overflow:hidden}</style>",
+        // Rules that show only on a phone, on paper, in the dark or on a pointer over them.
+        "<style>.x{display:none}@media (max-width:600px){.x{display:block!important}}</style>",
+        "<style>.x{display:none}@media only screen and (max-device-width:480px){.x{display:block!important}}</style>",
+        "<style>.x{display:none}@media print{.x{display:block}}</style>",
+        "<style>.x{display:none}@media (prefers-color-scheme:dark){.x{display:block!important}}</style>",
+        "<style>.x{display:none} .x:hover{display:block} div:active.x{display:block} .x::before{display:block}</style>",
+        "<style>.x{display:none} .y{display:block} #z .x{display:block}</style>",
+    ];
+    for style in cases {
+        let html = format!("{style}<p>Hi</p><div class=x>Preview text</div>");
+        assert_eq!(words(&html), "Hi", "{html}");
+    }
+    let inline = "<style>.x{display:block!important}</style><p>Hi</p><p style='display:none!important'>Gone</p>";
+    assert_eq!(words(inline), "Hi");
+}
