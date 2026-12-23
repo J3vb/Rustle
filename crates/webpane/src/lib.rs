@@ -16,6 +16,8 @@ pub use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
+mod windows_focus;
+#[cfg(windows)]
 mod windows_tip;
 
 /// True where [`system_pane`] can work.
@@ -285,6 +287,26 @@ pub fn going_to(url: &str) -> Going {
     Going::HandToApp(url.to_string())
 }
 
+/// Is this key press (a Windows virtual-key code) for reading the mail, so that it stays
+/// in the web view while the keyboard is there? Every other key is the app's: Delete,
+/// Escape, the arrows, Ctrl+R and so on.
+#[cfg(any(windows, test))]
+pub(crate) fn key_stays_in_page(key: u32, ctrl: bool, alt: bool) -> bool {
+    match key {
+        // Shift, Ctrl, Alt, Caps Lock, the Windows keys, Num and Scroll Lock: alone they
+        // ask for nothing, and Ctrl must not move the keyboard before the C of a copy.
+        0x10..=0x12 | 0x14 | 0x5B | 0x5C | 0x90 | 0x91 | 0xA0..=0xA5 => true,
+        // Print Screen, the browser, volume and media keys, and input method keys.
+        0x2C | 0xA6..=0xB7 | 0xE5 | 0xE7 => true,
+        _ if alt => false,
+        // Ctrl with Insert, End, Home, A or C: copy, select all, to the top or bottom.
+        0x2D | 0x23 | 0x24 | 0x41 | 0x43 => ctrl,
+        // Tab, Enter, Page Up and Page Down: to a link, follow it, and scroll.
+        0x09 | 0x0D | 0x21 | 0x22 => !ctrl,
+        _ => false,
+    }
+}
+
 /// What the page tells the app.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FromPage {
@@ -372,6 +394,7 @@ pub trait WebPane {
     fn show(&mut self, page: &Page) -> Result<(), String>;
     /// Where the web view sits, in the window's own (logical) pixels. Also makes it visible.
     fn place(&mut self, x: f32, y: f32, width: f32, height: f32);
+    /// Also gives the keyboard back to the window if it was in the web view.
     fn hide(&mut self);
     /// Clear the currently loaded page and subresource map (used when locking or leaving HTML mail).
     fn clear(&mut self) {
@@ -521,6 +544,27 @@ mod tests {
             "file:///C:/Windows/win.ini",
         ] {
             assert!(!allowed_resource_uri(blocked), "{blocked}");
+        }
+    }
+
+    #[test]
+    fn keys_pressed_in_the_mail_are_the_apps_unless_they_read_the_mail() {
+        const PLAIN: (bool, bool) = (false, false);
+        const CTRL: (bool, bool) = (true, false);
+        const ALT: (bool, bool) = (false, true);
+        // Delete, Escape, arrows, Home, End, F1, F5, Ctrl+R, Ctrl+N, Ctrl+D, Ctrl+Z, Alt+Down.
+        let app = [(0x2E, PLAIN), (0x1B, PLAIN), (0x25, PLAIN), (0x26, PLAIN), (0x27, PLAIN), (0x28, PLAIN)];
+        let more = [(0x24, PLAIN), (0x23, PLAIN), (0x70, PLAIN), (0x74, PLAIN), (0x52, CTRL), (0x4E, CTRL)];
+        let rest = [(0x44, CTRL), (0x5A, CTRL), (0x28, ALT), (0x43, ALT), (0x0D, CTRL)];
+        for (key, (ctrl, alt)) in app.into_iter().chain(more).chain(rest) {
+            assert!(!key_stays_in_page(key, ctrl, alt), "key {key:#x} ctrl {ctrl} alt {alt}");
+        }
+        // Copy, select all, scroll, move between links, and the keys that ask for nothing.
+        let page = [(0x43, CTRL), (0x2D, CTRL), (0x41, CTRL), (0x24, CTRL), (0x23, CTRL), (0x21, PLAIN)];
+        let more = [(0x22, PLAIN), (0x09, PLAIN), (0x0D, PLAIN), (0x11, CTRL), (0x10, PLAIN), (0x12, ALT)];
+        let rest = [(0xA2, CTRL), (0xAF, PLAIN), (0x2C, ALT)];
+        for (key, (ctrl, alt)) in page.into_iter().chain(more).chain(rest) {
+            assert!(key_stays_in_page(key, ctrl, alt), "key {key:#x} ctrl {ctrl} alt {alt}");
         }
     }
 
