@@ -164,10 +164,14 @@ impl MailView {
     }
 
     pub(super) fn close_compose_of(&mut self, compose: &Entity<ComposeView>, cx: &mut Context<Self>) {
+        let forwarded = compose.read(cx).forwards_from();
         if self.compose.as_deref() == Some(compose) {
             self.close_compose(cx);
         } else {
             self.close_popped(compose, cx);
+        }
+        if let Some(original) = forwarded {
+            self.release_forwarded(original, cx);
         }
     }
 

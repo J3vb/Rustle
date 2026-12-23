@@ -99,3 +99,20 @@ fn tricks_in_the_address_itself_are_caught_without_any_text(cx: &mut TestAppCont
     }
     assert!(opened(&view, cx).is_empty());
 }
+
+/// Two links to one address on a line were glued into "www.shop.beContact", which read
+/// as a site of its own: a card on an honest link.
+#[gpui::test]
+fn two_links_to_one_address_on_a_line_are_two_texts(cx: &mut TestAppContext) {
+    const SHOP: &str = "From: Shop <info@shop.be>\r\nSubject: Subject 30\r\nMIME-Version: 1.0\r\nContent-Type: text/html\r\n\r\n\
+<p><a href=\"https://www.shop.be/a\">www.shop.be</a> - <a href=\"https://www.shop.be/a\">Bekijk de actie</a></p>\
+<table><tr><td><a href=\"https://www.shop.be/c\">www.shop.be</a></td><td><a href=\"https://www.shop.be/c\">Contact</a></td></tr></table>\r\n";
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    open_first_with_body(&view, cx, SHOP.as_bytes());
+    for url in ["https://www.shop.be/a", "https://www.shop.be/c"] {
+        view.update(cx, |v, cx| v.open_link(url, cx));
+        cx.run_until_parked();
+        assert_eq!(warning_site(&view, cx), None, "{url}");
+    }
+    assert_eq!(opened(&view, cx).len(), 2);
+}

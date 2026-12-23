@@ -213,3 +213,24 @@ fn shutdown_during_a_slow_draft_delete_replays_only_the_latest_closed_versions()
     assert_eq!(subjects, ["Forward", "Latest"]);
     assert!(s.store.server_draft_jobs(account).unwrap().is_empty());
 }
+
+/// Round 8 (ATONCE-2): removing an account during its first sync ended in "Synced with 4
+/// folder errors", about an account that was gone.
+#[test]
+fn removing_an_account_while_it_syncs_reports_no_errors_about_it() {
+    let s = setup();
+    for folder in ["Archive", "Junk", "Trash", "Work", "Old"] {
+        s.server.add_folder(folder, None);
+        s.server.deliver(folder, "x", "a@example.org", 1);
+    }
+    s.server.slow_open(Some(Duration::from_millis(100)));
+    let id = s.account.id;
+    let handle = watching_engine(&s);
+    handle.send(Command::SyncAccount(id));
+    wait_until("the sync is under way", || !s.store.list_folders(id).unwrap().is_empty());
+    handle.send(Command::RemoveAccount(id));
+    events_until(&handle, |e| matches!(e, Event::AccountRemoved { .. }));
+    let events = events_until(&handle, |e| matches!(e, Event::SyncFinished { .. } | Event::SyncFailed { .. }));
+    assert_eq!(events.last(), Some(&Event::SyncFinished { account: id, report: SyncReport::default() }), "{events:?}");
+    handle.shutdown();
+}

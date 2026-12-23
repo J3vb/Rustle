@@ -82,21 +82,25 @@ impl SessionPool {
             .map_err(|e| EngineError::Invalid(e.to_string().replace("smtp: ", "")))?;
         let mut attachments = match draft.attachments_from {
             Some(src) => {
-                match self.fetch_body(src).await {
-                    Ok(()) => {}
-                    Err(EngineError::Store(rustle_storage::StoreError::NotFound(_))) => {
-                        return Err(EngineError::Invalid(
-                            "The original message whose attachments were forwarded was deleted.".into(),
-                        ));
+                // An open forward keeps its original, also when that moved or was deleted since.
+                if !self.store.has_forward_source(src)? {
+                    match self.fetch_body(src).await {
+                        Ok(()) => {}
+                        Err(EngineError::Store(rustle_storage::StoreError::NotFound(_))) => {
+                            return Err(EngineError::Invalid(
+                                "The original message whose attachments were forwarded was deleted.".into(),
+                            ));
+                        }
+                        Err(EngineError::Server(msg)) if msg.contains("no longer on the server") => {
+                            return Err(EngineError::Invalid(
+                                "The original message whose attachments were forwarded is no longer on the server."
+                                    .into(),
+                            ));
+                        }
+                        Err(e) => return Err(e),
                     }
-                    Err(EngineError::Server(msg)) if msg.contains("no longer on the server") => {
-                        return Err(EngineError::Invalid(
-                            "The original message whose attachments were forwarded is no longer on the server.".into(),
-                        ));
-                    }
-                    Err(e) => return Err(e),
                 }
-                let Some(raw) = self.store.get_body(src)? else {
+                let Some(raw) = self.store.forward_source(src)? else {
                     return Err(EngineError::Invalid(
                         "The original message whose attachments were forwarded is no longer available.".into(),
                     ));

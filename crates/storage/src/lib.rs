@@ -10,6 +10,7 @@ mod contacts;
 mod drafts;
 pub mod encrypt;
 mod flags;
+mod forward_sources;
 mod invites;
 mod kept_tags;
 mod listing;

@@ -148,6 +148,10 @@ impl Engine {
         if let Err(e) = cfg.store.drop_sent_drafts() {
             warn!(error = %e, "could not remove the drafts of sent mail");
         }
+        // Also before the windows: none has a forward open yet.
+        if let Err(e) = cfg.store.release_unused_forward_sources() {
+            warn!(error = %e, "could not remove the copies kept for closed forwards");
+        }
         let thread = std::thread::Builder::new()
             .name("rustle-engine".into())
             .spawn(move || {
@@ -866,6 +870,13 @@ impl Engine {
             }
             Err(e) => Event::SyncFailed { account, error: e.to_string(), needs_sign_in: false },
         };
+        // Removed while this ran: its folders went away under the sync. That is no error,
+        // and there is nothing left to do for it.
+        if matches!(self.cfg.store.get_account(account), Err(rustle_storage::StoreError::NotFound(_))) {
+            debug!(%account, "account removed during its sync");
+            let _ = self.events.send(Event::SyncFinished { account, report: Default::default() }).await;
+            return;
+        }
         let mail_ok = matches!(event, Event::SyncFinished { .. });
         let _ = self.events.send(event).await;
         let new_mail = self.rules_on_new_mail(account, new_mail).await;

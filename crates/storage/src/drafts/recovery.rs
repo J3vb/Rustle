@@ -534,7 +534,16 @@ impl Store {
                     return Ok(Some(draft));
                 }
             }
-            if present {
+            // The copy kept when the original moved while this forward was written.
+            let kept = match source {
+                Some(src) => tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM forward_sources WHERE message_id = ?1 AND raw IS NOT NULL)",
+                    [src.0],
+                    |r| r.get(0),
+                )?,
+                None => false,
+            };
+            if present || kept {
                 return Ok(Some(draft));
             }
             // Keep the snapshot. The user must remove unavailable entries

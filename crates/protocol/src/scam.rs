@@ -412,19 +412,7 @@ fn link_signs(body: &MessageBody) -> Vec<ScamSign> {
     let mut empty_text_hosts: HashSet<String> = HashSet::new();
     let mut known: HashSet<(&str, String)> = HashSet::new();
     for line in &body.lines {
-        // A link's text can be split over styled spans ("bank." + bold "com"): spans next
-        // to each other with the same link are one text. Two links apart stay two texts.
-        let mut pairs: Vec<(&str, String)> = Vec::new();
-        let mut previous: Option<&str> = None;
-        for span in &line.spans {
-            let url = span.link.as_deref();
-            match (url, pairs.last_mut()) {
-                (Some(url), Some((last, text))) if previous == Some(url) && *last == url => text.push_str(&span.text),
-                (Some(url), _) => pairs.push((url, span.text.clone())),
-                (None, _) => {}
-            }
-            previous = url;
-        }
+        let mut pairs = safelink::link_runs(&line.spans);
         if let Some(image) = &line.image
             && let Some(url) = image.link.as_deref()
         {
