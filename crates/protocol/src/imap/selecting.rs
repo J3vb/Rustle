@@ -2,8 +2,22 @@
 //! keep, and async-imap cannot tell "no such line" from an empty one.
 
 use async_imap::imap_proto::{Response, ResponseCode};
+use async_imap::types::Flag;
+use rustle_domain::tag_index;
 
 use super::*;
+
+/// Did the server list the flags it keeps, without `\*` and without any tag? Then no mail
+/// in the folder has one to search for. An empty list says nothing: a folder opened only to
+/// read keeps nothing, while others may still tag its mail.
+pub(super) fn lists_no_tag(permanent: &[Flag<'_>]) -> bool {
+    !permanent.is_empty()
+        && permanent.iter().all(|f| match f {
+            Flag::MayCreate => false,
+            Flag::Custom(name) => tag_index(name).is_none(),
+            _ => true,
+        })
+}
 
 impl ImapConnection {
     /// Open a folder read-write (needed to change flags).
@@ -19,6 +33,7 @@ impl ImapConnection {
         let mut status = RemoteFolderStatus { uid_validity: 0, uid_next: None, exists: 0, highest_modseq: None };
         // A server that says nothing about it can keep every flag (RFC 3501).
         let mut keeps_tags = None;
+        let mut no_tags = false;
         self.ask(&format!("SELECT \"{quoted}\""), |line| {
             use async_imap::imap_proto::{MailboxDatum, Status};
             let code = match line {
@@ -38,6 +53,7 @@ impl ImapConnection {
                     let any = flags.iter().any(|f| f == "\\*");
                     let listed = Flags::from_imap(flags.iter().map(|f| f.as_ref())).tags;
                     keeps_tags = Some(if any { ALL_TAGS } else { listed });
+                    no_tags = !flags.is_empty() && !any && listed == 0;
                 }
                 _ => {}
             }
@@ -47,7 +63,7 @@ impl ImapConnection {
         self.news = false;
         let keeps_tags = keeps_tags.unwrap_or(ALL_TAGS);
         debug!(?status, keeps_tags, "selected");
-        self.open = Some(OpenFolder { path: path.to_string(), writable: true, status, keeps_tags });
+        self.open = Some(OpenFolder { path: path.to_string(), writable: true, status, keeps_tags, no_tags });
         Ok(status)
     }
 
@@ -63,13 +79,28 @@ impl ImapConnection {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
     use rustle_accounts::Credentials;
+    use rustle_domain::any_tag_search;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     use super::*;
 
     /// A server that answers SELECT and EXAMINE with this PERMANENTFLAGS line.
     async fn server(caps: &'static str, permanent: &'static str) -> ImapConnection {
+        searching_server(caps, permanent, "OK done", Arc::default()).await
+    }
+
+    /// Like [`server`]: it ends every search with `search` and counts them in `asked`.
+    /// The answer "drop" closes the line instead.
+    async fn searching_server(
+        caps: &'static str,
+        permanent: &'static str,
+        search: &'static str,
+        asked: Arc<AtomicU32>,
+    ) -> ImapConnection {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
@@ -87,7 +118,15 @@ mod tests {
                     ),
                     _ => String::new(),
                 };
-                write.write_all(format!("{data}{tag} OK done\r\n").as_bytes()).await.unwrap();
+                let mut done = "OK done";
+                if rest.starts_with("UID SEARCH") {
+                    asked.fetch_add(1, Ordering::SeqCst);
+                    if search == "drop" {
+                        return;
+                    }
+                    done = search;
+                }
+                write.write_all(format!("{data}{tag} {done}\r\n").as_bytes()).await.unwrap();
             }
         });
         let at = ServerConfig { host: "127.0.0.1".into(), port, security: Security::Plain };
@@ -122,5 +161,58 @@ mod tests {
             conn.examine("INBOX").await.unwrap();
             assert_eq!(conn.tags_kept().await.unwrap(), ALL_TAGS);
         }
+    }
+
+    const EXCHANGE_LINE: &str =
+        "* OK [PERMANENTFLAGS (\\Seen \\Answered \\Flagged \\Deleted \\Draft $MDNSent)] Permanent flags\r\n";
+
+    /// SERVERS-1: a folder that keeps none of the tags is not searched for them.
+    #[tokio::test]
+    async fn servers1_no_tag_search_where_no_tag_can_be() {
+        let work = "* OK [PERMANENTFLAGS (\\Seen work)] ok\r\n";
+        for (line, searches) in [
+            (EXCHANGE_LINE, 0),
+            // These can hold a tag. An empty list says nothing: others may still tag.
+            (work, 1),
+            ("* OK [PERMANENTFLAGS (\\Seen \\*)] ok\r\n", 1),
+            ("* OK [PERMANENTFLAGS ()] read only\r\n", 1),
+            ("", 1),
+        ] {
+            for writable in [false, true] {
+                let asked = Arc::new(AtomicU32::new(0));
+                let mut conn = searching_server("IMAP4rev1", line, "OK done", asked.clone()).await;
+                if writable {
+                    conn.select("INBOX").await.unwrap();
+                } else {
+                    conn.examine("INBOX").await.unwrap();
+                }
+                assert_eq!(conn.search_uids(&any_tag_search()).await.unwrap(), Vec::<u32>::new());
+                assert_eq!(asked.load(Ordering::SeqCst), searches, "{line} writable {writable}");
+                // Every other search is still asked.
+                conn.search_uids("UNSEEN").await.unwrap();
+                assert_eq!(asked.load(Ordering::SeqCst), searches + 1);
+            }
+        }
+    }
+
+    /// SERVERS-1: BAD to the tag search is remembered for the connection, so a sync of many
+    /// folders asks once. A NO can be about one folder, and a dropped line is an error.
+    #[tokio::test]
+    async fn servers1_a_refused_tag_search_is_not_asked_again() {
+        for (answer, searches) in [("BAD Command Argument Error. 11", 1), ("NO try later", 2)] {
+            let asked = Arc::new(AtomicU32::new(0));
+            let mut conn = searching_server("IMAP4rev1", "", answer, asked.clone()).await;
+            conn.examine("INBOX").await.unwrap();
+            assert!(conn.search_uids(&any_tag_search()).await.is_err(), "{answer}");
+            conn.examine("Archive").await.unwrap();
+            let again = conn.search_uids(&any_tag_search()).await;
+            assert_eq!(asked.load(Ordering::SeqCst), searches, "{answer}");
+            assert_eq!(again.is_ok(), searches == 1, "{answer}");
+            // The connection is as good as before.
+            assert!(conn.is_alive().await);
+        }
+        let mut conn = searching_server("IMAP4rev1", "", "drop", Arc::default()).await;
+        conn.examine("INBOX").await.unwrap();
+        assert!(conn.search_uids(&any_tag_search()).await.unwrap_err().connection_lost());
     }
 }

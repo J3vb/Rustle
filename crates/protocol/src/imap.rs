@@ -6,7 +6,7 @@ use async_imap::types::NameAttribute;
 use rustle_accounts::Credentials;
 use rustle_accounts::oauth::xoauth2_string;
 use rustle_domain::folder_label;
-use rustle_domain::{ALL_TAGS, Flags, FolderRole, MessageHeaders, Security, ServerConfig};
+use rustle_domain::{ALL_TAGS, Flags, FolderRole, MessageHeaders, Security, ServerConfig, any_tag_search};
 use tokio::net::TcpStream;
 use tracing::{debug, info, instrument, warn};
 
@@ -106,6 +106,8 @@ pub struct ImapConnection {
     utf8_enabled: bool,
     /// The server said no to "which flags changed since": not asked again on this connection.
     changed_since_refused: bool,
+    /// The server said BAD to the search for colour tags: not asked again on this connection.
+    tag_search_refused: bool,
     /// The folder this connection has open, so opening it again can be skipped.
     open: Option<OpenFolder>,
     /// A folder was opened on this connection once. The server then stays in the Selected
@@ -134,6 +136,8 @@ struct OpenFolder {
     status: RemoteFolderStatus,
     /// The colour tags (bits of `Flags::tags`) a keyword stays on here. Only `select` is told.
     keeps_tags: u16,
+    /// The server listed what it keeps and no tag can be among it: none to search for.
+    no_tags: bool,
 }
 
 /// The header lines the message list needs. Asking for these alone instead of the
@@ -237,6 +241,7 @@ impl ImapConnection {
             caps: None,
             utf8_enabled: false,
             changed_since_refused: false,
+            tag_search_refused: false,
             open: None,
             ever_selected: false,
             news: false,
@@ -302,7 +307,8 @@ impl ImapConnection {
         let status = RemoteFolderStatus::of(&mb);
         debug!(?status, "examined");
         // A read-only folder says it keeps nothing, which says nothing about keywords.
-        self.open = Some(OpenFolder { path: path.to_string(), writable: false, status, keeps_tags: ALL_TAGS });
+        let no_tags = selecting::lists_no_tag(&mb.permanent_flags);
+        self.open = Some(OpenFolder { path: path.to_string(), writable: false, status, keeps_tags: ALL_TAGS, no_tags });
         Ok(status)
     }
 
@@ -476,13 +482,24 @@ impl ImapConnection {
     pub async fn search_uids(&mut self, key: &str) -> Result<Vec<u32>, ProtocolError> {
         use async_imap::imap_proto::{MailboxDatum, Response};
         validate_search_key(key)?;
+        let for_tags = key == any_tag_search();
+        // None to find, or the server said it cannot look: the same answer, unasked.
+        if for_tags && (self.tag_search_refused || self.open.as_ref().is_some_and(|o| o.no_tags)) {
+            return Ok(Vec::new());
+        }
         let mut uids: Vec<u32> = Vec::new();
-        self.ask(&format!("UID SEARCH {key}"), |line| {
-            if let Response::MailboxData(MailboxDatum::Search(found)) = line {
-                uids.extend(found.iter().copied());
-            }
-        })
-        .await?;
+        let asked = self
+            .ask(&format!("UID SEARCH {key}"), |line| {
+                if let Response::MailboxData(MailboxDatum::Search(found)) = line {
+                    uids.extend(found.iter().copied());
+                }
+            })
+            .await;
+        if let Err(e) = asked {
+            // Exchange knows no keyword but its own and says BAD. A NO can be about one folder.
+            self.tag_search_refused |= for_tags && e.not_understood();
+            return Err(e);
+        }
         uids.sort_unstable();
         uids.dedup();
         Ok(uids)
@@ -728,7 +745,8 @@ impl ImapConnection {
             debug!("news came in during the last command; not waiting");
             return Ok((Self { news: false, ..self }, IdleEnd::Pending));
         }
-        let Self { mut session, host, caps, utf8_enabled, changed_since_refused, open, ever_selected, .. } = self;
+        let Self { mut session, host, caps, utf8_enabled, open, ever_selected, .. } = self;
+        let Self { changed_since_refused, tag_search_refused, .. } = self;
         session.as_mut().set_read_budget(Some(COMMAND_READ_BUDGET));
         let mut handle = session.idle();
         handle.init().await?;
@@ -749,7 +767,18 @@ impl ImapConnection {
         let mut session = handle.done().await?;
         session.as_mut().set_read_budget(Some(COMMAND_READ_BUDGET));
         debug!(?end, "wait for news ended");
-        Ok((Self { session, host, caps, utf8_enabled, changed_since_refused, open, ever_selected, news: false }, end))
+        let after = Self {
+            session,
+            host,
+            caps,
+            utf8_enabled,
+            changed_since_refused,
+            tag_search_refused,
+            open,
+            ever_selected,
+            news: false,
+        };
+        Ok((after, end))
     }
 
     /// Delete messages in the selected folder for good.

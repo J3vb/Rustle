@@ -18,6 +18,12 @@ impl FakeBackend {
         self.state.lock().unwrap().no_keywords = off;
     }
 
+    /// Answer the search for colour tags with this error. Exchange says BAD to any
+    /// keyword but its own `$MDNSent`.
+    pub fn fail_tag_search(&self, answer: Option<fn() -> crate::EngineError>) {
+        self.state.lock().unwrap().tag_search_fails = answer;
+    }
+
     /// How many keywords were sent to a server that does not keep them.
     pub fn keyword_stores(&self) -> u32 {
         self.state.lock().unwrap().keyword_stores
