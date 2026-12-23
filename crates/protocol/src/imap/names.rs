@@ -1,5 +1,7 @@
 //! Search keys and folder names as they go over the wire to the IMAP server.
 
+use std::borrow::Cow;
+
 use crate::ProtocolError;
 
 /// Reject IMAP search keys containing control characters or unbalanced grouping/quoting.
@@ -45,18 +47,37 @@ pub(crate) fn validate_search_key(key: &str) -> Result<(), ProtocolError> {
 ///   paths (e.g. `Caf&AOk-`, `Tom &- Jerry`) are decoded to UTF-8.
 /// - Otherwise, non-ASCII UTF-8 paths are encoded as RFC 3501 Modified UTF-7 while ASCII paths
 ///   (including already-encoded Modified UTF-7) pass through unchanged.
-pub(crate) fn encode_wire_mailbox(path: &str, utf8_enabled: bool) -> std::borrow::Cow<'_, str> {
+pub(crate) fn encode_wire_mailbox(path: &str, utf8_enabled: bool) -> Cow<'_, str> {
     if utf8_enabled {
-        if path.contains('&') {
-            std::borrow::Cow::Owned(rustle_domain::decode_folder_name(path))
-        } else {
-            std::borrow::Cow::Borrowed(path)
-        }
+        if path.contains('&') { Cow::Owned(rustle_domain::decode_folder_name(path)) } else { Cow::Borrowed(path) }
     } else if path.is_ascii() {
-        std::borrow::Cow::Borrowed(path)
+        Cow::Borrowed(path)
     } else {
-        std::borrow::Cow::Owned(rustle_domain::encode_folder_name(path))
+        Cow::Owned(rustle_domain::encode_folder_name(path))
     }
+}
+
+/// The text of a name or delimiter from `LIST` as the server means it. imap-proto 0.17 hands
+/// a quoted string over with its escapes: `\"` for a quote and `\\` for a backslash
+/// (RFC 3501). A literal has none and looks the same here, so only text that can have stood
+/// in quotes is touched: every quote and backslash in it part of such a pair.
+pub(crate) fn unescape_quoted(text: &str) -> Cow<'_, str> {
+    if !text.contains('\\') {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some(escaped @ ('"' | '\\')) => out.push(escaped),
+                _ => return Cow::Borrowed(text),
+            },
+            '"' => return Cow::Borrowed(text),
+            other => out.push(other),
+        }
+    }
+    Cow::Owned(out)
 }
 
 /// Normalize a server `LIST` mailbox name into Rustle's canonical Modified UTF-7 path form so

@@ -847,3 +847,53 @@ async fn move_reports_untagged_copyuid_only_for_requested_messages() {
     assert!(conn.move_with_uids(&[7], "invalid\r\nfolder", &mut copied).await.is_err());
     assert_eq!(recorded(&seen, "UID MOVE").await, 2);
 }
+
+/// Review 23 Dec 2026 (PROTOCOL-R2-4): the reply parser hands a quoted name over with its
+/// escapes, and sending it back escaped them again: the folder never synced.
+#[tokio::test]
+async fn folder_names_with_quotes_and_backslashes_are_read_as_the_server_means_them() {
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_srv = seen.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        write.write_all(b"* OK ready\r\n").await.unwrap();
+        let mut lines = BufReader::new(read).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let (tag, rest) = line.split_once(' ').unwrap_or_default();
+            seen_srv.lock().unwrap().push(rest.to_string());
+            // RFC 3501: inside quotes `\"` is a quote and `\\` a backslash. A literal has no escapes.
+            let listed = |verb: &str| {
+                format!(
+                    "* {verb} () \"/\" \"INBOX\"\r\n* {verb} () \"/\" \"Old \\\"2025\\\" bills\"\r\n\
+                     * {verb} () \"\\\\\" \"Work\\\\Sent\"\r\n* {verb} () \"/\" {{9}}\r\nA \"b\" \\ c\r\n{tag} OK done\r\n"
+                )
+            };
+            let reply = match rest.split(' ').next().unwrap_or_default() {
+                "LIST" => listed("LIST"),
+                "LSUB" => listed("LSUB"),
+                _ => format!("{tag} OK done\r\n"),
+            };
+            let _ = write.write_all(reply.as_bytes()).await;
+        }
+    });
+    let server = ServerConfig { host: "127.0.0.1".into(), port, security: Security::Plain };
+    let creds = Credentials::Password("pw".into());
+    let mut conn =
+        ImapConnection::connect_with_timeout(&server, "me@example.com", &creds, Duration::from_secs(5)).await.unwrap();
+    let folders = conn.list_folders().await.unwrap();
+    let paths: Vec<_> = folders.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, ["INBOX", "Old \"2025\" bills", "Work\\Sent", "A \"b\" \\ c"]);
+    assert_eq!(folders[2].delimiter.as_deref(), Some("\\"));
+    assert_eq!(folders[2].role, Some(FolderRole::Sent), "the last part of the name tells the role");
+    for path in paths {
+        assert!(conn.is_subscribed(path).await.unwrap(), "{path}");
+    }
+    conn.examine("Old \"2025\" bills").await.ok();
+    let commands = seen.lock().unwrap().clone();
+    assert!(commands.iter().any(|c| c == "EXAMINE \"Old \\\"2025\\\" bills\""), "{commands:?}");
+}

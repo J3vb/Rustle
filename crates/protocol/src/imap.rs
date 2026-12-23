@@ -16,7 +16,7 @@ use crate::{ProtocolError, headers, server_words, uidset};
 
 mod moving;
 mod names;
-pub(crate) use names::{canonical_mailbox, encode_wire_mailbox, validate_search_key};
+pub(crate) use names::{canonical_mailbox, encode_wire_mailbox, unescape_quoted, validate_search_key};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long the server may stay silent in the middle of a command before we give up.
@@ -274,10 +274,12 @@ impl ImapConnection {
                 && !name.is_empty()
             {
                 let flagged = role_from_attributes(name_attributes);
+                let name = unescape_quoted(name);
+                let delimiter = delimiter.as_deref().map(unescape_quoted);
                 folders.push(RemoteFolder {
-                    path: canonical_mailbox(name, utf8_enabled),
+                    path: canonical_mailbox(&name, utf8_enabled),
                     delimiter: delimiter.as_deref().map(str::to_string),
-                    role: flagged.or_else(|| listed_role(name, delimiter.as_deref())),
+                    role: flagged.or_else(|| listed_role(&name, delimiter.as_deref())),
                     selectable: !name_attributes.iter().any(|a| matches!(a, NameAttribute::NoSelect)),
                     special_use: flagged.is_some(),
                 });
@@ -429,7 +431,7 @@ impl ImapConnection {
         self.ask("LSUB \"\" *", |line| {
             // imap-proto decodes both LIST and LSUB as List.
             if let Response::MailboxData(MailboxDatum::List(data)) = line {
-                found |= canonical_mailbox(&data.name, utf8) == path;
+                found |= canonical_mailbox(&unescape_quoted(&data.name), utf8) == path;
             }
         })
         .await?;
