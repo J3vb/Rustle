@@ -150,7 +150,7 @@ pub(crate) fn set(store: &dyn Entries, name: &str, value: &str) -> Result<(), Ac
     }
     tidy(store, name, other, 0);
     tidy(store, name, slot, head.count);
-    debug!(parts = head.count, "long secret saved in parts");
+    debug!(entry = name, parts = head.count, "long secret saved in parts");
     Ok(())
 }
 
@@ -189,7 +189,7 @@ mod tests {
             Ok(self.entries.lock().unwrap().get(name).cloned())
         }
         fn write(&self, name: &str, value: &str) -> Result<(), AccountsError> {
-            assert!(value.encode_utf16().count() * 2 <= 2560, "{name} is too long for Windows");
+            assert!(value.encode_utf16().count() * 2 <= 2560, "an entry is too long for Windows");
             if let Some(left) = self.writes_left.lock().unwrap().as_mut() {
                 *left = left.checked_sub(1).ok_or_else(|| AccountsError::Secret("full".into()))?;
             }
