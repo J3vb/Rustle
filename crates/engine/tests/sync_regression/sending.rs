@@ -234,6 +234,10 @@ fn engine_send_reports_and_refreshes_sent() {
 
 /// An engine whose outbox tries again after `retry_ms`.
 fn outbox_engine(s: &Setup, retry_ms: u64) -> rustle_engine::EngineHandle {
+    outbox_engine_closing_within(s, retry_ms, Duration::from_secs(5))
+}
+
+fn outbox_engine_closing_within(s: &Setup, retry_ms: u64, finish_on_close: Duration) -> rustle_engine::EngineHandle {
     Engine::start(EngineConfig {
         store: s.store.clone(),
         backend: Arc::new(s.server.clone()),
@@ -243,10 +247,7 @@ fn outbox_engine(s: &Setup, retry_ms: u64) -> rustle_engine::EngineHandle {
         sync_interval: None,
         sync_options: SyncOptions::default(),
         updates: None,
-        outbox: rustle_engine::OutboxOptions {
-            retry: vec![Duration::from_millis(retry_ms)],
-            finish_on_close: Duration::from_secs(5),
-        },
+        outbox: rustle_engine::OutboxOptions { retry: vec![Duration::from_millis(retry_ms)], finish_on_close },
         watch: None,
     })
 }
@@ -444,6 +445,37 @@ fn closing_right_after_send_lets_the_mail_go_out_first() {
     handle.shutdown();
     assert_eq!(s.server.sent().len(), 1);
     assert!(s.store.outbox_list().unwrap().is_empty(), "nothing is left half-sent");
+}
+
+/// Review 23 Dec 2026 (ENGINE-SEND-1): closing lets the mail that is going out finish,
+/// and starts no other. Started now and cut off by the end of the wait, the one behind it
+/// would say "it may have gone out" at the next start. Left alone it goes out then.
+#[test]
+fn closing_starts_no_new_send_so_the_mail_behind_stays_safely_queued() {
+    use rustle_domain::OutboxState;
+    let s = synced();
+    s.server.slow_send(Some(Duration::from_millis(1_500)));
+    let close_waits = Duration::from_millis(2_500);
+    let handle = outbox_engine_closing_within(&s, 60_000, close_waits);
+    for to in ["anna@example.be", "bert@example.be"] {
+        handle.send(Command::Send { account: s.account.id, draft: draft(to), source: None });
+        // The first is going out before the second is queued behind it.
+        until("the first is on its way", || {
+            s.store.outbox_list().unwrap().iter().any(|i| i.state == OutboxState::Sending)
+        });
+    }
+    until("both queued", || s.store.outbox_list().unwrap().len() == 2);
+    handle.shutdown();
+    assert_eq!(s.server.sent().len(), 1, "the mail that was going out got its time");
+    let left = s.store.outbox_list().unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!((left[0].state, left[0].attempts), (OutboxState::Waiting, 0), "never tried");
+
+    s.server.slow_send(None);
+    let handle = outbox_engine(&s, 60_000);
+    until("the second goes out at the next start", || s.server.sent().len() == 2);
+    handle.shutdown();
+    assert!(s.store.outbox_list().unwrap().is_empty());
 }
 
 #[test]
