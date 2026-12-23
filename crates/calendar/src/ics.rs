@@ -563,6 +563,13 @@ pub(crate) fn unfold(text: &str) -> Vec<String> {
 
 type Params = Vec<(String, String)>;
 
+/// Most parameters read on one line. A real line has a handful, and every date of a list
+/// looks through them again.
+const MAX_PARAMS: usize = 64;
+
+/// Longest `TZID` taken as the name of a zone. Every date of a list gets its own copy.
+const MAX_TZID: usize = 255;
+
 /// `NAME;P1=a;P2="b:c":value` → ("NAME", [(P1,a),(P2,b:c)], "value").
 fn split_line(line: &str) -> Option<(String, Params, &str)> {
     let mut in_quotes = false;
@@ -578,6 +585,7 @@ fn split_line(line: &str) -> Option<(String, Params, &str)> {
     let params = parts
         .filter_map(|p| p.split_once('='))
         .map(|(k, v)| (k.trim().to_ascii_uppercase(), v.trim().trim_matches('"').to_string()))
+        .take(MAX_PARAMS)
         .collect();
     Some((name, params, value))
 }
@@ -647,7 +655,7 @@ fn parse_time(value: &str, params: &Params) -> Option<EventTime> {
     }
     let local = plain_date_time(value)?;
     Some(match param(params, "TZID") {
-        Some(tzid) if !tzid.is_empty() => EventTime::Zoned { local, tzid: tzid.to_string() },
+        Some(tzid) if !tzid.is_empty() && tzid.len() <= MAX_TZID => EventTime::Zoned { local, tzid: tzid.to_string() },
         _ => EventTime::Floating(local),
     })
 }

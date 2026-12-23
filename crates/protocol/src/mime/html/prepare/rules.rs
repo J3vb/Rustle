@@ -36,7 +36,12 @@ const FLAT_MAX: usize = 2;
 const CLIPPED: usize = 3;
 /// `min-height` is zero, so it does not keep a flat box open.
 const NO_FLOOR: usize = 4;
-const FLAGS: usize = 5;
+/// `display` makes it a box whose height a browser minds, not a piece of a line or a table.
+const BOXED: usize = 5;
+/// No padding above, or below, which would keep a flat box open.
+const FLUSH_TOP: usize = 6;
+const FLUSH_BOTTOM: usize = 7;
+const FLAGS: usize = 8;
 
 /// What one block of declarations (a rule or a `style` attribute) says about them. Each
 /// comes with whether it is `!important`.
@@ -75,30 +80,95 @@ pub(super) fn said(declarations: &str) -> Said {
         let important = flag.is_some();
         // In one block the later line wins, unless only the earlier one is important.
         let beats = |old: Option<bool>| important || old != Some(true);
-        let (property, yes) = match name.trim().to_ascii_lowercase().as_str() {
-            "display" => (GONE, value == "none"),
-            "height" => (FLAT, is_zero(value)),
-            "max-height" => (FLAT_MAX, is_zero(value)),
-            "overflow" | "overflow-y" => (CLIPPED, value == "hidden"),
-            "min-height" => (NO_FLOOR, value == "auto" || is_zero(value)),
-            "white-space" => {
-                if beats(said.space.map(|(important, _)| important)) {
-                    let space = match value {
-                        "pre" => Space::Pre,
-                        "pre-wrap" => Space::PreWrap,
-                        _ => Space::Normal,
-                    };
-                    said.space = Some((important, space));
-                }
-                continue;
+        let mut set = |property: usize, yes: bool| {
+            if beats(said.flags[property].map(|(important, _)| important)) {
+                said.flags[property] = Some((important, yes));
             }
-            _ => continue,
         };
-        if beats(said.flags[property].map(|(important, _)| important)) {
-            said.flags[property] = Some((important, yes));
+        let no_padding = |length: &str| length == "0%" || is_zero(length);
+        match name.trim().to_ascii_lowercase().as_str() {
+            "display" => {
+                set(GONE, value == "none");
+                if let Some(boxed) = is_box(value) {
+                    set(BOXED, boxed);
+                }
+            }
+            "height" => set(FLAT, is_zero(value)),
+            "max-height" => set(FLAT_MAX, is_zero(value)),
+            "overflow" | "overflow-y" => set(CLIPPED, value == "hidden"),
+            "min-height" => set(NO_FLOOR, value == "auto" || is_zero(value)),
+            "padding-top" => set(FLUSH_TOP, no_padding(value)),
+            "padding-bottom" => set(FLUSH_BOTTOM, no_padding(value)),
+            "padding" => {
+                // One value is for all sides; with three or four the third is the bottom one.
+                let sides: Vec<&str> = value.split_whitespace().collect();
+                let top = sides.first().copied().unwrap_or_default();
+                set(FLUSH_TOP, no_padding(top));
+                set(FLUSH_BOTTOM, no_padding(sides.get(2).copied().unwrap_or(top)));
+            }
+            "white-space" if beats(said.space.map(|(important, _)| important)) => {
+                let space = match value {
+                    "pre" => Space::Pre,
+                    "pre-wrap" => Space::PreWrap,
+                    _ => Space::Normal,
+                };
+                said.space = Some((important, space));
+            }
+            _ => {}
         }
     }
     said
+}
+
+/// Whether an element shown this way has a height a browser minds. `None` when the value
+/// does not tell.
+fn is_box(display: &str) -> Option<bool> {
+    match display {
+        "block" | "inline-block" | "flex" | "inline-flex" | "grid" | "inline-grid" | "list-item" | "flow-root" => {
+            Some(true)
+        }
+        "inline" | "inline-table" | "contents" | "initial" | "unset" => Some(false),
+        other => (other.starts_with("table") || other.starts_with("ruby")).then_some(false),
+    }
+}
+
+/// The elements that are such a box when no style says otherwise. A browser ignores the
+/// height of the rest: text in a line, tables and their parts, and names it does not know.
+fn is_box_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "div"
+            | "p"
+            | "section"
+            | "article"
+            | "header"
+            | "footer"
+            | "main"
+            | "nav"
+            | "aside"
+            | "address"
+            | "center"
+            | "blockquote"
+            | "ul"
+            | "ol"
+            | "li"
+            | "dl"
+            | "dt"
+            | "dd"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "pre"
+            | "figure"
+            | "figcaption"
+            | "form"
+            | "fieldset"
+            | "hr"
+            | "img"
+    )
 }
 
 /// What a browser weighs a selector by: ids, then classes and attributes, then tags.
@@ -134,11 +204,14 @@ impl Cascade {
         self.clips |= said.clips();
     }
 
-    /// `display:none`, or no height with the overflow cut off.
-    fn effect(&self) -> Effect {
+    /// `display:none`, or no height with the overflow cut off on a box that then is empty.
+    fn effect(&self, tag: &str) -> Effect {
         let says = |flag: usize| self.flags[flag].map(|(_, yes)| yes);
         let flat = says(FLAT) == Some(true) || says(FLAT_MAX) == Some(true);
-        let clipped = self.clips && flat && says(CLIPPED) == Some(true) && says(NO_FLOOR) != Some(false);
+        let boxed = says(BOXED).unwrap_or_else(|| is_box_tag(tag));
+        let padded = says(FLUSH_TOP) == Some(false) || says(FLUSH_BOTTOM) == Some(false);
+        let held_open = says(NO_FLOOR) == Some(false) || padded;
+        let clipped = self.clips && boxed && flat && says(CLIPPED) == Some(true) && !held_open;
         Effect { hide: says(GONE) == Some(true) || clipped, space: self.space.map(|(_, space)| space) }
     }
 }
@@ -499,7 +572,7 @@ impl Rules {
     pub(super) fn effect_on(&mut self, keys: &Keys, path: &[Keys], inline: &Said) -> Effect {
         let mut cascade = Cascade::default();
         cascade.add(inline, true, (0, 0, 0), 0);
-        let alone = cascade.effect();
+        let alone = cascade.effect(&keys.tag);
         if self.rules.is_empty() || self.unsure || self.work > MAX_WORK {
             return alone;
         }
@@ -529,7 +602,7 @@ impl Rules {
             tracing::warn!("too many style rules against too many elements: the rest of the sheet is ignored");
             return alone;
         }
-        cascade.effect()
+        cascade.effect(&keys.tag)
     }
 }
 
