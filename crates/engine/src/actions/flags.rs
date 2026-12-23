@@ -384,6 +384,35 @@ impl FlagChange {
         store.apply_label_flags(ids, self.apply(Flags::default()).to_bits(), clear)
     }
 
+    /// STORE this change on `uids` (the mails `ids`). A colour tag the server cannot keep
+    /// is not sent: it is only kept on this PC.
+    async fn send(
+        self,
+        s: &mut dyn MailSession,
+        store: &Store,
+        ids: &[MessageId],
+        uids: &[u32],
+    ) -> Result<(), EngineError> {
+        let (mut add, mut remove) = self.imap_lists();
+        let mut keep_here = false;
+        if let Some((ix, on)) = self.tag
+            && !Flags::default().with_tag(ix as usize, true).has_tags_in(s.tags_kept().await?)
+            && let Some(tag) = rustle_domain::TAGS.get(ix as usize)
+        {
+            add.retain(|name| *name != tag.name);
+            remove.retain(|name| *name != tag.name);
+            keep_here = on;
+            debug!(tag = tag.name, on, "the server keeps no such tag; kept on this PC only");
+        }
+        if !add.is_empty() || !remove.is_empty() {
+            s.store_flags(uids, &add, &remove).await?;
+        }
+        if let Some((ix, _)) = self.tag {
+            store.keep_tag_here(ids, ix as usize, keep_here)?;
+        }
+        Ok(())
+    }
+
     fn imap_lists(&self) -> (Vec<&'static str>, Vec<&'static str>) {
         let (mut add, mut remove) = (Vec::new(), Vec::new());
         for (change, name) in [(self.seen, "\\Seen"), (self.flagged, "\\Flagged"), (self.answered, "\\Answered")] {
@@ -465,7 +494,6 @@ impl SessionPool {
         let change = on_its_way.change;
         let span =
             info_span!("set_flags", message_id = message.0, folder = %folder_label(&loc.folder_path), uid = loc.uid);
-        let (add, remove) = change.imap_lists();
         on_its_way.my_turn().await;
         let result = match on_its_way.unreachable(loc.account) {
             Some(e) => {
@@ -477,7 +505,6 @@ impl SessionPool {
                 let (result, login_failed) = self
                     .run_pooled(loc.account, 1, super::Again::Yes, |s, server| {
                         let (store, loc) = (self.store.clone(), loc.clone());
-                        let (add, remove) = (add.clone(), remove.clone());
                         Box::pin(async move {
                             let target = FlagTarget::message(&store, server, &loc);
                             target.open(s).await?;
@@ -487,7 +514,7 @@ impl SessionPool {
                                     "Message disappeared while waiting for STORE.".into(),
                                 ));
                             }
-                            s.store_flags(&uids, &add, &remove).await
+                            change.send(s, &store, &[message], &uids).await
                         })
                     })
                     .instrument(span)
@@ -796,7 +823,6 @@ impl SessionPool {
             on_its_way.goes_to(accounts);
             let mut report = BulkFlagReport { error, ..Default::default() };
             let change = on_its_way.change;
-            let (add, remove) = change.imap_lists();
             // The turn is kept for the whole change, so a later click on one of these mails
             // cannot get in between two folders.
             on_its_way.my_turn().await;
@@ -817,7 +843,6 @@ impl SessionPool {
                             .run_pooled(loc.account, 1, super::Again::Yes, |s, server| {
                                 let store = self.store.clone();
                                 let (loc, ids) = (loc.clone(), ids.clone());
-                                let (add, remove) = (add.clone(), remove.clone());
                                 let sent_uids = sent_uids.clone();
                                 Box::pin(async move {
                                     use std::sync::atomic::Ordering::SeqCst;
@@ -826,7 +851,7 @@ impl SessionPool {
                                     for chunk in ids[sent_uids.load(SeqCst)..].chunks(UIDS_PER_COMMAND) {
                                         let uids = target.current_uids(chunk)?;
                                         if !uids.is_empty() {
-                                            s.store_flags(&uids, &add, &remove).await?;
+                                            change.send(s, &store, chunk, &uids).await?;
                                         }
                                         // Advance by input rows, including those expunged while we waited.
                                         sent_uids.fetch_add(chunk.len(), SeqCst);

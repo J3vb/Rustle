@@ -52,6 +52,9 @@ impl rustle_engine::MailSession for HangingLogout {
     async fn fetch_raw(&mut self, uid: u32) -> Result<Option<Vec<u8>>, rustle_engine::EngineError> {
         self.0.fetch_raw(uid).await
     }
+    async fn tags_kept(&mut self) -> Result<u16, rustle_engine::EngineError> {
+        self.0.tags_kept().await
+    }
     async fn store_flags(
         &mut self,
         uids: &[u32],

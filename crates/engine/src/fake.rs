@@ -102,6 +102,9 @@ struct State {
     examined: Vec<String>,
     /// The server does not tell whether flags changed (no CONDSTORE).
     no_modseq: bool,
+    /// Like Exchange: a keyword is taken (OK) and not kept. Counts the ones sent anyway.
+    no_keywords: bool,
+    keyword_stores: u32,
     /// One change counter for the whole account, like Gmail: a change in any folder moves it for all.
     account_wide_modseq: bool,
     /// The server refuses the question "what changed since".

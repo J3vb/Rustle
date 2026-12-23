@@ -62,7 +62,9 @@ In the window: click folders and messages, drag the thin lines between panes to 
 
 Keys 1 to 9 put a colour tag on the selected mail; the same key takes it off again. A mail can have several tags; each shows as a small dot in the list. The tags are 1 Urgent (red), 2 Work (orange), 3 Personal (yellow), 4 ToDo (green), 5 Later (blue), 6 Waiting (purple), 7 Family (pink), 8 Money (teal), 9 Travel (brown).
 
-Tags are kept on the mail server, so they are the same on every PC. On Gmail a tag is a label with the same name: tag a mail "Work" here and Gmail on the web shows the label "Work" (and the other way round). Other mail programs that use keywords (like Thunderbird with its own tag names) see them as keywords.
+Tags are kept on the mail server when it can keep them, so they are then the same on every PC. On Gmail a tag is a label with the same name: tag a mail "Work" here and Gmail on the web shows the label "Work" (and the other way round). Other mail programs that use keywords (like Thunderbird with its own tag names) see them as keywords.
+
+Some mail servers cannot keep tags. Outlook, Hotmail and Microsoft 365 are like that. There the tags are kept **on this PC only**: your other PCs and webmail do not show them, and removing the account from Rustle removes them. A tag stays with its mail when the mail is moved to another folder. Search (`tag:work`) works the same.
 
 ## Quick filter and sort
 

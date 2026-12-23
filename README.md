@@ -23,7 +23,7 @@ A fast email client for Windows. Built in Rust with [GPUI](https://www.gpui.rs/)
 - 🪟 **Own window**: double-click a mail to read it in its own window.
 - 🧱 **Columns**: choose what the mail list shows and click a column name to sort on it.
 - 🔍 **Quick filter**: Unread, Flagged, Attachment or Contacts, plus a word box, right above the list.
-- 🏷️ **Colour tags**: keys 1 to 9. They are kept on the server, so Gmail shows them as labels.
+- 🏷️ **Colour tags**: keys 1 to 9. Kept on the mail server where it can (Gmail shows them as labels). Outlook and Hotmail cannot, so there they stay on this PC.
 - 📏 **Mail rules**: move, flag or mark new mail as read by sender, receiver or subject.
 - 😴 **Snooze**: hide a mail until later today, tomorrow, the weekend or next week.
 - 🎨 **Original look**: newsletters and order mails look the way the sender made them, or as clean text with one click. Can be dark too.
