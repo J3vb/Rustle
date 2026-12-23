@@ -461,6 +461,10 @@ fn initials_in_a_name_are_not_a_web_address() {
         ("https://J.De", "j.de"),
         ("J.De/login", "j.de"),
         ("PayPal.Be", "paypal.be"),
+        // "ing." is a title, but before "be" or "nl" it is the bank.
+        ("ING.BE", "ing.be"),
+        ("Ing.Be", "ing.be"),
+        ("ING.NL", "ing.nl"),
         ("jan@J.De", "jan@j.de"),
     ] {
         assert_eq!(name_shows_other(name, "evil.example").as_deref(), Some(shown), "{name}");

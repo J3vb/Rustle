@@ -137,13 +137,12 @@ impl Store {
     /// The account's own sent mail in these conversations, newest first, so a
     /// conversation in another folder can show the answers that were sent.
     pub fn sent_in_threads(&self, account: AccountId, threads: &[i64]) -> Result<Vec<MessageSummary>> {
-        let scope = "folder_id IN (SELECT id FROM folders WHERE account_id = ? AND role = 'sent')";
-        self.thread_mail(scope, account.0, threads)
+        self.thread_mail(SENT_SCOPE, account.0, threads)
     }
 
     /// Include older mail folded into conversations that cross a page boundary.
     pub fn folder_in_threads(&self, folder: FolderId, threads: &[i64]) -> Result<Vec<MessageSummary>> {
-        self.thread_mail("folder_id = ?", folder.0, threads)
+        self.thread_mail(FOLDER_SCOPE, folder.0, threads)
     }
 
     fn thread_mail(&self, scope: &str, id: i64, threads: &[i64]) -> Result<Vec<MessageSummary>> {
@@ -158,12 +157,7 @@ impl Store {
         // A few hundred at a time stays far under SQLite's limit on `?` places.
         for part in threads.chunks(500) {
             let places = vec!["?"; part.len()].join(", ");
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {SUMMARY_COLUMNS} FROM messages
-                 WHERE {scope} AND id NOT IN (SELECT message_id FROM snoozed)
-                   AND id NOT IN (SELECT message_id FROM hidden_messages)
-                   AND thread IN ({places})"
-            ))?;
+            let mut stmt = conn.prepare(&thread_mail_sql(scope, &places))?;
             let params = std::iter::once(id).chain(part.iter().copied());
             let rows = stmt.query_map(rusqlite::params_from_iter(params), summary_row)?;
             found.extend(rows.collect::<std::result::Result<Vec<_>, _>>()?);
@@ -172,6 +166,20 @@ impl Store {
         Ok(found)
     }
 }
+
+fn thread_mail_sql(scope: &str, places: &str) -> String {
+    format!(
+        "SELECT {SUMMARY_COLUMNS} FROM messages
+         WHERE {scope} AND id NOT IN (SELECT message_id FROM snoozed)
+           AND id NOT IN (SELECT message_id FROM hidden_messages)
+           AND thread IN ({places})"
+    )
+}
+
+/// `+` keeps SQLite off the folder indexes: walking a whole folder for every batch
+/// of conversations made a big folder freeze the window.
+const SENT_SCOPE: &str = "+folder_id IN (SELECT id FROM folders WHERE account_id = ? AND role = 'sent')";
+const FOLDER_SCOPE: &str = "+folder_id = ?";
 
 #[cfg(test)]
 mod tests {
@@ -193,6 +201,19 @@ mod tests {
             message_id_header: Some(msg_id.into()),
             has_attachments: false,
             references: refs.iter().map(|s| (*s).into()).collect(),
+        }
+    }
+
+    #[test]
+    fn conversation_mail_is_found_by_conversation_not_by_walking_the_folder() {
+        let store = Store::open_in_memory().unwrap();
+        let conn = store.conn();
+        for scope in [super::FOLDER_SCOPE, super::SENT_SCOPE] {
+            let sql = format!("EXPLAIN QUERY PLAN {}", super::thread_mail_sql(scope, "?, ?"));
+            let mut stmt = conn.prepare(&sql).unwrap();
+            let steps: Vec<String> =
+                stmt.query_map([1, 2, 3], |r| r.get::<_, String>(3)).unwrap().collect::<Result<_, _>>().unwrap();
+            assert!(steps.iter().any(|s| s.contains("messages_thread")), "{scope}: {steps:?}");
         }
     }
 
