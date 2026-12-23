@@ -12,7 +12,7 @@ use tracing::{debug, info, instrument, warn};
 
 use crate::timeout::IdleTimeout;
 use crate::tls::{MaybeTls, wrap_tls};
-use crate::{ProtocolError, headers, uidset};
+use crate::{ProtocolError, headers, server_words, uidset};
 
 mod moving;
 mod names;
@@ -165,7 +165,7 @@ fn login_error(e: async_imap::error::Error) -> ProtocolError {
     use async_imap::error::Error;
     match e {
         Error::No(_) | Error::Bad(_) => ProtocolError::Auth(e.to_string()),
-        other => ProtocolError::Imap(other),
+        other => other.into(),
     }
 }
 
@@ -220,7 +220,7 @@ impl ImapConnection {
         let greeting = client.read_response().await.map_err(|source| ProtocolError::Connect {
             host: server.host.clone(),
             port: server.port,
-            source,
+            source: server_words::imap_io(source),
         })?;
         // The text of a greeting can hold the user's own IP address (Gmail does that), so it
         // is only written when someone asks for trace logs.
@@ -404,7 +404,7 @@ impl ImapConnection {
         self.session.create(&wire).await?;
         self.reset_budget();
         if let Err(e) = self.session.subscribe(&wire).await {
-            debug!(error = %e, "could not subscribe to the new folder");
+            debug!(error = %server_words::imap(e), "could not subscribe to the new folder");
         }
         debug!("folder created");
         Ok(())
@@ -806,7 +806,7 @@ impl ImapConnection {
         self.reset_budget();
         match tokio::time::timeout(LOGOUT_TIMEOUT, self.session.logout()).await {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => debug!(error = %e, "logout failed (ignored)"),
+            Ok(Err(e)) => debug!(error = %server_words::imap(e), "logout failed (ignored)"),
             Err(_) => debug!("logout timed out (ignored)"),
         }
     }

@@ -26,7 +26,15 @@ impl std::fmt::Display for XmlError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::TooCostly => f.write_str("too many namespaces or attributes to read safely"),
-            Self::Unreadable(e) => e.fmt(f),
+            // The reader's own text quotes names from the XML, which can be words of a
+            // calendar or an address book. Where it broke says enough.
+            Self::Unreadable(roxmltree::Error::NodesLimitReached) => {
+                f.write_str("more XML nodes than can be read safely")
+            }
+            Self::Unreadable(e) => {
+                let at = e.pos();
+                write!(f, "damaged XML at line {}, column {}", at.row, at.col)
+            }
         }
     }
 }
