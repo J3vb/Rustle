@@ -375,3 +375,110 @@ fn href_preserves_query_and_xml_node_limit_is_enforced() {
     huge.push_str("</d:multistatus>");
     assert!(parse_multistatus(&huge, &base()).is_err(), "oversized XML node tree must be rejected");
 }
+
+/// A server on this computer. It answers each request with what `answer` makes of the
+/// request's body; `None` stands for an answer too big to take.
+async fn serve(answer: impl Fn(&str) -> Option<String> + Send + 'static) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut request = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                request.extend_from_slice(&buf[..n]);
+                if n == 0 || String::from_utf8_lossy(&request).contains("-multiget>") {
+                    break;
+                }
+            }
+            let (length, body) = match answer(&String::from_utf8_lossy(&request)) {
+                Some(body) => (body.len(), body),
+                None => (crate::answer::MAX_ANSWER + 1, String::new()),
+            };
+            let head = format!("HTTP/1.1 207 Multi-Status\r\nConnection: close\r\nContent-Length: {length}\r\n\r\n");
+            let _ = socket.write_all(head.as_bytes()).await;
+            let _ = socket.write_all(body.as_bytes()).await;
+        }
+    });
+    format!("http://{addr}/cal/")
+}
+
+fn local_client() -> DavClient {
+    DavClient::new("u", Credentials::Password("p".into()), vec!["127.0.0.1".into()]).unwrap()
+}
+
+/// The hrefs a multiget asks for.
+fn asked(request: &str) -> Vec<&str> {
+    request.split("<d:href>").skip(1).filter_map(|rest| rest.split("</d:href>").next()).collect()
+}
+
+/// An answer with an event and a card for every name asked for.
+fn items(names: &[&str]) -> String {
+    let rows: String = names
+        .iter()
+        .map(|name| {
+            format!(
+                "<d:response><d:href>{name}</d:href><d:propstat><d:prop><d:getetag>\"1\"</d:getetag>\
+                 <c:calendar-data>BEGIN:VCALENDAR&#10;END:VCALENDAR</c:calendar-data>\
+                 <card:address-data>BEGIN:VCARD&#10;FN:Ann&#10;END:VCARD</card:address-data></d:prop>\
+                 <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+            )
+        })
+        .collect();
+    format!(r#"<d:multistatus xmlns:d="DAV:" xmlns:c="{CALDAV}" xmlns:card="{CARDDAV}">{rows}</d:multistatus>"#)
+}
+
+/// Review 23 Dec 2026 (CAL-3): a server says "404 Not Found" for an item it listed but
+/// cannot give. That refused the whole answer: the calendar, or all contacts, for ever.
+#[tokio::test]
+async fn an_item_that_is_not_there_does_not_stop_the_others() {
+    let base = serve(|request| {
+        let gone = "<d:response><d:href>/cal/gone</d:href><d:status>HTTP/1.1 404 Not Found</d:status></d:response>";
+        assert!(request.contains("/cal/gone"));
+        Some(items(&["/cal/good"]).replace("</d:multistatus>", &format!("{gone}</d:multistatus>")))
+    })
+    .await;
+    let urls = [format!("{base}good"), format!("{base}gone")];
+    for got in [local_client().fetch_events(&base, &urls).await, local_client().fetch_cards(&base, &urls).await] {
+        let got = got.unwrap();
+        assert_eq!(got.len(), 1);
+        assert!(got[0].url.ends_with("good") && got[0].ics.is_some());
+    }
+}
+
+/// In a list of everything, and for any other status, an answer like that still says
+/// that the list is not whole.
+#[test]
+fn a_status_of_its_own_still_refuses_a_listing() {
+    let xml = |status: &str| {
+        format!(
+            r#"<multistatus xmlns="DAV:"><response><href>a.ics</href><status>{status}</status></response></multistatus>"#
+        )
+    };
+    let missing = xml("HTTP/1.1 404 Not Found");
+    assert!(calendar_objects(&missing, &base()).is_err(), "a listing of all events");
+    let urls = [base().join("a.ics").unwrap().to_string()];
+    assert!(card_objects(&missing, &base(), &urls).unwrap().is_empty());
+    for status in ["HTTP/1.1 403 Forbidden", "HTTP/1.1 500 Error", "HTTP/1.1 507 Insufficient Storage"] {
+        assert!(card_objects(&xml(status), &base(), &urls).is_err(), "{status}");
+    }
+}
+
+/// Review 23 Dec 2026 (CAL-4): a batch of 50 big items was over the size limit, every
+/// time. It is asked for in smaller parts, and one item too big by itself is left out.
+#[tokio::test]
+async fn a_batch_that_is_too_big_is_asked_for_in_parts() {
+    let base = serve(|request| {
+        let names = asked(request);
+        // Three at a time are too much, and so is the huge one by itself.
+        (names.len() < 3 && !names.contains(&"/cal/huge")).then(|| items(&names))
+    })
+    .await;
+    let urls: Vec<String> = ["a", "b", "c", "huge", "d", "e"].iter().map(|n| format!("{base}{n}")).collect();
+    for got in [local_client().fetch_events(&base, &urls).await, local_client().fetch_cards(&base, &urls).await] {
+        let names: Vec<String> = got.unwrap().iter().map(|o| last_segment(&o.url)).collect();
+        assert_eq!(names, ["a", "b", "c", "d", "e"]);
+    }
+}

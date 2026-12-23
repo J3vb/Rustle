@@ -6,6 +6,7 @@ mod ics;
 mod invite;
 mod recur;
 mod write;
+mod zones;
 
 pub use answer::{invite_to_store, organizer_of, with_my_answer};
 pub use ics::{
