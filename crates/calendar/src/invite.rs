@@ -4,8 +4,9 @@
 use chrono::{DateTime, Utc};
 
 use crate::ics::{EventTime, PartStat, Person, VEvent, method, parse_events};
-use crate::recur::{known_zone, resolve_local_in_zone};
+use crate::recur::resolve_local_in_zone;
 use crate::write::{escape, fold};
+use crate::zones::known_zone;
 
 /// What the sender wants done with the event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

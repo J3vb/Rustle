@@ -725,3 +725,31 @@ fn a_stopped_undo_send_says_the_outbox_needs_attention(cx: &mut TestAppContext) 
     });
     assert!(cx.debug_bounds("undo-send").is_none());
 }
+
+/// A big address book takes tens of milliseconds to search: not between two keys.
+#[gpui::test]
+fn address_suggestions_are_looked_up_off_the_ui_thread(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_keystrokes("ctrl-n");
+    let compose = compose_of(&view, cx).unwrap();
+    cx.update(|_, cx| compose.update(cx, |c, cx| c.set_to_for_test("an", cx)));
+    assert!(compose.read_with(cx, |c, _| c.suggestions.is_empty()), "not looked up while typing");
+    cx.run_until_parked();
+    assert_eq!(compose.read_with(cx, |c, _| c.suggestions.len()), 1);
+}
+
+/// Keys typed faster than the lookup still act on the suggestions for what was typed.
+#[gpui::test]
+fn tab_and_escape_right_after_typing_still_meet_the_suggestions(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_keystrokes("ctrl-n");
+    let compose = compose_of(&view, cx).unwrap();
+    cx.update(|_, cx| compose.update(cx, |c, cx| c.set_to_for_test("an", cx)));
+    cx.simulate_keystrokes("escape");
+    assert_eq!(compose_of(&view, cx), Some(compose.clone()), "Esc closed the list, not the message");
+    assert!(compose.read_with(cx, |c, _| c.suggestions.is_empty()), "the late answer does not bring it back");
+
+    cx.update(|_, cx| compose.update(cx, |c, cx| c.set_to_for_test("anna", cx)));
+    cx.simulate_keystrokes("tab");
+    assert_eq!(compose.read_with(cx, |c, cx| c.fields(cx).0), "Anna <anna@example.be>, ");
+}

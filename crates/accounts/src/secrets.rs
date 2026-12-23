@@ -8,6 +8,7 @@ use rustle_domain::AccountId;
 use tracing::debug;
 
 use crate::AccountsError;
+use crate::long_secret::{self, Entries};
 
 const SERVICE: &str = "rustle";
 
@@ -30,7 +31,7 @@ fn normalize_home_path(raw: &str, windows: bool) -> String {
     s
 }
 
-fn fnv1a_64(bytes: &[u8]) -> u64 {
+pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf29ce484222325;
     for b in bytes {
         hash ^= u64::from(*b);
@@ -114,60 +115,68 @@ pub trait SecretStore: Send + Sync {
 pub struct KeyringSecrets;
 
 impl KeyringSecrets {
-    fn entry_in(service: &str, account: AccountId, kind: SecretKind) -> Result<keyring::Entry, AccountsError> {
-        keyring::Entry::new(service, &entry_name(account, kind)).map_err(|e| AccountsError::Secret(e.to_string()))
-    }
-
-    fn entry(account: AccountId, kind: SecretKind) -> Result<keyring::Entry, AccountsError> {
-        Self::entry_in(&service_name(), account, kind)
+    fn profile() -> ServiceSecrets {
+        ServiceSecrets(service_name())
     }
 }
 
+/// The entries of one keyring service.
 struct ServiceSecrets(String);
 
-impl SecretStore for ServiceSecrets {
-    fn get(&self, account: AccountId, kind: SecretKind) -> Result<Option<String>, AccountsError> {
-        match KeyringSecrets::entry_in(&self.0, account, kind)?.get_password() {
+impl ServiceSecrets {
+    fn entry(&self, name: &str) -> Result<keyring::Entry, AccountsError> {
+        keyring::Entry::new(&self.0, name).map_err(|e| AccountsError::Secret(e.to_string()))
+    }
+}
+
+impl Entries for ServiceSecrets {
+    fn read(&self, name: &str) -> Result<Option<String>, AccountsError> {
+        match self.entry(name)?.get_password() {
             Ok(v) => Ok(Some(v)),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(e) => Err(AccountsError::Secret(e.to_string())),
         }
     }
 
-    fn set(&self, account: AccountId, kind: SecretKind, value: &str) -> Result<(), AccountsError> {
-        KeyringSecrets::entry_in(&self.0, account, kind)?
-            .set_password(value)
-            .map_err(|e| AccountsError::Secret(e.to_string()))
+    fn write(&self, name: &str, value: &str) -> Result<(), AccountsError> {
+        self.entry(name)?.set_password(value).map_err(|e| AccountsError::Secret(e.to_string()))
     }
 
-    fn delete(&self, account: AccountId, kind: SecretKind) -> Result<(), AccountsError> {
-        match KeyringSecrets::entry_in(&self.0, account, kind)?.delete_credential() {
+    fn remove(&self, name: &str) -> Result<(), AccountsError> {
+        match self.entry(name)?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(e) => Err(AccountsError::Secret(e.to_string())),
         }
+    }
+}
+
+impl SecretStore for ServiceSecrets {
+    fn get(&self, account: AccountId, kind: SecretKind) -> Result<Option<String>, AccountsError> {
+        long_secret::get(self, &entry_name(account, kind))
+    }
+
+    fn set(&self, account: AccountId, kind: SecretKind, value: &str) -> Result<(), AccountsError> {
+        long_secret::set(self, &entry_name(account, kind), value)
+    }
+
+    fn delete(&self, account: AccountId, kind: SecretKind) -> Result<(), AccountsError> {
+        long_secret::remove(self, &entry_name(account, kind))
     }
 }
 
 impl SecretStore for KeyringSecrets {
     fn get(&self, account: AccountId, kind: SecretKind) -> Result<Option<String>, AccountsError> {
-        match Self::entry(account, kind)?.get_password() {
-            Ok(v) => Ok(Some(v)),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(AccountsError::Secret(e.to_string())),
-        }
+        Self::profile().get(account, kind)
     }
 
     fn set(&self, account: AccountId, kind: SecretKind, value: &str) -> Result<(), AccountsError> {
-        Self::entry(account, kind)?.set_password(value).map_err(|e| AccountsError::Secret(e.to_string()))?;
+        Self::profile().set(account, kind, value)?;
         debug!(%account, kind = kind.as_str(), "secret saved");
         Ok(())
     }
 
     fn delete(&self, account: AccountId, kind: SecretKind) -> Result<(), AccountsError> {
-        match Self::entry(account, kind)?.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(e) => Err(AccountsError::Secret(e.to_string())),
-        }
+        Self::profile().delete(account, kind)
     }
 }
 
@@ -459,22 +468,46 @@ impl rustle_storage::KeySlot for KeyringKeySlot {
 /// In-memory store for tests and the demo mode.
 #[derive(Default)]
 pub struct MemorySecrets {
-    map: Mutex<HashMap<(AccountId, SecretKind), String>>,
+    entries: Mutex<HashMap<String, String>>,
+}
+
+impl MemorySecrets {
+    fn entries(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
+        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Entries for MemorySecrets {
+    fn read(&self, name: &str) -> Result<Option<String>, AccountsError> {
+        Ok(self.entries().get(name).cloned())
+    }
+
+    fn write(&self, name: &str, value: &str) -> Result<(), AccountsError> {
+        // As strict as Windows Credential Manager: 2560 bytes of UTF-16 in one entry.
+        if value.encode_utf16().count() * 2 > 2560 {
+            return Err(AccountsError::Secret("too long for one entry".into()));
+        }
+        self.entries().insert(name.to_owned(), value.to_owned());
+        Ok(())
+    }
+
+    fn remove(&self, name: &str) -> Result<(), AccountsError> {
+        self.entries().remove(name);
+        Ok(())
+    }
 }
 
 impl SecretStore for MemorySecrets {
     fn get(&self, account: AccountId, kind: SecretKind) -> Result<Option<String>, AccountsError> {
-        Ok(self.map.lock().unwrap_or_else(PoisonError::into_inner).get(&(account, kind)).cloned())
+        long_secret::get(self, &entry_name(account, kind))
     }
 
     fn set(&self, account: AccountId, kind: SecretKind, value: &str) -> Result<(), AccountsError> {
-        self.map.lock().unwrap_or_else(PoisonError::into_inner).insert((account, kind), value.to_string());
-        Ok(())
+        long_secret::set(self, &entry_name(account, kind), value)
     }
 
     fn delete(&self, account: AccountId, kind: SecretKind) -> Result<(), AccountsError> {
-        self.map.lock().unwrap_or_else(PoisonError::into_inner).remove(&(account, kind));
-        Ok(())
+        long_secret::remove(self, &entry_name(account, kind))
     }
 }
 
@@ -494,6 +527,15 @@ mod tests {
         assert_eq!(s.get(a, SecretKind::RefreshToken).unwrap(), None);
         s.delete_all(a).unwrap();
         assert_eq!(s.get(a, SecretKind::Password).unwrap(), None);
+    }
+
+    /// Windows takes 1280 characters in one entry; a Microsoft refresh token can be longer.
+    #[test]
+    fn a_long_sign_in_token_fits() {
+        let s = MemorySecrets::default();
+        let token = "M.C5".to_string() + &"x".repeat(3000);
+        s.set(AccountId(1), SecretKind::RefreshToken, &token).unwrap();
+        assert_eq!(s.get(AccountId(1), SecretKind::RefreshToken).unwrap(), Some(token));
     }
 
     #[test]

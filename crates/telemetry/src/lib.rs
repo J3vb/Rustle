@@ -91,12 +91,32 @@ fn mask_with_sep<'a>(text: &'a str, sep: &str) -> std::borrow::Cow<'a, str> {
     std::borrow::Cow::Owned(out)
 }
 
-/// Wraps where log lines go (the console, the log file) and masks the addresses in each line.
-/// Blank the words a mail server put in its own error (`info: Some("…")`): servers repeat
-/// folder names there. A leading code such as `[NONEXISTENT]` stays. Also finds the text
-/// after it was escaped for a quoted field or for JSON.
+/// Where a server's bytes start in an error text, and what follows the closing quote.
+/// The read buffer goes first: it holds mail, which can look like the other two.
+const SERVER_TEXT: [(&str, &str); 3] = [
+    // async-imap quotes everything it had read when it cannot read an answer.
+    (" during parsing of ", ""),
+    // The words of a refusal (`Some("…")`): servers repeat folder names there.
+    ("info: Some(", ")"),
+    ("information: Some(", ")"),
+];
+
+/// Blank what a mail server sent and an error repeats. A leading code such as
+/// `[NONEXISTENT]` stays. Also finds the text after it was escaped for a quoted field
+/// or for JSON.
 pub fn mask_server_text(text: &str) -> std::borrow::Cow<'_, str> {
-    const START: &str = "info: Some(";
+    let mut out = cut_byte_list(text);
+    for (start, follows) in SERVER_TEXT {
+        if let std::borrow::Cow::Owned(cut) = cut_quoted(&out, start, follows) {
+            out = std::borrow::Cow::Owned(cut);
+        }
+    }
+    out
+}
+
+/// The same bytes written as numbers (`input: [42, 32, …]`).
+fn cut_byte_list(text: &str) -> std::borrow::Cow<'_, str> {
+    const START: &str = "input: [";
     if !text.contains(START) {
         return std::borrow::Cow::Borrowed(text);
     }
@@ -104,6 +124,25 @@ pub fn mask_server_text(text: &str) -> std::borrow::Cow<'_, str> {
     let mut rest = text;
     while let Some(at) = rest.find(START) {
         let (before, after) = rest.split_at(at + START.len());
+        out.push_str(before);
+        rest = after.trim_start_matches(|c: char| c.is_ascii_digit() || c == ',' || c == ' ');
+        if rest.len() < after.len() {
+            out.push_str("[removed]");
+        }
+    }
+    out.push_str(rest);
+    std::borrow::Cow::Owned(out)
+}
+
+/// Blank the quoted text after each `start`, whose closing quote is followed by `follows`.
+fn cut_quoted<'a>(text: &'a str, start: &str, follows: &str) -> std::borrow::Cow<'a, str> {
+    if !text.contains(start) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(start) {
+        let (before, after) = rest.split_at(at + start.len());
         out.push_str(before);
         let slashes = after.len() - after.trim_start_matches('\\').len();
         let Some(said) = after[slashes..].strip_prefix('"') else {
@@ -122,7 +161,7 @@ pub fn mask_server_text(text: &str) -> std::borrow::Cow<'_, str> {
         // backslashes of the text itself. Without one (a cut line) everything goes.
         let closes = |i: usize| {
             let run = said[..i].len() - said[..i].trim_end_matches('\\').len();
-            run % (2 * (slashes + 1)) == slashes && said[i + 1..].starts_with(')')
+            run % (2 * (slashes + 1)) == slashes && said[i + 1..].starts_with(follows)
         };
         match said.match_indices('"').map(|(i, _)| i).find(|i| closes(*i)) {
             Some(end) => rest = &said[end - slashes..],
@@ -141,6 +180,7 @@ fn mask(text: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// Wraps where log lines go (the console, the log file) and masks each line.
 #[derive(Clone)]
 pub struct Masked<M>(pub M);
 
@@ -734,6 +774,48 @@ mod tests {
         assert_eq!(kept, r#"NO: code: None, info: Some("[TRYCREATE] [removed]") (attempt 2)"#);
         let cut = mask_server_text(r#"code: None, info: Some("Secret Pl"#);
         assert_eq!(cut, r#"code: None, info: Some("[removed]"#);
+    }
+
+    /// SEC-1: select and examine word a refusal as `information: Some(..)`.
+    #[test]
+    fn a_refused_folder_command_keeps_the_servers_words_out() {
+        let said = Some("Mailbox 'Secret Plans' not found");
+        let error = format!("IMAP: no response: outcome: Outcome {{ code: None, information: {said:?} }}");
+        for line in [error.clone(), format!("error={error:?} folder=1")] {
+            let masked = mask_server_text(&line);
+            assert!(!masked.contains("Secret") && !masked.contains("Plans"), "{masked}");
+            assert!(masked.contains("information: Some(") && masked.contains("[removed]"), "{masked}");
+        }
+    }
+
+    /// SEC-1: log files written by 0.4.0 hold async-imap's whole read buffer, as text and
+    /// as numbers. The support bundle must not take either along.
+    #[test]
+    fn an_old_line_with_the_whole_read_buffer_is_cut() {
+        let buffer = "* 1 FETCH (UID 1 ENVELOPE (\"Salary talk\" ((\"Jan Peeters\" NIL)) \\ info: Some(\"x) oops\r\n";
+        let numbers = format!("{:?}", buffer.as_bytes());
+        let error =
+            format!("IMAP: io: Error(Error {{ input: {numbers}, code: TakeWhile1 }}) during parsing of {buffer:?}");
+        let private = |text: &str| ["Salary", "Peeters", "83, 97, 108"].iter().any(|p| text.contains(p));
+        // As on screen, as a quoted field, inside a JSON log line, and quoted twice there.
+        let quoted = format!("error={error:?} account=1");
+        let json = format!("{{\"error\":{error:?},\"account\":1}}");
+        let twice = format!("{{\"fields\":{quoted:?},\"account\":1}}");
+        for line in [error.clone(), quoted, json, twice] {
+            let masked = mask_server_text(&line);
+            assert!(private(&line) && !private(&masked), "{masked}");
+            assert!(masked.contains("code: TakeWhile1") && masked.contains("[removed]"), "{masked}");
+            if line.contains("account") {
+                assert!(masked.contains("account"), "what follows the error stays: {masked}");
+            }
+            let bundled = crate::scrub::Scrubber::new().scrub(&line);
+            assert!(!private(&bundled), "{bundled}");
+        }
+        // A line cut off in the numbers or in the text.
+        for cut in [&error[..error.find("83, 97").unwrap() + 20], &error[..error.find("Peeters").unwrap() + 9]] {
+            let masked = mask_server_text(cut);
+            assert!(!private(&masked), "{masked}");
+        }
     }
 
     /// The shape async-imap gives a refused command.

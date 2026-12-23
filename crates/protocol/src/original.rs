@@ -27,7 +27,7 @@ pub(crate) use embedded::{readable_cids, unusable_cids};
 use links::extract_links_from_dom;
 pub use links::{link_texts, normalized_link_key};
 pub(crate) use parts::safe_parts;
-pub(crate) use print_media::matches_media;
+pub(crate) use print_media::{matches_media, may_match_pc};
 
 /// Keep an image-only ticket. If it cannot be verified on paper, isolate the
 /// escaped alternative in its own part so sender styles cannot hide it.

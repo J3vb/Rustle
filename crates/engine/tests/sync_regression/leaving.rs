@@ -1,6 +1,8 @@
 //! Regression tests for mail on its way out: a sync must not add back what a move or delete took out.
 
 use super::*;
+use rustle_accounts::CredentialSource;
+use rustle_engine::{FlagChange, MailBackend};
 
 /// Inbox, Trash, two mails, synced; a pool that shares its leaving mail with `opts`.
 async fn two_mails() -> (Setup, Arc<rustle_engine::SessionPool>, SyncOptions) {
@@ -295,4 +297,158 @@ async fn a_move_from_the_old_generation_does_not_hide_a_reused_uid() {
     assert!(s.server.uids("Work").is_empty());
     assert_eq!(subjects(&s), ["Next", "Replacement"]);
     assert_eq!(s.store.older_on_server(s.inbox().id).unwrap(), 0);
+}
+
+// Review 23 Dec 2026 (ES-1): "Empty" Trash or Junk, and deleting a folder for good, also
+// destroyed mail that a move was taking out but had not yet sent to the server.
+
+/// One mail in `from`, synced; a pool that shares its leaving mail with `opts`.
+async fn one_mail_in(from: &str) -> (Setup, Arc<rustle_engine::SessionPool>, SyncOptions, rustle_domain::MessageId) {
+    let s = setup();
+    s.server.add_folder("Archive", Some(FolderRole::Archive));
+    s.server.add_folder("Junk", Some(FolderRole::Junk));
+    s.server.add_folder("Trash", Some(FolderRole::Trash));
+    s.server.add_folder("Work", None);
+    s.server.deliver(from, "Keep me", "shop@example.org", 100);
+    let opts = SyncOptions::default();
+    s.sync_with(&opts).await;
+    let pool = Arc::new(s.pool().with_leaving(opts.leaving.clone()));
+    let id = s.store.visible_mail_ids(folder_id(&s, from)).unwrap()[0].1;
+    (s, pool, opts, id)
+}
+
+async fn a_moment() {
+    tokio::time::sleep(Duration::from_millis(20)).await;
+}
+
+/// Opening a mail marks it read, and the move right after it waits for that to be sent.
+/// `after_move` runs in that wait.
+async fn move_behind_a_read_mark<T>(
+    s: &Setup,
+    pool: &Arc<rustle_engine::SessionPool>,
+    id: rustle_domain::MessageId,
+    to: &str,
+    after_move: impl Future<Output = T>,
+) -> (Result<rustle_domain::AccountId, rustle_engine::EngineError>, T) {
+    s.server.slow_open(Some(Duration::from_millis(300)));
+    let read = pool.start_flags(id, FlagChange { seen: Some(true), ..Default::default() });
+    let read = tokio::spawn({
+        let pool = pool.clone();
+        async move { pool.send_flags(read).await }
+    });
+    a_moment().await;
+    let (pool, to) = (pool.clone(), folder_id(s, to));
+    let moving = tokio::spawn(async move { pool.move_messages(&[id], to).await });
+    a_moment().await;
+    let other = after_move.await;
+    let moved = moving.await.unwrap();
+    read.await.unwrap().unwrap();
+    (moved, other)
+}
+
+/// "Not junk", then "Empty" Junk while a timed sync of the Inbox is running: the move to
+/// the Inbox waits for that sync, and Empty came first.
+#[tokio::test(start_paused = true)]
+async fn emptying_junk_keeps_the_mail_marked_not_junk_that_waits_for_an_inbox_sync() {
+    let (s, pool, opts, id) = one_mail_in("Junk").await;
+    let (inbox, junk) = (s.inbox().id, folder_id(&s, "Junk"));
+    let creds = s.creds.credentials(&s.account).await.unwrap();
+    let mut watch = s.server.connect(&s.account, &creds).await.unwrap();
+    s.server.slow_open(Some(Duration::from_millis(1000)));
+    let sync = tokio::spawn({
+        let (store, opts) = (s.store.clone(), opts.clone());
+        async move { rustle_engine::sync::sync_folders_on(&store, watch.as_mut(), &[inbox], &opts).await }
+    });
+    a_moment().await;
+    s.server.slow_open(Some(Duration::from_millis(100)));
+    a_moment().await;
+    let moving = tokio::spawn({
+        let pool = pool.clone();
+        async move { pool.move_messages(&[id], inbox).await }
+    });
+    a_moment().await;
+    let (_, deleted) = pool.empty_folder(junk).await.unwrap();
+    moving.await.unwrap().unwrap();
+    sync.await.unwrap().unwrap();
+    assert_eq!(deleted, 0, "the mail being moved is not counted as deleted");
+    assert_eq!(s.server.uids("INBOX").len(), 1, "the mail marked Not junk is kept");
+    assert!(s.server.uids("Junk").is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn emptying_trash_keeps_the_mail_of_a_move_that_waits_for_a_read_mark() {
+    let (s, pool, _opts, id) = one_mail_in("Trash").await;
+    s.server.deliver("Trash", "Junk mail", "spam@example.org", 200);
+    let trash = folder_id(&s, "Trash");
+    let (moved, emptied) = move_behind_a_read_mark(&s, &pool, id, "Archive", pool.empty_folder(trash)).await;
+    moved.unwrap();
+    assert_eq!(emptied.unwrap().1, 1, "only the mail that stays in Trash");
+    assert_eq!(s.server.uids("Archive").len(), 1, "the moved mail is kept");
+    assert!(s.server.uids("Trash").is_empty());
+}
+
+/// The move Empty left alone can still fail. The mail then stays in Trash, also in the list.
+#[tokio::test(start_paused = true)]
+async fn mail_of_a_move_that_failed_during_empty_trash_stays_in_trash() {
+    let (s, pool, _opts, id) = one_mail_in("Trash").await;
+    let trash = folder_id(&s, "Trash");
+    s.server.refuse_moves_from("Trash");
+    let (moved, emptied) = move_behind_a_read_mark(&s, &pool, id, "Archive", pool.empty_folder(trash)).await;
+    moved.unwrap_err();
+    emptied.unwrap();
+    assert_eq!(s.server.uids("Trash").len(), 1);
+    assert_eq!(s.store.visible_mail_ids(trash).unwrap().len(), 1, "still in the list");
+}
+
+/// Without a Trash folder, deleting a folder deletes its mail for good. A move out of it
+/// that still waits goes first.
+#[tokio::test(start_paused = true)]
+async fn deleting_a_folder_for_good_keeps_the_mail_being_moved_out_of_it() {
+    let s = setup();
+    s.server.add_folder("Archive", Some(FolderRole::Archive));
+    s.server.add_folder("Work", None);
+    s.server.deliver("Work", "Keep me", "shop@example.org", 100);
+    s.sync().await;
+    let pool = Arc::new(s.pool());
+    let work = folder_id(&s, "Work");
+    let id = s.store.visible_mail_ids(work).unwrap()[0].1;
+    let delete = pool.delete_folder_confirmed(work, true);
+    let (moved, deleted) = move_behind_a_read_mark(&s, &pool, id, "Archive", delete).await;
+    moved.unwrap();
+    assert_eq!(s.server.uids("Archive").len(), 1, "the moved mail is kept");
+    deleted.unwrap();
+    assert!(!s.server.has_folder("Work"));
+}
+
+/// A move asked for while the folder delete waits for a connection: the folder is kept,
+/// rather than deleting that mail with it.
+#[tokio::test(start_paused = true)]
+async fn a_folder_is_not_deleted_while_a_move_out_of_it_waits_behind_the_delete() {
+    let s = setup();
+    s.server.add_folder("Archive", Some(FolderRole::Archive));
+    s.server.add_folder("Work", None);
+    s.server.deliver("Work", "Keep me", "shop@example.org", 100);
+    s.server.deliver("INBOX", "Other", "shop@example.org", 100);
+    s.sync().await;
+    let pool = Arc::new(s.pool());
+    let (work, archive) = (folder_id(&s, "Work"), folder_id(&s, "Archive"));
+    let id = s.store.visible_mail_ids(work).unwrap()[0].1;
+    let other = s.first_inbox_message().id;
+    s.server.slow_open(Some(Duration::from_millis(300)));
+    // A download keeps one connection busy, so the delete (which needs both) waits.
+    let busy = tokio::spawn({
+        let pool = pool.clone();
+        async move { pool.fetch_body(other).await }
+    });
+    a_moment().await;
+    let deleting = tokio::spawn({
+        let pool = pool.clone();
+        async move { pool.delete_folder_confirmed(work, true).await }
+    });
+    a_moment().await;
+    let moved = pool.move_messages(&[id], archive).await;
+    busy.await.unwrap().unwrap();
+    deleting.await.unwrap().unwrap_err();
+    moved.unwrap();
+    assert_eq!(s.server.uids("Archive").len(), 1);
 }

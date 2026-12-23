@@ -15,6 +15,7 @@ use crate::account_form::button;
 use crate::calendar_state::DayEvent;
 use crate::event_draft::{FormValues, REMINDER_CHOICES, now_in, reminder_label};
 use crate::input::{Changed, TextInput};
+use crate::tab_inside::tab_inside;
 use crate::textarea::TextArea;
 use crate::theme::{Theme, scaled};
 
@@ -325,11 +326,11 @@ impl EventForm {
     }
 
     fn focus_next(&mut self, _: &FocusNext, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus_next(cx);
+        tab_inside(&self.focus, true, window, cx);
     }
 
     fn focus_prev(&mut self, _: &FocusPrev, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus_prev(cx);
+        tab_inside(&self.focus, false, window, cx);
     }
 
     fn render_times(&self, cx: &mut Context<Self>) -> impl IntoElement {

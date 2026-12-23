@@ -308,3 +308,19 @@ fn the_contacts_filter_follows_local_additions_and_deletions_before_sync(cx: &mu
     cx.run_until_parked();
     assert!(view.read_with(cx, |v, _| v.state.messages.is_empty()));
 }
+
+/// "Quit Rustle" in the tray with a contact half typed: the window must come forward, or
+/// nothing seems to happen (review 23 Dec 2026, WIN-3).
+#[gpui::test]
+fn a_quit_held_by_a_half_typed_contact_brings_the_window_forward(cx: &mut TestAppContext) {
+    let (view, _store, _rec, cx) = open_contacts(cx);
+    click(cx, "contacts-new");
+    cx.simulate_input("Dirk Smet");
+    // Hidden or behind another program.
+    cx.deactivate_window();
+    assert!(!cx.update(|window, _| window.is_window_active()));
+    view.update(cx, |v, cx| v.quit_app(cx));
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| assert!(!v.has_quit, "the typed contact is not lost"));
+    assert!(cx.update(|window, _| window.is_window_active()), "the window that says why is on screen");
+}

@@ -40,6 +40,11 @@ pub(crate) async fn error_text(mut resp: Response) -> String {
     String::from_utf8_lossy(&data).into_owned()
 }
 
+/// Whether an answer was refused for being over `MAX_ANSWER`.
+pub(crate) fn is_too_big(e: &ProtocolError) -> bool {
+    matches!((e, too_big(MAX_ANSWER)), (ProtocolError::Http(a), ProtocolError::Http(b)) if *a == b)
+}
+
 fn too_big(max: usize) -> ProtocolError {
     ProtocolError::Http(format!("the server's answer is bigger than {} MB", max / (1024 * 1024)))
 }

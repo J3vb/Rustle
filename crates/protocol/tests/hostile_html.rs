@@ -238,7 +238,10 @@ fn pictures_that_are_not_there_do_not_go_over_the_attachments_each_time() {
             )
         })
         .collect();
-    let pictures: String = (0..80_000).map(|n| format!("<img src='cid:no{n}'>")).collect();
+    // Few enough that reading the HTML stays far inside its time limit on a slow machine:
+    // cut by the clock, search and the reader can end at different places (CI, 22 Dec 2026).
+    // 10,000 times over 20 attachments still takes many minutes the old way.
+    let pictures: String = (0..10_000).map(|n| format!("<img src='cid:no{n}'>")).collect();
     let raw = format!(
         "From: a@example.org\r\nTo: b@example.org\r\nSubject: x\r\nMIME-Version: 1.0\r\n\
          Content-Type: multipart/related; boundary=\"b1\"\r\n\r\n\
@@ -285,4 +288,88 @@ fn styles_for_paper_or_a_phone_hide_nothing_in_the_text() {
                 <p class=a>on screen</p><p class=b>on a PC</p><p class=c>three</p><p class=d>four</p>";
     let text = opened(mail(html)).body.text;
     assert_eq!(text.split_whitespace().collect::<Vec<_>>().join(" "), "on screen on a PC");
+}
+
+// The mails below come from the review of 23 Dec 2026.
+
+#[test]
+fn brackets_in_a_style_sheet_stay_quick() {
+    // Every `(` read ahead to the `)` at the end, and each `]` started that over: 89 s for
+    // 976 KB. `:not` read ahead the same way.
+    for unit in ["(]", ":not(]"] {
+        let html = format!("<style>{}){{}}</style><p>hi</p>", unit.repeat(1_000_000 / unit.len()));
+        // Not `opened`: a slow machine may cut so much text by the clock in one reading only.
+        let start = Instant::now();
+        let opened = open_mail(&two_parts(&html, "<p>second</p>"), 0);
+        assert!(start.elapsed() < QUICK, "{unit}: took {:?}", start.elapsed());
+        assert!(page_of(&opened).contains("second"), "{unit}");
+        let (page, _) = safe_page(&html);
+        let start = Instant::now();
+        print_page("x", &[], Some(&page), "");
+        assert!(start.elapsed() < QUICK, "{unit}: print took {:?}", start.elapsed());
+    }
+}
+
+#[test]
+fn many_references_stay_quick_and_are_bounded() {
+    // Each id was looked up in the list of all earlier ones, on every open and in every sync.
+    let refs: String = (0..40_000).map(|i| format!("<{i:07}@x.example>\r\n ")).collect();
+    let raw = format!("Message-ID: <m@x>\r\nReferences: {refs}<0000000@x.example> <last@x>\r\n\r\nhi");
+    let start = Instant::now();
+    let headers = rustle_protocol::headers::parse(raw.as_bytes());
+    assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
+    assert_eq!(headers.references.len(), 1_000, "a thread needs no more");
+    assert_eq!(headers.references[0], "<0000000@x.example>", "where the thread started");
+    assert_eq!(headers.references[999], "<last@x>", "what is answered");
+}
+
+#[test]
+fn deep_quotes_and_lists_do_not_multiply_the_text() {
+    // Every level put its marks in front of every line: 982 KB of mail made 129 MB of text.
+    for (open, close) in [
+        ("<blockquote>", "</blockquote>"),
+        ("<ul><li>", "</li></ul>"),
+        ("<ol start=999999999999><li>", "</li></ol>"),
+        ("<dl><dd>", "</dd></dl>"),
+        ("<blockquote><h6>", "</h6></blockquote>"),
+    ] {
+        let html = format!("{}<pre>{}</pre>{}", open.repeat(120), "a\n".repeat(20_000), close.repeat(120));
+        let text = opened(mail(&html)).body.text;
+        assert!(text.len() < 2 * 1024 * 1024, "{open}: {} KB of text", text.len() / 1024);
+        assert_eq!(text.matches('a').count(), 20_000, "{open}: every line is still there");
+    }
+}
+
+#[test]
+fn a_quote_a_few_levels_deep_keeps_all_its_marks() {
+    let html = format!("{}<p>deep</p>", "<blockquote>".repeat(12));
+    assert_eq!(opened(mail(&html)).body.text, format!("{} deep", ">".repeat(12)));
+}
+
+#[test]
+fn a_mail_of_millions_of_lines_is_cut_with_a_note() {
+    // 8.8 MB of short lines took 1.4 GB: nothing limited the lines of plain text.
+    let lines = "a\r\n".repeat(300_000);
+    let plain = format!("From: a@example.org\r\nSubject: x\r\n\r\n{lines}").into_bytes();
+    let parts = format!(
+        "Content-Type: multipart/mixed; boundary=b1\r\n\r\n\
+         --b1\r\nContent-Type: text/plain\r\n\r\n{half}\r\n--b1\r\nContent-Type: text/plain\r\n\r\n{half}\r\n--b1--\r\n",
+        half = "a\r\n".repeat(150_000)
+    )
+    .into_bytes();
+    let cut_with_a_note = |kind: &str, lines: &[rustle_domain::BodyLine]| {
+        assert!(lines.len() <= 200_001, "{kind}: {} lines", lines.len());
+        assert!(lines.last().expect("lines").text().contains(CUT), "{kind}: the mail says it was cut");
+    };
+    for (kind, raw) in [("plain", plain), ("two parts", parts)] {
+        let body = opened(raw).body;
+        cut_with_a_note(kind, &body.lines);
+        assert!(body.lines.len() > 199_000, "{kind}: {} lines", body.lines.len());
+    }
+    // Reading this much HTML is also limited by the clock, so a slow machine cuts earlier.
+    let preformatted = mail(&format!("<pre>{lines}</pre><p>after</p>"));
+    let styled = mail(&format!("<div style='white-space:pre'>{lines}</div>"));
+    for (kind, raw) in [("pre", preformatted), ("styled", styled)] {
+        cut_with_a_note(kind, &open_mail(&raw, 0).body.lines);
+    }
 }

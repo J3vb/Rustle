@@ -32,6 +32,9 @@ pub(super) struct SearchPanel {
     /// The search round whose suggestions must not show: the keyboard left the box
     /// (a click on a mail) before they came.
     pub(super) quiet_round: u64,
+    /// Text put in the box by a click (a saved search, a chip): nobody is typing it, so
+    /// it gets no suggestions.
+    pub(super) quiet_text: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -12,6 +12,7 @@ use rustle_engine::Command;
 
 use crate::account_colour::AccountColour;
 use crate::input::{Changed, TextInput};
+use crate::tab_inside::tab_inside;
 use crate::textarea::TextArea;
 use crate::theme::{Theme, scaled};
 
@@ -511,11 +512,11 @@ impl AccountForm {
     }
 
     fn focus_next(&mut self, _: &FocusNext, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus_next(cx);
+        tab_inside(&self.focus, true, window, cx);
     }
 
     fn focus_prev(&mut self, _: &FocusPrev, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus_prev(cx);
+        tab_inside(&self.focus, false, window, cx);
     }
 
     fn busy_text(&self) -> &'static str {

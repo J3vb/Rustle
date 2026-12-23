@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use reqwest::{Method, StatusCode, header};
 use rustle_accounts::Credentials;
-use tracing::{debug, instrument};
+use tracing::{debug, instrument, warn};
 use url::Url;
 
 use crate::ProtocolError;
@@ -38,6 +38,9 @@ pub struct DavObject {
     pub etag: String,
     pub ics: Option<String>,
 }
+
+/// Reads one multiget answer: its text, its address and the items asked for.
+type ReadBatch = fn(&str, &Url, &[String]) -> Result<Vec<DavObject>, ProtocolError>;
 
 /// What a refused change means once reading the calendar worked.
 pub const READ_ONLY: &str = "this calendar is read-only: the server does not allow changes";
@@ -322,19 +325,44 @@ impl DavClient {
     /// Download these events (full URLs from `list_events`).
     #[instrument(skip_all, fields(count = urls.len()))]
     pub async fn fetch_events(&self, calendar: &str, urls: &[String]) -> Result<Vec<DavObject>, ProtocolError> {
-        let mut out = Vec::new();
-        for chunk in urls.chunks(MULTIGET_BATCH) {
-            let hrefs: String =
-                chunk.iter().map(|u| format!("<d:href>{}</d:href>", xml_escape(&href_from_url(u)))).collect();
-            let body = format!(
+        let body = |hrefs: &str| {
+            format!(
                 r#"<?xml version="1.0" encoding="utf-8"?>
 <c:calendar-multiget xmlns:d="DAV:" xmlns:c="{CALDAV}">
   <d:prop><d:getetag/><c:calendar-data/></d:prop>
   {hrefs}
 </c:calendar-multiget>"#
-            );
-            let (base, text) = self.request("REPORT", calendar, 1, body).await?;
-            out.extend(calendar_objects(&text, &base)?);
+            )
+        };
+        self.multiget(calendar, urls, body, |text, base, _| fetched_events(text, base)).await
+    }
+
+    /// Ask for these items by name, a batch at a time. A batch whose answer is over the
+    /// size limit is asked for again in halves. One item too big by itself is not in the
+    /// result, and the callers treat it like any item that did not come.
+    async fn multiget(
+        &self,
+        collection: &str,
+        urls: &[String],
+        body: fn(&str) -> String,
+        read: ReadBatch,
+    ) -> Result<Vec<DavObject>, ProtocolError> {
+        let mut out = Vec::new();
+        // The next batch is at the end.
+        let mut waiting: Vec<&[String]> = urls.chunks(MULTIGET_BATCH).rev().collect();
+        while let Some(batch) = waiting.pop() {
+            let hrefs: String =
+                batch.iter().map(|u| format!("<d:href>{}</d:href>", xml_escape(&href_from_url(u)))).collect();
+            match self.request("REPORT", collection, 1, body(&hrefs)).await {
+                Ok((base, text)) => out.extend(read(&text, &base, batch)?),
+                Err(e) if !crate::answer::is_too_big(&e) => return Err(e),
+                Err(_) if batch.len() > 1 => {
+                    let (first, second) = batch.split_at(batch.len() / 2);
+                    debug!(count = batch.len(), "answer too big; asking in halves");
+                    waiting.extend([second, first]);
+                }
+                Err(e) => warn!(error = %e, "one item is too big to download; left out"),
+            }
         }
         Ok(out)
     }
@@ -375,21 +403,16 @@ impl DavClient {
     /// Download these cards; the vCard text comes in `DavObject::ics`.
     #[instrument(skip_all, fields(count = urls.len()))]
     pub async fn fetch_cards(&self, book: &str, urls: &[String]) -> Result<Vec<DavObject>, ProtocolError> {
-        let mut out = Vec::new();
-        for chunk in urls.chunks(MULTIGET_BATCH) {
-            let hrefs: String =
-                chunk.iter().map(|u| format!("<d:href>{}</d:href>", xml_escape(&href_from_url(u)))).collect();
-            let body = format!(
+        let body = |hrefs: &str| {
+            format!(
                 r#"<?xml version="1.0" encoding="utf-8"?>
 <card:addressbook-multiget xmlns:d="DAV:" xmlns:card="{CARDDAV}">
   <d:prop><d:getetag/><card:address-data/></d:prop>
   {hrefs}
 </card:addressbook-multiget>"#
-            );
-            let (base, text) = self.request("REPORT", book, 1, body).await?;
-            out.extend(card_objects(&text, &base, chunk)?);
-        }
-        Ok(out)
+            )
+        };
+        self.multiget(book, urls, body, card_objects).await
     }
 }
 
@@ -401,7 +424,7 @@ impl DavClient {
 fn card_objects(text: &str, base: &Url, requested: &[String]) -> Result<Vec<DavObject>, ProtocolError> {
     let mut out = Vec::with_capacity(requested.len());
     let mut waiting: std::collections::HashSet<_> = requested.iter().map(String::as_str).collect();
-    for r in parse_rows(text, base, Some(incomplete_book))? {
+    for r in parse_rows(text, base, Some(incomplete_book), Missing::LeftOut)? {
         if !waiting.remove(r.url.as_str()) {
             return Err(incomplete_book());
         }
@@ -476,7 +499,7 @@ fn collection_rows(
     base: &Url,
     incomplete: fn() -> ProtocolError,
 ) -> Result<Vec<DavResponse>, ProtocolError> {
-    let rows = parse_rows(xml, base, Some(incomplete))?;
+    let rows = parse_rows(xml, base, Some(incomplete), Missing::Refused)?;
     let mut seen = std::collections::HashSet::new();
     let mut found = false;
     for row in &rows {
@@ -545,9 +568,19 @@ fn supports_events(set: roxmltree::Node<'_, '_>) -> Result<bool, ProtocolError> 
     Ok(events)
 }
 
+/// Every event of a calendar, as listed: the answer has to be whole.
 fn calendar_objects(xml: &str, base: &Url) -> Result<Vec<DavObject>, ProtocolError> {
-    parse_rows(xml, base, Some(incomplete_calendar))?
-        .into_iter()
+    events_of(parse_rows(xml, base, Some(incomplete_calendar), Missing::Refused)?)
+}
+
+/// The events asked for by name (a multiget): one the server does not have is not in
+/// the result, and the caller keeps its last good copy.
+fn fetched_events(xml: &str, base: &Url) -> Result<Vec<DavObject>, ProtocolError> {
+    events_of(parse_rows(xml, base, Some(incomplete_calendar), Missing::LeftOut)?)
+}
+
+fn events_of(rows: Vec<DavResponse>) -> Result<Vec<DavObject>, ProtocolError> {
+    rows.into_iter()
         .map(|r| {
             let etag = r.etag.ok_or_else(incomplete_calendar)?;
             Ok(DavObject { etag, url: r.url, ics: r.calendar_data })
@@ -556,7 +589,24 @@ fn calendar_objects(xml: &str, base: &Url) -> Result<Vec<DavObject>, ProtocolErr
 }
 
 fn parse_multistatus(xml: &str, base: &Url) -> Result<Vec<DavResponse>, ProtocolError> {
-    parse_rows(xml, base, None)
+    parse_rows(xml, base, None, Missing::Refused)
+}
+
+/// What a `<response>` that only says "404 Not Found" means.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Missing {
+    /// In a listing: the answer is not whole.
+    Refused,
+    /// In a multiget: how the server says that it cannot give this one (RFC 4791 §7.9).
+    LeftOut,
+}
+
+/// A response with nothing but its address and one "not found".
+fn only_not_found(response: roxmltree::Node<'_, '_>) -> bool {
+    let children = |name| response.children().filter(move |c| c.has_tag_name((DAV, name)));
+    let mut statuses = children("status");
+    let code = statuses.next().and_then(|s| s.text()).and_then(|s| s.split_whitespace().nth(1));
+    code == Some("404") && statuses.next().is_none() && children("propstat").next().is_none()
 }
 
 /// During reconciliation a second href, status or property block can contradict
@@ -624,6 +674,7 @@ fn parse_rows(
     xml: &str,
     base: &Url,
     required: Option<fn() -> ProtocolError>,
+    missing: Missing,
 ) -> Result<Vec<DavResponse>, ProtocolError> {
     let strict = required.is_some();
     let incomplete = required.unwrap_or(incomplete_calendar);
@@ -657,7 +708,13 @@ fn parse_rows(
         }
         let value = dav_child(resp, "href", required)?.and_then(href_text);
         let href = value.as_deref().unwrap_or("").trim();
-        if strict && (href.is_empty() || base.join(href).is_err() || resp.children().any(|c| is(&c, DAV, "status"))) {
+        if strict && (href.is_empty() || base.join(href).is_err()) {
+            return Err(incomplete());
+        }
+        if strict && resp.children().any(|c| is(&c, DAV, "status")) {
+            if missing == Missing::LeftOut && only_not_found(resp) {
+                continue;
+            }
             return Err(incomplete());
         }
         let Some(url) = resolve(href) else {

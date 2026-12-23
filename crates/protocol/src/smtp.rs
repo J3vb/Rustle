@@ -13,7 +13,7 @@ use rustle_accounts::Credentials;
 use rustle_domain::{OutgoingAttachment, OutgoingDraft, Security, ServerConfig};
 use tracing::{info, instrument};
 
-use crate::{ProtocolError, headers};
+use crate::{ProtocolError, headers, server_words};
 
 pub use lettre::Message as OutgoingMessage;
 
@@ -361,14 +361,15 @@ fn delivery_limit(bytes: usize) -> std::time::Duration {
 }
 
 fn send_error(e: lettre::transport::smtp::Error, delivery_started: bool) -> ProtocolError {
+    let said = server_words::smtp(&e);
     if is_smtp_auth_error(&e) {
-        ProtocolError::Auth(e.to_string())
+        ProtocolError::Auth(said)
     } else if e.is_permanent() {
-        ProtocolError::Rejected(e.to_string())
+        ProtocolError::Rejected(said)
     } else if !delivery_started || e.is_transient() || e.is_client() {
-        ProtocolError::Smtp(e.to_string())
+        ProtocolError::Smtp(said)
     } else {
-        ProtocolError::SendUncertain(e.to_string())
+        ProtocolError::SendUncertain(said)
     }
 }
 
@@ -398,8 +399,8 @@ pub async fn check(server: &ServerConfig, username: &str, creds: &Credentials) -
             Ok(())
         }
         Ok(false) => Err(ProtocolError::Smtp("the outgoing server did not answer".into())),
-        Err(e) if is_smtp_auth_error(&e) => Err(ProtocolError::Auth(e.to_string())),
-        Err(e) => Err(ProtocolError::Smtp(e.to_string())),
+        Err(e) if is_smtp_auth_error(&e) => Err(ProtocolError::Auth(server_words::smtp(&e))),
+        Err(e) => Err(ProtocolError::Smtp(server_words::smtp(&e))),
     }
 }
 

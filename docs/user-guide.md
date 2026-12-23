@@ -118,7 +118,7 @@ The **B**, **I**, **U** and **• List** buttons sit above the text you write. M
 
 ## Outbox
 
-When you press Send the message goes into the Outbox and the screen is free again at once. Rustle sends it in the background. If the mail server cannot be reached (no internet, server down) the message stays in the Outbox and Rustle tries again by itself: after 30 seconds, then 1, 2 and 5 minutes, then every 15 minutes, and right away when a sync works again. This also goes on after you close and open Rustle. The **Outbox** button at the top only shows when something waits; it lists each message with the reason, and **Send now**, **Change** (opens it as a draft again) and **Delete**. A message the server refuses for good (for example an address that does not exist) is not tried again: change or delete it. A message that waits for a new sign-in is sent as soon as you have signed in. If you close Rustle while a message is going out, it gets up to 10 seconds to finish.
+When you press Send the message goes into the Outbox and the screen is free again at once. Rustle sends it in the background. If the mail server cannot be reached (no internet, server down) the message stays in the Outbox and Rustle tries again by itself: after 30 seconds, then 1, 2 and 5 minutes, then every 15 minutes, and right away when a sync works again. This also goes on after you close and open Rustle. The **Outbox** button at the top only shows when something waits; it lists each message with the reason, and **Send now**, **Change** (opens it as a draft again) and **Delete**. A message the server refuses for good (for example an address that does not exist) is not tried again: change or delete it. A message that waits for a new sign-in is sent as soon as you have signed in. If you close Rustle while a message is going out, it gets up to 10 seconds to finish. Mail still waiting behind it is not started then: it goes out the next time Rustle runs.
 
 **Mail that was not sent** and will not go by itself (refused, needs a new sign-in, or stopped by an update) turns the **Outbox** button red, and a card bottom right says so, with **Open Outbox** and **Later**. If you are writing a message, that goes on in its own window.
 
@@ -222,7 +222,7 @@ Good to know:
 - A few rarely used parts of a web page are left out, because they can hide things from Rustle's checks: formulas written as MathML, pop-up boxes that lie on top of the page, and some very old tags.
 - Pictures from the web follow the same rule as in the clean view (see below). Tracking pixels are never loaded.
 - The page follows the text size of the window and the mail zoom (Ctrl and + / -). Your font and line spacing only count in the clean view.
-- After a click inside the page, the keys (Delete, arrows, R) work again once you click in the message list.
+- After a click inside the page, the arrows, Page Up / Page Down, Home and End scroll the mail, Ctrl+C copies the text you marked in it and Ctrl+A marks all of it. Delete, Esc and the other keys with Ctrl still work for Rustle. To move to another mail with the arrows, or to use single letters (like R), click anywhere outside the page first.
 - While a menu or a window like Settings is open, the card is empty for that moment.
 - The original look uses the web view that comes with Windows (WebView2). If it is missing, Rustle says so above the mail and shows the clean view.
 - Rarely, a mail's page cannot be made safe. Rustle then shows its text and says **Shown as plain text** above it.

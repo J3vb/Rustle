@@ -224,7 +224,12 @@ impl MailView {
             None => self.problems.close_ask = Some(CloseAsk { waiting, focus: cx.focus_handle(), before: None }),
         }
         cx.notify();
-        // Quit from the tray: the question must be on screen.
+        Self::bring_main_forward(cx);
+        true
+    }
+
+    /// The main window comes on screen, also from the tray: something there needs an answer.
+    pub(super) fn bring_main_forward(cx: &mut Context<Self>) {
         cx.defer(|cx| {
             for window in cx.windows().into_iter().filter_map(|w| w.downcast::<MailView>()) {
                 let _ = window.update(cx, |view, window, _| {
@@ -234,7 +239,6 @@ impl MailView {
                 });
             }
         });
-        true
     }
 
     pub(super) fn close_question_open(&self) -> bool {

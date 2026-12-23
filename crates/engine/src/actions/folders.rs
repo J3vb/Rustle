@@ -1,5 +1,6 @@
 //! Folder creation, renaming, deletion, and emptying on [`SessionPool`].
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use rustle_domain::{AccountId, Folder, FolderId, FolderRole, folder_label};
@@ -99,15 +100,18 @@ impl SessionPool {
         }
         let span = info_span!("empty_folder", account = %f.account_id, folder = %folder_label(&f.path));
         async {
+            // The server is asked for everything in the folder, also for mail that was
+            // never downloaded. Mail that a move or delete of its own holds is left to
+            // that one, also while it still waits to be sent: should it fail, the mail
+            // just stays here.
             let local = self.store.list_uids(folder)?;
-            let _leaving = self.leaving.start_in(folder, f.uid_validity, &local);
-            // The server is asked for everything in the folder, also for mail that a
-            // delete of its own is already taking away.
-            let (_hidden, _) = self.store.hide_for_move(folder, f.uid_validity, &local)?;
+            let (_claim, mine) = self.leaving.claim(folder, f.uid_validity, &local);
+            let (_hidden, _) = self.store.hide_for_move(folder, f.uid_validity, &mine)?;
             let sent = Arc::new(AtomicBool::new(false));
-            let count = self
+            let (deleted, _late_claim) = self
                 .run_until_sent(f.account_id, &sent, |s| {
                     let (store, source, sent) = (self.store.clone(), f.clone(), sent.clone());
+                    let (leaving, local, mine) = (self.leaving.clone(), local.clone(), mine.clone());
                     Box::pin(async move {
                         check_source(&store, &source)?;
                         same_mailbox(source.uid_validity, s.select(&source.path).await?.uid_validity)?;
@@ -115,15 +119,21 @@ impl SessionPool {
                         check_source(&store, &source)?;
                         same_mailbox(source.uid_validity, s.select(&source.path).await?.uid_validity)?;
                         // Nothing is deleted yet. Until here a new login may start over.
+                        let known: HashSet<u32> = local.into_iter().collect();
+                        let new: Vec<u32> = uids.iter().copied().filter(|u| !known.contains(u)).collect();
+                        let (late, new) = leaving.claim(source.id, source.uid_validity, &new);
+                        let ours: HashSet<u32> = mine.into_iter().chain(new).collect();
+                        let uids: Vec<u32> = uids.into_iter().filter(|u| ours.contains(u)).collect();
                         sent.store(true, Ordering::SeqCst);
                         for chunk in uids.chunks(UIDS_PER_COMMAND) {
                             s.expunge_messages(chunk).await?;
                         }
-                        Ok(uids.len())
+                        Ok((uids, late))
                     })
                 })
                 .await?;
-            self.store.remove_moved_uids(folder, f.uid_validity, &local)?;
+            let count = deleted.len();
+            self.store.remove_moved_uids(folder, f.uid_validity, &[mine, deleted].concat())?;
             self.store.set_older_on_server(folder, 0)?;
             info!(count, "folder emptied");
             Ok((f.account_id, count))
@@ -335,6 +345,8 @@ impl SessionPool {
             .map_or_else(|| "INBOX".to_string(), |i| i.path.clone());
         let span = info_span!("delete_folder", account = %f.account_id, %folder);
         async {
+            // A move out of this folder that waits for flag changes goes first.
+            self.wait_for_flags(f.account_id).await;
             let job = Arc::new(Removal::new(&f, inbox, trash.cloned()));
             let mut outcome = self
                 .run_alone(f.account_id, |s| {
@@ -345,6 +357,13 @@ impl SessionPool {
                         // the rollback can give the same rows their new UIDs.
                         let _returns = leaving.returns.lock(job.source.id).await;
                         check_source(&store, &job.source)?;
+                        // Both connections are ours, so a move that still holds mail of
+                        // this folder waits behind us: keep the folder, and its mail.
+                        if leaving.any_claimed(job.source.id) {
+                            return Err(EngineError::Invalid(
+                                "The folder changed while waiting. Sync and try again.".into(),
+                            ));
+                        }
                         job.remove(s, &store).await
                     })
                 })
@@ -419,7 +438,7 @@ fn confirmed_moves(
     }
     receipt.sort_unstable_by_key(|&(from, _, _)| from);
     let mut pairs = Vec::with_capacity(asked.len());
-    let mut targets = std::collections::HashSet::new();
+    let mut targets = HashSet::new();
     for (&uid, (from, generation, to)) in asked.iter().zip(receipt) {
         if from == 0 || from != uid || generation != validity || to == 0 || to < next.unwrap_or(1) {
             return None;

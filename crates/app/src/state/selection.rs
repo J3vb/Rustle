@@ -58,7 +58,7 @@ impl MailState {
         let last = self.messages.len().checked_sub(1)? as isize;
         let mut next = match self.selected_message {
             Some(i) => (i as isize + delta).clamp(0, last) as usize,
-            None => 0,
+            None => self.row_by_left_gap(delta).unwrap_or(0),
         };
         while self.lives_elsewhere(&self.messages[next]) {
             if delta == 0 || (delta < 0 && next == 0) {
@@ -154,18 +154,29 @@ impl MailState {
     /// Move the message selection by `delta` rows (negative is up). Returns the new index.
     pub fn move_selection(&mut self, delta: isize) -> Option<usize> {
         // Walking past the last row pulls in the next page.
-        if delta > 0 && self.selected_message.is_some_and(|i| i + 1 == self.messages.len()) {
+        let at_end = match self.selected_message {
+            Some(i) => i + 1 == self.messages.len(),
+            None => self.left_gap == Some(self.messages.len()),
+        };
+        if delta > 0 && at_end {
             self.show_more();
         }
         // Paging may have reloaded an empty folder.
         let last = self.messages.len().checked_sub(1)? as isize;
         let next = match self.selected_message {
-            Some(i) => (i as isize + delta).clamp(0, last),
-            None if delta >= 0 => 0,
-            None => last,
-        } as usize;
+            Some(i) => (i as isize + delta).clamp(0, last) as usize,
+            None => self.row_by_left_gap(delta).unwrap_or(if delta >= 0 { 0 } else { last as usize }),
+        };
         self.select_message(next);
         Some(next)
+    }
+
+    /// The row `delta` steps from the place of a row that a refresh took away: one step
+    /// down is the mail that moved up into it, one step up the mail above.
+    fn row_by_left_gap(&self, delta: isize) -> Option<usize> {
+        let gap = self.left_gap? as isize;
+        let row = if delta > 0 { gap + delta - 1 } else { gap + delta };
+        Some(row.clamp(0, self.messages.len().checked_sub(1)? as isize) as usize)
     }
 
     /// The next unread message below the selected one; after the last row, the
@@ -175,7 +186,7 @@ impl MailState {
         let row = loop {
             let n = self.messages.len();
             let sel = self.selected_message;
-            let start = sel.map_or(0, |i| i + 1).min(n);
+            let start = sel.map(|i| i + 1).or(self.left_gap).unwrap_or(0).min(n);
             let inside = sel.filter(|&i| self.folded_unread(i));
             if let Some(ix) = inside.or_else(|| (start..n).find(|&i| self.has_unread(i))) {
                 break ix;

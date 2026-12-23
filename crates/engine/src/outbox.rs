@@ -96,6 +96,9 @@ impl Engine {
             };
             for item in due {
                 let _busy = self.outbox_busy.lock().await;
+                // Closing starts no new send, however much time is left. A send gives no
+                // sign of whether the server has the mail yet, so one that is cut off can
+                // only be told "it may have gone out". Not started, it stays safely queued.
                 if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
                     return;
                 }

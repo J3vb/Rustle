@@ -18,6 +18,7 @@ pub mod raster;
 mod rows;
 pub mod safelink;
 pub mod scam;
+mod server_words;
 pub mod smtp;
 mod timeout;
 mod tls;
@@ -34,8 +35,9 @@ pub enum ProtocolError {
     Tls(String),
     #[error("login failed: {0}")]
     Auth(String),
+    /// Made with `?` / `into()`, which takes quoted server bytes out first.
     #[error("IMAP: {0}")]
-    Imap(#[from] async_imap::error::Error),
+    Imap(#[source] async_imap::error::Error),
     /// UID COPY succeeded but removing the source did not. A retry would copy it twice.
     #[error("Mail copied. Could not remove the original ({0}). Check both folders.")]
     Copied(String),
@@ -57,6 +59,12 @@ pub enum ProtocolError {
     HttpStatus(u16),
     #[error("timed out after {0}s")]
     Timeout(u64),
+}
+
+impl From<async_imap::error::Error> for ProtocolError {
+    fn from(e: async_imap::error::Error) -> Self {
+        ProtocolError::Imap(server_words::imap(e))
+    }
 }
 
 /// A server said "403 Forbidden". The answer says why; this turns it into an

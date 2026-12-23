@@ -115,6 +115,9 @@ impl MailView {
         let round = self.search_round;
         let wanted = query.trim().to_string();
         self.search_panel.empty = wanted.is_empty();
+        if self.search_panel.quiet_text.as_ref() != Some(&wanted) {
+            self.search_panel.quiet_text = None;
+        }
         if !wanted.is_empty() {
             // Text in the box: the panel is done. Emptying the box later (a folder click
             // ends a search) must not bring it back by itself.
@@ -170,6 +173,7 @@ impl MailView {
                 }
                 if let (Some((key, needle)), Some(people)) = (typed, people)
                     && view.search_panel.quiet_round != round
+                    && view.search_panel.quiet_text.as_ref() != Some(&wanted)
                 {
                     let list = super::search_suggest::suggestions(key, &needle, people, view.folder_names());
                     view.show_suggestions(list, cx);
