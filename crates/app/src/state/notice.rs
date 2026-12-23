@@ -1,5 +1,6 @@
 //! Opening a mail from a notice: find where it is now and show it.
 
+use super::list::page_holding;
 use super::*;
 
 const OUTSIDE_LIST: &str = "That mail is outside the current list. Check the folder and filters.";
@@ -75,10 +76,10 @@ impl MailState {
         }
         // A known local message may be beyond the extra pages, particularly with oldest first.
         if self.has_more
-            && let Ok(count) = self.store.count_messages(folder)
-            && count > self.limit
+            && let Some(limit) = self.page_of(message)
+            && limit > self.limit
         {
-            self.limit = count;
+            self.limit = limit;
             self.reload_messages();
             if self.find_row(message, true) {
                 return true;
@@ -86,5 +87,18 @@ impl MailState {
         }
         self.status = Status::Ok(OUTSIDE_LIST.into());
         false
+    }
+
+    /// The list size that holds `message`, or `None` when the open folder does not list it.
+    fn page_of(&self, message: MessageId) -> Option<u32> {
+        let found =
+            self.store.rows_above(&self.active_folder_ids(), &self.quick, self.list_order, &HashSet::from([message]));
+        match found {
+            Ok(above) => above.map(page_holding),
+            Err(e) => {
+                error!(error = %e, message_id = message.0, "could not find the row of a mail");
+                None
+            }
+        }
     }
 }

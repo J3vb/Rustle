@@ -82,6 +82,7 @@ mod filing;
 mod hidden;
 mod moving;
 mod navigation;
+mod next_unread;
 mod paging;
 mod pictures;
 mod reading;

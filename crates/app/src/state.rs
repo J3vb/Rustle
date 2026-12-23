@@ -29,6 +29,7 @@ mod search_place;
 mod selection;
 mod snooze;
 mod tags;
+mod unread_below;
 mod unsubscribe;
 
 /// How many messages the list loads at first, and how many more each time the
@@ -245,6 +246,9 @@ pub struct MailState {
     opened: HashSet<i64>,
     /// The older mail of each closed conversation, by the id of the row that stands for it.
     folded: HashMap<MessageId, Vec<MessageSummary>>,
+    /// Tests only: how many mails each read of the list took from the store.
+    #[cfg(test)]
+    list_reads: Vec<usize>,
 }
 
 /// What groups messages into one conversation. Mail without a number is on its own.
@@ -368,6 +372,8 @@ impl MailState {
             conversations: true,
             opened: HashSet::new(),
             folded: HashMap::new(),
+            #[cfg(test)]
+            list_reads: Vec::new(),
         };
         s.reload();
         s
