@@ -1,5 +1,6 @@
 //! The "Add account" dialog, also used to sign in again or remove an account.
 
+use crate::click::once;
 use gpui::prelude::*;
 use gpui::{
     App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyBinding, SharedString, Subscription,
@@ -891,7 +892,7 @@ impl Render for AccountForm {
                     false,
                 )
                 .when(self.confirm_remove, |d| d.text_color(Theme::error()))
-                .on_click(cx.listener(|t, _, _, cx| t.remove(cx))),
+                .on_click(once(cx.listener(|t, _, _, cx| t.remove(cx)))),
             );
         }
         footer = footer
@@ -900,7 +901,7 @@ impl Render for AccountForm {
             .child(
                 button("form-submit", primary, true)
                     .when(self.busy && !waiting_for_browser, |d| d.opacity(0.5))
-                    .on_click(cx.listener(|t, _, w, cx| t.submit(&Submit, w, cx))),
+                    .on_click(once(cx.listener(|t, _, w, cx| t.submit(&Submit, w, cx)))),
             );
 
         div()

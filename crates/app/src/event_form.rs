@@ -1,5 +1,6 @@
 //! The dialog to create, change or delete a calendar event.
 
+use crate::click::once;
 use chrono::NaiveDate;
 use gpui::prelude::*;
 use gpui::{
@@ -508,8 +509,8 @@ impl Render for EventForm {
                 (false, true) => "Click again to delete",
                 (false, false) => "Delete",
             };
-            buttons =
-                buttons.child(button("event-delete", text, false).on_click(cx.listener(|t, _, _, cx| t.delete(cx))));
+            buttons = buttons
+                .child(button("event-delete", text, false).on_click(once(cx.listener(|t, _, _, cx| t.delete(cx)))));
         }
         let close = if self.busy { "Close" } else { "Cancel" };
         let cancel = button("event-cancel", close, false).on_click(cx.listener(|_, _, _, cx| {

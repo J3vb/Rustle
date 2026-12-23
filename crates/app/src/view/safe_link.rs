@@ -3,6 +3,7 @@
 //! opened at once. A card says where it really goes, and the user chooses. The checks
 //! live in `rustle_protocol::safelink`.
 
+use crate::click::once;
 use gpui::prelude::*;
 use gpui::{Context, FontWeight, div, px};
 use rustle_protocol::safelink::{self, LinkCheck};
@@ -139,7 +140,7 @@ impl MailView {
                     .gap_2()
                     .child(
                         button("link-warning-open", "Open anyway", false)
-                            .on_click(cx.listener(|this, _, _, cx| this.close_link_warning(true, cx))),
+                            .on_click(once(cx.listener(|this, _, _, cx| this.close_link_warning(true, cx)))),
                     )
                     .child(
                         button("link-warning-cancel", "Don't open", true)

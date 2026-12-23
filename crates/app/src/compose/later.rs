@@ -1,6 +1,7 @@
 //! Send later in the compose screen: the row with quick choices, a box for a
 //! time of your own, and "Send now" for a message that was set for later.
 
+use crate::click::once;
 use gpui::prelude::*;
 use gpui::{Context, Focusable, SharedString, Window, div, px};
 
@@ -74,7 +75,7 @@ impl ComposeView {
                     .child(
                         button("compose-send-now", "Send now", false)
                             .debug_selector(|| "compose-send-now".into())
-                            .on_click(cx.listener(|t, _, _, cx| t.send_now(cx))),
+                            .on_click(once(cx.listener(|t, _, _, cx| t.send_now(cx)))),
                     ),
             );
         };
@@ -86,14 +87,14 @@ impl ComposeView {
             row = row.child(
                 button(id, label, false)
                     .debug_selector(move || id.into())
-                    .on_click(cx.listener(move |t, _, _, cx| t.send_at(Some(ms), cx))),
+                    .on_click(once(cx.listener(move |t, _, _, cx| t.send_at(Some(ms), cx)))),
             );
         }
         Some(
             row.child(div().w(scaled(200.)).child(input)).child(
                 button("compose-later-go", "Schedule", true)
                     .debug_selector(|| "compose-later-go".into())
-                    .on_click(cx.listener(|t, _, _, cx| t.schedule_typed(cx))),
+                    .on_click(once(cx.listener(|t, _, _, cx| t.schedule_typed(cx)))),
             ),
         )
     }

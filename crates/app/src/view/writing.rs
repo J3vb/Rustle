@@ -1,6 +1,7 @@
 //! Writing mail from the main window: new, reply, forward, and the drafts list.
 
 use super::*;
+use crate::click::once;
 
 impl MailView {
     /// Open the compose screen for a new message, or a reply/forward of the selected one.
@@ -366,10 +367,10 @@ impl MailView {
                             .text_xs()
                             .text_color(if asking { Theme::error() } else { Theme::muted() })
                             .hover(|s| s.text_color(Theme::error()))
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(once(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.delete_draft(id, cx);
-                            }))
+                            })))
                             .child(if asking { "Delete? Click again" } else { "Delete" }),
                     ),
             );

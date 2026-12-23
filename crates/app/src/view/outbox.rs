@@ -1,5 +1,6 @@
 //! The Outbox: mail that was sent off and is not out yet.
 
+use crate::click::once;
 use gpui::prelude::*;
 use gpui::{Context, FontWeight, div, px};
 use rustle_domain::{DraftContent, OutboxId, OutboxItem, OutboxState};
@@ -330,7 +331,7 @@ impl MailView {
                             if asking { "Delete? Click again" } else { "Delete" },
                             asking,
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| this.outbox_delete(id, cx))),
+                        .on_click(once(cx.listener(move |this, _, _, cx| this.outbox_delete(id, cx)))),
                     );
             }
             pane = pane.child(row);

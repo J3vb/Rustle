@@ -1,6 +1,7 @@
 //! The mail list: moving the selection, conversations, paging, and drawing the rows.
 
 use super::*;
+use crate::click::once;
 
 /// How long an unread message must stay open before it counts as read.
 pub(super) const READ_DELAY: Duration = Duration::from_millis(1500);
@@ -269,7 +270,7 @@ impl MailView {
                     hint_button("empty-folder", "Empty", "")
                         .flex_none()
                         .debug_selector(|| "empty-folder".into())
-                        .on_click(cx.listener(|this, _, _, cx| this.empty_folder(cx))),
+                        .on_click(once(cx.listener(|this, _, _, cx| this.empty_folder(cx)))),
                 )
             })
             .child(div().debug_selector(|| "message-count".into()).font_family(Theme::mono_family()).child(
