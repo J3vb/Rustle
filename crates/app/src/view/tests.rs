@@ -469,6 +469,7 @@ mod compose_window;
 mod contacts;
 mod conversations;
 mod delete;
+mod dialog_tab;
 mod drafts;
 mod event_form;
 mod filing;

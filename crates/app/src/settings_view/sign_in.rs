@@ -7,8 +7,9 @@ use gpui::prelude::*;
 use gpui::{App, Context, Entity, Focusable, FontWeight, Window, div, px};
 use rustle_accounts::oauth::{ClientConfig, OAuthClients};
 
-use super::{Entry, SettingsView, chip};
+use super::{Entry, NextBox, PrevBox, SettingsView, chip};
 use crate::input::TextInput;
+use crate::tab_inside::tab_inside;
 use crate::theme::{Theme, scaled};
 
 /// The setup guide, opened by "How to get these".
@@ -77,6 +78,15 @@ fn saved_text(clients: &OAuthClients) -> String {
 }
 
 impl SettingsView {
+    /// Tab goes between the search box and the sign-in boxes.
+    pub(super) fn next_box(&mut self, _: &NextBox, window: &mut Window, cx: &mut Context<Self>) {
+        tab_inside(&self.focus, true, window, cx);
+    }
+
+    pub(super) fn prev_box(&mut self, _: &PrevBox, window: &mut Window, cx: &mut Context<Self>) {
+        tab_inside(&self.focus, false, window, cx);
+    }
+
     /// Show the sign-in boxes, filled from `file`. Not called in the demo, so it never
     /// touches the real config folder.
     pub fn use_oauth_file(&mut self, file: PathBuf, cx: &mut Context<Self>) {

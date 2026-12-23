@@ -18,6 +18,7 @@ use crate::compose_logic::{
 };
 use crate::input::{Changed, TextInput};
 use crate::rich::Spans;
+use crate::tab_inside::tab_inside;
 use crate::textarea::TextArea;
 use crate::theme::{Theme, scaled};
 
@@ -751,11 +752,11 @@ impl ComposeView {
         if self.active_suggestions(window, cx) {
             return self.accept_suggestion(self.suggest_ix, window, cx);
         }
-        window.focus_next(cx);
+        tab_inside(&self.focus, true, window, cx);
     }
 
     fn prev_field(&mut self, _: &PrevField, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus_prev(cx);
+        tab_inside(&self.focus, false, window, cx);
     }
 
     /// The title of its own window: the subject, or what kind of message it is.
