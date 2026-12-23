@@ -238,7 +238,10 @@ fn pictures_that_are_not_there_do_not_go_over_the_attachments_each_time() {
             )
         })
         .collect();
-    let pictures: String = (0..80_000).map(|n| format!("<img src='cid:no{n}'>")).collect();
+    // Few enough that reading the HTML stays far inside its time limit on a slow machine:
+    // cut by the clock, search and the reader can end at different places (CI, 22 Dec 2026).
+    // 10,000 times over 20 attachments still takes many minutes the old way.
+    let pictures: String = (0..10_000).map(|n| format!("<img src='cid:no{n}'>")).collect();
     let raw = format!(
         "From: a@example.org\r\nTo: b@example.org\r\nSubject: x\r\nMIME-Version: 1.0\r\n\
          Content-Type: multipart/related; boundary=\"b1\"\r\n\r\n\
@@ -295,7 +298,10 @@ fn brackets_in_a_style_sheet_stay_quick() {
     // 976 KB. `:not` read ahead the same way.
     for unit in ["(]", ":not(]"] {
         let html = format!("<style>{}){{}}</style><p>hi</p>", unit.repeat(1_000_000 / unit.len()));
-        let opened = opened(two_parts(&html, "<p>second</p>"));
+        // Not `opened`: a slow machine may cut so much text by the clock in one reading only.
+        let start = Instant::now();
+        let opened = open_mail(&two_parts(&html, "<p>second</p>"), 0);
+        assert!(start.elapsed() < QUICK, "{unit}: took {:?}", start.elapsed());
         assert!(page_of(&opened).contains("second"), "{unit}");
         let (page, _) = safe_page(&html);
         let start = Instant::now();
@@ -351,12 +357,19 @@ fn a_mail_of_millions_of_lines_is_cut_with_a_note() {
         half = "a\r\n".repeat(150_000)
     )
     .into_bytes();
+    let cut_with_a_note = |kind: &str, lines: &[rustle_domain::BodyLine]| {
+        assert!(lines.len() <= 200_001, "{kind}: {} lines", lines.len());
+        assert!(lines.last().expect("lines").text().contains(CUT), "{kind}: the mail says it was cut");
+    };
+    for (kind, raw) in [("plain", plain), ("two parts", parts)] {
+        let body = opened(raw).body;
+        cut_with_a_note(kind, &body.lines);
+        assert!(body.lines.len() > 199_000, "{kind}: {} lines", body.lines.len());
+    }
+    // Reading this much HTML is also limited by the clock, so a slow machine cuts earlier.
     let preformatted = mail(&format!("<pre>{lines}</pre><p>after</p>"));
     let styled = mail(&format!("<div style='white-space:pre'>{lines}</div>"));
-    for (kind, raw) in [("plain", plain), ("two parts", parts), ("pre", preformatted), ("styled", styled)] {
-        let body = opened(raw).body;
-        assert!(body.lines.len() <= 200_001, "{kind}: {} lines", body.lines.len());
-        assert!(body.lines.len() > 199_000, "{kind}: {} lines", body.lines.len());
-        assert!(body.lines.last().expect("lines").text().contains(CUT), "{kind}: the mail says it was cut");
+    for (kind, raw) in [("pre", preformatted), ("styled", styled)] {
+        cut_with_a_note(kind, &open_mail(&raw, 0).body.lines);
     }
 }
