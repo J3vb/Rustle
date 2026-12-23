@@ -90,7 +90,7 @@ pub(super) fn mask_values(css: &str) -> String {
             chars = chars.as_str()[arg.len() + 1..].chars();
         } else if c == '('
             && depth == 0
-            && let Some(condition) = chars.as_str().split_once(')').map(|(inside, _)| inside)
+            && let Some(condition) = up_to_closing(chars.as_str())
             && min_width(condition).is_some()
         {
             result.push('(');
@@ -111,8 +111,15 @@ pub(super) fn mask_values(css: &str) -> String {
     result
 }
 
+/// The text up to a `)`, when no other bracket comes first. Each `(` of a sheet reads ahead
+/// like this, so reading past another bracket would read a sheet of brackets over and over.
+fn up_to_closing(tail: &str) -> Option<&str> {
+    let end = tail.find(['(', ')', '[', ']'])?;
+    (tail.as_bytes()[end] == b')').then(|| &tail[..end])
+}
+
 fn simple_argument(tail: &str) -> Option<&str> {
-    let (arg, _) = tail.split_once(')')?;
+    let arg = up_to_closing(tail)?;
     arg.trim_ascii()
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'#' | b':' | b'_' | b'-' | b'*'))

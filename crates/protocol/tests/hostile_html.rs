@@ -286,3 +286,20 @@ fn styles_for_paper_or_a_phone_hide_nothing_in_the_text() {
     let text = opened(mail(html)).body.text;
     assert_eq!(text.split_whitespace().collect::<Vec<_>>().join(" "), "on screen on a PC");
 }
+
+// The mails below come from the review of 23 Dec 2026.
+
+#[test]
+fn brackets_in_a_style_sheet_stay_quick() {
+    // Every `(` read ahead to the `)` at the end, and each `]` started that over: 89 s for
+    // 976 KB. `:not` read ahead the same way.
+    for unit in ["(]", ":not(]"] {
+        let html = format!("<style>{}){{}}</style><p>hi</p>", unit.repeat(1_000_000 / unit.len()));
+        let opened = opened(two_parts(&html, "<p>second</p>"));
+        assert!(page_of(&opened).contains("second"), "{unit}");
+        let (page, _) = safe_page(&html);
+        let start = Instant::now();
+        print_page("x", &[], Some(&page), "");
+        assert!(start.elapsed() < QUICK, "{unit}: print took {:?}", start.elapsed());
+    }
+}
