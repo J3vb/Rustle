@@ -85,6 +85,11 @@ impl MailView {
         }
         self.prune_problems();
         self.confirm_outbox_delete = None;
+        if self.close_question_open() {
+            // After this update: the editors in other windows hear the same news first.
+            let me = cx.entity();
+            cx.defer(move |cx| me.update(cx, |view, cx| view.refresh_close_question(cx)));
+        }
         cx.notify();
     }
 

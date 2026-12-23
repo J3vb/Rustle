@@ -10,12 +10,14 @@ pub(super) struct Installing {
     pub(super) replace: Option<fn(&std::path::Path, &str) -> anyhow::Result<std::path::PathBuf>>,
     /// The new program that is in place already and its version, when the restart was called off.
     pub(super) replaced: Option<(std::path::PathBuf, String)>,
+    /// The quit that is under way is the restart into the new version.
+    pub(super) restarting: bool,
 }
 
 impl Default for Installing {
     fn default() -> Self {
         let replace: fn(&std::path::Path, &str) -> _ = crate::installer::replace_binary;
-        Self { replace: (!cfg!(test)).then_some(replace), replaced: None }
+        Self { replace: (!cfg!(test)).then_some(replace), replaced: None, restarting: false }
     }
 }
 
@@ -193,11 +195,11 @@ impl MailView {
     /// Binary swap succeeded: the restart runs in `main.rs` only after GPUI drops every
     /// window/Store/WebView2, tray/badge/COM workers stop, and stopping engines release
     /// `rustle.db`.
-    fn restart_into(&mut self, exe: std::path::PathBuf, version: String, cx: &mut Context<Self>) {
+    pub(super) fn restart_into(&mut self, exe: std::path::PathBuf, version: String, cx: &mut Context<Self>) {
         self.updating = true;
+        self.installing.restarting = true;
         crate::installer::schedule_restart(exe, version);
-        // Waiting mail goes out right after the restart.
-        self.close_without_asking();
+        // Asks first when mail is not out yet, like any other close.
         self.quit_app(cx);
     }
 

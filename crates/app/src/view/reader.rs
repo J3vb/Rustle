@@ -254,6 +254,7 @@ impl MailView {
             self.quit_wanted = false;
             // Also when this quit was the restart for an update: the button works again.
             self.updating = false;
+            self.installing.restarting = false;
             crate::installer::cancel_restart();
             self.ask_again_before_closing();
             // Quit can come from the tray: what stopped it must be seen.

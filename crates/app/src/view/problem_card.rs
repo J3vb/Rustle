@@ -40,8 +40,10 @@ pub(super) struct Problems {
 /// The question before closing. It has the keyboard while it is open: what is under it (a
 /// message being written, a dialog, the contacts) must not get the keys.
 struct CloseAsk {
-    /// Subject and time of each waiting mail.
+    /// Subject and state of each unsent mail.
     waiting: Vec<(String, String)>,
+    /// The close was the restart for an update: "Close anyway" goes on with that.
+    restart: bool,
     focus: FocusHandle,
     /// Where the keyboard was, for when Rustle stays open.
     before: Option<FocusHandle>,
@@ -198,34 +200,69 @@ impl MailView {
         cx.notify();
     }
 
-    /// Ask before closing when mail waits to be sent. True while the question is open.
-    pub(super) fn holds_close(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.reader || self.problems.close_confirmed {
-            return false;
-        }
+    /// Subject and state of each mail that closing now would leave unsent. `None` when the
+    /// Outbox cannot be read.
+    fn unsent_at_close(&self, cx: &mut Context<Self>) -> Option<Vec<(String, String)>> {
         let items = match self.state.store().outbox_list() {
             Ok(items) => items,
             Err(e) => {
                 tracing::error!(error = %e, "could not read the outbox before closing");
-                return false;
+                return None;
             }
         };
         let now = chrono::Utc::now().timestamp_millis();
-        let waiting: Vec<(String, String)> = problems::waits_while_closed(&items, now)
+        let mut rows: Vec<(String, String)> = problems::waits_while_closed(&items)
             .into_iter()
-            .map(|i| (problems::subject(i), problems::due(i, now)))
+            .map(|i| (problems::subject(i), problems::row_state(i, now)))
             .collect();
+        // A mail that Send just handed to the engine may not be in the Outbox yet.
+        for editor in self.draft_editors(cx) {
+            let editor = editor.read(cx);
+            let listed = items.iter().any(|i| i.draft.local_draft.is_some_and(|d| Some(d) == editor.draft_id()));
+            if editor.busy && !listed {
+                rows.push((problems::short_subject(&editor.typed(cx).subject), "waiting".into()));
+            }
+        }
+        Some(rows)
+    }
+
+    /// Ask before closing when mail is not out yet. True while the question is open.
+    pub(super) fn holds_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.reader || self.problems.close_confirmed {
+            return false;
+        }
+        let Some(waiting) = self.unsent_at_close(cx) else { return false };
         if waiting.is_empty() {
             return false;
         }
-        tracing::info!(waiting = waiting.len(), "asked before closing: mail waits to be sent");
+        tracing::info!(waiting = waiting.len(), "asked before closing: mail is not out yet");
+        let restart = self.installing.restarting;
         match &mut self.problems.close_ask {
-            Some(ask) => ask.waiting = waiting,
-            None => self.problems.close_ask = Some(CloseAsk { waiting, focus: cx.focus_handle(), before: None }),
+            Some(ask) => (ask.waiting, ask.restart) = (waiting, restart),
+            None => {
+                let focus = cx.focus_handle();
+                self.problems.close_ask = Some(CloseAsk { waiting, restart, focus, before: None });
+            }
         }
         cx.notify();
         Self::bring_main_forward(cx);
         true
+    }
+
+    /// The Outbox changed: the open question never lists mail that has gone out since.
+    /// With nothing left it goes away, and Rustle stays open.
+    pub(super) fn refresh_close_question(&mut self, cx: &mut Context<Self>) {
+        if self.problems.close_ask.is_none() {
+            return;
+        }
+        let Some(waiting) = self.unsent_at_close(cx) else { return };
+        if waiting.is_empty() {
+            tracing::info!("all mail is out: the question before closing is gone");
+            self.answer_close_question(false, cx);
+        } else if let Some(ask) = &mut self.problems.close_ask {
+            ask.waiting = waiting;
+            cx.notify();
+        }
     }
 
     /// The main window comes on screen, also from the tray: something there needs an answer.
@@ -255,11 +292,6 @@ impl MailView {
         }
     }
 
-    /// The restart after an update closes without asking: the mail goes out right after.
-    pub(super) fn close_without_asking(&mut self) {
-        self.problems.close_confirmed = true;
-    }
-
     /// A close that was called off forgets the answer: the next one asks again.
     pub(super) fn ask_again_before_closing(&mut self) {
         self.problems.close_confirmed = false;
@@ -269,16 +301,21 @@ impl MailView {
         let Some(ask) = self.problems.close_ask.take() else { return };
         self.pending_focus = ask.before.or_else(|| Some(self.focus.clone()));
         if close {
-            self.close_without_asking();
-            self.quit_app(cx);
+            self.problems.close_confirmed = true;
+            match self.installing.replaced.clone().filter(|_| ask.restart) {
+                Some((exe, version)) => self.restart_into(exe, version, cx),
+                None => self.quit_app(cx),
+            }
         }
         cx.notify();
     }
 
     pub(super) fn render_close_question(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let CloseAsk { waiting, focus, .. } = self.problems.close_ask.as_ref()?;
-        let rows = waiting.iter().take(LISTED).map(|(subject, due)| {
+        let rows = waiting.iter().take(LISTED).map(|(subject, state)| {
+            let name = format!("close-row-{subject}-{state}");
             div()
+                .debug_selector(move || name)
                 .flex()
                 .gap_2()
                 .px_2()
@@ -287,7 +324,7 @@ impl MailView {
                 .border_1()
                 .border_color(Theme::border())
                 .child(div().flex_1().min_w_0().truncate().child(subject.clone()))
-                .child(div().flex_none().text_color(Theme::muted()).child(due.clone()))
+                .child(div().flex_none().text_color(Theme::muted()).child(state.clone()))
         });
         let more = waiting.len().saturating_sub(LISTED);
         let card = div()

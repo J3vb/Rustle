@@ -124,7 +124,7 @@ When you press Send the message goes into the Outbox and the screen is free agai
 
 **Mail that was not sent** and will not go by itself (refused, needs a new sign-in, or stopped by an update) turns the **Outbox** button red, and a card bottom right says so, with **Open Outbox** and **Later**. If you are writing a message, that goes on in its own window.
 
-**Closing with mail waiting** (Send later, the Undo time, or a message waiting for its next try): Rustle lists it and asks **Keep Rustle open** or **Close anyway**. It goes out when Rustle runs again. Closing to the tray does not ask, because Rustle keeps running. When Rustle locks itself, the unlock screen says how many messages wait.
+**Closing with mail not sent yet** (being sent right now, waiting behind another, Send later, the Undo time, or waiting for its next try): Rustle lists it and asks **Keep Rustle open** or **Close anyway**. The restart for an update asks the same. After **Close anyway** it goes out when Rustle runs again; a message that was being sent gets up to 10 seconds to finish. When everything has gone out while the question is open, the question goes away and Rustle stays open. Closing to the tray does not ask, because Rustle keeps running. When Rustle locks itself, the unlock screen says how many messages wait or were still being sent.
 
 Rustle retries a timeout during sign-in. If the connection breaks during delivery, the server may already have the message. Check **Sent** before using **Send now** to avoid a duplicate.
 
