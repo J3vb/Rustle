@@ -54,13 +54,16 @@ pub fn eml_as_text(raw: &[u8]) -> String {
         })
         .unwrap_or_default()
     };
+    let head = crate::charset::readable_head(raw);
+    let top = MessageParser::default().parse_headers(head.as_ref());
+    let top = top.as_ref().unwrap_or(&msg);
     let mut out = String::new();
     for (label, value) in [
-        ("From", people(msg.from())),
-        ("To", people(msg.to())),
-        ("Cc", people(msg.cc())),
-        ("Date", msg.date().map(|d| d.to_rfc3339()).unwrap_or_default()),
-        ("Subject", crate::headers::one_line(msg.subject().unwrap_or_default())),
+        ("From", people(top.from())),
+        ("To", people(top.to())),
+        ("Cc", people(top.cc())),
+        ("Date", top.date().map(|d| d.to_rfc3339()).unwrap_or_default()),
+        ("Subject", crate::headers::one_line(top.subject().unwrap_or_default())),
     ] {
         if !value.is_empty() {
             out.push_str(&format!("{label}: {value}\n"));
@@ -84,7 +87,7 @@ pub fn every_file_part(raw: &[u8]) -> Vec<(String, Vec<u8>)> {
     msg.parts()
         .filter(|p| !p.is_multipart() && !p.is_message())
         .map(|p| {
-            let name = match p.attachment_name() {
+            let name = match super::name_of(&p) {
                 Some(name) => name.to_string(),
                 None => match p.content_type() {
                     Some(ct) => format!("{}/{} part", ct.ctype(), ct.subtype().unwrap_or("?")).to_ascii_lowercase(),

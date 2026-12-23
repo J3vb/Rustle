@@ -29,6 +29,9 @@ const SHORT_SITE_NAME: usize = 64;
 const MAX_READ_AGAIN: usize = 16 * 1024 * 1024;
 /// The end of a text that has no white space yet: the next piece may finish its last word.
 const MAX_WORD_END: usize = 512;
+/// Stands in a link's text where a new line or a cell starts or ends. The page shows the
+/// pieces apart, unless its styles put them side by side: so the text is read both ways.
+const GAP: char = '\u{1F}';
 /// What the texts of the links of one mail may still take. A mail can have many parts.
 pub(super) struct Room {
     texts: usize,
@@ -82,6 +85,33 @@ impl Shown {
         self.0.push(' ');
     }
 
+    /// The next piece starts on a new line or in a new cell.
+    fn gap(&mut self) {
+        if !self.0.is_empty() && !self.0.ends_with(|c: char| c == GAP || c.is_whitespace()) {
+            self.0.push(GAP);
+        }
+    }
+
+    /// Sites that only show when the pieces on both sides of a gap are one word. Only the
+    /// words with a gap in them are read again: a long text is read for every link around it.
+    fn joined_sites(&self) -> Vec<String> {
+        let words = self.0.split_whitespace().filter(|word| word.contains(GAP)).collect::<Vec<_>>().join(" ");
+        if words.is_empty() {
+            return Vec::new();
+        }
+        let apart: HashSet<String> = safelink::shown_sites(&words.replace(GAP, " ")).into_iter().collect();
+        let joined = safelink::shown_sites(&words.replace(GAP, ""));
+        joined.into_iter().filter(|site| !apart.contains(site)).collect()
+    }
+
+    /// The texts to keep: the pieces apart, and also in one when that names another site
+    /// (a sheet can show two boxes as one word). Spaces are made single.
+    fn readings(&self) -> Vec<String> {
+        let tidy = |text: String| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let apart = tidy(self.0.replace(GAP, " "));
+        if self.joined_sites().is_empty() { vec![apart] } else { vec![apart, tidy(self.0.replace(GAP, ""))] }
+    }
+
     /// Keeps the sites the text names, and the word it ends in when that is not finished.
     fn shorten(&mut self) {
         let mut short = self.sites(MAX_KEPT_SITES, MAX_SITE_NAME);
@@ -97,7 +127,8 @@ impl Shown {
 
     /// The first `most` different sites the text names, `longest` bytes of each.
     fn sites(&self, most: usize, longest: usize) -> String {
-        let sites = safelink::distinct_sites(safelink::shown_sites(&self.0).into_iter());
+        let apart = safelink::shown_sites(&self.0.replace(GAP, " "));
+        let sites = safelink::distinct_sites(apart.into_iter().chain(self.joined_sites()));
         let end_of = |site: &str| {
             let mut from = site.len().saturating_sub(longest);
             while !site.is_char_boundary(from) {
@@ -121,6 +152,62 @@ enum Step {
     Enter(Handle),
     /// The innermost open link ends here.
     Leave,
+    /// An element that starts a new line or cell ends here.
+    Gap,
+}
+
+/// Whether the element stands apart from the text before and after it.
+fn stands_apart(tag: &str, attrs: &[html5ever::Attribute]) -> bool {
+    const APART: [&str; 38] = [
+        "address",
+        "article",
+        "aside",
+        "blockquote",
+        "br",
+        "caption",
+        "center",
+        "dd",
+        "div",
+        "dl",
+        "dt",
+        "figure",
+        "figcaption",
+        "footer",
+        "form",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "header",
+        "hr",
+        "li",
+        "main",
+        "nav",
+        "ol",
+        "p",
+        "pre",
+        "section",
+        "table",
+        "tbody",
+        "td",
+        "tfoot",
+        "th",
+        "thead",
+        "tr",
+        "ul",
+    ];
+    APART.contains(&tag)
+        || attrs.iter().any(|a| {
+            &*a.name.local == "style" && {
+                let style: String = a.value.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+                let style = style.to_ascii_lowercase();
+                ["display:block", "display:table", "display:flex", "display:grid", "display:list-item"]
+                    .iter()
+                    .any(|shown| style.contains(shown))
+            }
+        })
 }
 
 /// Every link of the page (`<a href>`, `<area href>`) by its normalized address, with the
@@ -144,18 +231,30 @@ pub(super) fn extract_links_from_dom(dom: &RcDom, room: &mut Room) -> HashMap<St
                     room.read_again = room.read_again.saturating_sub(done.shown.0.len());
                     outer.shown.add(&done.shown.0);
                 }
-                let mut text = done.shown.0.split_whitespace().collect::<Vec<_>>().join(" ");
-                match room.texts.checked_sub(text.len().saturating_mul(done.keys.len())) {
+                let mut texts = done.shown.readings();
+                let bytes: usize = texts.iter().map(String::len).sum();
+                match room.texts.checked_sub(bytes.saturating_mul(done.keys.len())) {
                     Some(left) => room.texts = left,
-                    None => text = done.shown.sites(2, SHORT_SITE_NAME).trim_end().to_string(),
+                    None => {
+                        let sites = done.shown.sites(2, SHORT_SITE_NAME).trim_end().replace(GAP, " ");
+                        texts = vec![sites];
+                    }
                 }
                 for key in done.keys {
-                    let new = seen.insert(hasher.hash_one((&key, &text)));
-                    let list = found.entry(key).or_default();
-                    // A link with no text (a picture button) is kept too: the scam check needs it.
-                    if !text.is_empty() && new {
-                        list.push(text.clone());
+                    for text in &texts {
+                        let new = seen.insert(hasher.hash_one((&key, text)));
+                        let list = found.entry(key.clone()).or_default();
+                        // A link with no text (a picture button) is kept too: the scam check needs it.
+                        if !text.is_empty() && new {
+                            list.push(text.clone());
+                        }
                     }
+                }
+                continue;
+            }
+            Step::Gap => {
+                if let Some(link) = open.last_mut() {
+                    link.shown.gap();
                 }
                 continue;
             }
@@ -169,6 +268,10 @@ pub(super) fn extract_links_from_dom(dom: &RcDom, room: &mut Room) -> HashMap<St
             NodeData::Element { name, attrs, .. } => {
                 let attrs = attrs.borrow();
                 let tag = &*name.local;
+                let apart = stands_apart(tag, &attrs);
+                if apart && let Some(link) = open.last_mut() {
+                    link.shown.gap();
+                }
                 if matches!(tag, "a" | "area")
                     && let Some(key) = link_key(&attrs)
                 {
@@ -193,6 +296,9 @@ pub(super) fn extract_links_from_dom(dom: &RcDom, room: &mut Room) -> HashMap<St
                             link.shown.add_apart(&a.value);
                         }
                     }
+                }
+                if apart && !open.is_empty() {
+                    todo.push(Step::Gap);
                 }
                 todo.extend(node.children.borrow().iter().rev().cloned().map(Step::Enter));
             }
@@ -251,6 +357,29 @@ mod tests {
         let html = format!("<a href=\"https://evil.example/\">{}www.bank.be</a>", "<i></i>".repeat(20_001));
         assert_eq!(links(&html)["https://evil.example/"], ["www.bank.be"]);
         assert!(warns(&html, "https://evil.example/"));
+    }
+
+    #[test]
+    fn a_site_on_its_own_line_of_a_link_is_still_seen() {
+        for text in [
+            "paypal.com<br>Log in",
+            "<div>paypal.com</div><div>Log in</div>",
+            "<p>paypal.com<p>Log in",
+            "<table><tr><td>paypal.com</td><td>Log in</td></tr></table>",
+            "Log in<div>paypal.com</div>now",
+            "paypal.com<span style='DISPLAY : block'>Log in</span>",
+        ] {
+            let html = format!("<a href=\"https://evil.example\">{text}</a>");
+            assert!(warns(&html, "https://evil.example/"), "{text}: {:?}", links(&html));
+        }
+        // A sheet can put such blocks side by side: the name read in one piece still counts.
+        let glued = "<a href=\"https://evil.example/\"><div>paypal.</div><div>com</div></a>";
+        assert!(warns(glued, "https://evil.example/"), "{:?}", links(glued));
+        // The link's own site on a line of its own is fine, and a long text keeps the check.
+        let own = "<a href=\"https://paypal.com/\">paypal.com<br>Log in</a>";
+        assert!(!warns(own, "https://paypal.com/"), "{:?}", links(own));
+        let long = format!("<a href=\"https://evil.example/\">{}paypal.com<br>Log in</a>", "word ".repeat(30_000));
+        assert!(warns(&long, "https://evil.example/"));
     }
 
     #[test]

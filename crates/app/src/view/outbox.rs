@@ -1,5 +1,6 @@
 //! The Outbox: mail that was sent off and is not out yet.
 
+use crate::click::once;
 use gpui::prelude::*;
 use gpui::{Context, FontWeight, div, px};
 use rustle_domain::{DraftContent, OutboxId, OutboxItem, OutboxState};
@@ -130,6 +131,7 @@ impl MailView {
     /// The Outbox button: show or hide the list.
     pub(super) fn toggle_outbox(&mut self, cx: &mut Context<Self>) {
         self.refresh_outbox(cx);
+        self.close_pickers();
         self.show_outbox = !self.show_outbox && !self.outbox.is_empty();
         self.show_drafts = false;
         self.show_snoozed = false;
@@ -315,7 +317,7 @@ impl MailView {
                 row = row
                     .child(
                         link(format!("outbox-send-{ix}"), "Send now", false)
-                            .on_click(cx.listener(move |this, _, _, cx| this.outbox_send_now(id, cx))),
+                            .on_click(once(cx.listener(move |this, _, _, cx| this.outbox_send_now(id, cx)))),
                     )
                     // An answer to an invitation is changed on the invitation itself.
                     .when(d.calendar.is_none(), |row| {
@@ -330,7 +332,7 @@ impl MailView {
                             if asking { "Delete? Click again" } else { "Delete" },
                             asking,
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| this.outbox_delete(id, cx))),
+                        .on_click(once(cx.listener(move |this, _, _, cx| this.outbox_delete(id, cx)))),
                     );
             }
             pane = pane.child(row);

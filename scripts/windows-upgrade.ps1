@@ -3,7 +3,7 @@
 # files to RUSTLE_HOME but use one shared Windows Credential Manager slot.
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('0.1.0', '0.2.0', '0.3.0')]
+    [ValidateSet('0.1.0', '0.2.0', '0.3.0', '0.4.0')]
     [string] $Version
 )
 
@@ -20,6 +20,7 @@ $commits = @{
     '0.1.0' = 'cedf1182813d7df5be71e7933915ab3959bd9b59'
     '0.2.0' = 'fcafb4a5c721c904ef22e773b7258804fe01cfc9'
     '0.3.0' = '3f6785a13fa124e94c1cb9e2703d2320124c806a'
+    '0.4.0' = '66519627ed13427cabd7e7ee95a38c1c088da525'
 }
 $root = Split-Path -Parent $PSScriptRoot
 $historical = Join-Path $root 'historical'
@@ -81,9 +82,9 @@ if (Get-RustleCredentialNames) { throw 'Refusing to use a runner with existing R
 $directory = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP "upgrade-$([guid]::NewGuid())")
 try {
     $env:RUSTLE_HOME = $directory.FullName
-    # The 0.3.0 demo is memory-only. Seed a file using that release's own
+    # Since 0.3.0 the demo is memory-only. Seed a file using that release's own
     # storage, keyring and fake engine, without modifying its tracked sources.
-    $scopedProfile = $Version -eq '0.3.0'
+    $scopedProfile = $Version -in '0.3.0', '0.4.0'
     if ($scopedProfile) {
         $examples = Join-Path $historical 'crates/cli/examples'
         $null = New-Item -ItemType Directory -Force -Path $examples
@@ -92,7 +93,7 @@ try {
         Push-Location $historical
         try {
             cargo build --locked -p rustle-cli --example upgrade-profile
-            if ($LASTEXITCODE -ne 0) { throw 'Could not build the 0.3.0 profile fixture.' }
+            if ($LASTEXITCODE -ne 0) { throw "Could not build the $Version profile fixture." }
             $seed = Join-Path $historical 'target/debug/examples/upgrade-profile.exe'
             $null = Invoke-RustleCli $seed @()
         } finally {
@@ -115,7 +116,7 @@ try {
     $targets = Get-RustleCredentialNames
     if ($scopedProfile) {
         if ($targets -match $shared -or $targets -notmatch $scoped) {
-            throw 'Expected a profile-specific 0.3.0 database key.'
+            throw "Expected a profile-specific $Version database key."
         }
         $originalTargets = $targets
     } elseif ($targets -notmatch $shared -or $targets -match $scoped) {
@@ -128,7 +129,7 @@ try {
         }
         $targets = Get-RustleCredentialNames
         if ($scopedProfile) {
-            if ($targets -cne $originalTargets) { throw "The 0.3.0 profile key changed during $phase." }
+            if ($targets -cne $originalTargets) { throw "The $Version profile key changed during $phase." }
         } elseif ($targets -notmatch $shared -or $targets -notmatch $scoped) {
             throw "Expected both the original and the migrated database key after $phase."
         }

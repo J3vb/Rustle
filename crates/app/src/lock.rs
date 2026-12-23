@@ -4,6 +4,7 @@
 //! unlock password the key opens by itself; with one, [`UnlockView`] asks for it
 //! before anything is read.
 
+use crate::click::once;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -20,15 +21,18 @@ use zeroize::Zeroizing;
 use crate::account_form::button;
 use crate::icons::{Icon, icon};
 use crate::input::TextInput;
+use crate::tab_inside::tab_inside;
 use crate::theme::{Theme, scaled};
 
-actions!(lock, [Submit, CancelDialog]);
+actions!(lock, [Submit, CancelDialog, NextBox, PrevBox]);
 
 pub fn key_bindings() -> Vec<KeyBinding> {
     vec![
         KeyBinding::new("enter", Submit, Some("Unlock")),
         KeyBinding::new("enter", Submit, Some("PasswordDialog")),
         KeyBinding::new("escape", CancelDialog, Some("PasswordDialog")),
+        KeyBinding::new("tab", NextBox, Some("PasswordDialog")),
+        KeyBinding::new("shift-tab", PrevBox, Some("PasswordDialog")),
     ]
 }
 
@@ -452,7 +456,7 @@ impl Render for UnlockView {
                                 .child(
                                     div().flex().child(
                                         button("unlock-fresh", "Start fresh", false)
-                                            .on_click(cx.listener(|t, _, _, cx| t.start_fresh(cx))),
+                                            .on_click(once(cx.listener(|t, _, _, cx| t.start_fresh(cx)))),
                                     ),
                                 ),
                         )
@@ -628,6 +632,8 @@ impl Render for PasswordDialog {
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::submit))
             .on_action(cx.listener(Self::cancel))
+            .on_action(cx.listener(|t, _: &NextBox, window, cx| tab_inside(&t.focus, true, window, cx)))
+            .on_action(cx.listener(|t, _: &PrevBox, window, cx| tab_inside(&t.focus, false, window, cx)))
             .w(scaled(440.))
             .flex()
             .flex_col()
@@ -836,5 +842,35 @@ mod recovery_tests {
         assert!(view.read_with(cx, |v, _| v.confirm_quit));
         cx.update(|_, cx| finish_recovery(cx));
         assert!(cx.simulate_close(), "the drafts are back in the mail window");
+    }
+
+    /// APPFLOWS-1: the second click of a double-click is not the "click again".
+    #[gpui::test]
+    fn a_second_click_does_not_start_fresh(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("mail.db");
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            UnlockView::new(
+                UnlockMode::KeyLost,
+                Arc::new(rustle_storage::MemorySlot::default()),
+                Arc::new(rustle_accounts::MemorySecrets::default()),
+                db,
+                cx,
+            )
+        });
+        let started = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = started.clone();
+        let _sub = cx.update(|_, cx| cx.subscribe(&view, move |_, _: &UnlockEvent, _| seen.set(true)));
+        cx.run_until_parked();
+        let at = cx.debug_bounds("unlock-fresh").unwrap().center();
+        cx.simulate_click(at, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |v, _| v.confirm_fresh));
+        let position = cx.debug_bounds("unlock-fresh").unwrap().center();
+        let (modifiers, button, click_count) = (gpui::Modifiers::none(), gpui::MouseButton::Left, 2);
+        cx.simulate_event(gpui::MouseDownEvent { position, modifiers, button, click_count, first_mouse: false });
+        cx.simulate_event(gpui::MouseUpEvent { position, modifiers, button, click_count });
+        cx.run_until_parked();
+        assert!(!started.get(), "started fresh without a real confirm");
     }
 }

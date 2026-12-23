@@ -449,6 +449,9 @@ async fn sync_folders(
     // New connections this round, and whether the round ended before every folder was tried.
     let (mut connected_again, mut gave_up, mut session_healthy) = (0, false, true);
     let mut reached = 0;
+    // A session gone stale on the server still answers "are you there" and says BAD to
+    // everything else: one that did is not kept for the next sync.
+    let mut not_understood = false;
     for rf in remote.iter().filter(|f| f.selectable) {
         reached += 1;
         let Some(local) = by_path.get(rf.path.as_str()).copied() else { continue };
@@ -463,6 +466,7 @@ async fn sync_folders(
         };
         warn!(folder = %folder_label(&rf.path), %error, "folder sync failed, skipping");
         report.folder_errors.push((rf.path.clone(), error.to_string()));
+        not_understood |= matches!(error, EngineError::NotUnderstood(_));
         // Is the connection gone? A line can break without saying so, and a server can say
         // BAD to one folder on a connection that is fine: ask. One that said itself that it
         // is lost (cut off, or an answer read halfway) is not used again, whatever it
@@ -492,7 +496,7 @@ async fn sync_folders(
             Ok(fresh) => {
                 debug!("connected again for the other folders");
                 *session = fresh;
-                session_healthy = true;
+                (session_healthy, not_understood) = (true, false);
                 connected_again += 1;
             }
             Err(e) if e.is_auth() => {
@@ -517,7 +521,7 @@ async fn sync_folders(
     if opts.report_arrivals {
         report.collect_arrivals(store, &inboxes)?;
     }
-    Ok((report, session_healthy))
+    Ok((report, session_healthy && !not_understood))
 }
 
 /// Up to this many stored messages, a server without a change counter is asked for all their
@@ -578,6 +582,16 @@ async fn sync_folder_locked(
         }
     }
 
+    // Once per folder, after an update: subjects and names that the older version could
+    // not read (their character set) are read from the server once more.
+    if let Some(uids) = store.garbled_headers(folder)? {
+        let headers = if uids.is_empty() { Vec::new() } else { session.fetch_headers(&uids).await? };
+        store.save_reread_headers(folder, &headers)?;
+        if !uids.is_empty() {
+            info!(count = headers.len(), "garbled subjects and names read again");
+        }
+    }
+
     let mark = status.mark().filter(|_| opts.skip_unchanged);
     let stored_mark = store.sync_mark(folder)?;
     if !renumbered && mark.is_some() && stored_mark == mark {
@@ -599,7 +613,16 @@ async fn sync_folder_locked(
                 let mut changes = store.apply_unseen_and_flagged(folder, &unseen, &flagged, keep_after)?;
                 // Colour tags: one more short search finds mail tagged on the server; with the
                 // mail tagged here, those are the only rows whose tags can have changed.
-                let mut look = session.search_uids(&rustle_domain::any_tag_search()).await?;
+                let mut look = match session.search_uids(&rustle_domain::any_tag_search()).await {
+                    Ok(found) => found,
+                    // A no to this one question (Exchange knows no such search) finds no mail
+                    // and no more than that. A lost connection is still an error.
+                    Err(EngineError::Server(said) | EngineError::NotUnderstood(said)) => {
+                        debug!(%said, "the server refused the search for colour tags");
+                        Vec::new()
+                    }
+                    Err(e) => return Err(e),
+                };
                 look.extend(store.tagged_uids(folder)?);
                 look.sort_unstable();
                 look.dedup();

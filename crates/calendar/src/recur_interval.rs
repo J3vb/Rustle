@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use chrono::{DateTime, Datelike, Duration, Months, NaiveDateTime};
+use chrono::{DateTime, Datelike, Duration, Months, NaiveDateTime, TimeZone};
 use rrule::{Frequency, RRule, Tz as RTz, Unvalidated};
 
 use super::{Frame, MAX_STEPS, Round, parse_until, resolve_local_in_zone, rule_dates};
@@ -118,23 +118,35 @@ impl RepeatRule {
     ) -> Result<(BTreeSet<DateTime<RTz>>, bool), String> {
         let freq = self.parsed.get_freq();
         let count = self.parsed.get_count().unwrap_or(u32::MAX);
-        let set = self.parsed.build(start).map_err(|e| e.to_string())?;
+        // The library loses a time that falls in a jump of the clock at midnight. So it
+        // counts on a clock without jumps, and each time is read in the zone afterwards.
+        let zone = start.timezone();
+        let utc = RTz::Tz(chrono_tz::UTC);
+        let clock_start = utc.from_utc_datetime(&start.naive_local());
+        let set = self.parsed.build(clock_start).map_err(|e| e.to_string())?;
         // The library adds the current month before converting to u16.
         let monthly_padding = if freq == Frequency::Monthly { 12 } else { 0 };
         let library_max = i64::from(u16::MAX) - monthly_padding;
         if self.interval <= CHECKED_INTERVAL_THRESHOLD || (!self.simple && self.interval <= library_max) {
             // The library bounds work inside next(). The caller also caps yielded dates.
-            let set = exdates.iter().fold(set.limit(), |set, &date| set.exdate(date));
-            let mut dates = set.into_iter();
-            let mut left = usize::try_from(count).unwrap_or(usize::MAX).saturating_sub(exdates.len());
+            let mut times = set.limit().into_iter();
+            let mut left = usize::try_from(count).unwrap_or(usize::MAX);
+            // UTC never jumps: spare a calendar of such events the second look.
+            let (jumps, skips) = (zone != utc, !exdates.is_empty());
             let dates = std::iter::from_fn(|| {
-                let date = dates.next();
-                match date {
-                    Some(_) => left = left.saturating_sub(1),
-                    None if left > 0 => round.searched_in_vain(),
-                    None => {}
+                loop {
+                    let Some(time) = times.next() else {
+                        if left > 0 {
+                            round.searched_in_vain();
+                        }
+                        return None;
+                    };
+                    left = left.saturating_sub(1);
+                    let date = if jumps { resolve_local_in_zone(time.naive_utc(), zone) } else { time };
+                    if !(skips && exdates.contains(&date)) {
+                        return Some(date);
+                    }
                 }
-                date
             });
             return Ok(rule_dates(dates, windows, until, round));
         }

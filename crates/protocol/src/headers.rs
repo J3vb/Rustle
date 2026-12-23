@@ -1,5 +1,7 @@
 //! Parsing raw RFC 5322 headers into what the message list needs.
 
+use std::collections::HashSet;
+
 use mail_parser::{AddressList, Mailbox, MessageParser};
 use rustle_domain::Address;
 
@@ -14,9 +16,14 @@ pub struct ParsedHeaders {
     pub message_id: Option<String>,
     /// The Content-Type says the message probably carries files.
     pub has_attachments: bool,
-    /// The Message-IDs from References and In-Reply-To, in `<id>` form, each once.
+    /// The Message-IDs from References and In-Reply-To, in `<id>` form, each once. At most
+    /// [`MAX_REFERENCES`].
     pub references: Vec<String>,
 }
+
+/// More ids than this are not kept: the first half, where the thread started, and the last
+/// half, which ends at the mail that was answered.
+const MAX_REFERENCES: usize = 1000;
 
 /// A subject or a name as one honest line. An encoded word can carry a line break, a
 /// tab or another control mark: each becomes a space, so the text cannot pose as a
@@ -50,17 +57,23 @@ fn addresses(v: Option<AddressList<'_>>) -> Vec<Address> {
 
 /// Parse a header block. Never fails: missing or broken headers become empty values.
 pub fn parse(raw: &[u8]) -> ParsedHeaders {
-    let Some(msg) = MessageParser::default().parse_headers(raw) else {
+    let raw = crate::charset::readable_head(raw);
+    let Some(msg) = MessageParser::default().parse_headers(raw.as_ref()) else {
         return ParsedHeaders::default();
     };
     let wrap = |id: &str| format!("<{}>", id.trim().trim_matches(|c| c == '<' || c == '>'));
     let message_id = msg.message_id().map(wrap);
+    // A set, not a search of the list: a header can name tens of thousands of ids.
+    let mut seen = HashSet::new();
     let mut references: Vec<String> = Vec::new();
     for id in msg.references().into_iter().chain(msg.in_reply_to()).flat_map(|l| l.iter().map(wrap).collect::<Vec<_>>())
     {
-        if id.len() > 2 && !references.contains(&id) && Some(&id) != message_id.as_ref() {
+        if id.len() > 2 && Some(&id) != message_id.as_ref() && seen.insert(id.clone()) {
             references.push(id);
         }
+    }
+    if references.len() > MAX_REFERENCES {
+        references.drain(MAX_REFERENCES / 2..references.len() - MAX_REFERENCES / 2);
     }
     ParsedHeaders {
         subject: one_line(msg.subject().unwrap_or_default()),

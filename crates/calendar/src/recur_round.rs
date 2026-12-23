@@ -30,8 +30,9 @@ const EMPTY_SEARCH: usize = 100_000;
 /// also ends after this time. An ordinary calendar takes a few thousandths of a second.
 const TOTAL_TIME: Duration = Duration::from_secs(2);
 
-/// The text of every result, counted once for each day it covers (the month view keeps a
-/// copy per day). An event with megabytes of notes that repeats daily took gigabytes.
+/// The text and reminders of every result, counted once for each day it covers (the month
+/// view keeps a copy per day). An event with megabytes of notes that repeats daily took
+/// gigabytes.
 const TOTAL_TEXT: usize = 32 * 1024 * 1024;
 
 impl Round {

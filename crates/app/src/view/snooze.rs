@@ -1,6 +1,7 @@
 //! Snooze in the window: the menu with return times, the Snoozed list, and
 //! bringing mail back when its time has come. The times live in `crate::snooze`.
 
+use crate::click::once;
 use chrono::NaiveDateTime;
 use gpui::prelude::*;
 use gpui::{Context, FontWeight, SystemNotification, Window, div, px};
@@ -27,6 +28,9 @@ impl MailView {
             self.menu_targets = self.state.selection();
             self.snooze_menu = !self.snooze_menu;
             self.move_menu = false;
+            if self.snooze_menu {
+                self.scroll_to_picker();
+            }
             cx.notify();
         }
     }
@@ -133,6 +137,7 @@ impl MailView {
     /// The Snoozed button at the top: show or hide the list.
     pub(super) fn toggle_snoozed(&mut self, cx: &mut Context<Self>) {
         self.refresh_snoozed();
+        self.close_pickers();
         self.show_snoozed = !self.show_snoozed && !self.snoozed.is_empty();
         self.show_drafts = false;
         self.show_outbox = false;
@@ -254,7 +259,7 @@ impl MailView {
                     .child(
                         hint_button(("snoozed-back", ix), "Back now", "")
                             .debug_selector(move || format!("snoozed-back-{ix}"))
-                            .on_click(cx.listener(move |this, _, _, cx| this.unsnooze(id, cx))),
+                            .on_click(once(cx.listener(move |this, _, _, cx| this.unsnooze(id, cx)))),
                     ),
             );
         }

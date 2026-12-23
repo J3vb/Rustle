@@ -1,5 +1,6 @@
 //! The "Add account" dialog, also used to sign in again or remove an account.
 
+use crate::click::once;
 use gpui::prelude::*;
 use gpui::{
     App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyBinding, SharedString, Subscription,
@@ -12,6 +13,7 @@ use rustle_engine::Command;
 
 use crate::account_colour::AccountColour;
 use crate::input::{Changed, TextInput};
+use crate::tab_inside::tab_inside;
 use crate::textarea::TextArea;
 use crate::theme::{Theme, scaled};
 
@@ -511,11 +513,11 @@ impl AccountForm {
     }
 
     fn focus_next(&mut self, _: &FocusNext, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus_next(cx);
+        tab_inside(&self.focus, true, window, cx);
     }
 
     fn focus_prev(&mut self, _: &FocusPrev, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus_prev(cx);
+        tab_inside(&self.focus, false, window, cx);
     }
 
     fn busy_text(&self) -> &'static str {
@@ -890,7 +892,7 @@ impl Render for AccountForm {
                     false,
                 )
                 .when(self.confirm_remove, |d| d.text_color(Theme::error()))
-                .on_click(cx.listener(|t, _, _, cx| t.remove(cx))),
+                .on_click(once(cx.listener(|t, _, _, cx| t.remove(cx)))),
             );
         }
         footer = footer
@@ -899,7 +901,7 @@ impl Render for AccountForm {
             .child(
                 button("form-submit", primary, true)
                     .when(self.busy && !waiting_for_browser, |d| d.opacity(0.5))
-                    .on_click(cx.listener(|t, _, w, cx| t.submit(&Submit, w, cx))),
+                    .on_click(once(cx.listener(|t, _, w, cx| t.submit(&Submit, w, cx)))),
             );
 
         div()

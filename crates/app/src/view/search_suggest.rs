@@ -134,6 +134,14 @@ impl MailView {
         self.close_suggestions(cx);
     }
 
+    /// Put text in the box for a click on something else than the box, without a list
+    /// of suggestions for it.
+    pub(super) fn set_box_quietly(&mut self, text: String, cx: &mut Context<Self>) {
+        self.search_panel.quiet_text = Some(text.trim().to_string());
+        self.close_suggestions(cx);
+        self.search.update(cx, |input, cx| input.set_text(text, cx));
+    }
+
     pub(super) fn close_suggestions(&mut self, cx: &mut Context<Self>) {
         if self.search_panel.suggest_open {
             self.search_panel.suggest_open = false;

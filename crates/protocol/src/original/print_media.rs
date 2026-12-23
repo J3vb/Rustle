@@ -35,12 +35,44 @@ fn matches_query(query: &str, medium: &str) -> bool {
     })
 }
 
+/// Whether a query may match in a window on a PC. For rules that show what others hide:
+/// only what surely does not match there (paper, a narrow screen, dark colours) says no.
+pub(crate) fn may_match_pc(query: &str) -> bool {
+    query.trim_ascii().is_empty() || query.to_ascii_lowercase().split(',').any(may_match_one)
+}
+
+fn may_match_one(query: &str) -> bool {
+    let query = query.trim_ascii();
+    let query = query.strip_prefix("only ").unwrap_or(query).trim_ascii();
+    if query.starts_with("not ") || query.contains(" or ") {
+        return true;
+    }
+    let mut parts = query.split('(');
+    let head = parts.next().unwrap_or_default().trim_ascii();
+    let kind = head.strip_suffix("and").unwrap_or(head).trim_ascii();
+    matches!(kind, "" | "all" | "screen")
+        && parts.all(|part| {
+            let condition = part.split(')').next().unwrap_or_default();
+            let Some((feature, value)) = condition.split_once(':') else { return true };
+            match feature.trim_ascii() {
+                "max-width" | "max-device-width" => width(value).is_none_or(|px| px >= WIDE_SCREEN),
+                "prefers-color-scheme" => value.trim_ascii() != "dark",
+                _ => true,
+            }
+        })
+}
+
 /// The width in `min-width: 600px`, `None` for any other condition.
 fn min_width(condition: &str) -> Option<f64> {
     let (feature, value) = condition.split_once(':')?;
     if !matches!(feature.trim_ascii().to_ascii_lowercase().as_str(), "min-width" | "min-device-width") {
         return None;
     }
+    width(value)
+}
+
+/// A width in pixels, `em` or `rem`, in pixels.
+fn width(value: &str) -> Option<f64> {
     let value = value.trim_ascii().to_ascii_lowercase();
     match value.strip_suffix("rem").or_else(|| value.strip_suffix("em")) {
         Some(n) => n.parse::<f64>().ok().filter(|n| n.is_finite() && *n >= 0.0).map(|n| n * 16.0),
@@ -90,7 +122,7 @@ pub(super) fn mask_values(css: &str) -> String {
             chars = chars.as_str()[arg.len() + 1..].chars();
         } else if c == '('
             && depth == 0
-            && let Some(condition) = chars.as_str().split_once(')').map(|(inside, _)| inside)
+            && let Some(condition) = up_to_closing(chars.as_str())
             && min_width(condition).is_some()
         {
             result.push('(');
@@ -111,8 +143,15 @@ pub(super) fn mask_values(css: &str) -> String {
     result
 }
 
+/// The text up to a `)`, when no other bracket comes first. Each `(` of a sheet reads ahead
+/// like this, so reading past another bracket would read a sheet of brackets over and over.
+fn up_to_closing(tail: &str) -> Option<&str> {
+    let end = tail.find(['(', ')', '[', ']'])?;
+    (tail.as_bytes()[end] == b')').then(|| &tail[..end])
+}
+
 fn simple_argument(tail: &str) -> Option<&str> {
-    let (arg, _) = tail.split_once(')')?;
+    let arg = up_to_closing(tail)?;
     arg.trim_ascii()
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'#' | b':' | b'_' | b'-' | b'*'))

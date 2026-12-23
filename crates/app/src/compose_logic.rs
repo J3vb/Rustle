@@ -508,7 +508,7 @@ pub fn later_choices<Tz: chrono::TimeZone>(now: &chrono::DateTime<Tz>) -> Vec<(&
     out
 }
 
-/// A time typed for "Send later": `2026-12-24 08:30`, `24-12-2026 08:30`, `24/12 8:30`, or only `14:00`
+/// A time typed for "Send later": `2026-12-24 08:30`, `24-12-26 08:30`, `24/12 8:30`, or only `14:00`
 /// (today, or tomorrow when that has passed). It must be in the future and at most a year ahead.
 pub fn parse_send_time<Tz: chrono::TimeZone>(
     text: &str,
@@ -528,19 +528,18 @@ pub fn parse_send_time<Tz: chrono::TimeZone>(
         }
         Some((date, time)) => {
             let time = time_of(time.trim()).map_err(|_| bad())?;
-            let date = ["%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y"]
-                .iter()
-                .find_map(|f| NaiveDate::parse_from_str(date, f).ok())
-                .or_else(|| {
-                    // Try next year too if the date has passed or this year has no leap day.
-                    let (d, m) = date.split_once('/').or_else(|| date.split_once('-'))?;
+            let date = if date.matches(['/', '-', '.']).count() == 2 {
+                crate::event_draft::parse_date(date, local_now.date())
+            } else {
+                // Next year if it passed half a year ago or more; a fresher date is a slip.
+                date.split_once('/').or_else(|| date.split_once('-')).and_then(|(d, m)| {
                     let (d, m) = (d.parse().ok()?, m.parse().ok()?);
                     NaiveDate::from_ymd_opt(local_now.year(), m, d)
-                        .filter(|date| date.and_time(time) > local_now)
+                        .filter(|date| local_now - date.and_time(time) < Duration::days(183))
                         .or_else(|| NaiveDate::from_ymd_opt(local_now.year() + 1, m, d))
                 })
-                .ok_or_else(bad)?;
-            date.and_time(time)
+            };
+            date.ok_or_else(bad)?.and_time(time)
         }
     };
     let when = when.and_local_timezone(tz).earliest().ok_or_else(|| {

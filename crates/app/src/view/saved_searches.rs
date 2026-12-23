@@ -2,6 +2,7 @@
 //! the folder list. One click runs it again; the cross takes it away.
 //! Logs never hold the search text: it can name people.
 
+use crate::click::once;
 use gpui::{Context, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled, div, px};
 use rustle_storage::SavedSearch;
 
@@ -44,7 +45,7 @@ impl MailView {
 
     pub(super) fn run_saved_search(&mut self, query: String, cx: &mut Context<Self>) {
         tracing::info!("saved search run");
-        self.search.update(cx, |input, cx| input.set_text(query, cx));
+        self.set_box_quietly(query, cx);
         self.search_now(cx);
         self.list_scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
         cx.notify();
@@ -129,10 +130,10 @@ impl MailView {
                             .rounded(px(3.))
                             .text_color(Theme::muted())
                             .hover(|s| s.bg(Theme::hover()).text_color(Theme::text()))
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(once(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.remove_saved_search(id, cx);
-                            }))
+                            })))
                             .child("×"),
                     ),
             );

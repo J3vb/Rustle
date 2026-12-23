@@ -1,4 +1,4 @@
-//! Build as an example of the pinned 0.3.0 CLI. Its own demo only lives in memory.
+//! Build as an example of a pinned CLI from 0.3.0 on. Its own demo only lives in memory.
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
@@ -9,7 +9,7 @@ use rustle_storage::{Store, Vault, paths::AppPaths};
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    ensure!(env!("CARGO_PKG_VERSION") == "0.3.0");
+    ensure!(matches!(env!("CARGO_PKG_VERSION"), "0.3.0" | "0.4.0"));
     ensure!(std::env::var("RUSTLE_RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted"));
     let home = std::path::PathBuf::from(std::env::var_os("RUSTLE_HOME").context("missing test profile")?);
     let path = AppPaths::resolve().db_path();

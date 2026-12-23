@@ -285,3 +285,109 @@ fn folder_and_account_menus_have_icons_too(cx: &mut TestAppContext) {
     right_click(cx, Box::leak(format!("account-{}", acc.0).into_boxed_str()));
     assert_eq!(drawn(cx, &["menu-new-folder-icon", "menu-sync-icon", "menu-account-icon"]).len(), 3);
 }
+
+/// APPFLOWS-3: "Move to…" and "Snooze…" did nothing while the right side showed something else.
+#[gpui::test]
+fn move_from_the_menu_while_writing_keeps_the_draft_and_shows_the_folders(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("plan.txt");
+    std::fs::write(&file, "x").unwrap();
+    let (store, _, archive, _) = store_with_archive_and_junk();
+    let (view, rec, cx) = open_with(cx, store);
+    cx.simulate_resize(gpui::size(px(1400.), px(800.)));
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("anna@example.be");
+    cx.simulate_keystrokes("tab tab");
+    cx.simulate_input("Plans");
+    cx.simulate_keystrokes("tab");
+    cx.simulate_input("Half a message");
+    compose_of(&view, cx).unwrap().update(cx, |c, cx| c.add_files([file.clone()], cx));
+    cx.run_until_parked();
+    right_click(cx, "message-0");
+    pick(cx, "menu-move");
+    assert!(compose_of(&view, cx).is_none());
+    let drafts = stored_drafts(&view, cx);
+    let kept = &drafts[0].content;
+    assert_eq!((kept.to.as_str(), kept.subject.as_str()), ("anna@example.be", "Plans"));
+    assert_eq!((kept.body.as_str(), &kept.files), ("Half a message", &vec![file]));
+    let id = view.read_with(cx, |v, _| v.state.selected().unwrap().id);
+    rec.take();
+    click(cx, "move-to-Archive");
+    assert_eq!(moves_and_deletes(&rec), vec![Command::Move { messages: vec![id], to: archive }]);
+}
+
+#[gpui::test]
+fn move_and_snooze_from_the_menu_leave_the_drafts_outbox_and_snoozed_lists(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let account = store.list_accounts().unwrap()[0].id;
+    let content = rustle_domain::DraftContent { subject: "Later".into(), ..Default::default() };
+    store.save_draft(None, account, &content).unwrap();
+    let mail = rustle_domain::OutgoingDraft { to: vec!["anna@example.be".into()], ..Default::default() };
+    store.outbox_add(account, &mail, None).unwrap();
+    let (view, _rec, cx) = open_with(cx, store);
+    cx.simulate_resize(gpui::size(px(1400.), px(800.)));
+    click(cx, "message-0");
+    cx.simulate_keystrokes("b");
+    click(cx, "snooze-choice-1");
+    for (button, list) in [("drafts-button", "drafts"), ("outbox-button", "outbox"), ("snoozed-button", "snoozed")] {
+        for (item, picker) in [("menu-move", "move-to-Archive/2026"), ("menu-snooze", "snooze-menu")] {
+            click(cx, button);
+            assert!(cx.debug_bounds(list).is_some());
+            // The keys for this stay off while the mail is not on screen.
+            cx.simulate_keystrokes("m b");
+            view.read_with(cx, |v, _| assert!(!v.move_menu && !v.snooze_menu, "{list}"));
+            right_click(cx, "message-0");
+            pick(cx, item);
+            assert!(cx.debug_bounds(list).is_none() && cx.debug_bounds(picker).is_some(), "{list} {item}");
+            cx.simulate_keystrokes("escape");
+        }
+    }
+}
+
+#[gpui::test]
+fn an_open_picker_does_not_come_back_after_another_list(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let account = store.list_accounts().unwrap()[0].id;
+    let content = rustle_domain::DraftContent { subject: "Later".into(), ..Default::default() };
+    store.save_draft(None, account, &content).unwrap();
+    let (view, _rec, cx) = open_with(cx, store);
+    for key in ["m", "b"] {
+        click(cx, "message-0");
+        cx.simulate_keystrokes(key);
+        click(cx, "drafts-button");
+        click(cx, "drafts-button");
+        view.read_with(cx, |v, _| assert!(!v.move_menu && !v.snooze_menu, "{key}"));
+        cx.simulate_keystrokes(key);
+        cx.simulate_keystrokes("ctrl-n escape");
+        view.read_with(cx, |v, _| assert!(!v.move_menu && !v.snooze_menu, "{key}, after writing"));
+    }
+}
+
+/// A new message a link or a contact filled in is no draft until it is changed: closing
+/// it would drop those recipients, so it stays.
+#[gpui::test]
+fn move_from_the_menu_leaves_a_filled_in_new_message_alone(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_resize(gpui::size(px(1400.), px(800.)));
+    view.update(cx, |v, cx| v.start_compose_to(ComposeKind::New, Some("bert@example.be".into()), cx));
+    cx.run_until_parked();
+    right_click(cx, "message-0");
+    pick(cx, "menu-move");
+    let compose = compose_of(&view, cx).expect("still writing");
+    assert_eq!(compose.read_with(cx, |c, cx| c.fields(cx).0), "bert@example.be");
+    assert!(stored_drafts(&view, cx).is_empty());
+    view.read_with(cx, |v, _| assert!(!v.move_menu, "and no list waits to pop up later"));
+}
+
+/// Without anything in it there is nothing to keep, as with Esc.
+#[gpui::test]
+fn snooze_from_the_menu_closes_an_empty_new_message(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_resize(gpui::size(px(1400.), px(800.)));
+    cx.simulate_keystrokes("ctrl-n");
+    cx.run_until_parked();
+    right_click(cx, "message-0");
+    pick(cx, "menu-snooze");
+    assert!(compose_of(&view, cx).is_none() && cx.debug_bounds("snooze-menu").is_some());
+    assert!(stored_drafts(&view, cx).is_empty());
+}

@@ -412,3 +412,35 @@ fn down_at_the_last_row_keeps_the_original_read_deadline(cx: &mut TestAppContext
     cx.run_until_parked();
     assert!(rec.take().is_empty());
 }
+
+fn scroll_up_by(cx: &mut VisualTestContext, selector: &'static str, pixels: f32) {
+    let position = center(cx, selector);
+    let delta = gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-pixels)));
+    cx.simulate_event(gpui::ScrollEvent { position, delta, ..Default::default() });
+    cx.run_until_parked();
+}
+
+/// APPFLOWS-4: the folder list and snooze times sit above the text, so after scrolling
+/// down they were drawn far above the screen.
+#[gpui::test]
+fn move_and_snooze_scroll_a_long_mail_back_up_to_their_list(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_resize(gpui::size(px(1200.), px(700.)));
+    let mut long = b"From: Anna <anna@example.be>\r\nSubject: Long\r\n\r\n".to_vec();
+    long.extend((0..200).flat_map(|i| format!("line {i}\r\n").into_bytes()));
+    open_first_with_body(&view, cx, &long);
+    for (open, list) in [("m", "move-to-Archive/2026"), ("b", "snooze-menu"), ("menu", "move-to-Archive/2026")] {
+        scroll_up_by(cx, "reading", 2000.);
+        if open == "menu" {
+            right_click(cx, "message-0");
+            pick(cx, "menu-move");
+        } else {
+            cx.simulate_keystrokes(open);
+            cx.run_until_parked();
+        }
+        let pane = cx.debug_bounds("reading").unwrap();
+        let shown = cx.debug_bounds(list).expect("drawn");
+        assert!(shown.top() >= pane.top() && shown.top() < pane.bottom(), "{open}: {shown:?} in {pane:?}");
+        cx.simulate_keystrokes("escape");
+    }
+}

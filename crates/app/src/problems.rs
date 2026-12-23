@@ -11,7 +11,8 @@ pub fn needs_attention(item: &OutboxItem) -> bool {
 }
 
 /// Mail Rustle still has to send by itself, and cannot while it is closed or locked. Mail
-/// that is due now and never failed is left out: the engine sends it before it stops.
+/// that is due now and never failed is left out, as it is usually on its way already. One
+/// that still waits behind another is not sent by closing: it goes at the next start.
 pub fn waits_while_closed(items: &[OutboxItem], now_ms: i64) -> Vec<&OutboxItem> {
     let mut waiting: Vec<&OutboxItem> =
         items.iter().filter(|i| i.state == OutboxState::Waiting && (i.send_at > now_ms || i.attempts > 0)).collect();

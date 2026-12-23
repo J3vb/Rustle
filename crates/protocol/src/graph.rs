@@ -209,7 +209,8 @@ impl GraphClient {
 
     #[instrument(skip_all)]
     pub async fn list_calendars(&self) -> Result<Vec<RemoteCalendar>, ProtocolError> {
-        let first = self.url(&["me", "calendars"], &[("$select", "id,name,hexColor"), ("$top", "100")]);
+        let fields = "id,name,hexColor,canEdit,isDefaultCalendar";
+        let first = self.url(&["me", "calendars"], &[("$select", fields), ("$top", "100")]);
         self.each_page(first, |c| {
             let id = c.get("id")?.as_str()?;
             Some(RemoteCalendar {
@@ -218,6 +219,8 @@ impl GraphClient {
                 color: c.get("hexColor").and_then(Value::as_str).filter(|h| !h.is_empty()).map(str::to_string),
                 // Graph has no cheap "anything changed?" tag for a calendar.
                 ctag: None,
+                can_edit: c.get("canEdit").and_then(Value::as_bool).unwrap_or(true),
+                is_default: c.get("isDefaultCalendar").and_then(Value::as_bool).unwrap_or(false),
             })
         })
         .await

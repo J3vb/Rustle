@@ -265,7 +265,8 @@ pub fn update_exception_ics(
 ) -> Option<String> {
     let lines = crate::ics::unfold(existing);
     let mut components = Vec::new();
-    let mut found = None;
+    let mut days = Vec::new();
+    let mut events = Vec::new();
     for (i, line) in lines.iter().enumerate() {
         let Some((name, value)) = crate::ics::name_and_value(line) else { continue };
         if name == "BEGIN" {
@@ -286,7 +287,17 @@ pub fn update_exception_ics(
         }
         let block = lines[begin..=i].join("\r\n");
         let Some(event) = crate::parse(&block).into_iter().next() else { continue };
-        if event.uid == uid && event.recurrence_id.as_ref() == Some(recurrence) {
+        if event.uid == uid {
+            days.push((begin, i, block));
+            events.push(event);
+        }
+    }
+    // The zone descriptions are outside the blocks: name their zones as `parse` does, all
+    // at once, because each time this reads the whole file.
+    crate::zones::resolve(&lines, &mut events);
+    let mut found = None;
+    for ((begin, i, block), event) in days.into_iter().zip(events) {
+        if event.recurrence_id.as_ref() == Some(recurrence) {
             if found.is_some() || event.recurrence_this_and_future || event.cancelled {
                 return None;
             }
@@ -366,7 +377,7 @@ pub fn update_event_ics(existing: &str, fields: &EventFields, change_times: bool
             _ => None,
         },
         Some(crate::EventTime::Zoned { tzid, .. }) if change_times && matches!(fields.when, When::Timed { .. }) => {
-            crate::recur::known_zone(&tzid).map(DisplayZone::Zone)
+            crate::zones::zone_in_file(&lines, &tzid).map(DisplayZone::Zone)
         }
         _ => None,
     };

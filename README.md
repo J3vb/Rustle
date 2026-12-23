@@ -18,12 +18,12 @@ A fast email client for Windows. Built in Rust with [GPUI](https://www.gpui.rs/)
 ### Mail
 - 📬 **Accounts**: Gmail, Outlook and any IMAP/SMTP account. **All inboxes** shows them together.
 - 🔑 **Easy sign-in**: Gmail and Outlook sign in through your browser. Passwords stay in Windows Credential Manager.
-- ⚡ **New mail in seconds**: with a Windows notification that has **Mark as read** and **Delete** buttons.
+- ⚡ **New mail in seconds**: with a Windows notification that has **Mark as read** and **Delete** buttons (no Delete while an unlock password hides the details).
 - 💬 **Conversations**: a mail and its replies share one row.
 - 🪟 **Own window**: double-click a mail to read it in its own window.
 - 🧱 **Columns**: choose what the mail list shows and click a column name to sort on it.
 - 🔍 **Quick filter**: Unread, Flagged, Attachment or Contacts, plus a word box, right above the list.
-- 🏷️ **Colour tags**: keys 1 to 9. They are kept on the server, so Gmail shows them as labels.
+- 🏷️ **Colour tags**: keys 1 to 9. Kept on the mail server where it can (Gmail shows them as labels). Outlook and Hotmail cannot, so there they stay on this PC.
 - 📏 **Mail rules**: move, flag or mark new mail as read by sender, receiver or subject.
 - 😴 **Snooze**: hide a mail until later today, tomorrow, the weekend or next week.
 - 🎨 **Original look**: newsletters and order mails look the way the sender made them, or as clean text with one click. Can be dark too.
@@ -60,7 +60,7 @@ A fast email client for Windows. Built in Rust with [GPUI](https://www.gpui.rs/)
 ### Windows
 - 🪟 **Tray and start-up**: optionally keep Rustle running in the tray when you close the window, and start it with Windows.
 - 🔢 **Unread count** on the taskbar button.
-- ⌨️ **Keyboard first**: J/K to move, R reply, E archive, C new mail. Press ? for the whole list.
+- ⌨️ **Keyboard first**: J/K to move, R reply, E archive, C new mail. Press ? for the mail keys.
 - 🔤 **Easy to read**: dark or light, text size, line spacing and dyslexia-friendly fonts.
 - 🔄 **Updates**: Rustle tells you when a new version is out. Updates are signed.
 - 🧰 **Support bundle**: Settings > Help makes one zip with the logs, with your private details taken out.

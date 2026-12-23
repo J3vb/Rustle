@@ -684,7 +684,9 @@ pub(crate) async fn write_invite_answer_as(
         debug!("declined and not in the calendar; nothing to add");
         return Ok(AnswerWritten::Skipped);
     }
-    let Some(first) = store.list_calendars(account)?.into_iter().find(|c| !c.web) else {
+    // The server's default calendar, else the first by name; never one that cannot be changed.
+    let own = store.list_calendars(account)?.into_iter().filter(rustle_domain::Calendar::takes_new_events);
+    let Some(first) = own.min_by_key(|c| !c.is_default) else {
         debug!("no calendar to add the meeting to");
         return Ok(AnswerWritten::Skipped);
     };

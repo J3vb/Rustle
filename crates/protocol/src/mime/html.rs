@@ -3,12 +3,14 @@
 //! only then handed to the text converter. When the converter cannot be used, the plain text
 //! of the page is shown instead: a mail never ends the program.
 
+use std::panic::AssertUnwindSafe;
+
 use html2text::config::ImageRenderMode;
 use html2text::render::{RichAnnotation, TaggedLine};
 use markup5ever_rcdom::RcDom;
 use rustle_domain::{BodyImage, BodyLine, Span};
 
-use super::text::{clean, plain_lines, push_span, strip_prefixes};
+use super::text::{MAX_LINES, clean, plain_lines, push_span, strip_prefixes};
 use super::{is_shown_image, is_web_link};
 
 mod prepare;
@@ -27,13 +29,8 @@ pub(super) fn html_lines(html: &str) -> (Vec<BodyLine>, bool) {
     let dom = crate::bounded::dom(html);
     let images = crate::original::image_info(&dom);
     // "1 | Soup | €4.50" in three table cells reads as one line, not three.
-    if html.as_bytes().windows(3).any(|w| w.eq_ignore_ascii_case(b"<tr")) {
-        let rows = crate::rows::join_short_rows(&dom);
-        if rows > 0 {
-            tracing::debug!(rows, "short table rows put on one line");
-        }
-    }
-    let size = prepare::for_text(&dom);
+    let has_rows = html.as_bytes().windows(3).any(|w| w.eq_ignore_ascii_case(b"<tr"));
+    let prepare::Prepared { size, cut } = prepare::for_text(&dom, has_rows);
     let lines = if size > MAX_CONVERTED {
         tracing::warn!(size, "HTML too large for the text converter, showing its plain text");
         None
@@ -41,7 +38,9 @@ pub(super) fn html_lines(html: &str) -> (Vec<BodyLine>, bool) {
         converted(&dom)
     };
     let Some(lines) = lines else {
-        return (plain_lines(&prepare::text_of(&dom)), images.embedded);
+        let mut out = plain_lines(&prepare::text_of(&dom));
+        note_the_cut(&mut out, cut);
+        return (out, images.embedded);
     };
     let mut out = Vec::new();
     for line in &lines {
@@ -91,15 +90,24 @@ pub(super) fn html_lines(html: &str) -> (Vec<BodyLine>, bool) {
             out.push(strip_prefixes(spans));
         }
     }
+    note_the_cut(&mut out, cut);
     (out, images.embedded)
+}
+
+/// Says that lines were left out, when preparing the page dropped some.
+fn note_the_cut(lines: &mut Vec<BodyLine>, cut: bool) {
+    if cut {
+        lines.truncate(MAX_LINES);
+        lines.extend(plain_lines(crate::bounded::CUT_NOTE));
+    }
 }
 
 /// The prepared page through the text converter. `None` when it failed: an error, or a
 /// panic inside it, which is caught here so the mail can still be shown as plain text.
 fn converted(dom: &RcDom) -> Option<Lines> {
-    let html = crate::bounded::html_of(dom)?;
-    let result = std::panic::catch_unwind(move || -> Result<Lines, html2text::Error> {
-        let tree = crate::bounded::dom_for_text(&html);
+    let tree = crate::bounded::tree_for_text(dom);
+    // The tree is ours alone and goes with the closure, so a panic leaves nothing half done.
+    let result = std::panic::catch_unwind(AssertUnwindSafe(move || -> Result<Lines, html2text::Error> {
         let config = html2text::config::rich()
             .empty_img_mode(ImageRenderMode::Replace(NO_ALT))
             .raw_mode(true)
@@ -108,7 +116,7 @@ fn converted(dom: &RcDom) -> Option<Lines> {
             .add_agent_css(prepare::WHITE_SPACE_CSS)?;
         let render = config.dom_to_render_tree(&tree)?;
         config.render_to_lines(render, NO_WRAP)
-    });
+    }));
     match result {
         Ok(Ok(lines)) => Some(lines),
         Ok(Err(e)) => {

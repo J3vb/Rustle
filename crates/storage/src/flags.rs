@@ -98,9 +98,12 @@ impl Store {
         let tx = write_tx(&mut conn)?;
         let mut changed = 0;
         {
+            // Tags the server cannot keep are not in what it says.
+            let kept = crate::kept_tags::in_folder(&tx, folder)?;
             let mut stmt = tx.prepare(SYNC_FLAGS)?;
             for (uid, f) in flags {
-                changed += stmt.execute(params![folder.0, *uid as i64, f.to_bits(), keep_after])?;
+                let bits = f.to_bits() | kept.get(uid).copied().unwrap_or(0);
+                changed += stmt.execute(params![folder.0, *uid as i64, bits, keep_after])?;
             }
         }
         tx.commit()?;

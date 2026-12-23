@@ -243,3 +243,157 @@ fn check_inline_tickets(broken: Vec<u8>) {
         assert!(html.contains(">Code 4832<") && !html.contains(&picture_address("cid:broken")), "{html}");
     }
 }
+
+/// The words of the reading view (and of search, replies and reading aloud).
+fn words(html: &str) -> String {
+    let raw = format!("Content-Type: text/html; charset=utf-8\r\n\r\n{html}\r\n");
+    open_mail(raw.as_bytes(), 0).body.text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn text_view_does_not_hide_what_a_browser_shows() {
+    let cases = [
+        // An inline style beats the sheet.
+        "<style>.x{display:none}</style><p>Hi</p><div class=x style='display:block'>Amount due</div>",
+        // A stronger or a later rule beats the hiding one.
+        "<style>p{display:none} p.total{display:block}</style><div>Hi</div><p class=total>Amount due</p>",
+        "<style>.x{display:none} .x{display:block}</style><p>Hi</p><div class=x>Amount due</div>",
+        "<style>div{display:none!important} .x{display:block!important}</style><p>Hi</p><div class=x>Amount due</div>",
+        "<style>.x{max-height:0;overflow:hidden} .x{max-height:none}</style><p>Hi</p><div class=x>Amount due</div>",
+        "<style>.x{height:0;overflow:hidden}</style><p>Hi</p><div class=x style='overflow:visible'>Amount due</div>",
+        "<style>.x{height:0;overflow:hidden;min-height:40px}</style><p>Hi</p><div class=x>Amount due</div>",
+        // Mobile-first mails show their text to a wide window in a media rule.
+        "<style>.x{display:none}@media (min-width:600px){.x{display:block!important}}</style>\
+         <p>Hi</p><div class=x>Amount due</div>",
+        "<style>.x{display:none}@media only screen and (min-width:1024px){.x{display:table!important}}</style>\
+         <p>Hi</p><div class=x>Amount due</div>",
+        "<style>.x{display:none}@media screen and (-webkit-min-device-pixel-ratio:0){.x{display:block}}</style>\
+         <p>Hi</p><div class=x>Amount due</div>",
+        "<style>.x{display:none}@supports (display:flex){@media screen{.x{display:flex}}}</style>\
+         <p>Hi</p><div class=x>Amount due</div>",
+        "<style>.x{display:none}</style><style media='(min-width:1024px)'>.x{display:block}</style>\
+         <p>Hi</p><div class=x>Amount due</div>",
+        // A rule with a selector this view does not follow may still show the element.
+        "<style>.x{display:none} .x:not(.gone){display:block}</style><p>Hi</p><div class=x>Amount due</div>",
+        "<style>.x{display:none} body [class~=x]{display:block}</style><p>Hi</p><div class=x>Amount due</div>",
+        "<style>.x{display:none} p + div.x:first-of-type, a:bogus(1){display:block}</style>\
+         <p>Hi</p><div class=x>Amount due</div>",
+        "<style>.x{display:none} .sm\\:block{display:block}</style><p>Hi</p><div class='x sm:block'>Amount due</div>",
+        // A browser closes what the end of a sheet leaves open.
+        "<style>.x{display:none}@media screen{.x{display:block}</style><p>Hi</p><div class=x>Amount due</div>",
+        // Two ids on one element cannot both be true.
+        "<style>#no#x{display:none}</style><p>Hi</p><div id=x>Amount due</div>",
+        // A browser does not read a sheet that is not CSS.
+        "<style type='text/plain'>p.t{display:none}</style><p>Hi</p><p class=t>Amount due</p>",
+    ];
+    for html in cases {
+        assert_eq!(words(html), "Hi Amount due", "{html}");
+    }
+}
+
+#[test]
+fn text_view_still_hides_what_a_browser_hides() {
+    let cases = [
+        "<style>.x{display:block} .x{display:none}</style>",
+        "<style>div.x{display:none} .x{display:block}</style>",
+        "<style>.x{display:none!important}</style><style>.x{display:block}</style>",
+        "<style type='TEXT/CSS'>.x{display:none}</style>",
+        "<style type=''>.x{display:none}</style>",
+        "<style>.x{max-height:0;overflow:hidden}</style>",
+        // Rules that show only on a phone, on paper, in the dark or on a pointer over them.
+        "<style>.x{display:none}@media (max-width:600px){.x{display:block!important}}</style>",
+        "<style>.x{display:none}@media only screen and (max-device-width:480px){.x{display:block!important}}</style>",
+        "<style>.x{display:none}@media print{.x{display:block}}</style>",
+        "<style>.x{display:none}@media (prefers-color-scheme:dark){.x{display:block!important}}</style>",
+        "<style>.x{display:none} .x:hover{display:block} div:active.x{display:block} .x::before{display:block}</style>",
+        "<style>.x{display:none} .y{display:block} #z .x{display:block}</style>",
+    ];
+    for style in cases {
+        let html = format!("{style}<p>Hi</p><div class=x>Preview text</div>");
+        assert_eq!(words(&html), "Hi", "{html}");
+    }
+    let inline = "<style>.x{display:block!important}</style><p>Hi</p><p style='display:none!important'>Gone</p>";
+    assert_eq!(words(inline), "Hi");
+}
+
+#[test]
+fn text_view_keeps_table_footers_captions_and_loose_list_text() {
+    // The text converter drops all of these without a word.
+    for (html, expected) in [
+        ("<table><tr><td>Hi</td></tr><tfoot><tr><td>Total 900</td></tr></tfoot></table>", "Hi Total 900"),
+        ("<table><caption>Invoice 7</caption><tr><td>Hi</td></tr></table>", "Invoice 7 Hi"),
+        ("<table><caption>Invoice 7</caption></table>", "Invoice 7"),
+        ("<dl><div><dt>Total</dt><dd>900</dd></div></dl>", "Total 900"),
+        ("<ol><ol><li>Total 900</li></ol></ol>", "1. Total 900"),
+        ("<ol><div>Total 900</div></ol>", "Total 900"),
+        ("<ol>Total 900<li>Hi</li></ol>", "Total 900 Hi"),
+    ] {
+        assert_eq!(words(html).replace('*', ""), expected, "{html}");
+    }
+    let hidden = "<style>caption,tfoot{display:none}</style>\
+                  <table><caption>Cap</caption><tr><td>Hi</td></tr><tfoot><tr><td>Foot</td></tr></tfoot></table>";
+    assert_eq!(words(hidden), "Hi");
+    assert_eq!(words("<ol> <li>a</li> <!-- b --> <p></p> <li>c</li> </ol>"), "1. a 2. c", "numbers stay");
+}
+
+/// Review 23 Dec 2026 (PROTOCOL-R2-3): short table rows were joined before the hidden parts
+/// were taken out, so text could move into a cell the mail hides, or out of a hidden block.
+#[test]
+fn joining_a_row_neither_hides_shown_text_nor_shows_hidden_text() {
+    for html in [
+        "<style>#h{display:none}</style><p>Hi</p><table><tr><td id=h>x</td><td>AMOUNT</td></tr></table>",
+        "<style>td[class=\"hide\"]{display:none}</style><p>Hi</p><table><tr><td class=hide>x</td><td>AMOUNT</td></tr></table>",
+        "<style>th{display:none}</style><p>Hi</p><table><tr><th>x</th><td>AMOUNT</td></tr></table>",
+        "<style>#h{display:none}</style><p>Hi</p><table><tr><td><div id=h>x</div></td><td>AMOUNT</td></tr></table>",
+        "<style>#h{display:none}</style><p>Hi</p><table><tr><td><div id=h>x</div>AMOUNT</td><td> </td></tr></table>",
+        "<style>td div{display:none}</style><table><tr><td>Hi</td><td>AMOUNT<div>x</div></td></tr></table>",
+    ] {
+        assert_eq!(words(html), "Hi AMOUNT", "{html}");
+    }
+    // A class the sheet hides may be for one screen size only: such a row is not joined.
+    let html = "<style>.x{display:none}</style><table><tr><td class=x>no</td><td>Hi</td><td>AMOUNT</td></tr></table>\
+                <table><tr><td><div class=x>no</div>Soup</td><td>Bread</td></tr></table>";
+    let raw = format!("Subject: x\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{html}\r\n");
+    let lines: Vec<_> = open_mail(raw.as_bytes(), 0).body.text.lines().map(|l| l.trim().to_string()).collect();
+    let lines: Vec<_> = lines.iter().filter(|line| !line.is_empty()).collect();
+    assert_eq!(lines, ["Hi", "AMOUNT", "Soup", "Bread"]);
+}
+
+/// Review 23 Dec 2026 (PROTOCOL-R2-2): no height with the overflow cut off takes nothing
+/// away where a browser ignores the height, or where padding keeps the box open.
+#[test]
+fn zero_height_that_a_browser_ignores_hides_nothing() {
+    for html in [
+        "<p>Hi</p><span style='max-height:0;overflow:hidden'>AMOUNT</span>",
+        "<p>Hi</p><a style='height:0;overflow:hidden'>AMOUNT</a>",
+        "<p>Hi</p><b style='height:0;overflow:hidden'>AMOUNT</b>",
+        "<p>Hi</p><o:p style='height:0;overflow:hidden'>AMOUNT</o:p>",
+        "<p>Hi</p><table style='height:0;overflow:hidden'><tr><td>AMOUNT</td></tr></table>",
+        "<p>Hi</p><table><tr style='max-height:0;overflow:hidden'><td>AMOUNT</td></tr></table>",
+        "<p>Hi</p><table><tr><td style='height:0;overflow:hidden'>AMOUNT</td></tr></table>",
+        "<p>Hi</p><div style='display:inline;height:0;overflow:hidden'>AMOUNT</div>",
+        "<p>Hi</p><div style='display:contents;height:0;overflow:hidden'>AMOUNT</div>",
+        "<p>Hi</p><div style='display:table;height:0;overflow:hidden'>AMOUNT</div>",
+        "<p>Hi</p><div style='height:0;padding-bottom:60px;overflow:hidden'>AMOUNT</div>",
+        "<p>Hi</p><div style='height:0;padding-top:56.25%;overflow:hidden'>AMOUNT</div>",
+        "<p>Hi</p><div style='max-height:0;padding:10px 0;overflow:hidden'>AMOUNT</div>",
+        "<p>Hi</p><div style='max-height:0;padding:0 0 1em;overflow:hidden'>AMOUNT</div>",
+        "<style>.x{height:0;overflow:hidden} .x{display:inline}</style><p>Hi</p><div class=x>AMOUNT</div>",
+        "<style>.x{height:0;overflow:hidden;padding:20px}</style><p>Hi</p><div class=x>AMOUNT</div>",
+    ] {
+        assert_eq!(words(html).replace('*', ""), "Hi AMOUNT", "{html}");
+    }
+    for html in [
+        "<p>Hi</p><div style='max-height:0;overflow:hidden'>Gone</div>",
+        "<p>Hi</p><div style='height:0;padding:0;overflow:hidden'>Gone</div>",
+        "<p>Hi</p><div style='height:0;padding:0 24px;overflow:hidden'>Gone</div>",
+        "<p>Hi</p><div style='height:0;padding:0px 5px 0 5px;padding-left:9px;overflow:hidden'>Gone</div>",
+        "<p>Hi</p><div style='padding:9px;padding:0;height:0;overflow:hidden'>Gone</div>",
+        "<p>Hi</p><span style='display:block;max-height:0;overflow:hidden'>Gone</span>",
+        "<p>Hi</p><span style='display:inline-block;height:0;overflow:hidden'>Gone</span>",
+        "<p>Hi</p><table style='display:block;height:0;overflow:hidden'><tr><td>Gone</td></tr></table>",
+        "<style>a{display:block} .x{max-height:0;overflow:hidden}</style><p>Hi</p><a class=x>Gone</a>",
+    ] {
+        assert_eq!(words(html), "Hi", "{html}");
+    }
+}

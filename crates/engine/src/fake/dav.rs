@@ -99,6 +99,8 @@ impl DavSession for FakeBackend {
                     name: c.name.clone(),
                     color: None,
                     ctag: Some(c.ctag.to_string()),
+                    can_edit: !c.read_only,
+                    is_default: c.is_default,
                 })
                 .collect())
         })

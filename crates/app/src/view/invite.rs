@@ -1,6 +1,7 @@
 //! The invitation card above a mail that carries a meeting invitation, and
 //! the Accept / Maybe / Decline buttons. The rules live in `crate::invite`.
 
+use crate::click::once;
 use std::cell::Cell;
 
 use gpui::prelude::*;
@@ -356,7 +357,9 @@ impl MailView {
                         .child(
                             crate::account_form::button("invite-confirm", "Send anyway", true)
                                 .debug_selector(|| "invite-confirm".into())
-                                .on_click(cx.listener(move |this, _, _, cx| this.answer_invite(id, &send, answer, cx))),
+                                .on_click(once(
+                                    cx.listener(move |this, _, _, cx| this.answer_invite(id, &send, answer, cx)),
+                                )),
                         )
                         .child(
                             crate::account_form::button("invite-cancel", "Don't send", false)

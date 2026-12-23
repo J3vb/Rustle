@@ -48,7 +48,7 @@ impl EventTime {
         }
     }
 
-    fn plus_ics(&self, d: IcsDuration) -> Option<EventTime> {
+    pub(crate) fn plus_ics(&self, d: IcsDuration) -> Option<EventTime> {
         let flat = d.as_chrono_duration()?;
         match self {
             EventTime::Date(x) => x.checked_add_signed(flat).map(EventTime::Date),
@@ -61,7 +61,7 @@ impl EventTime {
                 if d.exact_secs == 0 {
                     return Some(EventTime::Zoned { local: after_days, tzid: tzid.clone() });
                 }
-                if let Some(z) = crate::recur::known_zone(tzid) {
+                if let Some(z) = crate::zones::known_zone(tzid) {
                     let base = crate::recur::resolve_local_in_zone(after_days, z);
                     let end = base.with_timezone(&Utc).checked_add_signed(Duration::seconds(d.exact_secs))?;
                     let in_zone = end.with_timezone(&z);
@@ -276,6 +276,10 @@ pub fn check_calendar_file(ics: &str) -> FileCheck {
     if readable && all_read { FileCheck::Complete } else { FileCheck::Unreadable }
 }
 
+/// Most reminders kept per event. Every one is compared with the others and worked out
+/// again for every repeat, so a file with a great many froze the window.
+const MAX_ALARMS: usize = 20;
+
 /// Read every VEVENT in an `.ics` text. Broken lines are skipped, not fatal.
 pub fn parse(text: &str) -> Vec<VEvent> {
     parse_events(text, false)
@@ -293,8 +297,8 @@ fn parse_event_lines(lines: Vec<String>, allow_undated: bool) -> Vec<VEvent> {
     // Blocks inside a VEVENT. Only a VALARM is read; anything else is skipped.
     let mut nested = 0usize;
     let mut alarm: Option<AlarmDraft> = None;
-    for line in lines {
-        let Some((name, params, value)) = split_line(&line) else {
+    for line in &lines {
+        let Some((name, params, value)) = split_line(line) else {
             if nested == 0 && line.split(';').next().is_some_and(|n| n.trim().eq_ignore_ascii_case("RECURRENCE-ID")) {
                 current = None;
             }
@@ -351,6 +355,7 @@ fn parse_event_lines(lines: Vec<String>, allow_undated: bool) -> Vec<VEvent> {
                 if nested == 0
                     && let (Some(draft), Some(ev)) = (alarm.take(), current.as_mut())
                     && let Some(a) = draft.finish()
+                    && ev.alarms.len() < MAX_ALARMS
                     && !ev.alarms.contains(&a)
                 {
                     ev.alarms.push(a);
@@ -406,6 +411,7 @@ fn parse_event_lines(lines: Vec<String>, allow_undated: bool) -> Vec<VEvent> {
             }
         }
     }
+    crate::zones::resolve(&lines, &mut events);
     events
 }
 
@@ -557,6 +563,13 @@ pub(crate) fn unfold(text: &str) -> Vec<String> {
 
 type Params = Vec<(String, String)>;
 
+/// Most parameters read on one line. A real line has a handful, and every date of a list
+/// looks through them again.
+const MAX_PARAMS: usize = 64;
+
+/// Longest `TZID` taken as the name of a zone. Every date of a list gets its own copy.
+const MAX_TZID: usize = 255;
+
 /// `NAME;P1=a;P2="b:c":value` → ("NAME", [(P1,a),(P2,b:c)], "value").
 fn split_line(line: &str) -> Option<(String, Params, &str)> {
     let mut in_quotes = false;
@@ -572,6 +585,7 @@ fn split_line(line: &str) -> Option<(String, Params, &str)> {
     let params = parts
         .filter_map(|p| p.split_once('='))
         .map(|(k, v)| (k.trim().to_ascii_uppercase(), v.trim().trim_matches('"').to_string()))
+        .take(MAX_PARAMS)
         .collect();
     Some((name, params, value))
 }
@@ -641,7 +655,7 @@ fn parse_time(value: &str, params: &Params) -> Option<EventTime> {
     }
     let local = plain_date_time(value)?;
     Some(match param(params, "TZID") {
-        Some(tzid) if !tzid.is_empty() => EventTime::Zoned { local, tzid: tzid.to_string() },
+        Some(tzid) if !tzid.is_empty() && tzid.len() <= MAX_TZID => EventTime::Zoned { local, tzid: tzid.to_string() },
         _ => EventTime::Floating(local),
     })
 }

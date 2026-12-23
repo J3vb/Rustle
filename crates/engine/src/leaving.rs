@@ -35,6 +35,8 @@ type Mail = (Option<u32>, u32);
 struct Inner {
     /// Mail leaving now, with how many moves are taking it out (a second click can race the first).
     moving: HashMap<(FolderId, Mail), usize>,
+    /// Of those, the mail one move, delete or "Empty" holds: no other one may take it.
+    claimed: HashSet<(FolderId, Mail)>,
     /// Syncs going on: the folder each one looks at, and the mail it must leave out.
     watches: HashMap<u64, (FolderId, HashSet<Mail>)>,
     next_watch: u64,
@@ -64,7 +66,29 @@ impl Leaving {
                 out.extend(uids.iter().map(|&uid| (validity, uid)));
             }
         }
-        LeavingGuard { leaving: self.clone(), folder, validity, uids: uids.to_vec() }
+        LeavingGuard { leaving: self.clone(), folder, validity, uids: uids.to_vec(), claim: false }
+    }
+
+    /// Like [`Self::start_in`], for the mail that no other move or delete holds: gives back
+    /// those UIDs. Call it before waiting for anything, so an "Empty" meanwhile knows.
+    pub(crate) fn claim(
+        self: &Arc<Self>,
+        folder: FolderId,
+        validity: Option<u32>,
+        uids: &[u32],
+    ) -> (LeavingGuard, Vec<u32>) {
+        let mine: Vec<u32> = {
+            let mut inner = self.lock();
+            uids.iter().copied().filter(|&uid| inner.claimed.insert((folder, (validity, uid)))).collect()
+        };
+        let mut guard = self.start_in(folder, validity, &mine);
+        guard.claim = true;
+        (guard, mine)
+    }
+
+    /// Is a move or delete still taking mail out of `folder`?
+    pub(crate) fn any_claimed(&self, folder: FolderId) -> bool {
+        self.lock().claimed.iter().any(|(f, _)| *f == folder)
     }
 
     /// A folder of `account` is being made, renamed or deleted, from before the server is
@@ -110,6 +134,7 @@ pub struct LeavingGuard {
     folder: FolderId,
     validity: Option<u32>,
     uids: Vec<u32>,
+    claim: bool,
 }
 
 /// Keeps a folder edit marked; dropping it ends the mark, however the edit ended.
@@ -134,6 +159,9 @@ impl Drop for LeavingGuard {
         let mut inner = self.leaving.lock();
         for &uid in &self.uids {
             let key = (self.folder, (self.validity, uid));
+            if self.claim {
+                inner.claimed.remove(&key);
+            }
             if let Some(count) = inner.moving.get_mut(&key) {
                 *count -= 1;
                 if *count == 0 {

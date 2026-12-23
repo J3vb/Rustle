@@ -98,6 +98,44 @@ async fn a_refused_login_is_an_auth_error() {
     assert!(err.is_auth(), "{err}");
 }
 
+/// Review 23 Dec 2026 (ENGINE-R3-1): a server that is busy or has too many connections
+/// answers NO at login. That counted as a wrong password, and the account asked to sign in.
+#[tokio::test]
+async fn a_login_refused_for_now_is_not_a_wrong_password() {
+    for said in [
+        "NO [UNAVAILABLE] Temporary authentication failure.",
+        "NO [LIMIT] Maximum number of connections from user+IP exceeded",
+        "NO [INUSE] The mailbox is in use",
+        "NO [ALERT] Too many simultaneous connections. (Failure)",
+        "NO [ALERT] Account exceeded command or bandwidth limits. (Failure)",
+        "NO Too many connections, try again later",
+        "BAD Server Busy",
+        "NO Server Unavailable. 15",
+    ] {
+        let err = connect_quickly(&quiet_server(Some("* OK ready\r\n"), Some(said)).await).await;
+        assert!(!err.is_auth() && err.connection_lost(), "{said}: {err:?}");
+        let shown = err.to_string();
+        assert!(shown.contains("busy or has too many connections"), "{shown}");
+    }
+}
+
+/// And a wrong password still asks to sign in.
+#[tokio::test]
+async fn a_wrong_password_still_asks_to_sign_in() {
+    for said in [
+        "NO [AUTHENTICATIONFAILED] Invalid credentials (Failure)",
+        "NO [AUTHORIZATIONFAILED] Not allowed",
+        "NO [EXPIRED] Password expired",
+        "NO LOGIN failed.",
+        "NO [ALERT] Application-specific password required",
+        "NO [ALERT] Please log in via your web browser (Failure)",
+        "BAD Command unknown",
+    ] {
+        let err = connect_quickly(&quiet_server(Some("* OK ready\r\n"), Some(said)).await).await;
+        assert!(err.is_auth(), "{said}: {err:?}");
+    }
+}
+
 /// What the fake server does once the client is waiting for news (IDLE).
 #[derive(Clone, Copy)]
 enum WhileWaiting {
@@ -846,4 +884,54 @@ async fn move_reports_untagged_copyuid_only_for_requested_messages() {
     assert!(copied.is_empty(), "the server included an unrelated UID");
     assert!(conn.move_with_uids(&[7], "invalid\r\nfolder", &mut copied).await.is_err());
     assert_eq!(recorded(&seen, "UID MOVE").await, 2);
+}
+
+/// Review 23 Dec 2026 (PROTOCOL-R2-4): the reply parser hands a quoted name over with its
+/// escapes, and sending it back escaped them again: the folder never synced.
+#[tokio::test]
+async fn folder_names_with_quotes_and_backslashes_are_read_as_the_server_means_them() {
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_srv = seen.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        write.write_all(b"* OK ready\r\n").await.unwrap();
+        let mut lines = BufReader::new(read).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let (tag, rest) = line.split_once(' ').unwrap_or_default();
+            seen_srv.lock().unwrap().push(rest.to_string());
+            // RFC 3501: inside quotes `\"` is a quote and `\\` a backslash. A literal has no escapes.
+            let listed = |verb: &str| {
+                format!(
+                    "* {verb} () \"/\" \"INBOX\"\r\n* {verb} () \"/\" \"Old \\\"2025\\\" bills\"\r\n\
+                     * {verb} () \"\\\\\" \"Work\\\\Sent\"\r\n* {verb} () \"/\" {{9}}\r\nA \"b\" \\ c\r\n{tag} OK done\r\n"
+                )
+            };
+            let reply = match rest.split(' ').next().unwrap_or_default() {
+                "LIST" => listed("LIST"),
+                "LSUB" => listed("LSUB"),
+                _ => format!("{tag} OK done\r\n"),
+            };
+            let _ = write.write_all(reply.as_bytes()).await;
+        }
+    });
+    let server = ServerConfig { host: "127.0.0.1".into(), port, security: Security::Plain };
+    let creds = Credentials::Password("pw".into());
+    let mut conn =
+        ImapConnection::connect_with_timeout(&server, "me@example.com", &creds, Duration::from_secs(5)).await.unwrap();
+    let folders = conn.list_folders().await.unwrap();
+    let paths: Vec<_> = folders.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, ["INBOX", "Old \"2025\" bills", "Work\\Sent", "A \"b\" \\ c"]);
+    assert_eq!(folders[2].delimiter.as_deref(), Some("\\"));
+    assert_eq!(folders[2].role, Some(FolderRole::Sent), "the last part of the name tells the role");
+    for path in paths {
+        assert!(conn.is_subscribed(path).await.unwrap(), "{path}");
+    }
+    conn.examine("Old \"2025\" bills").await.ok();
+    let commands = seen.lock().unwrap().clone();
+    assert!(commands.iter().any(|c| c == "EXAMINE \"Old \\\"2025\\\" bills\""), "{commands:?}");
 }

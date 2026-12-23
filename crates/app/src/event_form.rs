@@ -1,5 +1,6 @@
 //! The dialog to create, change or delete a calendar event.
 
+use crate::click::once;
 use chrono::NaiveDate;
 use gpui::prelude::*;
 use gpui::{
@@ -15,6 +16,7 @@ use crate::account_form::button;
 use crate::calendar_state::DayEvent;
 use crate::event_draft::{FormValues, REMINDER_CHOICES, now_in, reminder_label};
 use crate::input::{Changed, TextInput};
+use crate::tab_inside::tab_inside;
 use crate::textarea::TextArea;
 use crate::theme::{Theme, scaled};
 
@@ -325,11 +327,11 @@ impl EventForm {
     }
 
     fn focus_next(&mut self, _: &FocusNext, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus_next(cx);
+        tab_inside(&self.focus, true, window, cx);
     }
 
     fn focus_prev(&mut self, _: &FocusPrev, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus_prev(cx);
+        tab_inside(&self.focus, false, window, cx);
     }
 
     fn render_times(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -507,8 +509,8 @@ impl Render for EventForm {
                 (false, true) => "Click again to delete",
                 (false, false) => "Delete",
             };
-            buttons =
-                buttons.child(button("event-delete", text, false).on_click(cx.listener(|t, _, _, cx| t.delete(cx))));
+            buttons = buttons
+                .child(button("event-delete", text, false).on_click(once(cx.listener(|t, _, _, cx| t.delete(cx)))));
         }
         let close = if self.busy { "Close" } else { "Cancel" };
         let cancel = button("event-cancel", close, false).on_click(cx.listener(|_, _, _, cx| {

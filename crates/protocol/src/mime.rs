@@ -1,9 +1,10 @@
 //! Turning a raw message into something readable: styled paragraphs, plain
 //! text for quoting and search, and a list of real attachments.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
-use mail_parser::{Message, MessageParser, MessagePart, PartKind};
+use mail_parser::{Charset, Message, MessageParser, MessagePart, PartKind};
 use rustle_domain::{Address, AttachmentInfo, BodyLine, MessageBody, OutgoingAttachment};
 
 mod body;
@@ -14,12 +15,12 @@ mod text;
 pub use file::{AttachmentSource, eml_as_text, every_file_part, shown_name};
 use html::html_lines;
 use pictures::Pictures;
-use text::{plain_lines, tidy};
+use text::{MAX_LINES, cap_lines, plain_lines, tidy};
 
 /// Parse a full message. Never fails: unreadable input gives the raw bytes as text.
 pub fn parse_body(raw: &[u8]) -> MessageBody {
     let read = || match MessageParser::default().parse(raw) {
-        Some(msg) => with_header_checks(raw, &msg, body_of(&msg)),
+        Some(msg) => with_header_checks(raw, body_of(&msg)),
         None => unreadable(raw),
     };
     guarded(raw, read, |body| body)
@@ -90,7 +91,7 @@ fn opened(raw: &[u8], preview_limit: usize) -> OpenedMail {
         return OpenedMail { body: unreadable(raw), ..OpenedMail::default() };
     };
     let (body, html) = body::read(&msg);
-    let mut body = with_header_checks(raw, &msg, body);
+    let mut body = with_header_checks(raw, body);
     let mut inline: Vec<(String, String, Vec<u8>)> = Vec::new();
     let mut seen_srcs: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut alias_counts: HashMap<String, usize> = HashMap::new();
@@ -171,13 +172,16 @@ fn opened(raw: &[u8], preview_limit: usize) -> OpenedMail {
 
 /// Adds what the top headers say: how to unsubscribe, and the scam checks (which also
 /// look at the links of the finished body).
-fn with_header_checks(raw: &[u8], msg: &Message<'_>, body: MessageBody) -> MessageBody {
+fn with_header_checks(raw: &[u8], body: MessageBody) -> MessageBody {
     let fields = crate::headers::top_fields(raw);
-    let from = msg.from().and_then(|list| list.mailboxes().next()).and_then(|m| {
+    let head = crate::charset::readable_head(raw);
+    let msg = MessageParser::default().parse_headers(head.as_ref());
+    let from = msg.as_ref().and_then(|m| m.from()).and_then(|list| list.mailboxes().next()).and_then(|m| {
         Some(Address { name: m.name().map(crate::headers::name_line), email: crate::headers::name_line(m.address()?) })
     });
     let cc = msg
-        .cc()
+        .as_ref()
+        .and_then(|m| m.cc())
         .into_iter()
         .flat_map(|list| list.mailboxes())
         .filter_map(|m| {
@@ -188,6 +192,34 @@ fn with_header_checks(raw: &[u8], msg: &Message<'_>, body: MessageBody) -> Messa
     let mut body = MessageBody { cc, unsubscribe: crate::unsubscribe::from_fields(&fields), ..body };
     body.scam = crate::scam::signs_with(&fields, from.as_ref(), &body);
     body
+}
+
+/// The text of a text part. One that names no character set, or one nobody knows,
+/// is read as [`crate::charset::unnamed`] says when its bytes are not UTF-8.
+fn text_of<'a>(part: &MessagePart<'a>) -> Option<Cow<'a, str>> {
+    let text = part.text()?;
+    let named = || part.content_type().and_then(|ct| ct.attribute("charset"));
+    if text.contains(char::REPLACEMENT_CHARACTER)
+        && named().and_then(|label| Charset::from_label(label.as_bytes())).is_none()
+        && let Some(western) = crate::charset::unnamed(&part.decoded())
+    {
+        return Some(Cow::Owned(western));
+    }
+    Some(text)
+}
+
+/// The name a part gives its file. One written as 8-bit bytes with no character set
+/// is read like the other headers (see [`crate::charset::readable_head`]).
+fn name_of<'a>(part: &MessagePart<'a>) -> Option<Cow<'a, str>> {
+    let name = part.attachment_name()?;
+    if name.contains(char::REPLACEMENT_CHARACTER) {
+        let head = crate::charset::readable_head(part.raw_headers());
+        let again = MessageParser::default().parse_headers(head.as_ref());
+        if let Some(read) = again.as_ref().and_then(|m| m.attachment_name()) {
+            return Some(Cow::Owned(read.to_string()));
+        }
+    }
+    Some(Cow::Borrowed(name))
 }
 
 fn unreadable(raw: &[u8]) -> MessageBody {
@@ -207,7 +239,7 @@ fn invite_in(msg: &Message<'_>) -> Option<String> {
         if kind != "text/calendar" && kind != "application/ics" {
             return None;
         }
-        let text = match part.text() {
+        let text = match text_of(&part) {
             Some(text) => text.into_owned(),
             None => String::from_utf8_lossy(&part.decoded()).into_owned(),
         };
@@ -215,7 +247,8 @@ fn invite_in(msg: &Message<'_>) -> Option<String> {
     })
 }
 
-fn from_lines(lines: Vec<BodyLine>, from_html: bool, attachments: Vec<AttachmentInfo>) -> MessageBody {
+fn from_lines(mut lines: Vec<BodyLine>, from_html: bool, attachments: Vec<AttachmentInfo>) -> MessageBody {
+    cap_lines(&mut lines);
     let lines = tidy(lines);
     let text = lines
         .iter()
@@ -325,7 +358,8 @@ fn attachment_list(msg: &Message<'_>) -> Vec<AttachmentInfo> {
     real_attachments(msg)
         .map(|(index, part)| {
             let mime = mime_of(&part);
-            let filename = match part.attachment_name().map(str::trim).filter(|n| !n.is_empty()) {
+            let name = name_of(&part);
+            let filename = match name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
                 Some(n) => n.to_string(),
                 None => format!("attachment-{}.{}", index + 1, extension_for(&mime)),
             };
@@ -429,7 +463,8 @@ fn clean_message_id(id: &str) -> Option<String> {
 }
 
 pub fn thread_info(raw: &[u8]) -> ThreadInfo {
-    let Some(msg) = MessageParser::default().parse(raw) else { return ThreadInfo::default() };
+    let head = crate::charset::readable_head(raw);
+    let Some(msg) = MessageParser::default().parse_headers(head.as_ref()) else { return ThreadInfo::default() };
     let list = |a: Option<mail_parser::AddressList<'_>>| -> Vec<String> {
         a.map(|a| {
             a.mailboxes()

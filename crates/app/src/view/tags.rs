@@ -1,5 +1,6 @@
 //! Colour tags: keys 1 to 9 put a tag on the selected mail or take it off again.
-//! The tags live on the server (keywords, or labels on Gmail); see `rustle_domain::TAGS`.
+//! The tags live on the server (keywords, or labels on Gmail), or on this PC when the
+//! server cannot keep them; see `rustle_domain::TAGS`.
 
 use gpui::{
     Context, Div, InteractiveElement, IntoElement, KeyBinding, ParentElement, Styled, Window, actions, div, px,

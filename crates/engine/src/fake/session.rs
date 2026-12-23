@@ -195,7 +195,12 @@ impl MailSession for FakeSession {
         let wanted: fn(&Flags) -> bool = match key {
             "UNSEEN" => |f| !f.seen,
             "FLAGGED" => |f| f.flagged,
-            other if other == rustle_domain::any_tag_search() => |f| f.tags != 0,
+            other if other == rustle_domain::any_tag_search() => {
+                if let Some(answer) = self.state.lock().unwrap().tag_search_fails {
+                    return Err(answer());
+                }
+                |f| f.tags != 0
+            }
             other => return Err(EngineError::Server(format!("fake server: unknown search {other}"))),
         };
         self.with_selected(|f| f.messages.iter().filter(|(_, m)| wanted(&m.flags)).map(|(u, _)| *u).collect())
@@ -263,6 +268,10 @@ impl MailSession for FakeSession {
         self.with_selected(|f| f.raw.get(&uid).cloned())
     }
 
+    async fn tags_kept(&mut self) -> Result<u16, EngineError> {
+        Ok(if self.state.lock().unwrap().no_keywords { 0 } else { rustle_domain::ALL_TAGS })
+    }
+
     async fn store_flags(&mut self, uids: &[u32], add: &[&str], remove: &[&str]) -> Result<(), EngineError> {
         let path = self.selected.clone().ok_or_else(|| EngineError::Server("no folder selected".into()))?;
         let mut st = self.state.lock().unwrap();
@@ -279,6 +288,10 @@ impl MailSession for FakeSession {
         }
         if let Some(left) = st.stores_before_failing.as_mut() {
             *left -= 1;
+        }
+        let no_keywords = st.no_keywords;
+        if no_keywords {
+            st.keyword_stores += add.iter().chain(remove).filter(|n| !n.starts_with('\\')).count() as u32;
         }
         let f = st.folders.get_mut(&path).ok_or_else(|| EngineError::Server(format!("folder {path} gone")))?;
         for uid in uids {
@@ -302,6 +315,9 @@ impl MailSession for FakeSession {
                 }
                 names.extend(add.iter().copied());
                 m.flags = Flags::from_imap(names);
+                if no_keywords {
+                    m.flags.tags = cur.tags;
+                }
             }
         }
         Ok(())
@@ -502,7 +518,9 @@ impl MailSession for FakeSession {
     }
 
     async fn noop(&mut self) -> Result<(), EngineError> {
-        if self.state.lock().unwrap().generation != self.generation {
+        let st = self.state.lock().unwrap();
+        // A stale session still answers, as to "are you there" (both are NOOP on a real line).
+        if st.generation != self.generation && !st.half_alive {
             return Err(EngineError::Server("connection closed by server".into()));
         }
         Ok(())

@@ -28,6 +28,8 @@ pub enum Icon {
     MailOpen,
     MailUnread,
     Flag,
+    /// A filled flag: the mail is flagged.
+    FlagOn,
     Copy,
     NotSpam,
     MoveTo,
@@ -129,6 +131,9 @@ impl Icon {
                 r#"<path d="M14 5H5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-5"/><path d="M3.5 7.5l8.5 6 3-2.1"/><circle cx="19.5" cy="5.5" r="2.5"/>"#
             ),
             Icon::Flag => drawing!("1.7", r#"<path d="M5 21V4"/><path d="M5 4h13l-3 4.5 3 4.5H5"/>"#),
+            Icon::FlagOn => {
+                drawing!("1.7", r#"<path d="M5 21V4"/><path fill="black" d="M5 4h13l-3 4.5 3 4.5H5"/>"#)
+            }
             Icon::Copy => drawing!(
                 "1.7",
                 r#"<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>"#
@@ -262,7 +267,7 @@ pub fn chevron(open: bool, color: Hsla) -> Svg {
 mod tests {
     use super::*;
 
-    const ALL: [Icon; 50] = [
+    const ALL: [Icon; 51] = [
         Icon::Chevron,
         Icon::Envelope,
         Icon::Inbox,
@@ -282,6 +287,7 @@ mod tests {
         Icon::MailOpen,
         Icon::MailUnread,
         Icon::Flag,
+        Icon::FlagOn,
         Icon::Copy,
         Icon::NotSpam,
         Icon::MoveTo,

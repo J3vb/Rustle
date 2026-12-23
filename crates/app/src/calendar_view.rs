@@ -1,6 +1,7 @@
 //! The calendar screen: calendars on the left, the month or the week in the
 //! middle, the chosen day's events on the right.
 
+use crate::click::once;
 use std::collections::BTreeMap;
 
 use chrono::{Datelike, NaiveDate};
@@ -194,15 +195,14 @@ impl CalendarView {
         self.open_new(cx);
     }
 
-    /// Where a new event goes: the first calendar on screen that can be
-    /// changed (web calendars are read-only).
+    /// Where a new event goes: a calendar that can be changed, one on screen before a
+    /// hidden one, in the first account that has one, and there the server's default.
     fn calendar_for_new(&self) -> Option<CalendarId> {
-        let mut own = self.state.calendars.iter().filter(|c| !c.web);
-        let shown = own.clone().find(|c| !self.state.hidden.contains(&c.id));
-        shown.or(own.next()).map(|c| c.id)
+        let own = self.state.calendars.iter().filter(|c| c.takes_new_events());
+        own.min_by_key(|c| (self.state.hidden.contains(&c.id), c.account_id, !c.is_default)).map(|c| c.id)
     }
 
-    /// New event on the chosen day, in the first calendar on screen.
+    /// New event on the chosen day.
     pub fn open_new(&mut self, cx: &mut Context<Self>) {
         if let Some(cal) = self.calendar_for_new() {
             cx.emit(OpenEventForm(Target::New { day: self.state.selected, calendar: cal, hour: None }));
@@ -308,10 +308,10 @@ impl CalendarView {
                                 .text_color(Theme::muted())
                                 .hover(|s| s.text_color(Theme::bright()))
                                 .child("✕")
-                                .on_click(cx.listener(move |_, _, _, cx| {
+                                .on_click(once(cx.listener(move |_, _, _, cx| {
                                     cx.stop_propagation();
                                     cx.emit(WebCalendarRequest::Remove(id));
-                                })),
+                                }))),
                         )
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {

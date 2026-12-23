@@ -146,6 +146,17 @@ pub struct Calendar {
     pub color: Option<String>,
     /// A web calendar the user subscribed to (an `.ics` link): read-only.
     pub web: bool,
+    /// The server lets the user change its events. Outlook's holidays and birthdays do not.
+    pub can_edit: bool,
+    /// Where the server puts new events (Outlook says which).
+    pub is_default: bool,
+}
+
+impl Calendar {
+    /// A new event may start here.
+    pub fn takes_new_events(&self) -> bool {
+        !self.web && self.can_edit
+    }
 }
 
 impl fmt::Display for AccountId {
@@ -479,7 +490,10 @@ pub struct Flags {
     pub tags: u16,
 }
 
-const TAG_MASK: i64 = (1 << TAGS.len()) - 1;
+/// Every colour tag, as bits of [`Flags::tags`].
+pub const ALL_TAGS: u16 = (1 << TAGS.len()) - 1;
+
+const TAG_MASK: i64 = ALL_TAGS as i64;
 
 /// One colour tag. On the server it is an IMAP keyword with this name; on Gmail a
 /// label with this name, so Gmail on the web shows the same tags.
@@ -557,6 +571,11 @@ impl Flags {
 
     pub fn has_tag(self, ix: usize) -> bool {
         ix < TAGS.len() && self.tags & (1 << ix) != 0
+    }
+
+    /// Is any tag of these flags among `tags` (bits like [`Flags::tags`])?
+    pub fn has_tags_in(self, tags: u16) -> bool {
+        self.tags & tags != 0
     }
 
     pub fn with_tag(mut self, ix: usize, on: bool) -> Self {

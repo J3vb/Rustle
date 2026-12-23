@@ -65,9 +65,7 @@ impl MailView {
     fn narrow(&mut self, ix: usize, cx: &mut Context<Self>) {
         tracing::debug!(chip = NARROW[ix].0, "search narrowed or widened");
         let text = toggle_narrow(self.search.read(cx).text(), ix);
-        self.search.update(cx, |input, cx| input.set_text(text, cx));
-        // The chip is not the box: no suggestions for a word nobody is typing.
-        self.quiet_suggestions(cx);
+        self.set_box_quietly(text, cx);
         self.search_now(cx);
         cx.notify();
     }

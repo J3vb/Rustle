@@ -1,5 +1,6 @@
 //! The small dialog for a new folder, another name for a folder, or deleting one.
 
+use crate::click::once;
 use gpui::prelude::*;
 use gpui::{
     App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyBinding, Window, actions, div, px,
@@ -166,7 +167,7 @@ impl Render for FolderDialog {
                     )
                     .child(
                         crate::account_form::button("folder-dialog-ok", action, true)
-                            .on_click(cx.listener(|t, _, w, cx| t.confirm(&Confirm, w, cx))),
+                            .on_click(once(cx.listener(|t, _, w, cx| t.confirm(&Confirm, w, cx)))),
                     ),
             )
     }

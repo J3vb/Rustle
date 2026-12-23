@@ -4,6 +4,7 @@
 //! once there is text, the results show instead.
 //! Logs never hold a search text: it can name people.
 
+use crate::click::once;
 use gpui::prelude::*;
 use gpui::{Context, ElementId, Focusable, MouseButton, SharedString, div, px};
 use rustle_domain::TAGS;
@@ -32,6 +33,9 @@ pub(super) struct SearchPanel {
     /// The search round whose suggestions must not show: the keyboard left the box
     /// (a click on a mail) before they came.
     pub(super) quiet_round: u64,
+    /// Text put in the box by a click (a saved search, a chip): nobody is typing it, so
+    /// it gets no suggestions.
+    pub(super) quiet_text: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -307,10 +311,10 @@ impl MailView {
                             .text_color(Theme::muted())
                             .hover(|s| s.bg(Theme::hover()).text_color(Theme::text()))
                             .child("×")
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(once(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.forget_recent(Some(forget.clone()), cx);
-                            })),
+                            }))),
                     ),
                 );
             }

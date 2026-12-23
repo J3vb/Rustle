@@ -19,7 +19,7 @@ pub struct DavEndpoint {
 
 /// `calendars.source` of a subscribed web calendar.
 const WEB: &str = "web";
-const COLUMNS: &str = "id, account_id, url, name, color, source";
+const COLUMNS: &str = "id, account_id, url, name, color, source, can_edit, is_default";
 
 fn read_calendar(r: &rusqlite::Row) -> rusqlite::Result<Calendar> {
     Ok(Calendar {
@@ -29,6 +29,8 @@ fn read_calendar(r: &rusqlite::Row) -> rusqlite::Result<Calendar> {
         name: r.get(3)?,
         color: r.get(4)?,
         web: r.get::<_, String>(5)? == WEB,
+        can_edit: r.get(6)?,
+        is_default: r.get(7)?,
     })
 }
 
@@ -61,6 +63,15 @@ impl Store {
             .ok_or_else(|| crate::StoreError::NotFound("calendar address is already used by a web calendar".into()))?;
         tx.commit()?;
         Ok(CalendarId(id))
+    }
+
+    /// Store what the server allows: can the events be changed, and is this its default calendar.
+    pub fn set_calendar_rights(&self, id: CalendarId, can_edit: bool, is_default: bool) -> Result<()> {
+        self.conn().execute(
+            "UPDATE calendars SET can_edit = ?2, is_default = ?3 WHERE id = ?1",
+            params![id.0, can_edit, is_default],
+        )?;
+        Ok(())
     }
 
     /// Forget calendars that are gone from the server (their events go too).
@@ -272,7 +283,7 @@ impl Store {
         ))?;
         let rows = stmt
             .query_map([account.0], |r| {
-                let fetched: Option<String> = r.get(6)?;
+                let fetched: Option<String> = r.get("ctag")?;
                 Ok((read_calendar(r)?, fetched.and_then(|t| t.parse().ok())))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;

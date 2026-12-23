@@ -6,17 +6,18 @@ use async_imap::types::NameAttribute;
 use rustle_accounts::Credentials;
 use rustle_accounts::oauth::xoauth2_string;
 use rustle_domain::folder_label;
-use rustle_domain::{Flags, FolderRole, MessageHeaders, Security, ServerConfig};
+use rustle_domain::{ALL_TAGS, Flags, FolderRole, MessageHeaders, Security, ServerConfig, any_tag_search};
 use tokio::net::TcpStream;
 use tracing::{debug, info, instrument, warn};
 
 use crate::timeout::IdleTimeout;
 use crate::tls::{MaybeTls, wrap_tls};
-use crate::{ProtocolError, headers, uidset};
+use crate::{ProtocolError, headers, server_words, uidset};
 
 mod moving;
 mod names;
-pub(crate) use names::{canonical_mailbox, encode_wire_mailbox, validate_search_key};
+mod selecting;
+pub(crate) use names::{canonical_mailbox, encode_wire_mailbox, unescape_quoted, validate_search_key};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long the server may stay silent in the middle of a command before we give up.
@@ -105,6 +106,8 @@ pub struct ImapConnection {
     utf8_enabled: bool,
     /// The server said no to "which flags changed since": not asked again on this connection.
     changed_since_refused: bool,
+    /// The server said BAD to the search for colour tags: not asked again on this connection.
+    tag_search_refused: bool,
     /// The folder this connection has open, so opening it again can be skipped.
     open: Option<OpenFolder>,
     /// A folder was opened on this connection once. The server then stays in the Selected
@@ -131,6 +134,10 @@ struct OpenFolder {
     path: String,
     writable: bool,
     status: RemoteFolderStatus,
+    /// The colour tags (bits of `Flags::tags`) a keyword stays on here. Only `select` is told.
+    keeps_tags: u16,
+    /// The server listed what it keeps and no tag can be among it: none to search for.
+    no_tags: bool,
 }
 
 /// The header lines the message list needs. Asking for these alone instead of the
@@ -156,16 +163,6 @@ impl async_imap::Authenticator for XOAuth2 {
     fn process(&mut self, _challenge: &[u8]) -> String {
         // A second challenge means the server sent an error as JSON; answer empty to finish.
         std::mem::take(&mut *self.0)
-    }
-}
-
-/// Only a "no" from the server means the password or token is wrong. A dropped or
-/// silent connection during login is a network problem, not a reason to sign in again.
-fn login_error(e: async_imap::error::Error) -> ProtocolError {
-    use async_imap::error::Error;
-    match e {
-        Error::No(_) | Error::Bad(_) => ProtocolError::Auth(e.to_string()),
-        other => ProtocolError::Imap(other),
     }
 }
 
@@ -220,7 +217,7 @@ impl ImapConnection {
         let greeting = client.read_response().await.map_err(|source| ProtocolError::Connect {
             host: server.host.clone(),
             port: server.port,
-            source,
+            source: server_words::imap_io(source),
         })?;
         // The text of a greeting can hold the user's own IP address (Gmail does that), so it
         // is only written when someone asks for trace logs.
@@ -228,11 +225,13 @@ impl ImapConnection {
         tracing::trace!(greeting = ?greeting.as_ref().map(|g| format!("{:?}", g.parsed())), "server greeting text");
 
         let mut session = match creds {
-            Credentials::Password(pw) => client.login(username, pw).await.map_err(|(e, _)| login_error(e))?,
+            Credentials::Password(pw) => {
+                client.login(username, pw).await.map_err(|(e, _)| server_words::login(e, server))?
+            }
             Credentials::OAuth2 { access_token } => client
                 .authenticate("XOAUTH2", XOAuth2(xoauth2_string(username, access_token)))
                 .await
-                .map_err(|(e, _)| login_error(e))?,
+                .map_err(|(e, _)| server_words::login(e, server))?,
         };
         session.as_mut().set_read_budget(Some(COMMAND_READ_BUDGET));
         info!("IMAP logged in");
@@ -242,6 +241,7 @@ impl ImapConnection {
             caps: None,
             utf8_enabled: false,
             changed_since_refused: false,
+            tag_search_refused: false,
             open: None,
             ever_selected: false,
             news: false,
@@ -274,10 +274,12 @@ impl ImapConnection {
                 && !name.is_empty()
             {
                 let flagged = role_from_attributes(name_attributes);
+                let name = unescape_quoted(name);
+                let delimiter = delimiter.as_deref().map(unescape_quoted);
                 folders.push(RemoteFolder {
-                    path: canonical_mailbox(name, utf8_enabled),
+                    path: canonical_mailbox(&name, utf8_enabled),
                     delimiter: delimiter.as_deref().map(str::to_string),
-                    role: flagged.or_else(|| listed_role(name, delimiter.as_deref())),
+                    role: flagged.or_else(|| listed_role(&name, delimiter.as_deref())),
                     selectable: !name_attributes.iter().any(|a| matches!(a, NameAttribute::NoSelect)),
                     special_use: flagged.is_some(),
                 });
@@ -304,7 +306,9 @@ impl ImapConnection {
         let mb = self.session.examine(&wire).await?;
         let status = RemoteFolderStatus::of(&mb);
         debug!(?status, "examined");
-        self.open = Some(OpenFolder { path: path.to_string(), writable: false, status });
+        // A read-only folder says it keeps nothing, which says nothing about keywords.
+        let no_tags = selecting::lists_no_tag(&mb.permanent_flags);
+        self.open = Some(OpenFolder { path: path.to_string(), writable: false, status, keeps_tags: ALL_TAGS, no_tags });
         Ok(status)
     }
 
@@ -404,7 +408,7 @@ impl ImapConnection {
         self.session.create(&wire).await?;
         self.reset_budget();
         if let Err(e) = self.session.subscribe(&wire).await {
-            debug!(error = %e, "could not subscribe to the new folder");
+            debug!(error = %server_words::imap(e), "could not subscribe to the new folder");
         }
         debug!("folder created");
         Ok(())
@@ -429,7 +433,7 @@ impl ImapConnection {
         self.ask("LSUB \"\" *", |line| {
             // imap-proto decodes both LIST and LSUB as List.
             if let Response::MailboxData(MailboxDatum::List(data)) = line {
-                found |= canonical_mailbox(&data.name, utf8) == path;
+                found |= canonical_mailbox(&unescape_quoted(&data.name), utf8) == path;
             }
         })
         .await?;
@@ -478,13 +482,24 @@ impl ImapConnection {
     pub async fn search_uids(&mut self, key: &str) -> Result<Vec<u32>, ProtocolError> {
         use async_imap::imap_proto::{MailboxDatum, Response};
         validate_search_key(key)?;
+        let for_tags = key == any_tag_search();
+        // None to find, or the server said it cannot look: the same answer, unasked.
+        if for_tags && (self.tag_search_refused || self.open.as_ref().is_some_and(|o| o.no_tags)) {
+            return Ok(Vec::new());
+        }
         let mut uids: Vec<u32> = Vec::new();
-        self.ask(&format!("UID SEARCH {key}"), |line| {
-            if let Response::MailboxData(MailboxDatum::Search(found)) = line {
-                uids.extend(found.iter().copied());
-            }
-        })
-        .await?;
+        let asked = self
+            .ask(&format!("UID SEARCH {key}"), |line| {
+                if let Response::MailboxData(MailboxDatum::Search(found)) = line {
+                    uids.extend(found.iter().copied());
+                }
+            })
+            .await;
+        if let Err(e) = asked {
+            // Exchange knows no keyword but its own and says BAD. A NO can be about one folder.
+            self.tag_search_refused |= for_tags && e.not_understood();
+            return Err(e);
+        }
         uids.sort_unstable();
         uids.dedup();
         Ok(uids)
@@ -560,20 +575,6 @@ impl ImapConnection {
         }
         debug!(changed = out.len(), "flags changed since the last look");
         Ok(out)
-    }
-
-    /// Open a folder read-write (needed to change flags).
-    #[instrument(skip(self, path), fields(host = %self.host, path = %folder_label(path)))]
-    pub async fn select(&mut self, path: &str) -> Result<RemoteFolderStatus, ProtocolError> {
-        self.open = None;
-        let wire = self.wire_mailbox(path).await.into_owned();
-        self.reset_budget();
-        self.ever_selected = true;
-        self.news = false;
-        let mb = self.session.select(&wire).await?;
-        let status = RemoteFolderStatus::of(&mb);
-        self.open = Some(OpenFolder { path: path.to_string(), writable: true, status });
-        Ok(status)
     }
 
     /// The full source of one message in the selected folder, without marking it read.
@@ -744,7 +745,8 @@ impl ImapConnection {
             debug!("news came in during the last command; not waiting");
             return Ok((Self { news: false, ..self }, IdleEnd::Pending));
         }
-        let Self { mut session, host, caps, utf8_enabled, changed_since_refused, open, ever_selected, .. } = self;
+        let Self { mut session, host, caps, utf8_enabled, open, ever_selected, .. } = self;
+        let Self { changed_since_refused, tag_search_refused, .. } = self;
         session.as_mut().set_read_budget(Some(COMMAND_READ_BUDGET));
         let mut handle = session.idle();
         handle.init().await?;
@@ -765,7 +767,18 @@ impl ImapConnection {
         let mut session = handle.done().await?;
         session.as_mut().set_read_budget(Some(COMMAND_READ_BUDGET));
         debug!(?end, "wait for news ended");
-        Ok((Self { session, host, caps, utf8_enabled, changed_since_refused, open, ever_selected, news: false }, end))
+        let after = Self {
+            session,
+            host,
+            caps,
+            utf8_enabled,
+            changed_since_refused,
+            tag_search_refused,
+            open,
+            ever_selected,
+            news: false,
+        };
+        Ok((after, end))
     }
 
     /// Delete messages in the selected folder for good.
@@ -806,7 +819,7 @@ impl ImapConnection {
         self.reset_budget();
         match tokio::time::timeout(LOGOUT_TIMEOUT, self.session.logout()).await {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => debug!(error = %e, "logout failed (ignored)"),
+            Ok(Err(e)) => debug!(error = %server_words::imap(e), "logout failed (ignored)"),
             Err(_) => debug!("logout timed out (ignored)"),
         }
     }

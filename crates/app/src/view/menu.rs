@@ -62,6 +62,9 @@ impl MailView {
             self.menu_targets = self.state.selection();
             self.move_menu = !self.move_menu;
             self.snooze_menu = false;
+            if self.move_menu {
+                self.scroll_to_picker();
+            }
             cx.notify();
         }
     }
@@ -204,9 +207,14 @@ impl MailView {
             MenuItem::Archive => self.archive_message(&ArchiveMessage, window, cx),
             MenuItem::Spam => self.toggle_spam(cx),
             MenuItem::Snooze | MenuItem::Move => {
+                // The folders or times are listed with the mail: bring it back on screen first.
+                if !self.show_mail_pane(cx) {
+                    return cx.notify();
+                }
                 self.menu_targets = targets;
                 self.snooze_menu = item == MenuItem::Snooze;
                 self.move_menu = item == MenuItem::Move;
+                self.scroll_to_picker();
             }
             MenuItem::Delete => self.delete_message(&DeleteMessage, window, cx),
             MenuItem::OpenWindow => self.pop_out_selected(cx),
@@ -245,6 +253,33 @@ impl MailView {
             MenuItem::AccountSettings(account) => self.open_account(account, cx),
         }
         cx.notify();
+    }
+
+    /// Show the open mail on the right again, where Drafts, the Outbox, the snoozed mail or a
+    /// message being written is now. `false`: writing stays, as closing it would lose something.
+    fn show_mail_pane(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(compose) = self.compose.as_deref().cloned()
+            && !compose.update(cx, |c, cx| c.set_aside(cx))
+        {
+            return false;
+        }
+        self.show_drafts = false;
+        self.show_outbox = false;
+        self.show_snoozed = false;
+        self.confirm_draft_delete = None;
+        self.confirm_outbox_delete = None;
+        true
+    }
+
+    /// The folder list and the snooze times sit above the text of the mail: go back up to them.
+    pub(super) fn scroll_to_picker(&self) {
+        self.reading_scroll.set_offset(gpui::point(px(0.), px(0.)));
+    }
+
+    /// Close the folder list and the snooze times: what they belong to leaves the screen.
+    pub(super) fn close_pickers(&mut self) {
+        self.move_menu = false;
+        self.snooze_menu = false;
     }
 
     /// Does mail of this folder go to Trash when the folder is deleted? Not when the

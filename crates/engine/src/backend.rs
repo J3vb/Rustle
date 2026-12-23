@@ -67,6 +67,11 @@ pub trait MailSession: Send {
         self.select(path).await
     }
     async fn fetch_raw(&mut self, uid: u32) -> Result<Option<Vec<u8>>, EngineError>;
+    /// The colour tags (bits of `Flags::tags`) the server keeps on mail in the folder
+    /// opened for changes. The others are only kept on this PC.
+    async fn tags_kept(&mut self) -> Result<u16, EngineError> {
+        Ok(rustle_domain::ALL_TAGS)
+    }
     /// Flag names are IMAP system flags like `\Seen`.
     async fn store_flags(&mut self, uids: &[u32], add: &[&str], remove: &[&str]) -> Result<(), EngineError>;
     async fn append(&mut self, path: &str, raw: &[u8], flags: &[&str]) -> Result<(), EngineError>;
@@ -236,6 +241,9 @@ impl MailSession for ImapConnection {
     }
     async fn fetch_raw(&mut self, uid: u32) -> Result<Option<Vec<u8>>, EngineError> {
         Ok(ImapConnection::fetch_raw(self, uid).await?)
+    }
+    async fn tags_kept(&mut self) -> Result<u16, EngineError> {
+        Ok(ImapConnection::tags_kept(self).await?)
     }
     async fn store_flags(&mut self, uids: &[u32], add: &[&str], remove: &[&str]) -> Result<(), EngineError> {
         Ok(ImapConnection::store_flags(self, uids, add, remove).await?)
