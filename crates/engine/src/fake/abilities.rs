@@ -29,6 +29,14 @@ impl FakeBackend {
         self.state.lock().unwrap().keyword_stores
     }
 
+    /// What the calendar server says about a calendar made with `add_calendar`, the way
+    /// Outlook does: can it be changed, and is it the default one.
+    pub fn set_calendar_rights(&self, url: &str, can_edit: bool, is_default: bool) {
+        let mut st = self.state.lock().unwrap();
+        let cal = st.dav.calendars.get_mut(url).expect("add_calendar first");
+        (cal.read_only, cal.is_default) = (!can_edit, is_default);
+    }
+
     /// Behave like a server without UIDPLUS.
     pub fn without_uidplus(&self, off: bool) {
         self.state.lock().unwrap().no_uidplus = off;

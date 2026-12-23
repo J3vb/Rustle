@@ -166,6 +166,8 @@ struct FakeCalendar {
     ctag: u32,
     /// file URL → (etag, ics)
     events: BTreeMap<String, (String, String)>,
+    read_only: bool,
+    is_default: bool,
 }
 
 #[derive(Debug, Default)]

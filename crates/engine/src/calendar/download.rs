@@ -68,6 +68,7 @@ pub(super) async fn sync_one(
         return Ok(None);
     }
     let id = store.upsert_calendar(account, &cal.url, &cal.name, cal.color.as_deref())?;
+    store.set_calendar_rights(id, cal.can_edit, cal.is_default)?;
     if cal.ctag.is_some() && store.calendar_ctag(id)? == cal.ctag {
         let unchanged = CalendarRead {
             id,

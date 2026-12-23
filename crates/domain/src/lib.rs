@@ -146,6 +146,17 @@ pub struct Calendar {
     pub color: Option<String>,
     /// A web calendar the user subscribed to (an `.ics` link): read-only.
     pub web: bool,
+    /// The server lets the user change its events. Outlook's holidays and birthdays do not.
+    pub can_edit: bool,
+    /// Where the server puts new events (Outlook says which).
+    pub is_default: bool,
+}
+
+impl Calendar {
+    /// A new event may start here.
+    pub fn takes_new_events(&self) -> bool {
+        !self.web && self.can_edit
+    }
 }
 
 impl fmt::Display for AccountId {

@@ -457,3 +457,37 @@ fn the_original_two_day_outlook_option_survives_repeated_changes(cx: &mut TestAp
     assert!(cx.debug_bounds("event-reminder-2880").is_some());
     assert_eq!(save_event_form(&rec, cx).fields.reminder, rustle_calendar::ReminderChoice::Before(15));
 }
+
+/// EVERYDAY-1: on Outlook "New event" started in the holidays calendar, the first by name,
+/// where saving fails. It starts in the default calendar, never in a read-only one.
+#[gpui::test]
+fn everyday1_a_new_event_starts_in_the_default_calendar(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    store.insert_account(&preset(Provider::Gmail, "me@gmail.com", "Me")).unwrap();
+    let accounts = store.list_accounts().unwrap();
+    let add = |account: usize, name: &str, can_edit: bool, is_default: bool| {
+        let url = format!("https://graph.example/{account}/{name}");
+        let id = store.upsert_calendar(accounts[account].id, &url, name, None).unwrap();
+        store.set_calendar_rights(id, can_edit, is_default).unwrap();
+        id
+    };
+    let holidays = add(0, "Belgium holidays", false, false);
+    let extra = add(0, "Birthdays", true, false);
+    let own = add(0, "Calendar", true, true);
+    // The default of a later account does not pull new events over to it.
+    add(1, "Agenda", true, true);
+    let (view, _rec, cx) = open_calendar_of(cx, store);
+    let starts_in = |cx: &mut VisualTestContext| {
+        cx.simulate_keystrokes("n");
+        let form = event_form_of(&view, cx).expect("form open");
+        let id = form.read_with(cx, |f, _| f.calendar);
+        cx.simulate_keystrokes("escape");
+        id
+    };
+    assert_eq!(starts_in(cx), own);
+    // The default is not on screen: the next one that is, not the read-only one.
+    let calendar = view.read_with(cx, |v, _| v.calendar.clone());
+    calendar.update(cx, |c, _| c.state.toggle_calendar(own));
+    assert!(!calendar.read_with(cx, |c, _| c.state.hidden.contains(&holidays)));
+    assert_eq!(starts_in(cx), extra);
+}

@@ -20,6 +20,8 @@ mod invites;
 mod partial;
 #[path = "calendar_sync/propfind.rs"]
 mod propfind;
+#[path = "calendar_sync/rights.rs"]
+mod rights;
 #[path = "calendar_sync/skipped.rs"]
 mod skipped;
 #[path = "calendar_sync/webcal_dates.rs"]
