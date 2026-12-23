@@ -315,3 +315,23 @@ fn text_view_still_hides_what_a_browser_hides() {
     let inline = "<style>.x{display:block!important}</style><p>Hi</p><p style='display:none!important'>Gone</p>";
     assert_eq!(words(inline), "Hi");
 }
+
+#[test]
+fn text_view_keeps_table_footers_captions_and_loose_list_text() {
+    // The text converter drops all of these without a word.
+    for (html, expected) in [
+        ("<table><tr><td>Hi</td></tr><tfoot><tr><td>Total 900</td></tr></tfoot></table>", "Hi Total 900"),
+        ("<table><caption>Invoice 7</caption><tr><td>Hi</td></tr></table>", "Invoice 7 Hi"),
+        ("<table><caption>Invoice 7</caption></table>", "Invoice 7"),
+        ("<dl><div><dt>Total</dt><dd>900</dd></div></dl>", "Total 900"),
+        ("<ol><ol><li>Total 900</li></ol></ol>", "1. Total 900"),
+        ("<ol><div>Total 900</div></ol>", "Total 900"),
+        ("<ol>Total 900<li>Hi</li></ol>", "Total 900 Hi"),
+    ] {
+        assert_eq!(words(html).replace('*', ""), expected, "{html}");
+    }
+    let hidden = "<style>caption,tfoot{display:none}</style>\
+                  <table><caption>Cap</caption><tr><td>Hi</td></tr><tfoot><tr><td>Foot</td></tr></tfoot></table>";
+    assert_eq!(words(hidden), "Hi");
+    assert_eq!(words("<ol> <li>a</li> <!-- b --> <p></p> <li>c</li> </ol>"), "1. a 2. c", "numbers stay");
+}

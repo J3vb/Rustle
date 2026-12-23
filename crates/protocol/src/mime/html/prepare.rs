@@ -207,7 +207,52 @@ pub(super) fn for_text(dom: &RcDom) -> Prepared {
         *place.node.children.borrow_mut() = kept;
         todo.extend(below.into_iter().rev());
     }
+    keep_what_the_converter_drops(dom);
     Prepared { size: walk.kept, cut: walk.cut }
+}
+
+/// The converter leaves out a table's footer and caption without a word, and everything in
+/// a numbered list or a list of terms that is not an item of it. A browser shows it all, so
+/// those get a shape the converter reads. After the walk: the mail's style rules are about
+/// the page as it was.
+fn keep_what_the_converter_drops(dom: &RcDom) {
+    let mut todo = vec![dom.document.clone()];
+    while let Some(node) = todo.pop() {
+        for child in node.children.borrow_mut().iter_mut() {
+            if let Some(new) = readable(child) {
+                new.parent.set(Some(Rc::downgrade(&node)));
+                *child = new;
+            }
+            todo.push(child.clone());
+        }
+    }
+}
+
+/// What to put in the place of an element the converter would drop text of.
+fn readable(node: &Handle) -> Option<Handle> {
+    match tag_of(node)? {
+        "tfoot" => Some(renamed(node, "tbody")),
+        // A row of its own, with one cell.
+        "caption" => {
+            let cell = renamed(node, "td");
+            Some(element("tbody", Vec::new(), vec![element("tr", Vec::new(), vec![cell])]))
+        }
+        "ol" if has_loose_content(node, &["li"]) => Some(renamed(node, "div")),
+        "dl" if has_loose_content(node, &["dt", "dd"]) => Some(renamed(node, "div")),
+        _ => None,
+    }
+}
+
+/// Whether a list holds text or an element with something in it that is not one of `items`.
+fn has_loose_content(list: &Handle, items: &[&str]) -> bool {
+    list.children.borrow().iter().any(|child| match &child.data {
+        NodeData::Text { contents } => !contents.borrow().trim().is_empty(),
+        NodeData::Element { name, .. } => {
+            let tag = &*name.local;
+            !items.contains(&tag) && (tag == "img" || !child.children.borrow().is_empty())
+        }
+        _ => false,
+    })
 }
 
 impl Walk {
