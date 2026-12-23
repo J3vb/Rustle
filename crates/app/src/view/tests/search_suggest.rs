@@ -128,3 +128,27 @@ fn old_suggestions_are_not_available_while_a_new_search_is_pending(cx: &mut Test
     cx.simulate_keystrokes("down enter");
     assert_eq!(box_text(&view, cx), "another");
 }
+
+/// A saved search or a chip fills the box, but nobody is typing: no list over the results.
+/// Typing the same words afterwards does suggest.
+#[gpui::test]
+fn text_put_in_the_box_by_a_click_gets_no_suggestions(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    store.save_search("from:anna").unwrap();
+    let (view, _rec, cx) = open_with(cx, store);
+    click(cx, "saved-search-0");
+    search_settles(cx);
+    assert_eq!(box_text(&view, cx), "from:anna");
+    assert!(cx.debug_bounds("search-suggestions").is_none(), "saved search");
+
+    click(cx, "narrow-unread");
+    search_settles(cx);
+    click(cx, "narrow-unread");
+    search_settles(cx);
+    assert_eq!(box_text(&view, cx), "from:anna");
+    assert!(cx.debug_bounds("search-suggestions").is_none(), "chip switched off again");
+
+    view.update(cx, |v, cx| v.search.update(cx, |input, cx| input.set_text("from:an", cx)));
+    search_settles(cx);
+    assert!(cx.debug_bounds("search-suggestions").is_some(), "typed text still gets them");
+}
