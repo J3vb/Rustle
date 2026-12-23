@@ -155,10 +155,23 @@ fn folder_where(folder: FolderId, filter: &QuickFilter, args: &mut Vec<Value>) -
         );
     }
     for word in filter.text.split_whitespace() {
-        sql.push_str(
-            " AND (subject LIKE ? ESCAPE '\\' OR from_name LIKE ? ESCAPE '\\' OR from_email LIKE ? ESCAPE '\\')",
-        );
-        let pattern = like_pattern(word);
+        // LIKE ignores case for A-Z only. Any other word is made small on both sides, and
+        // only then, as that costs time on every row. (A Greek sigma is written another
+        // way at the end of a word, so both count as the same letter.)
+        let (clause, pattern) = if word.is_ascii() {
+            (
+                " AND (subject LIKE ? ESCAPE '\\' OR from_name LIKE ? ESCAPE '\\' OR from_email LIKE ? ESCAPE '\\')",
+                like_pattern(word),
+            )
+        } else {
+            (
+                " AND (replace(rustle_lower(subject), 'ς', 'σ') LIKE ? ESCAPE '\\' \
+                  OR replace(rustle_lower(from_name), 'ς', 'σ') LIKE ? ESCAPE '\\' \
+                  OR replace(rustle_lower(from_email), 'ς', 'σ') LIKE ? ESCAPE '\\')",
+                like_pattern(&word.to_lowercase().replace('ς', "σ")),
+            )
+        };
+        sql.push_str(clause);
         for _ in 0..3 {
             args.push(Value::Text(pattern.clone()));
         }
@@ -397,6 +410,38 @@ mod tests {
         assert_eq!(subjects(&s, f, &text("a_t"), all), ["beta_test results"]);
         assert!(subjects(&s, f, &text("'; DROP TABLE messages; --"), all).is_empty());
         assert_eq!(subjects(&s, f, &QuickFilter::default(), all).len(), 3);
+    }
+
+    /// Review 23 Dec 2026 (STORAGE-1): SQLite's LIKE ignores case for A-Z only, so the
+    /// quick filter missed "Été" when "été" was typed, unlike the search box.
+    #[test]
+    fn text_ignores_the_case_of_letters_outside_a_to_z() {
+        let (s, f) = folder_with_mail();
+        s.conn()
+            .execute_batch(
+                "UPDATE messages SET subject = 'Été plannen' WHERE uid = 1;
+                 UPDATE messages SET from_name = 'Élodie Çelik', from_email = 'info@MÜLLER.de' WHERE uid = 2;
+                 UPDATE messages SET subject = 'ΟΔΟΣΤΡΩΜΑ Отчёт' WHERE uid = 3;",
+            )
+            .unwrap();
+        let found = |typed: &str| {
+            let filter = QuickFilter { text: typed.into(), ..Default::default() };
+            let one = subjects(&s, f, &filter, ListOrder::default());
+            let all_inboxes = s.list_messages_in(&[f], &filter, ListOrder::default(), 50).unwrap();
+            assert_eq!(all_inboxes.len(), one.len(), "All inboxes filters the same for {typed}");
+            one.len()
+        };
+        // Subject, sender name and address; a small letter for a capital and the other way.
+        for typed in ["été", "ÉTÉ", "élodie", "çelik", "ÇELIK", "müller", "отчёт", "ОТЧЁТ"] {
+            assert_eq!(found(typed), 1, "{typed}");
+        }
+        // Greek sigma has a form of its own at the end of a word: a typed start of a word
+        // still finds the longer word.
+        for typed in ["ΟΔΟΣ", "οδοσ", "οδος"] {
+            assert_eq!(found(typed), 1, "{typed}");
+        }
+        assert_eq!(found("ééé"), 0);
+        assert_eq!(found("é_é"), 0, "_ is not a wildcard here either");
     }
 
     #[test]
