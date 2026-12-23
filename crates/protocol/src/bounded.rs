@@ -42,7 +42,7 @@ const READ_TIME: Duration = Duration::from_secs(5);
 pub(crate) const CUT_NOTE: &str =
     "[Rustle left out the rest of this mail: it is too large or too deeply nested to show safely.]";
 
-/// A node of either tree: the one Rustle works on and the one the text converter brings.
+/// A node of the tree the reader builds, as far as the limits need to see it.
 pub(crate) trait TreeNode: Clone {
     fn up(&self) -> Option<Self>;
     fn same(&self, other: &Self) -> bool;
@@ -64,20 +64,6 @@ impl TreeNode for Handle {
 
     fn is_root(&self) -> bool {
         matches!(self.data, NodeData::Document)
-    }
-}
-
-impl TreeNode for html2text::Handle {
-    fn up(&self) -> Option<Self> {
-        self.get_parent()
-    }
-
-    fn same(&self, other: &Self) -> bool {
-        Rc::ptr_eq(self, other)
-    }
-
-    fn is_root(&self) -> bool {
-        matches!(self.data, html2text::Document)
     }
 }
 
@@ -399,9 +385,41 @@ pub(crate) fn dom(html: &str) -> RcDom {
     read_into(RcDom::default(), html, READ_TIME).0
 }
 
-/// The same for the text converter, which brings a tree type of its own.
-pub(crate) fn dom_for_text(html: &str) -> html2text::RcDom {
-    read_into(html2text::RcDom::default(), html, READ_TIME).0
+/// A copy of the tree for the text converter, which brings a tree type of its own. Node by
+/// node: written out as HTML and read again, a prepared page can come out in another shape.
+pub(crate) fn tree_for_text(dom: &RcDom) -> html2text::RcDom {
+    let copy = html2text::RcDom::default();
+    let mut todo = vec![(dom.document.clone(), copy.get_document())];
+    while let Some((from, to)) = todo.pop() {
+        for (at, child) in from.children.borrow().iter().enumerate() {
+            match &child.data {
+                NodeData::Element { name, attrs, .. } => {
+                    let attrs = attrs.borrow().clone();
+                    let element = copy.create_element(name.clone(), attrs, ElementFlags::default());
+                    copy.append(&to, NodeOrText::AppendNode(element.clone()));
+                    todo.push((child.clone(), element));
+                }
+                NodeData::Text { contents } => {
+                    let mut text = contents.borrow().clone();
+                    // A browser drops one line break right after `<pre>`, which the first
+                    // reading did. The text view has always dropped a second one too.
+                    if at == 0 && is_html_pre(&from) && text.starts_with('\n') {
+                        text.pop_front(1);
+                    }
+                    // Text next to text becomes one piece, as the reader makes it.
+                    if !text.is_empty() {
+                        copy.append(&to, NodeOrText::AppendText(text));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    copy
+}
+
+fn is_html_pre(node: &Handle) -> bool {
+    matches!(&node.data, NodeData::Element { name, .. } if matches!(&*name.local, "pre" | "textarea" | "listing"))
 }
 
 /// A tree back as HTML text.
@@ -598,7 +616,7 @@ mod tests {
     }
 
     fn html2text_reads(html: &str) -> bool {
-        !dom_for_text(html).document.children.borrow().is_empty()
+        !tree_for_text(&dom(html)).document.children.borrow().is_empty()
     }
 
     #[test]

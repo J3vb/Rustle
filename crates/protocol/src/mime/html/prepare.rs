@@ -219,7 +219,7 @@ fn keep_what_the_converter_drops(dom: &RcDom) {
     let mut todo = vec![dom.document.clone()];
     while let Some(node) = todo.pop() {
         for child in node.children.borrow_mut().iter_mut() {
-            if let Some(new) = readable(child) {
+            if let Some(new) = readable(tag_of(&node), child) {
                 new.parent.set(Some(Rc::downgrade(&node)));
                 *child = new;
             }
@@ -228,9 +228,21 @@ fn keep_what_the_converter_drops(dom: &RcDom) {
     }
 }
 
-/// What to put in the place of an element the converter would drop text of.
-fn readable(node: &Handle) -> Option<Handle> {
-    match tag_of(node)? {
+/// What to put in the place of an element the converter would drop text of, or choke on.
+fn readable(parent: Option<&str>, node: &Handle) -> Option<Handle> {
+    let tag = tag_of(node)?;
+    // Joining rows takes tables apart, and what was part of one can be left without it. Its
+    // text is then just text.
+    let in_place = match tag {
+        "caption" | "tbody" | "thead" | "tfoot" => parent == Some("table"),
+        "tr" => matches!(parent, Some("tbody" | "thead")),
+        "td" | "th" => parent == Some("tr"),
+        _ => true,
+    };
+    if !in_place {
+        return Some(renamed(node, "span"));
+    }
+    match tag {
         "tfoot" => Some(renamed(node, "tbody")),
         // A row of its own, with one cell.
         "caption" => {

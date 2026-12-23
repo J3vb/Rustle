@@ -3,6 +3,8 @@
 //! only then handed to the text converter. When the converter cannot be used, the plain text
 //! of the page is shown instead: a mail never ends the program.
 
+use std::panic::AssertUnwindSafe;
+
 use html2text::config::ImageRenderMode;
 use html2text::render::{RichAnnotation, TaggedLine};
 use markup5ever_rcdom::RcDom;
@@ -108,9 +110,9 @@ fn note_the_cut(lines: &mut Vec<BodyLine>, cut: bool) {
 /// The prepared page through the text converter. `None` when it failed: an error, or a
 /// panic inside it, which is caught here so the mail can still be shown as plain text.
 fn converted(dom: &RcDom) -> Option<Lines> {
-    let html = crate::bounded::html_of(dom)?;
-    let result = std::panic::catch_unwind(move || -> Result<Lines, html2text::Error> {
-        let tree = crate::bounded::dom_for_text(&html);
+    let tree = crate::bounded::tree_for_text(dom);
+    // The tree is ours alone and goes with the closure, so a panic leaves nothing half done.
+    let result = std::panic::catch_unwind(AssertUnwindSafe(move || -> Result<Lines, html2text::Error> {
         let config = html2text::config::rich()
             .empty_img_mode(ImageRenderMode::Replace(NO_ALT))
             .raw_mode(true)
@@ -119,7 +121,7 @@ fn converted(dom: &RcDom) -> Option<Lines> {
             .add_agent_css(prepare::WHITE_SPACE_CSS)?;
         let render = config.dom_to_render_tree(&tree)?;
         config.render_to_lines(render, NO_WRAP)
-    });
+    }));
     match result {
         Ok(Ok(lines)) => Some(lines),
         Ok(Err(e)) => {

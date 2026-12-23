@@ -140,6 +140,7 @@ fn is_structure(tag: &str) -> bool {
             | "dl"
             | "dt"
             | "dd"
+            | "caption"
             | "pre"
             | "hr"
             | "blockquote"
