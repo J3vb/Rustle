@@ -57,11 +57,25 @@ pub fn show_time(t: NaiveTime) -> String {
     t.format("%H:%M").to_string()
 }
 
-/// `15/12/2026`, `15-12-2026`, `15.12.2026`, `2026-12-15`, or `15/12` (this
-/// year from `today`, or the next when that day is half a year back).
+/// `15/12/2026`, `15-12-2026`, `15.12.2026`, `15/12/26`, `2026-12-15`, or `15/12` (this
+/// year from `today`, or the next when that day is more than 60 days back).
 pub fn parse_date(s: &str, today: NaiveDate) -> Option<NaiveDate> {
+    read_date(s, today, today.year())
+}
+
+/// An end date. Without a year it goes with `start`: the first such day from 60 days before
+/// the start on, so "2/1" after "30/12" is in the next year.
+fn parse_end_date(s: &str, start: NaiveDate) -> Option<NaiveDate> {
+    read_date(s, start, start.year() - 1)
+}
+
+/// Without a year: the first one from `first_year` on that is at most 60 days before `anchor`.
+fn read_date(s: &str, anchor: NaiveDate, first_year: i32) -> Option<NaiveDate> {
     let s = s.trim();
-    if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+    // Year first only with the year in full: `24-12-26` is 24 December.
+    if s.split('-').next().is_some_and(|year| year.len() == 4)
+        && let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d")
+    {
         return (1..=9999).contains(&d.year()).then_some(d);
     }
     let parts: Vec<&str> = s.split(['/', '-', '.']).map(str::trim).collect();
@@ -69,17 +83,21 @@ pub fn parse_date(s: &str, today: NaiveDate) -> Option<NaiveDate> {
     match parts.as_slice() {
         [d, m] => {
             let (d, m) = (num(d)?, num(m)?);
-            NaiveDate::from_ymd_opt(today.year(), m, d)
-                .filter(|date| today - *date < Duration::days(183))
-                .or_else(|| NaiveDate::from_ymd_opt(today.year() + 1, m, d))
+            (first_year..=anchor.year() + 1)
+                .filter_map(|y| NaiveDate::from_ymd_opt(y, m, d))
+                .find(|date| anchor - *date <= Duration::days(60))
         }
         [d, m, y] => {
             let y_num = i32::try_from(num(y)?).ok()?;
-            let y = if y.len() <= 2 { 2000 + y_num } else { y_num };
-            if !(1..=9999).contains(&y) {
+            let year = match y.len() {
+                1 | 2 => 2000 + y_num,
+                4 => y_num,
+                _ => return None,
+            };
+            if !(1..=9999).contains(&year) {
                 return None;
             }
-            NaiveDate::from_ymd_opt(y, num(m)?, num(d)?)
+            NaiveDate::from_ymd_opt(year, num(m)?, num(d)?)
         }
         _ => None,
     }
@@ -154,7 +172,8 @@ impl FormValues {
         let end_date = if self.end_date.trim().is_empty() {
             start_date
         } else {
-            parse_date(&self.end_date, today).ok_or_else(|| format!("End date not understood: {DATE_HELP}."))?
+            parse_end_date(&self.end_date, start_date)
+                .ok_or_else(|| format!("End date not understood: {DATE_HELP}."))?
         };
         let when = if self.all_day {
             if end_date < start_date {
@@ -282,6 +301,60 @@ mod tests {
             assert!(err.contains("passed"), "{slip}: {err}");
         }
         assert_eq!(parse_send_time("2/1 09:00", &now).unwrap().to_rfc3339(), "2027-01-02T09:00:00+01:00");
+    }
+
+    /// EVERYDAY-2: `24-12-26` was read year first and saved in the year 24.
+    #[test]
+    fn everyday2_a_short_year_is_never_read_as_the_year_first() {
+        use crate::compose_logic::parse_send_time;
+        let today = d(2026, 12, 23);
+        for s in ["24-12-26", "24/12/26", "24.12.26", "2026-12-24"] {
+            assert_eq!(parse_date(s, today), Some(d(2026, 12, 24)), "{s}");
+        }
+        assert_eq!(parse_date("5-1-27", today), Some(d(2027, 1, 5)));
+        // A year of three digits is a typing slip, not the year 202.
+        assert_eq!(parse_date("24-12-202", today), None);
+        let now = chrono_tz::Europe::Brussels.with_ymd_and_hms(2026, 12, 23, 10, 0, 0).unwrap();
+        for s in ["24/12/26 14:00", "24-12-26 14:00", "24/12/2026 14:00", "2026-12-24 14:00"] {
+            let at = parse_send_time(s, &now).map(|t| t.to_rfc3339());
+            assert_eq!(at.as_deref(), Ok("2026-12-24T14:00:00+01:00"), "{s}");
+        }
+    }
+
+    /// An all-day event typed into the two date boxes, as `(start, day after the end)`.
+    fn days(start: &str, end: &str, today: NaiveDate) -> Result<(NaiveDate, NaiveDate), String> {
+        let form = FormValues {
+            title: "Holiday".into(),
+            start_date: start.into(),
+            end_date: end.into(),
+            all_day: true,
+            ..Default::default()
+        };
+        match form.to_fields(&BRUSSELS, today)?.when {
+            When::AllDay { start, end } => Ok((start, end)),
+            when => panic!("{when:?}"),
+        }
+    }
+
+    #[test]
+    fn a_day_more_than_sixty_days_back_is_next_year() {
+        let today = d(2026, 12, 23);
+        assert_eq!(parse_date("24/10", today), Some(d(2026, 10, 24)), "60 days back");
+        assert_eq!(parse_date("23/10", today), Some(d(2027, 10, 23)), "61 days back");
+        assert_eq!(parse_date("15/7", today), Some(d(2027, 7, 15)));
+    }
+
+    #[test]
+    fn an_end_without_a_year_is_read_from_the_start() {
+        let today = d(2026, 12, 23);
+        assert_eq!(days("20/6", "5/7", today), Ok((d(2027, 6, 20), d(2027, 7, 6))));
+        assert_eq!(days("30/12", "2/1", today), Ok((d(2026, 12, 30), d(2027, 1, 3))));
+        assert_eq!(days("15/12/2027", "20/12", today), Ok((d(2027, 12, 15), d(2027, 12, 21))));
+        assert_eq!(days("27/2/2028", "29/2", today), Ok((d(2028, 2, 27), d(2028, 3, 1))));
+        // A few days before the start is a slip, also over new year.
+        for (start, end) in [("20/6", "17/6"), ("2/1", "30/12"), ("20/6", "1/5")] {
+            assert_eq!(days(start, end, today), Err("The event ends before it starts.".into()), "{start} {end}");
+        }
     }
 
     #[test]

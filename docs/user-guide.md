@@ -130,7 +130,7 @@ Rustle retries a timeout during sign-in. If the connection breaks during deliver
 
 **Undo send**: after **Send** a bar at the bottom says *Sending in a moment…* with an **Undo** button. For 10 seconds you can take the message back; it opens again in the compose screen. Settings, **Undo send**, sets the time (5 to 30 seconds) or turns it off.
 
-**Send later**: next to **Send**, pick *In 1 hour*, *Tomorrow 08:00* or *Monday 08:00*, or type a time (`2026-12-24 08:30`, `24/12 8:30`, or just `14:00`) and press Enter. A day without a year that has just passed is refused; one long past (`2/1` typed in December) means next year. The message waits in the Outbox, which says when it goes ("Sends Mon 21 Dec 08:00"). **Send now** sends it at once, **Change** takes it back as a draft. Rustle has to be running at that time; if it isn't, the message goes out the next time you start it.
+**Send later**: next to **Send**, pick *In 1 hour*, *Tomorrow 08:00* or *Monday 08:00*, or type a time (`2026-12-24 08:30`, `24/12/26 8:30`, `24/12 8:30`, or just `14:00`) and press Enter. A day without a year that has just passed is refused; one long past (`2/1` typed in December) means next year. The message waits in the Outbox, which says when it goes ("Sends Mon 21 Dec 08:00"). **Send now** sends it at once, **Change** takes it back as a draft. Rustle has to be running at that time; if it isn't, the message goes out the next time you start it.
 
 ## Calendar
 
@@ -151,6 +151,8 @@ Under the calendars on the Calendar screen is a short task list. Type a task in 
 ## Reminders
 
 An event that has a reminder (set in Google Calendar, Outlook, your phone or any CalDAV program) shows a Windows notification and a line at the top of the Rustle window, at the moment the event asks for, for example 15 minutes before. **Snooze 10 min** hides it for ten minutes, **Dismiss** takes it away for good, **Show in calendar** opens that day. A click on the notification opens the day too; its buttons snooze or dismiss without opening Rustle. A reminder you did not dismiss leaves by itself when the event is over. Rustle must be running to remind you. Settings has a switch to turn reminders off. When you make or change an event, the **Reminder** row sets it: none, at the start, 5, 15 or 30 minutes, 1 hour or 1 day before. A new event starts with none.
+
+**Dates of an event** are typed as day/month/year (`15/12/2026`, `15-12-26`, or year first with four digits, `2026-12-15`). Without a year, a day more than 60 days past means next year. An end date without a year is read from the start date, so `30/12` to `2/1` works.
 
 ## Invitations
 
