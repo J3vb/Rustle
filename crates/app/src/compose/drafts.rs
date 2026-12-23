@@ -30,7 +30,7 @@ impl ComposeView {
         editor
     }
 
-    fn draft_account(&self) -> Option<AccountId> {
+    pub(super) fn draft_account(&self) -> Option<AccountId> {
         self.missing_sender.as_ref().map(|s| s.0).or_else(|| self.sender().map(|s| s.account))
     }
 

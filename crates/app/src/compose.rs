@@ -27,6 +27,7 @@ mod chips;
 mod drafts;
 mod editing;
 mod later;
+mod removal;
 mod saved_forward;
 mod server_copy;
 mod templates;
@@ -139,6 +140,8 @@ pub struct ComposeView {
     /// The saved draft of this message, once there is one.
     draft_id: Option<DraftId>,
     recovered: bool,
+    /// A saved draft opened again: its text was typed earlier.
+    resumed: bool,
     /// A new message that a mail link or a contact filled in.
     prefilled: bool,
     /// Counts changes, so only the last one in a row saves the draft.
@@ -212,6 +215,7 @@ impl ComposeView {
         let marks = Spans::from_saved(&c.marks, &c.body);
         view.body.update(cx, |a, cx| a.set_spans(marks, cx));
         view.draft_id = Some(draft.id);
+        view.resumed = true;
         view.saved_attachments = c.saved_attachments.clone();
         view.file_selection = c.file_selection;
         view.file_tokens = c.file_tokens.clone();
@@ -310,6 +314,7 @@ impl ComposeView {
             store: None,
             draft_id: None,
             recovered: false,
+            resumed: false,
             prefilled: false,
             save_round: 0,
             suggestions: Vec::new(),
@@ -773,9 +778,14 @@ impl ComposeView {
         }
         self.save_soon(cx);
         let new = self.sender().map(|s| s.signature.clone()).unwrap_or_default();
-        // The other account's signature takes the place of this one's.
+        self.change_signature(&old, &new, cx);
+        cx.notify();
+    }
+
+    /// The other account's signature takes the place of this one's.
+    fn change_signature(&mut self, old: &str, new: &str, cx: &mut Context<Self>) {
         let body = self.body.read(cx).text().to_string();
-        let swapped = swap_signature(&body, &self.tail, &old, &new);
+        let swapped = swap_signature(&body, &self.tail, old, new);
         if swapped != body {
             let untouched = body == self.seed.body;
             let cursor = self.body.read(cx).cursor_offset();
@@ -786,7 +796,6 @@ impl ComposeView {
                 self.seed.body = swapped;
             }
         }
-        cx.notify();
     }
 
     fn next_field(&mut self, _: &NextField, window: &mut Window, cx: &mut Context<Self>) {

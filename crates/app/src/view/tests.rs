@@ -506,6 +506,7 @@ mod quick_filter;
 mod quick_keys;
 mod reading;
 mod reminders;
+mod remove_account;
 mod rules;
 mod safe_link;
 mod saved_searches;

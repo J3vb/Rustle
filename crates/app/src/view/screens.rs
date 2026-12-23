@@ -28,18 +28,12 @@ impl MailView {
         let form = cx.new(|cx| AccountForm::new(mode, cx));
         let events = cx.subscribe(&form, |this: &mut Self, form, ev: &FormEvent, cx| match ev {
             FormEvent::Send(cmd) => {
-                if !this.cancel_sign_in() {
+                if let Command::RemoveAccount(account) = **cmd
+                    && this.asks_before_removing(account, &form, cx)
+                {
                     return;
                 }
-                let attempt = match **cmd {
-                    Command::RemoveAccount(_) => SetupAttempt::for_removal(),
-                    _ => SetupAttempt::default(),
-                };
-                if this.engine.offer_with_attempt((**cmd).clone(), Some(attempt.clone())) {
-                    this.form_attempt = Some(attempt);
-                } else {
-                    form.update(cx, |f, cx| f.set_error("Rustle could not start sign-in. Try again.".into(), cx));
-                }
+                this.offer_setup(&form, (**cmd).clone(), cx);
             }
             FormEvent::SwitchSignIn { kind, app_password } => {
                 if this.cancel_sign_in() {
@@ -67,8 +61,25 @@ impl MailView {
             FormEvent::Close => this.close_form(cx),
         });
         self.pending_focus = Some(form.read(cx).first_field(cx));
+        self.forget_remove_question();
         self.form = Some(Open::new(form, events));
         cx.notify();
+    }
+
+    /// Hand what the account form asks for to the engine.
+    pub(super) fn offer_setup(&mut self, form: &Entity<AccountForm>, cmd: Command, cx: &mut Context<Self>) {
+        if !self.cancel_sign_in() {
+            return;
+        }
+        let attempt = match cmd {
+            Command::RemoveAccount(_) => SetupAttempt::for_removal(),
+            _ => SetupAttempt::default(),
+        };
+        if self.engine.offer_with_attempt(cmd, Some(attempt.clone())) {
+            self.form_attempt = Some(attempt);
+        } else {
+            form.update(cx, |f, cx| f.set_error("Rustle could not start sign-in. Try again.".into(), cx));
+        }
     }
 
     pub(super) fn close_form(&mut self, cx: &mut Context<Self>) {
@@ -76,6 +87,7 @@ impl MailView {
             return;
         }
         self.form = None;
+        self.forget_remove_question();
         self.pending_focus = Some(self.focus.clone());
         cx.notify();
     }

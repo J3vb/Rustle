@@ -90,6 +90,7 @@ mod menu;
 mod menu_look;
 mod reading_pane;
 mod reminders;
+mod remove_account;
 mod rules_host;
 mod safe_link;
 mod saved_searches;
@@ -267,6 +268,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
     .into_iter()
     .chain(pdf_big::key_bindings())
     .chain(read_aloud::key_bindings())
+    .chain(remove_account::key_bindings())
     .chain(tags::key_bindings(mail))
     .collect()
 }
@@ -438,6 +440,7 @@ pub struct MailView {
     #[cfg(test)]
     opened_links: Option<Vec<String>>,
     problems: problem_card::Problems,
+    removal: remove_account::Removal,
     /// The Unsubscribe card: for which mail, and how.
     unsubscribe_ask: Option<(MessageId, unsubscribe::Way)>,
     /// Mail whose scam warning the user hid with "Not a scam" (until Rustle restarts).
@@ -679,6 +682,7 @@ impl MailView {
             opened_links: Some(Vec::new()),
             unsubscribe_ask: None,
             problems: Default::default(),
+            removal: Default::default(),
             scam_dismissed: Default::default(),
             rules_dialog: None,
             security: None,
@@ -871,6 +875,7 @@ impl Render for MailView {
         if let Some(handle) = self.pending_focus.take() {
             window.focus(&handle, cx);
         }
+        self.focus_remove_question(window, cx);
         self.focus_close_question(window, cx);
         self.use_colours(window, cx);
         // Pictures first: their checks decide what the web view may show.

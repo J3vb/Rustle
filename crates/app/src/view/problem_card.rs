@@ -103,6 +103,62 @@ pub(super) fn corner_card(
     div().absolute().right(px(16.)).bottom(scaled(STATUS_BAR_H + 12.)).child(card).into_any_element()
 }
 
+/// A card that asks before something is lost: picture and title; the caller adds the rest.
+pub(super) fn question_card(id: &'static str, title: &'static str, tile: Hsla) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .role(gpui::Role::AlertDialog)
+        .aria_label(SharedString::from(title))
+        .w(scaled(400.))
+        .max_w_full()
+        .p_4()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .rounded(px(6.))
+        .border_1()
+        .border_color(Theme::input_border())
+        .bg(Theme::bar())
+        .shadow_lg()
+        .text_sm()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(card_tile(Icon::Warning, tile))
+                .child(div().text_base().font_weight(FontWeight::SEMIBOLD).text_color(Theme::bright()).child(title)),
+        )
+}
+
+/// The row of buttons at the bottom of such a card.
+pub(super) fn question_buttons() -> Div {
+    div().flex().justify_end().gap_2().pt_1()
+}
+
+/// Such a card over the dimmed window. It has the keyboard, under its own key context.
+pub(super) fn question_overlay(
+    id: &'static str,
+    context: &'static str,
+    focus: &FocusHandle,
+    card: gpui::Stateful<Div>,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .track_focus(focus)
+        .key_context(context)
+        .absolute()
+        .inset_0()
+        .occlude()
+        .flex()
+        .items_center()
+        .justify_center()
+        .p_4()
+        .bg(gpui::hsla(0., 0., 0., 0.55))
+        .child(card)
+}
+
 impl MailView {
     /// Unsent mail the user has not closed the card for yet.
     fn unsent(&self) -> Vec<&OutboxItem> {
@@ -327,40 +383,11 @@ impl MailView {
                 .child(div().flex_none().text_color(Theme::muted()).child(state.clone()))
         });
         let more = waiting.len().saturating_sub(LISTED);
-        let card = div()
-            .id("close-question")
-            .debug_selector(|| "close-question".into())
-            .role(gpui::Role::AlertDialog)
-            .aria_label("Not sent while Rustle is closed")
-            .w(scaled(400.))
-            .max_w_full()
-            .p_4()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .rounded(px(6.))
-            .border_1()
-            .border_color(Theme::input_border())
-            .bg(Theme::bar())
-            .shadow_lg()
-            .text_sm()
-            .child(
-                div().flex().items_center().gap_3().child(card_tile(Icon::Warning, Theme::accent())).child(
-                    div()
-                        .text_base()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(Theme::bright())
-                        .child("Not sent while Rustle is closed"),
-                ),
-            )
+        let card = question_card("close-question", "Not sent while Rustle is closed", Theme::accent())
             .children(rows)
             .when(more > 0, |d| d.child(div().text_color(Theme::muted()).child(format!("and {more} more"))))
             .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap_2()
-                    .pt_1()
+                question_buttons()
                     .child(
                         button("close-anyway", "Close anyway", false)
                             .on_click(cx.listener(|this, _, _, cx| this.answer_close_question(true, cx))),
@@ -371,20 +398,8 @@ impl MailView {
                     ),
             );
         Some(
-            div()
-                .id("close-question-overlay")
-                .track_focus(focus)
-                .key_context("CloseQuestion")
+            question_overlay("close-question-overlay", "CloseQuestion", focus, card)
                 .on_action(cx.listener(|this, _: &super::KeepRustleOpen, _, cx| this.answer_close_question(false, cx)))
-                .absolute()
-                .inset_0()
-                .occlude()
-                .flex()
-                .items_center()
-                .justify_center()
-                .p_4()
-                .bg(gpui::hsla(0., 0., 0., 0.55))
-                .child(card)
                 .into_any_element(),
         )
     }

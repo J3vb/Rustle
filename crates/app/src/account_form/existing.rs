@@ -146,6 +146,14 @@ impl AccountForm {
         cx.emit(FormEvent::Send(Box::new(Command::RemoveAccount(account))));
     }
 
+    /// "Keep account" on the question about a message being written: as before the first click.
+    pub(crate) fn removal_called_off(&mut self, cx: &mut Context<Self>) {
+        self.busy = false;
+        self.confirm_remove = false;
+        self.clear_error();
+        cx.notify();
+    }
+
     pub(super) fn warn_about_reset(&mut self, servers: (ServerConfig, ServerConfig), cx: &mut Context<Self>) {
         let calendar = if self.calendar_address_goes(&servers, cx) {
             " The calendar address you typed belongs to the previous server: it is cleared with its calendars, \
