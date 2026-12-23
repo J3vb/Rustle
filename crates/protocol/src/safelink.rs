@@ -7,6 +7,7 @@
 
 use std::collections::HashSet;
 
+use rustle_domain::Span;
 use url::{Host, Url};
 
 /// Sites a warning names at most. Two that differ already make one.
@@ -310,6 +311,24 @@ fn is_initials_and_name(word: &str) -> bool {
         && before
             .split('.')
             .all(|part| capital(part) && (part.chars().count() == 1 || TITLES.contains(&part.to_lowercase().as_str())))
+}
+
+/// The texts of the links on one line of a mail, in order. A link's text can be split over
+/// styled spans ("bank." + bold "com"): spans next to each other with the same link are one
+/// text. Two links apart stay two texts, also when they go to the same address.
+pub fn link_runs(spans: &[Span]) -> Vec<(&str, String)> {
+    let mut runs: Vec<(&str, String)> = Vec::new();
+    let mut previous: Option<&str> = None;
+    for span in spans {
+        let url = span.link.as_deref();
+        match (url, runs.last_mut()) {
+            (Some(url), Some((last, text))) if previous == Some(url) && *last == url => text.push_str(&span.text),
+            (Some(url), _) => runs.push((url, span.text.clone())),
+            (None, _) => {}
+        }
+        previous = url;
+    }
+    runs
 }
 
 /// True when both names belong to the same site: "www.bank.be" and "login.bank.be" do,
