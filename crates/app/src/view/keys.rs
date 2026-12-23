@@ -69,6 +69,7 @@ pub(super) const WHAT_KEYS_DO: &[(&str, &str)] = &[
     ("SyncAll", "check for new mail now"),
     ("OpenSettings", "settings"),
     ("ToggleActivity", "show or hide the activity log"),
+    ("ClearLogSearch", "activity log filter: empty the box and leave it"),
     ("ShowKeys", "this list of keys"),
     ("Quit", "quit Rustle"),
 ];

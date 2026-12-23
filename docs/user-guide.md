@@ -335,6 +335,8 @@ A delete **for good** (inside Trash, or in an account without a Trash folder) fi
 
 When something goes wrong (a server says no, a sign-in ran out, a file would not save), the status bar at the bottom says so in red. It stays there while other accounts keep syncing. Every problem is also kept in a list: click **⚠** in the status bar to see the recent ones with their time, and **Clear** to empty it.
 
+**The activity log** (the **Activity** button or Ctrl+`) shows what Rustle is doing, newest first. **Errors**, **Warnings**, **Info** and **All** pick how much you see: each choice also shows everything worse. Type in the box beside them to keep only the lines with those words; Esc empties it. **Copy** puts every line that matches on the clipboard, oldest first, with the same names blanked as in the support bundle below.
+
 To report a bug, open **Settings > Help** and click **Export support bundle…**. Rustle asks where to save one zip file (Downloads by default) and then shows it in its folder. It holds the log of the last 3 days, the newest Activity lines, Rustle's version, the Windows version and your Settings choices. Passwords, sign-in tokens, the key of your encrypted mail, and mail, contacts and events never go in. Mail addresses, server names, IP addresses and your Windows user name are blanked (`[address 1]`, `[server 1]`), but big providers like Gmail and Outlook keep their name. **What goes in** shows the list first, and a `README.txt` in the zip says the same.
 
 ## Settings

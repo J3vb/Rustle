@@ -37,7 +37,7 @@ fn about() -> Vec<(String, String)> {
 }
 
 /// The user and computer name, to blank wherever they show up.
-fn own_names() -> Vec<String> {
+pub(crate) fn own_names() -> Vec<String> {
     ["USERNAME", "USER", "COMPUTERNAME", "HOSTNAME"].into_iter().filter_map(|v| std::env::var(v).ok()).collect()
 }
 
