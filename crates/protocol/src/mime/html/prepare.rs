@@ -10,8 +10,11 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+use html5ever::tendril::StrTendril;
 use html5ever::{Attribute, QualName};
 use markup5ever_rcdom::{Handle, Node, NodeData, RcDom};
+
+use super::super::text::MAX_LINES;
 
 /// More CSS than this in one HTML part is not read.
 const MAX_CSS: usize = 512 * 1024;
@@ -556,6 +559,9 @@ struct Walk {
     link_bytes: usize,
     links_off: bool,
     kept: usize,
+    /// Line breaks seen in text that keeps them.
+    breaks: usize,
+    cut: bool,
 }
 
 /// Where the walk is: an element, how many marks are around it, and the links it is in.
@@ -564,13 +570,31 @@ struct Place {
     depth: usize,
     marks: usize,
     nests: usize,
+    /// Text here keeps its line breaks.
+    pre: bool,
     link: Option<(Handle, usize)>,
 }
 
-/// Take out what the mail's styles hide and what the converter cannot take. Returns how
-/// many elements and pieces of text are left.
-pub(super) fn for_text(dom: &RcDom) -> usize {
-    let mut walk = Walk { rules: Rules::default(), link_bytes: 0, links_off: false, kept: 0 };
+/// What [`for_text`] made of a page.
+pub(super) struct Prepared {
+    /// How many elements and pieces of text are left.
+    pub(super) size: usize,
+    /// Lines past the limit were taken out.
+    pub(super) cut: bool,
+}
+
+/// Whether the text in a kept element keeps its line breaks.
+fn keeps_breaks(node: &Handle, inherited: bool) -> bool {
+    let NodeData::Element { name, attrs, .. } = &node.data else { return inherited };
+    match attrs.borrow().iter().find(|a| &*a.name.local == WHITE_SPACE) {
+        Some(asked) => &*asked.value != "normal",
+        None => inherited || &*name.local == "pre",
+    }
+}
+
+/// Take out what the mail's styles hide and what the converter cannot take.
+pub(super) fn for_text(dom: &RcDom) -> Prepared {
+    let mut walk = Walk { rules: Rules::default(), link_bytes: 0, links_off: false, kept: 0, breaks: 0, cut: false };
     let mut todo = vec![dom.document.clone()];
     let mut css = 0;
     while let Some(node) = todo.pop() {
@@ -590,7 +614,7 @@ pub(super) fn for_text(dom: &RcDom) -> usize {
         todo.extend(node.children.borrow().iter().rev().cloned());
     }
     let mut path: Vec<Keys> = Vec::new();
-    let mut todo = vec![Place { node: dom.document.clone(), depth: 0, marks: 0, nests: 0, link: None }];
+    let mut todo = vec![Place { node: dom.document.clone(), depth: 0, marks: 0, nests: 0, pre: false, link: None }];
     while let Some(place) = todo.pop() {
         path.truncate(place.depth);
         let depth = match Keys::of(&place.node) {
@@ -630,22 +654,26 @@ pub(super) fn for_text(dom: &RcDom) -> usize {
             walk.kept += 1;
             if tag_of(&child).is_some() {
                 let link = walk.link_of(&child, &place).or_else(|| place.link.clone());
-                below.push(Place { node: child.clone(), depth, marks, nests, link });
+                let pre = keeps_breaks(&child, place.pre);
+                below.push(Place { node: child.clone(), depth, marks, nests, pre, link });
             }
             kept.push(child);
         }
         *place.node.children.borrow_mut() = kept;
         todo.extend(below.into_iter().rev());
     }
-    walk.kept
+    Prepared { size: walk.kept, cut: walk.cut }
 }
 
 impl Walk {
     fn fate(&mut self, child: &Handle, path: &[Keys], place: &Place, marks: usize, nests: usize) -> Fate {
         let NodeData::Element { name, attrs, .. } = &child.data else {
             return match &child.data {
-                NodeData::Text { .. } => {
+                NodeData::Text { contents } => {
                     self.count_link_text(place);
+                    if place.pre {
+                        self.limit_lines(&mut contents.borrow_mut());
+                    }
                     Fate::Keep
                 }
                 NodeData::Doctype { .. } => Fate::Keep,
@@ -704,6 +732,17 @@ impl Walk {
             return Fate::Rename("div");
         }
         Fate::Keep
+    }
+
+    /// The converter makes a line of every break in such text, far more than a mail shows.
+    fn limit_lines(&mut self, text: &mut StrTendril) {
+        let room = (MAX_LINES + 1).saturating_sub(self.breaks);
+        if let Some((at, _)) = text.match_indices('\n').nth(room) {
+            *text = StrTendril::from(&text[..at]);
+            (self.breaks, self.cut) = (MAX_LINES + 1, true);
+        } else {
+            self.breaks += text.matches('\n').count();
+        }
     }
 
     /// The link this element is, with the length of its address and of those of the links around it.
@@ -935,7 +974,7 @@ mod tests {
         );
         let started = std::time::Instant::now();
         let dom = crate::bounded::dom(&html);
-        let kept = for_text(&dom);
+        let kept = for_text(&dom).size;
         assert!(kept > 8_000 && started.elapsed().as_secs() < 20, "{kept} kept in {:?}", started.elapsed());
     }
 

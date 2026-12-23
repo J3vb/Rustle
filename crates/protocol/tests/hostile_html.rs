@@ -339,3 +339,24 @@ fn a_quote_a_few_levels_deep_keeps_all_its_marks() {
     let html = format!("{}<p>deep</p>", "<blockquote>".repeat(12));
     assert_eq!(opened(mail(&html)).body.text, format!("{} deep", ">".repeat(12)));
 }
+
+#[test]
+fn a_mail_of_millions_of_lines_is_cut_with_a_note() {
+    // 8.8 MB of short lines took 1.4 GB: nothing limited the lines of plain text.
+    let lines = "a\r\n".repeat(300_000);
+    let plain = format!("From: a@example.org\r\nSubject: x\r\n\r\n{lines}").into_bytes();
+    let parts = format!(
+        "Content-Type: multipart/mixed; boundary=b1\r\n\r\n\
+         --b1\r\nContent-Type: text/plain\r\n\r\n{half}\r\n--b1\r\nContent-Type: text/plain\r\n\r\n{half}\r\n--b1--\r\n",
+        half = "a\r\n".repeat(150_000)
+    )
+    .into_bytes();
+    let preformatted = mail(&format!("<pre>{lines}</pre><p>after</p>"));
+    let styled = mail(&format!("<div style='white-space:pre'>{lines}</div>"));
+    for (kind, raw) in [("plain", plain), ("two parts", parts), ("pre", preformatted), ("styled", styled)] {
+        let body = opened(raw).body;
+        assert!(body.lines.len() <= 200_001, "{kind}: {} lines", body.lines.len());
+        assert!(body.lines.len() > 199_000, "{kind}: {} lines", body.lines.len());
+        assert!(body.lines.last().expect("lines").text().contains(CUT), "{kind}: the mail says it was cut");
+    }
+}

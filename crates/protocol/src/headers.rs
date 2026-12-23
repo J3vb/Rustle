@@ -25,7 +25,6 @@ pub struct ParsedHeaders {
 /// half, which ends at the mail that was answered.
 const MAX_REFERENCES: usize = 1000;
 
-
 /// A subject or a name as one honest line. An encoded word can carry a line break, a
 /// tab or another control mark: each becomes a space, so the text cannot pose as a
 /// second line in the mail list, a notice or a window title. Marks that turn the
