@@ -267,13 +267,23 @@ impl LogBuffer {
         q.iter().cloned().collect()
     }
 
-    /// Return the newest `max` entries (oldest-to-newest) plus the total buffered count,
-    /// avoiding cloning the full ring buffer on every UI redraw.
-    pub fn tail(&self, max: usize) -> (Vec<LogEntry>, usize) {
+    /// The newest `max` entries that `keep` accepts (oldest-to-newest), how many it
+    /// accepts in all, and how many are buffered. Only the returned ones are cloned.
+    /// `keep` runs while the buffer is locked, so it must not log.
+    pub fn matching(&self, max: usize, mut keep: impl FnMut(&LogEntry) -> bool) -> (Vec<LogEntry>, usize, usize) {
         let q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let total = q.len();
-        let skip = total.saturating_sub(max);
-        (q.iter().skip(skip).cloned().collect(), total)
+        let mut out = Vec::new();
+        let mut found = 0;
+        for entry in q.iter().rev() {
+            if keep(entry) {
+                found += 1;
+                if out.len() < max {
+                    out.push(entry.clone());
+                }
+            }
+        }
+        out.reverse();
+        (out, found, q.len())
     }
 
     pub fn len(&self) -> usize {
@@ -737,7 +747,7 @@ mod tests {
     }
 
     #[test]
-    fn tail_returns_newest_entries_and_total_count() {
+    fn matching_returns_the_newest_matches_and_both_counts() {
         let buf = LogBuffer::new(10);
         for i in 0..7 {
             buf.push(LogEntry {
@@ -750,13 +760,14 @@ mod tests {
                 fields: String::new(),
             });
         }
-        let (tail, total) = buf.tail(3);
-        assert_eq!(total, 7);
-        let msgs: Vec<&str> = tail.iter().map(|e| e.message.as_str()).collect();
+        let (newest, found, total) = buf.matching(3, |_| true);
+        assert_eq!((found, total), (7, 7));
+        let msgs: Vec<&str> = newest.iter().map(|e| e.message.as_str()).collect();
         assert_eq!(msgs, vec!["msg 4", "msg 5", "msg 6"]);
-        let (all, total_all) = buf.tail(20);
-        assert_eq!(total_all, 7);
-        assert_eq!(all.len(), 7);
+        let (some, found, total) = buf.matching(2, |e| e.message.as_str() < "msg 4");
+        assert_eq!((found, total), (4, 7));
+        let msgs: Vec<&str> = some.iter().map(|e| e.message.as_str()).collect();
+        assert_eq!(msgs, vec!["msg 2", "msg 3"]);
     }
 
     #[test]

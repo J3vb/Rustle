@@ -490,6 +490,7 @@ mod invite_sender;
 mod invites;
 mod link_hover;
 mod list;
+mod log_panel;
 mod look;
 mod mail_file;
 mod menus;

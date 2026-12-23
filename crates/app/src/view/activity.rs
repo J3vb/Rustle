@@ -1,8 +1,6 @@
-//! The activity panel, the update offer and the notices in the status bar.
+//! New mail notices, the update offer and the notices in the status bar.
 
 use super::*;
-
-pub(super) const ACTIVITY_ROWS: usize = 400;
 
 /// How an update is put in place of the running program.
 pub(super) struct Installing {
@@ -21,33 +19,7 @@ impl Default for Installing {
     }
 }
 
-pub(super) fn log_row(e: &LogEntry) -> impl IntoElement {
-    let color = match e.level {
-        Level::ERROR => Theme::error(),
-        Level::WARN => Theme::warn(),
-        Level::INFO => Theme::text(),
-        _ => Theme::debug(),
-    };
-    let mut line = format!("{} {:>5} {}", e.time.format("%H:%M:%S%.3f"), e.level, e.message);
-    if !e.fields.is_empty() {
-        line.push_str("  ");
-        line.push_str(&e.fields);
-    }
-    if !e.spans.is_empty() {
-        line.push_str("  [");
-        line.push_str(&e.spans);
-        line.push(']');
-    }
-    div().text_xs().text_color(color).font_family(Theme::mono_family()).child(SharedString::from(line))
-}
-
 impl MailView {
-    pub(super) fn toggle_activity(&mut self, _: &ToggleActivity, _: &mut Window, cx: &mut Context<Self>) {
-        self.layout.show_activity = !self.layout.show_activity;
-        self.layout_dirty = true;
-        cx.notify();
-    }
-
     /// New mail: show the system's notice (on Windows a toast).
     pub(super) fn notice_sees(&mut self, event: &rustle_engine::Event, cx: &mut Context<Self>) {
         let rustle_engine::Event::NewMail { account, mail } = event else { return };
@@ -137,29 +109,6 @@ impl MailView {
             self.pending_focus = pending_focus;
         }
         cx.notify();
-    }
-
-    pub(super) fn render_activity(&self) -> impl IntoElement {
-        let (entries, total) = self.logs.tail(ACTIVITY_ROWS);
-        let mut list = div().id("activity-list").flex().flex_col().flex_1().overflow_y_scroll().px_3().py_1();
-        for e in entries.iter().rev() {
-            list = list.child(log_row(e));
-        }
-        div()
-            .flex()
-            .flex_col()
-            .flex_none()
-            .h(px(self.layout.activity_h))
-            .bg(Theme::sidebar())
-            .child(
-                div()
-                    .px_3()
-                    .py_1()
-                    .text_xs()
-                    .text_color(Theme::muted())
-                    .child(format!("Activity · newest first · {total} lines kept")),
-            )
-            .child(list)
     }
 
     /// The small update line in the status bar, once the card in the corner was closed
