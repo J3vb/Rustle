@@ -24,8 +24,10 @@ pub(crate) enum RuleMove {
 /// Only what is known about the destination itself switches a rule off: the folder is
 /// gone or was replaced, or this server cannot move mail safely. A connection that broke
 /// or a server that refused to open the folder says nothing about that.
-fn about_destination(error: &EngineError) -> bool {
-    matches!(error, EngineError::Invalid(_) | EngineError::Store(StoreError::NotFound(_)))
+/// Nor does a rename made here: the same mailbox under another name.
+fn about_destination(store: &Store, dest: &Folder, error: &EngineError) -> bool {
+    let renamed = store.folder(dest.id).is_ok_and(|now| now.path != dest.path && now.uid_validity == dest.uid_validity);
+    matches!(error, EngineError::Invalid(_) | EngineError::Store(StoreError::NotFound(_))) && !renamed
 }
 
 impl SessionPool {
@@ -105,7 +107,7 @@ impl MoveGroup {
         // A try on a new login starts with a clean sheet.
         unavailable.store(false, Ordering::SeqCst);
         if let Err(e) = check_destination(s, store, dest).await {
-            unavailable.store(about_destination(&e), Ordering::SeqCst);
+            unavailable.store(about_destination(store, dest, &e), Ordering::SeqCst);
             return Err(e);
         }
         self.open_source(s, store, None).await?;
@@ -117,7 +119,7 @@ impl MoveGroup {
             Err(error) => Err(error),
         };
         if let Err(error) = capability.and_then(|()| Self::check_move_destination(store, dest)) {
-            unavailable.store(about_destination(&error), Ordering::SeqCst);
+            unavailable.store(about_destination(store, dest, &error), Ordering::SeqCst);
             return Err(error);
         }
         self.check_open_source(store, None)?;

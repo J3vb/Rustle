@@ -265,3 +265,31 @@ fn the_inbox_watch_does_not_hammer_a_destination_that_refuses() {
     assert!(s.server.uids("Trash").is_empty() && s.server.uids("Work").is_empty());
     handle.shutdown();
 }
+
+/// Review 23 Dec 2026 (ES-2): renaming a rule's folder while new mail came in counted as
+/// "the folder is not available", and the mail went on to the next rule: to Trash.
+#[tokio::test(start_paused = true)]
+async fn renaming_a_rules_folder_does_not_send_its_mail_to_the_next_rule() {
+    let s = work_then_trash();
+    s.sync().await;
+    add_work_then_trash_rules(&s);
+    let (account, work, pool) = (s.account.id, folder_id(&s, "Work"), Arc::new(s.pool()));
+    s.server.deliver("INBOX", "Contract", "boss@example.org", 200);
+    let arrivals = s.sync().await.new_mail;
+    s.server.slow_open(Some(Duration::from_millis(100)));
+    let renaming = tokio::spawn({
+        let pool = pool.clone();
+        async move { pool.rename_folder(work, "Work 2027").await }
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let (_, report) = on_new_mail(&s.store, &pool, account, arrivals).await;
+    renaming.await.unwrap().unwrap();
+    assert!(s.server.uids("Trash").is_empty(), "never to Trash: {report:?}");
+    assert_eq!(report.retry.len(), 1, "the rule tries again");
+
+    s.server.slow_open(None);
+    tokio::time::advance(Duration::from_secs(61)).await;
+    let arrivals = s.sync().await.new_mail;
+    on_new_mail(&s.store, &pool, account, arrivals).await;
+    assert_eq!(s.server.uids("Work 2027").len(), 1, "moved to the folder under its new name");
+}
