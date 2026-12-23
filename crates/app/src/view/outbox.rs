@@ -131,6 +131,7 @@ impl MailView {
     /// The Outbox button: show or hide the list.
     pub(super) fn toggle_outbox(&mut self, cx: &mut Context<Self>) {
         self.refresh_outbox(cx);
+        self.close_pickers();
         self.show_outbox = !self.show_outbox && !self.outbox.is_empty();
         self.show_drafts = false;
         self.show_snoozed = false;

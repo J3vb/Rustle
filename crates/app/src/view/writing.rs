@@ -31,6 +31,7 @@ impl MailView {
     /// The Drafts button: show or hide the list of drafts.
     pub(super) fn toggle_drafts(&mut self, cx: &mut Context<Self>) {
         self.refresh_drafts(cx);
+        self.close_pickers();
         self.show_drafts = !self.show_drafts && !self.drafts.is_empty();
         self.show_outbox = false;
         self.show_snoozed = false;
@@ -114,6 +115,7 @@ impl MailView {
         });
         self.pending_focus = Some(view.read(cx).first_field(cx));
         self.check_forwarded(&view, cx);
+        self.close_pickers();
         self.compose = Some(Open::new(view, events));
         cx.notify();
     }

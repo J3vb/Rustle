@@ -91,6 +91,21 @@ impl ComposeView {
         .detach();
     }
 
+    /// Closes the screen like Esc, to show the mail behind it, but only when nothing is lost.
+    /// `false`: writing stays. The message is being sent or could not be saved, or a link or
+    /// contact filled it in and it is still untouched, so Esc would not keep it.
+    pub fn set_aside(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.busy || (self.prefilled && self.draft_id.is_none() && !self.is_edited(cx)) {
+            return false;
+        }
+        let Some((kept, copy)) = self.save_draft_for_close(cx) else { return false };
+        for cmd in copy {
+            cx.emit(ComposeEvent::Engine(Box::new(cmd)));
+        }
+        cx.emit(ComposeEvent::Close { kept });
+        true
+    }
+
     /// Delete the saved draft: the message was sent or thrown away. Gives the
     /// engine work that removes its copy from the server, if it has one.
     #[must_use]

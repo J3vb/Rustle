@@ -204,6 +204,10 @@ impl MailView {
             MenuItem::Archive => self.archive_message(&ArchiveMessage, window, cx),
             MenuItem::Spam => self.toggle_spam(cx),
             MenuItem::Snooze | MenuItem::Move => {
+                // The folders or times are listed with the mail: bring it back on screen first.
+                if !self.show_mail_pane(cx) {
+                    return cx.notify();
+                }
                 self.menu_targets = targets;
                 self.snooze_menu = item == MenuItem::Snooze;
                 self.move_menu = item == MenuItem::Move;
@@ -245,6 +249,28 @@ impl MailView {
             MenuItem::AccountSettings(account) => self.open_account(account, cx),
         }
         cx.notify();
+    }
+
+    /// Show the open mail on the right again, where Drafts, the Outbox, the snoozed mail or a
+    /// message being written is now. `false`: writing stays, as closing it would lose something.
+    fn show_mail_pane(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(compose) = self.compose.as_deref().cloned()
+            && !compose.update(cx, |c, cx| c.set_aside(cx))
+        {
+            return false;
+        }
+        self.show_drafts = false;
+        self.show_outbox = false;
+        self.show_snoozed = false;
+        self.confirm_draft_delete = None;
+        self.confirm_outbox_delete = None;
+        true
+    }
+
+    /// Close the folder list and the snooze times: what they belong to leaves the screen.
+    pub(super) fn close_pickers(&mut self) {
+        self.move_menu = false;
+        self.snooze_menu = false;
     }
 
     /// Does mail of this folder go to Trash when the folder is deleted? Not when the

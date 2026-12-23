@@ -134,6 +134,7 @@ impl MailView {
     /// The Snoozed button at the top: show or hide the list.
     pub(super) fn toggle_snoozed(&mut self, cx: &mut Context<Self>) {
         self.refresh_snoozed();
+        self.close_pickers();
         self.show_snoozed = !self.show_snoozed && !self.snoozed.is_empty();
         self.show_drafts = false;
         self.show_outbox = false;
