@@ -2,7 +2,7 @@
 //! CAL-2): Windows names, and names only the file's `VTIMEZONE` block explains. They
 //! showed with the sender's clock time as if it were local time.
 
-use chrono::{Duration, NaiveDate, NaiveDateTime};
+use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime};
 use rustle_calendar::{DisplayZone, EventFields, ReminderChoice, When, expand, parse, update_exception_ics};
 
 const BRUSSELS: DisplayZone = DisplayZone::Zone(chrono_tz::Europe::Brussels);
@@ -125,4 +125,30 @@ fn one_moved_day_of_such_a_series_can_still_be_edited() {
     };
     let changed = update_exception_ics(&ics, "a", &moved, &fields, start).expect("the day is found");
     assert!(changed.contains("SUMMARY:Later"), "{changed}");
+}
+
+/// Where the clock jumps at midnight, the repeat library lost the times on that night
+/// (review 23 Dec 2026, CAL-6). They move on by the jump, like anywhere else.
+#[test]
+fn a_repeat_at_midnight_does_not_skip_the_night_the_clock_changes() {
+    let santiago = DisplayZone::Zone(chrono_tz::America::Santiago);
+    let on = |month, day, hour, minute| at(month, day, hour, minute).with_year(2026).expect("a time");
+    let days = |tzid: &str, zone: &DisplayZone, start: &str, rule: &str, from: NaiveDateTime| -> Vec<NaiveDateTime> {
+        let lines = format!("DTSTART;TZID={tzid}:{start}\r\nRRULE:{rule}\r\n");
+        let events = parse(&meeting(tzid, "", &lines));
+        expand(&events, from, from + Duration::days(21), zone).iter().map(|o| o.start).collect()
+    };
+    // Chile, 6 September 2026: 00:00 becomes 01:00.
+    let weekly = days("America/Santiago", &santiago, "20260830T000000", "FREQ=WEEKLY", on(8, 30, 0, 0));
+    assert_eq!(weekly, [on(8, 30, 0, 0), on(9, 6, 1, 0), on(9, 13, 0, 0)]);
+    let daily = days("America/Santiago", &santiago, "20260904T003000", "FREQ=DAILY;COUNT=4", on(9, 1, 0, 0));
+    assert_eq!(daily, [on(9, 4, 0, 30), on(9, 5, 0, 30), on(9, 6, 1, 30), on(9, 7, 0, 30)]);
+    // Cuba, 1 November 2026: the hour after midnight comes twice. The first one counts.
+    let havana = DisplayZone::Zone(chrono_tz::America::Havana);
+    let twice = days("America/Havana", &havana, "20261031T003000", "FREQ=DAILY;COUNT=3", on(10, 31, 0, 0));
+    assert_eq!(twice, [on(10, 31, 0, 30), on(11, 1, 0, 30), on(11, 2, 0, 30)]);
+    // A day taken out of the series is still taken out when it was moved by the jump.
+    let rule = "FREQ=WEEKLY\r\nEXDATE;TZID=America/Santiago:20260906T000000";
+    let without = days("America/Santiago", &santiago, "20260830T000000", rule, on(8, 30, 0, 0));
+    assert_eq!(without, [on(8, 30, 0, 0), on(9, 13, 0, 0)]);
 }
