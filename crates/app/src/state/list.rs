@@ -88,6 +88,17 @@ impl MailState {
         });
     }
 
+    /// What the list shows now.
+    pub(super) fn list_key(&self) -> ListKey {
+        ListKey {
+            folder: self.selected_folder,
+            all_inboxes: self.all_inboxes,
+            quick: self.quick.clone(),
+            search: self.search.clone(),
+            place: self.search_place,
+        }
+    }
+
     /// Put a freshly read list on screen: at most `limit` messages, one more tells there are more.
     pub(super) fn show_messages(&mut self, mut found: Vec<MessageSummary>) {
         self.list_error = None;
@@ -108,6 +119,12 @@ impl MailState {
             self.keep_open_mail(&mut found);
         }
         let selected_uid = self.selected_message.and_then(|i| self.messages.get(i)).map(|m| m.id);
+        // Where the cursor was, when this is a refresh of the list on screen.
+        let key = self.list_key();
+        let cursor = self.selected_message.or(self.left_gap).filter(|_| self.shown.as_ref() == Some(&key));
+        let before: Vec<MessageId> =
+            if cursor.is_some() { self.messages.iter().map(|m| m.id).collect() } else { Vec::new() };
+        self.shown = Some(key);
         found.truncate(self.limit as usize);
         self.complete_threads(&mut found);
         self.add_own_replies(&mut found);
@@ -132,6 +149,8 @@ impl MailState {
         };
         // Keep the same message selected after a refresh, even if its position moved.
         self.selected_message = selected_uid.and_then(|id| self.messages.iter().position(|m| m.id == id));
+        self.left_gap =
+            cursor.filter(|_| self.selected_message.is_none()).map(|c| gap_after(&before, c, &self.messages));
         if !self.marked.is_empty() {
             let present: HashSet<MessageId> = self.messages.iter().map(|m| m.id).collect();
             self.marked.retain(|id| present.contains(id));
@@ -396,4 +415,23 @@ impl MailState {
         self.loading_older = Some(folder);
         vec![Command::LoadOlder(folder)]
     }
+}
+
+/// Which list the rows are: the folder (or search) and the filter.
+#[derive(Clone, PartialEq)]
+pub(super) struct ListKey {
+    folder: Option<FolderId>,
+    all_inboxes: bool,
+    quick: rustle_storage::QuickFilter,
+    search: Option<String>,
+    place: SearchPlace,
+}
+
+/// How many of the new `rows` are above row `cursor` of the old list `before`: in front of
+/// the first mail from there on that is still listed, or else after the last one above it.
+fn gap_after(before: &[MessageId], cursor: usize, rows: &[MessageSummary]) -> usize {
+    let now: HashMap<MessageId, usize> = rows.iter().enumerate().map(|(i, m)| (m.id, i)).collect();
+    let (above, below) = before.split_at(cursor.min(before.len()));
+    let next = below.iter().find_map(|id| now.get(id).copied());
+    next.or_else(|| above.iter().rev().find_map(|id| now.get(id).map(|i| i + 1))).unwrap_or(0)
 }

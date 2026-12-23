@@ -169,6 +169,11 @@ pub struct MailState {
     pub body: BodyView,
     /// The mail that reading took out of this window's unread results.
     auto_read: Option<body::AutoRead>,
+    /// Which list the rows on screen are, to tell a refresh from another list.
+    shown: Option<list::ListKey>,
+    /// A refresh took the selected row away (read mail under the Unread filter): the rows
+    /// above its old place, where Down, Up and N go on from.
+    left_gap: Option<usize>,
     /// While set, the list shows search results from all folders instead of one folder.
     pub search: Option<String>,
     quick: rustle_storage::QuickFilter, // see state/quick.rs
@@ -324,6 +329,8 @@ impl MailState {
             last_sync: None,
             body: BodyView::Nothing,
             auto_read: None,
+            shown: None,
+            left_gap: None,
             search: None,
             quick: Default::default(),
             quick_pending: false,
