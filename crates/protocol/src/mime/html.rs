@@ -29,13 +29,8 @@ pub(super) fn html_lines(html: &str) -> (Vec<BodyLine>, bool) {
     let dom = crate::bounded::dom(html);
     let images = crate::original::image_info(&dom);
     // "1 | Soup | €4.50" in three table cells reads as one line, not three.
-    if html.as_bytes().windows(3).any(|w| w.eq_ignore_ascii_case(b"<tr")) {
-        let rows = crate::rows::join_short_rows(&dom);
-        if rows > 0 {
-            tracing::debug!(rows, "short table rows put on one line");
-        }
-    }
-    let prepare::Prepared { size, cut } = prepare::for_text(&dom);
+    let has_rows = html.as_bytes().windows(3).any(|w| w.eq_ignore_ascii_case(b"<tr"));
+    let prepare::Prepared { size, cut } = prepare::for_text(&dom, has_rows);
     let lines = if size > MAX_CONVERTED {
         tracing::warn!(size, "HTML too large for the text converter, showing its plain text");
         None

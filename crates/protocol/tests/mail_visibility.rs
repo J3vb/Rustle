@@ -335,3 +335,26 @@ fn text_view_keeps_table_footers_captions_and_loose_list_text() {
     assert_eq!(words(hidden), "Hi");
     assert_eq!(words("<ol> <li>a</li> <!-- b --> <p></p> <li>c</li> </ol>"), "1. a 2. c", "numbers stay");
 }
+
+/// Review 23 Dec 2026 (PROTOCOL-R2-3): short table rows were joined before the hidden parts
+/// were taken out, so text could move into a cell the mail hides, or out of a hidden block.
+#[test]
+fn joining_a_row_neither_hides_shown_text_nor_shows_hidden_text() {
+    for html in [
+        "<style>#h{display:none}</style><p>Hi</p><table><tr><td id=h>x</td><td>AMOUNT</td></tr></table>",
+        "<style>td[class=\"hide\"]{display:none}</style><p>Hi</p><table><tr><td class=hide>x</td><td>AMOUNT</td></tr></table>",
+        "<style>th{display:none}</style><p>Hi</p><table><tr><th>x</th><td>AMOUNT</td></tr></table>",
+        "<style>#h{display:none}</style><p>Hi</p><table><tr><td><div id=h>x</div></td><td>AMOUNT</td></tr></table>",
+        "<style>#h{display:none}</style><p>Hi</p><table><tr><td><div id=h>x</div>AMOUNT</td><td> </td></tr></table>",
+        "<style>td div{display:none}</style><table><tr><td>Hi</td><td>AMOUNT<div>x</div></td></tr></table>",
+    ] {
+        assert_eq!(words(html), "Hi AMOUNT", "{html}");
+    }
+    // A class the sheet hides may be for one screen size only: such a row is not joined.
+    let html = "<style>.x{display:none}</style><table><tr><td class=x>no</td><td>Hi</td><td>AMOUNT</td></tr></table>\
+                <table><tr><td><div class=x>no</div>Soup</td><td>Bread</td></tr></table>";
+    let raw = format!("Subject: x\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{html}\r\n");
+    let lines: Vec<_> = open_mail(raw.as_bytes(), 0).body.text.lines().map(|l| l.trim().to_string()).collect();
+    let lines: Vec<_> = lines.iter().filter(|line| !line.is_empty()).collect();
+    assert_eq!(lines, ["Hi", "AMOUNT", "Soup", "Bread"]);
+}

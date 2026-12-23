@@ -10,6 +10,7 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
 
+use html5ever::{Attribute, QualName};
 use markup5ever_rcdom::{Handle, Node, NodeData, RcDom};
 
 /// What stands between two joined cells: three spaces that HTML does not fold into one.
@@ -20,10 +21,12 @@ const MAX_CELL: usize = 48;
 const MAX_ROW: usize = 110;
 /// Deeper nesting than this inside one cell is left alone.
 const MAX_DEPTH: usize = 48;
+/// Marks an element that lost a part which a class of the mail hides: see [`note_left_out`].
+pub const LEFT_OUT: &str = "rustle-left-out";
 
-/// Join the short table rows of this page, and say how many rows that were.
-pub fn join_short_rows(dom: &RcDom) -> usize {
-    let hiding = hiding_classes(&dom.document);
+/// Join the short table rows of this page, and say how many rows that were. `hiding` are
+/// the mail's [`hiding_classes`].
+pub fn join_short_rows(dom: &RcDom, hiding: &HashSet<String>) -> usize {
     // Every row, a row before the rows inside it.
     let mut rows = Vec::new();
     let mut todo = vec![dom.document.clone()];
@@ -34,7 +37,7 @@ pub fn join_short_rows(dom: &RcDom) -> usize {
         todo.extend(node.children.borrow().iter().cloned());
     }
     // Inner rows first: a cell that holds a small table of its own is one line after that.
-    rows.iter().rev().filter(|row| join_row(row, &hiding)).count()
+    rows.iter().rev().filter(|row| join_row(row, hiding)).count()
 }
 
 fn tag(node: &Handle) -> Option<&str> {
@@ -52,7 +55,7 @@ fn attribute(node: &Handle, wanted: &str) -> Option<String> {
 /// Class names that some rule in the mail's own CSS hides. Whether such a rule counts
 /// (it may sit in a "small screens only" block) is not worked out here: a row that uses
 /// one of these classes is simply left alone.
-fn hiding_classes(document: &Handle) -> HashSet<String> {
+pub fn hiding_classes(document: &Handle) -> HashSet<String> {
     let mut css = String::new();
     let mut todo = vec![document.clone()];
     while let Some(node) = todo.pop() {
@@ -92,7 +95,7 @@ enum Hidden {
     No,
     /// By its own `style="display:none"`: the converter leaves it out for sure.
     Yes,
-    /// By a class that the mail's CSS hides somewhere.
+    /// By a class that the mail's CSS hides somewhere, or it had a part with such a class.
     Maybe,
 }
 
@@ -102,7 +105,23 @@ fn hidden(node: &Handle, hiding: &HashSet<String>) -> Hidden {
     }
     match attribute(node, "class") {
         Some(classes) if classes.split_whitespace().any(|c| hiding.contains(c)) => Hidden::Maybe,
+        _ if attribute(node, LEFT_OUT).is_some() => Hidden::Maybe,
         _ => Hidden::No,
+    }
+}
+
+/// Notes on `parent` that `gone`, which is about to be taken out as hidden, has a class the
+/// mail's CSS hides. Rows with such a class are left alone, also once the part is gone.
+pub fn note_left_out(parent: &Handle, gone: &Handle, hiding: &HashSet<String>) {
+    if hidden(gone, hiding) != Hidden::Maybe {
+        return;
+    }
+    if let NodeData::Element { attrs, .. } = &parent.data {
+        let mut attrs = attrs.borrow_mut();
+        if attrs.last().is_none_or(|last| &*last.name.local != LEFT_OUT) {
+            let name = QualName::new(None, Default::default(), LEFT_OUT.into());
+            attrs.push(Attribute { name, value: Default::default() });
+        }
     }
 }
 
@@ -329,10 +348,14 @@ fn join_row(row: &Handle, hiding: &HashSet<String>) -> bool {
 mod tests {
     use super::*;
 
+    fn join(dom: &RcDom) -> usize {
+        join_short_rows(dom, &hiding_classes(&dom.document))
+    }
+
     /// The HTML with its short rows joined and how many rows that were, or `None` when no row was.
     fn joined(html: &str) -> Option<(String, usize)> {
         let dom = crate::bounded::dom(html);
-        let rows = join_short_rows(&dom);
+        let rows = join(&dom);
         (rows > 0).then(|| (crate::bounded::html_of(&dom).unwrap(), rows))
     }
 
@@ -437,9 +460,9 @@ mod tests {
         let dom = crate::bounded::dom(&html);
         let small_stack = std::thread::Builder::new().stack_size(128 * 1024);
         // The tree itself cannot move to another thread, so the whole job runs there.
-        let rows = small_stack.spawn(move || join_short_rows(&crate::bounded::dom(&html))).unwrap().join().unwrap();
+        let rows = small_stack.spawn(move || join(&crate::bounded::dom(&html))).unwrap().join().unwrap();
         assert_eq!(rows, 1);
-        assert_eq!(join_short_rows(&dom), 1);
+        assert_eq!(join(&dom), 1);
         assert!(crate::bounded::html_of(&dom).unwrap().contains("<td>1&nbsp;&nbsp;&nbsp;2<math><style>"));
     }
 }

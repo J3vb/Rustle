@@ -7,6 +7,7 @@
 //! without bold in bold in bold or a quote in a quote a hundred deep and without addresses of
 //! many kilobytes.
 
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use html5ever::tendril::StrTendril;
@@ -14,6 +15,7 @@ use html5ever::{Attribute, QualName};
 use markup5ever_rcdom::{Handle, Node, NodeData, RcDom};
 
 use super::super::text::MAX_LINES;
+use crate::rows;
 use rules::{Keys, MAX_CSS, Rules, Space, said, sheet_of, without_comments};
 
 mod rules;
@@ -98,6 +100,8 @@ enum Fate {
 
 struct Walk {
     rules: Rules,
+    /// Classes some rule of the mail hides, for [`crate::rows`].
+    hiding: HashSet<String>,
     link_bytes: usize,
     links_off: bool,
     kept: usize,
@@ -134,9 +138,13 @@ fn keeps_breaks(node: &Handle, inherited: bool) -> bool {
     }
 }
 
-/// Take out what the mail's styles hide and what the converter cannot take.
-pub(super) fn for_text(dom: &RcDom) -> Prepared {
-    let mut walk = Walk { rules: Rules::default(), link_bytes: 0, links_off: false, kept: 0, breaks: 0, cut: false };
+/// Take out what the mail's styles hide and what the converter cannot take, and with
+/// `join_rows` put the short table rows of what is left on one line.
+pub(super) fn for_text(dom: &RcDom, join_rows: bool) -> Prepared {
+    // Looked up before the walk, which takes the style sheets out.
+    let hiding = if join_rows { rows::hiding_classes(&dom.document) } else { HashSet::new() };
+    let mut walk =
+        Walk { rules: Rules::default(), hiding, link_bytes: 0, links_off: false, kept: 0, breaks: 0, cut: false };
     let mut todo = vec![dom.document.clone()];
     let mut css = 0;
     while let Some(node) = todo.pop() {
@@ -207,6 +215,14 @@ pub(super) fn for_text(dom: &RcDom) -> Prepared {
         *place.node.children.borrow_mut() = kept;
         todo.extend(below.into_iter().rev());
     }
+    // After the walk: text of other cells never moves into a cell that is taken out, and the
+    // style rules see the page as it was.
+    if join_rows {
+        let joined = rows::join_short_rows(dom, &walk.hiding);
+        if joined > 0 {
+            tracing::debug!(rows = joined, "short table rows put on one line");
+        }
+    }
     keep_what_the_converter_drops(dom);
     Prepared { size: walk.kept, cut: walk.cut }
 }
@@ -214,11 +230,14 @@ pub(super) fn for_text(dom: &RcDom) -> Prepared {
 /// The converter leaves out a table's footer and caption without a word, and everything in
 /// a numbered list or a list of terms that is not an item of it. A browser shows it all, so
 /// those get a shape the converter reads. After the walk: the mail's style rules are about
-/// the page as it was.
+/// the page as it was. The `style` attributes, kept for the rows, go here too.
 fn keep_what_the_converter_drops(dom: &RcDom) {
     let mut todo = vec![dom.document.clone()];
     while let Some(node) = todo.pop() {
         for child in node.children.borrow_mut().iter_mut() {
+            if let NodeData::Element { attrs, .. } = &child.data {
+                attrs.borrow_mut().retain(|a| !matches!(&*a.name.local, "style" | rows::LEFT_OUT));
+            }
             if let Some(new) = readable(tag_of(&node), child) {
                 new.parent.set(Some(Rc::downgrade(&node)));
                 *child = new;
@@ -294,13 +313,14 @@ impl Walk {
             .unwrap_or_default();
         let effect = Keys::of(child).map(|keys| self.rules.effect_on(&keys, path, &inline)).unwrap_or_default();
         if effect.hide {
+            rows::note_left_out(&place.node, child, &self.hiding);
             return Fate::Drop;
         }
         if is_mark(tag) && marks > MAX_MARKS {
             return Fate::Unwrap;
         }
         let mut attrs = attrs.borrow_mut();
-        attrs.retain(|a| !matches!(&*a.name.local, "style" | "rowspan" | "colspan" | WHITE_SPACE));
+        attrs.retain(|a| !matches!(&*a.name.local, "rowspan" | "colspan" | WHITE_SPACE | rows::LEFT_OUT));
         for a in attrs.iter_mut().filter(|a| a.value.len() > MAX_ADDRESS) {
             match &*a.name.local {
                 "src" => a.value = NO_ADDRESS.into(),
@@ -447,7 +467,7 @@ mod tests {
 
     fn prepared(html: &str) -> String {
         let dom = crate::bounded::dom(html);
-        for_text(&dom);
+        for_text(&dom, false);
         let page = crate::bounded::html_of(&dom).unwrap();
         let from = page.find("<body>").map_or(0, |at| at + 6);
         page[from..page.rfind("</body>").unwrap_or(page.len())].to_string()
@@ -483,7 +503,7 @@ mod tests {
         let body: String =
             classes.iter().map(|class| format!("<p class=\"{class}\" data-n=\"2\">{class}</p>")).collect();
         let dom = crate::bounded::dom(&format!("<style>{css}</style>{body}"));
-        for_text(&dom);
+        for_text(&dom, false);
         text_of(&dom).split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
@@ -555,7 +575,7 @@ mod tests {
         );
         let started = std::time::Instant::now();
         let dom = crate::bounded::dom(&html);
-        let kept = for_text(&dom).size;
+        let kept = for_text(&dom, false).size;
         assert!(kept > 8_000 && started.elapsed().as_secs() < 20, "{kept} kept in {:?}", started.elapsed());
     }
 
