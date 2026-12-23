@@ -305,7 +305,10 @@ fn is_initials_and_name(word: &str) -> bool {
     const TITLES: &[&str] = &["dr", "mr", "mrs", "ms", "mw", "ir", "ing", "prof", "st", "fam"];
     let capital = |part: &str| part.chars().next().is_some_and(char::is_uppercase);
     let Some((before, name)) = word.rsplit_once('.') else { return false };
+    // "Ing." is a title, but "ING.BE" is the bank.
+    let bank = before.eq_ignore_ascii_case("ing") && ["be", "nl"].iter().any(|e| name.eq_ignore_ascii_case(e));
     capital(name)
+        && !bank
         && name.chars().all(char::is_alphabetic)
         && !["com", "net", "org"].iter().any(|ending| name.eq_ignore_ascii_case(ending))
         && before

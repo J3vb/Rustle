@@ -69,6 +69,8 @@ impl MailView {
                     form.update(cx, |f, cx| f.set_error(text, cx));
                 }
             }
+            // An account removed while it was syncing has nothing to report.
+            Event::CalendarFailed { account, .. } if self.state.accounts.iter().all(|a| a.account.id != *account) => {}
             Event::CalendarFailed { account, error, needs_sign_in } => {
                 let email = self.state.account_email(*account);
                 let text = if let Some(advice) = self.state.permission_advice(*account, error) {
