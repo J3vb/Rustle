@@ -115,3 +115,71 @@ fn moving_in_mail_announces_the_active_subject_and_read_state(cx: &mut TestAppCo
     let label = focused(cx).1;
     assert!(label.contains("Subject 29") && label.contains("Unread"), "{label}");
 }
+
+/// The buttons and tabs a screen reader finds, as (role, name, selected).
+fn named(cx: &mut VisualTestContext) -> Vec<(String, String, Option<bool>)> {
+    cx.run_until_parked();
+    let json = cx.update(|window, _| window.debug_a11y_tree_json()).expect("an accessibility tree");
+    let tree: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let mut found: Vec<_> = tree["nodes"]
+        .as_object()
+        .unwrap()
+        .values()
+        .filter_map(|node| {
+            let aria = &node["aria"];
+            let role = aria["role"].as_str().filter(|role| ["Button", "Tab"].contains(role))?;
+            Some((role.to_string(), aria["label"].as_str().unwrap_or_default().to_string(), aria["selected"].as_bool()))
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// Pick 8A: the top row can show icons only, so each of its buttons carries its own
+/// name, the same with words or without.
+#[gpui::test]
+fn the_top_row_is_named_with_words_and_with_icons_only(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    reader_on(cx);
+    view.update(cx, |v, cx| {
+        let store = v.state.store().clone();
+        let account = store.list_accounts().unwrap()[0].id;
+        let draft = rustle_domain::DraftContent { subject: "Unfinished".into(), ..Default::default() };
+        store.save_draft(None, account, &draft).unwrap();
+        v.drafts = store.list_drafts().unwrap();
+        let queued = rustle_domain::OutgoingDraft { to: vec!["a@example.org".into()], ..Default::default() };
+        store.outbox_add(account, &queued, None).unwrap();
+        v.outbox = store.outbox_list().unwrap();
+        store.snooze(&[v.state.messages[0].id], i64::MAX / 2).unwrap();
+        v.snoozed = store.snoozed().unwrap();
+        v.layout.show_activity = false;
+        cx.notify();
+    });
+    let button = |name: &str| ("Button".to_string(), name.to_string(), None);
+    let tab = |name: &str, on| ("Tab".to_string(), name.to_string(), Some(on));
+    for (width, words) in [(1600., true), (640., false)] {
+        cx.simulate_resize(gpui::size(px(width), px(700.)));
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("sync-words").is_some(), words);
+        let row = named(cx);
+        for part in [
+            tab("Mail", true),
+            tab("Calendar", false),
+            tab("Contacts", false),
+            button("Snoozed, 1"),
+            button("Drafts, 1"),
+            button("Outbox, 1"),
+            button("Sync"),
+            button("Settings"),
+            button("Activity"),
+        ] {
+            assert!(row.contains(&part), "{part:?} at {width}: {row:?}");
+        }
+    }
+    // The other screens have New mail up here, and the open log renames its button.
+    cx.simulate_keystrokes("ctrl-2 ctrl-`");
+    let row = named(cx);
+    for part in [tab("Mail", false), tab("Calendar", true), button("New mail"), button("Hide activity")] {
+        assert!(row.contains(&part), "{part:?}: {row:?}");
+    }
+}

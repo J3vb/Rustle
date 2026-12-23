@@ -1,5 +1,8 @@
 //! The one-row top bar (see `view/top_bar.rs`): icon, switch, search, buttons and,
-//! where Rustle draws its own title bar, the window buttons.
+//! where Rustle draws its own title bar, the window buttons. From "Pick 8A" on: in a
+//! window too narrow for the words, the row shows icons only.
+
+use crate::settings::TextSize;
 
 use super::*;
 
@@ -213,9 +216,247 @@ fn app3_half_a_screen_fits_with_drafts(cx: &mut TestAppContext) {
     row_fits(cx, 960., true, false, &["drafts-button"]);
 }
 
-/// Every button at once. The test's letters are wider than real ones, so this is checked
-/// 50 px above half a screen: with a real font (Noto Sans) the same row fits in 960.
+/// Every button at once. The test's letters are wider than real ones, so the words are
+/// checked 50 px above half a screen: with a real font the same row shows them in 960.
 #[gpui::test]
 fn app3_the_row_fits_with_drafts_outbox_and_snoozed(cx: &mut TestAppContext) {
     row_fits(cx, 1010., true, true, &["snoozed-button", "drafts-button", "outbox-button"]);
+}
+
+// Pick 8A: icons only where the words no longer fit. Nothing may lie under the window
+// buttons, at the narrowest window and every text size.
+
+/// What the row holds besides the icon, the switch, Sync, Settings and Activity.
+#[derive(Debug, Clone, Copy)]
+struct Row {
+    screen: Screen,
+    /// How many of each wait: snoozed, drafts, in the Outbox.
+    waiting: usize,
+    /// The activity log is open, so its button says "Hide activity".
+    log_open: bool,
+    text: TextSize,
+}
+
+const PLAIN: Row = Row { screen: Screen::Mail, waiting: 0, log_open: false, text: TextSize::Normal };
+
+/// The parts that can show words.
+const WORDED: [&str; 10] = [
+    "screen-mail",
+    "screen-calendar",
+    "screen-contacts",
+    "new-message",
+    "snoozed-button",
+    "drafts-button",
+    "outbox-button",
+    "sync",
+    "settings-button",
+    "activity",
+];
+
+/// The name of the part's words in the tests.
+fn words_of(part: &str) -> &'static str {
+    format!("{part}-words").leak()
+}
+
+/// The main window with Rustle's own title bar and `row` in it.
+fn show(cx: &mut TestAppContext, row: Row) -> (Entity<MailView>, &mut VisualTestContext) {
+    let (view, cx) = open(cx);
+    view.update(cx, |v, cx| {
+        v.own_title_bar = true;
+        v.settings.text_size = row.text;
+        v.layout.show_activity = row.log_open;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    if row.screen == Screen::Calendar {
+        click(cx, "screen-calendar");
+    }
+    if row.waiting > 0 {
+        view.update(cx, |v, cx| {
+            let store = v.state.store().clone();
+            let account = store.list_accounts().unwrap()[0].id;
+            let draft = rustle_domain::DraftContent { subject: "Unfinished".into(), ..Default::default() };
+            store.save_draft(None, account, &draft).unwrap();
+            let queued = rustle_domain::OutgoingDraft { to: vec!["a@example.org".into()], ..Default::default() };
+            store.outbox_add(account, &queued, None).unwrap();
+            store.snooze(&[v.state.messages[0].id], i64::MAX / 2).unwrap();
+            v.drafts = vec![store.list_drafts().unwrap()[0].clone(); row.waiting];
+            v.outbox = vec![store.outbox_list().unwrap()[0].clone(); row.waiting];
+            v.snoozed = vec![store.snoozed().unwrap()[0].clone(); row.waiting];
+            cx.notify();
+        });
+        cx.run_until_parked();
+    }
+    (view, cx)
+}
+
+fn resize(cx: &mut VisualTestContext, w: f32) {
+    cx.simulate_resize(gpui::size(px(w), px(420.)));
+    cx.run_until_parked();
+}
+
+/// The parts of the row, left to right.
+fn parts(row: Row) -> Vec<&'static str> {
+    let mut parts = vec!["app-icon", "screen-mail", "screen-calendar", "screen-contacts"];
+    parts.push(if row.screen == Screen::Mail { "search" } else { "new-message" });
+    if row.waiting > 0 {
+        parts.extend(["snoozed-button", "drafts-button", "outbox-button"]);
+    }
+    parts.extend(["sync", "settings-button", "activity"]);
+    parts
+}
+
+/// Every part is drawn, beside its neighbour and clear of the window buttons.
+fn assert_fits(cx: &mut VisualTestContext, w: f32, row: Row) {
+    let mut right = px(0.);
+    for name in parts(row) {
+        let b = cx.debug_bounds(name).unwrap_or_else(|| panic!("{name} not drawn: {w} {row:?}"));
+        assert!(b.left() >= right, "{name} lies on its neighbour: {w} {row:?}");
+        right = b.right();
+    }
+    let buttons = cx.debug_bounds("window-minimise").expect("minimise").left();
+    assert!(right <= buttons, "under the window buttons: {right:?} {buttons:?} at {w} {row:?}");
+}
+
+/// Whether the row shows words: all of its parts do, or none.
+fn worded(cx: &mut VisualTestContext, row: Row) -> bool {
+    let shown: Vec<bool> = parts(row)
+        .iter()
+        .filter(|name| WORDED.contains(name))
+        .map(|name| cx.debug_bounds(words_of(name)).is_some())
+        .collect();
+    assert!(shown.iter().all(|s| *s == shown[0]), "words on all of them or none: {shown:?} {row:?}");
+    shown[0]
+}
+
+/// The narrowest window the app allows, two common halves of a screen, and every text
+/// size, with and without the extra buttons.
+#[gpui::test]
+fn nothing_lies_under_the_window_buttons_at_any_text_size(cx: &mut TestAppContext) {
+    for text in TextSize::ALL {
+        for row in [
+            Row { text, ..PLAIN },
+            Row { text, waiting: 1, log_open: true, ..PLAIN },
+            Row { text, screen: Screen::Calendar, ..PLAIN },
+            Row { text, screen: Screen::Calendar, waiting: 9, log_open: true },
+        ] {
+            let (_view, cx) = show(cx, row);
+            for w in [crate::window_place::MIN_W, 768., 960.] {
+                resize(cx, w);
+                assert_fits(cx, w, row);
+                worded(cx, row);
+            }
+        }
+    }
+}
+
+/// Three digits on all three counts, at the narrowest window: up to Large it still fits.
+#[gpui::test]
+fn long_counts_fit_the_narrowest_window(cx: &mut TestAppContext) {
+    for text in [TextSize::Small, TextSize::Normal, TextSize::Large] {
+        let row = Row { text, waiting: 999, screen: Screen::Calendar, log_open: true };
+        let (_view, cx) = show(cx, row);
+        resize(cx, crate::window_place::MIN_W);
+        assert_fits(cx, crate::window_place::MIN_W, row);
+    }
+}
+
+/// The words stay until the row is really full, whatever is in it: at the last width
+/// with words the search box is as narrow as it goes (without one, hardly any room is
+/// left over), and one pixel less shows the icons.
+#[gpui::test]
+fn the_words_go_only_when_they_no_longer_fit(cx: &mut TestAppContext) {
+    let mut switch_points = Vec::new();
+    for row in [
+        PLAIN,
+        Row { log_open: true, ..PLAIN },
+        Row { waiting: 1, ..PLAIN },
+        Row { waiting: 100, ..PLAIN },
+        Row { text: TextSize::ExtraLarge, ..PLAIN },
+        Row { screen: Screen::Calendar, ..PLAIN },
+    ] {
+        let (_view, cx) = show(cx, row);
+        let (mut icons, mut words) = (640., 2400.);
+        resize(cx, words);
+        assert!(worded(cx, row), "words in a wide window: {row:?}");
+        resize(cx, icons);
+        assert!(!worded(cx, row), "icons in the narrowest window: {row:?}");
+        while words - icons > 1. {
+            let mid = f32::floor((icons + words) / 2.);
+            resize(cx, mid);
+            if worded(cx, row) {
+                words = mid;
+            } else {
+                icons = mid;
+            }
+        }
+        resize(cx, words);
+        assert!(worded(cx, row), "{words} {row:?}");
+        assert_fits(cx, words, row);
+        // Room that is left over, beyond rounding.
+        let scale = row.text.base_px() / 16.;
+        let slack = 30.;
+        if row.screen == Screen::Mail {
+            let search = width(cx, "search");
+            assert!(search <= 44. * scale + slack, "words went too early: search {search} at {words} {row:?}");
+        } else {
+            let gap =
+                cx.debug_bounds("new-message").unwrap().left() - cx.debug_bounds("screen-contacts").unwrap().right();
+            assert!(f32::from(gap) <= slack, "words went too early: gap {gap:?} at {words} {row:?}");
+        }
+        // The same window again, coming from the other side: no memory, no flicker.
+        resize(cx, icons);
+        assert!(!worded(cx, row), "{icons} {row:?}");
+        assert_fits(cx, icons, row);
+        resize(cx, words);
+        assert!(worded(cx, row), "{words} {row:?}");
+        switch_points.push(words);
+    }
+    // More in the row, or bigger text: the words go sooner.
+    let plain = switch_points[0];
+    assert!(switch_points[1..5].iter().all(|at| *at > plain), "{switch_points:?}");
+}
+
+/// Icons only: hover shows the word, and a click does what it did.
+#[gpui::test]
+fn an_icon_says_its_word_on_hover_and_still_works(cx: &mut TestAppContext) {
+    let row = Row { waiting: 1, ..PLAIN };
+    let (view, cx) = show(cx, row);
+    resize(cx, crate::window_place::MIN_W);
+    assert!(!worded(cx, row));
+    for (part, tip) in [
+        ("screen-calendar", "bar-tip-Calendar"),
+        ("snoozed-button", "bar-tip-Snoozed"),
+        ("drafts-button", "bar-tip-Drafts"),
+        ("outbox-button", "bar-tip-Outbox"),
+        ("settings-button", "bar-tip-Settings"),
+    ] {
+        let at = center(cx, part);
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.executor().advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds(tip).is_some(), "{tip} under {part}");
+        cx.simulate_mouse_move(gpui::point(px(300.), px(300.)), None, Modifiers::none());
+        cx.run_until_parked();
+    }
+    click(cx, "screen-calendar");
+    view.read_with(cx, |v, _| assert_eq!(v.screen, Screen::Calendar));
+    assert!(cx.debug_bounds("new-message").is_some(), "New mail, as an icon");
+    assert!(cx.debug_bounds("new-message-words").is_none());
+}
+
+/// Where the words fit, a switch part and a pill have no tip: their word is there.
+#[gpui::test]
+fn no_extra_tips_in_a_wide_window(cx: &mut TestAppContext) {
+    let row = Row { waiting: 1, ..PLAIN };
+    let (_view, cx) = show(cx, row);
+    resize(cx, 1600.);
+    assert!(worded(cx, row));
+    for part in ["screen-calendar", "drafts-button"] {
+        let at = center(cx, part);
+        cx.simulate_mouse_move(at, None, Modifiers::none());
+        cx.executor().advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("bar-tip").is_none(), "{part}");
+    }
 }

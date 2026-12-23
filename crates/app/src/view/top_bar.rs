@@ -1,11 +1,12 @@
 //! The one row at the top of the main window: the app icon, the Mail / Calendar /
 //! Contacts switch, the search box, the buttons, and on Windows the window buttons
-//! too, because Rustle draws its own title bar there.
+//! too, because Rustle draws its own title bar there. In a window too narrow for the
+//! words, the switch and the buttons show their icons only, and the words on hover.
 
 use std::sync::Arc;
 
 use gpui::prelude::*;
-use gpui::{Context, FontWeight, Render, SharedString, Styled, Window, WindowControlArea, div, px};
+use gpui::{Context, FontWeight, Render, SharedString, Styled, TextRun, Window, WindowControlArea, div, px};
 
 use super::actions::tip_box;
 use super::{MailView, Screen, SyncAll, ToggleActivity};
@@ -69,20 +70,80 @@ const SPACINGS: [Spacing; 3] = [
     },
 ];
 
-/// Which of `SPACINGS` a window `width` wide (at normal text size) uses: `buttons` count
-/// those beyond Sync, Settings and Activity (Drafts, Outbox, Snoozed, New mail).
-fn spacing(width: f32, buttons: usize, long_activity: bool, own_title_bar: bool) -> &'static Spacing {
+/// The `SPACINGS` a window `width` wide (at normal text size) gets while the words fit
+/// in it: `buttons` count those beyond Sync, Settings and Activity (Drafts, Outbox,
+/// Snoozed, New mail).
+fn roomy_spacing(width: f32, buttons: usize, long_activity: bool, own_title_bar: bool) -> usize {
     let n = buttons as f32;
     // What "Hide activity" and Rustle's own window buttons add to the room needed.
     let more = if long_activity { 35. } else { 0. } - if own_title_bar { 0. } else { WINDOW_BUTTON_W * 3. };
-    let level = if width >= 1000. + 125. * n + more {
+    if width >= 1000. + 125. * n + more {
         0
     } else if width >= 790. + 100. * n + more {
         1
     } else {
         2
-    };
-    &SPACINGS[level]
+    }
+}
+
+/// What the row holds this frame, with how wide each of its words is drawn.
+struct Contents {
+    /// Mail, Calendar, Contacts.
+    switch: [f32; 3],
+    /// Each button with a count: its word and its number.
+    pills: Vec<(f32, f32)>,
+    /// The words of the other buttons.
+    buttons: Vec<f32>,
+    search: bool,
+    own_title_bar: bool,
+    /// The text size compared to Normal.
+    scale: f32,
+}
+
+impl Contents {
+    /// The least width the row needs, with the search box at its narrowest. It adds up
+    /// what `render_title_bar` draws; every part is rounded up to whole pixels.
+    fn width(&self, space: &Spacing, words: bool) -> f32 {
+        let k = self.scale;
+        // A part: its padding and icon, and its word after a gap.
+        let part = |pad: f32, gap: f32, icon: f32, word: f32| {
+            ((2. * pad + icon) * k + if words { gap + word } else { 0. }).ceil()
+        };
+        let window_buttons = if self.own_title_bar { WINDOW_BUTTON_W * 3. } else { 0. };
+        let mut parts = vec![
+            (space.icon_box * k).ceil(),
+            // The switch: its border and padding, and the gaps between its three parts.
+            2. * (1. + space.switch.0)
+                + 2. * space.switch.1
+                + self.switch.iter().map(|w| part(space.switch_part.0, space.switch_part.1, 16., *w)).sum::<f32>(),
+            // The two empty parts that push the search box to the middle.
+            0.,
+            0.,
+        ];
+        if self.search {
+            parts.push((space.search * k).ceil());
+        }
+        // A pill has a border, and always its number.
+        parts.extend(
+            self.pills
+                .iter()
+                .map(|(word, count)| 2. + space.pill.1 + count + part(space.pill.0, space.pill.1, 14., *word)),
+        );
+        parts.extend(self.buttons.iter().map(|w| part(space.button.0, space.button.1, 16., *w)));
+        let gaps = (parts.len() - 1) as f32 * (space.gap * k).ceil();
+        parts.iter().sum::<f32>() + gaps + ((window_buttons + space.end) * k).ceil()
+    }
+
+    /// Which of `SPACINGS` to draw in a window `room` wide, and whether with words. The
+    /// words stay as long as they fit with any spacing from `roomy` on. After that, the
+    /// icons get the widest spacing that has room for them.
+    fn shape(&self, room: f32, roomy: usize) -> (usize, bool) {
+        let fits = |level: &usize, words| self.width(&SPACINGS[*level], words) <= room;
+        match (roomy..SPACINGS.len()).find(|level| fits(level, true)) {
+            Some(level) => (level, true),
+            None => ((0..SPACINGS.len()).find(|level| fits(level, false)).unwrap_or(SPACINGS.len() - 1), false),
+        }
+    }
 }
 /// Width of one window button (minimise, maximise, close), like Windows' own.
 const WINDOW_BUTTON_W: f32 = 46.0;
@@ -98,21 +159,47 @@ struct BarTip {
 
 impl Render for BarTip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        tip_box(self.label, self.key, self.font.clone()).debug_selector(|| "bar-tip".into())
+        let label = self.label;
+        div()
+            .debug_selector(move || format!("bar-tip-{label}"))
+            .child(tip_box(label, self.key, self.font.clone()).debug_selector(|| "bar-tip".into()))
     }
 }
 
-/// A top-row button with an icon and a word. Its key shows on hover.
-pub(super) fn bar_button(
-    id: &'static str,
-    picture: Icon,
+/// Show `label` (and `key`, if it has one) while the mouse rests on `part`.
+fn tipped(
+    part: gpui::Stateful<gpui::Div>,
     label: &'static str,
     key: &'static str,
     font: SharedString,
 ) -> gpui::Stateful<gpui::Div> {
-    div()
+    part.tooltip(move |_, cx| {
+        let font = font.clone();
+        cx.new(|_| BarTip { label, key, font }).into()
+    })
+}
+
+/// The word of a part of the row, named after it for the tests.
+fn word(id: &'static str, label: &'static str) -> gpui::Div {
+    div().debug_selector(move || format!("{id}-words")).child(label)
+}
+
+/// A top-row button with an icon and, with `words`, its word. Its name and key show on
+/// hover.
+fn bar_button(
+    id: &'static str,
+    picture: Icon,
+    label: &'static str,
+    key: &'static str,
+    words: bool,
+    font: SharedString,
+) -> gpui::Stateful<gpui::Div> {
+    let button = div()
         .id(id)
         .debug_selector(move || id.to_string())
+        // Named here, so a screen reader has the word when only the icon shows.
+        .role(gpui::Role::Button)
+        .aria_label(label)
         .occlude()
         .flex()
         .flex_none()
@@ -126,11 +213,8 @@ pub(super) fn bar_button(
         .cursor_pointer()
         .hover(|s| s.bg(Theme::hover()))
         .child(icon(picture, 16., Theme::text()))
-        .child(label)
-        .tooltip(move |_, cx| {
-            let font = font.clone();
-            cx.new(|_| BarTip { label, key, font }).into()
-        })
+        .when(words, |d| d.child(word(id, label)));
+    tipped(button, label, key, font)
 }
 
 /// A part of the row with `space.0` left and right of it and `space.1` inside.
@@ -138,17 +222,22 @@ fn snug<E: Styled>(part: E, space: (f32, f32)) -> E {
     part.px(scaled(space.0)).gap(px(space.1))
 }
 
-/// A rounded orange pill with a count, for what waits: drafts, outbox, snoozed.
+/// A rounded orange pill with a count, for what waits: drafts, outbox, snoozed. Without
+/// `words` it is the icon and the count, and the word shows on hover.
 pub(super) fn bar_pill(
     id: &'static str,
     picture: Icon,
     label: &'static str,
     count: usize,
     open: bool,
+    words: bool,
+    font: SharedString,
 ) -> gpui::Stateful<gpui::Div> {
-    div()
+    let pill = div()
         .id(id)
         .debug_selector(move || id.to_string())
+        .role(gpui::Role::Button)
+        .aria_label(format!("{label}, {count}"))
         .occlude()
         .flex()
         .flex_none()
@@ -164,16 +253,34 @@ pub(super) fn bar_pill(
         .whitespace_nowrap()
         .cursor_pointer()
         .child(icon(picture, 14., Theme::accent()))
-        .child(label)
-        .child(div().font_weight(FontWeight::SEMIBOLD).text_color(Theme::accent()).child(count.to_string()))
+        .when(words, |d| d.child(word(id, label)))
+        .child(div().font_weight(FontWeight::SEMIBOLD).text_color(Theme::accent()).child(count.to_string()));
+    if words { pill } else { tipped(pill, label, "", font) }
 }
 
-/// One part of the Mail / Calendar / Contacts switch. The chosen one is filled orange.
-fn switch_part(id: &'static str, picture: Icon, label: &'static str, chosen: bool) -> gpui::Stateful<gpui::Div> {
+/// The parts of the Mail / Calendar / Contacts switch: id, icon, word, key and screen.
+const SWITCH: [(&str, Icon, &str, &str, Screen); 3] = [
+    ("screen-mail", Icon::Envelope, "Mail", "Ctrl 1", Screen::Mail),
+    ("screen-calendar", Icon::Calendar, "Calendar", "Ctrl 2", Screen::Calendar),
+    ("screen-contacts", Icon::Person, "Contacts", "Ctrl 3", Screen::Contacts),
+];
+
+/// One part of the switch. The chosen one is filled orange.
+fn switch_part(
+    id: &'static str,
+    picture: Icon,
+    label: &'static str,
+    chosen: bool,
+    words: bool,
+) -> gpui::Stateful<gpui::Div> {
     let color = if chosen { Theme::accent() } else { Theme::text() };
     div()
         .id(id)
         .debug_selector(move || id.to_string())
+        // A tab, because a screen reader says "selected" for a tab, not for a button.
+        .role(gpui::Role::Tab)
+        .aria_label(label)
+        .aria_selected(chosen)
         .occlude()
         .flex()
         .items_center()
@@ -186,7 +293,7 @@ fn switch_part(id: &'static str, picture: Icon, label: &'static str, chosen: boo
         .when(chosen, |d| d.bg(Theme::accent_soft()).font_weight(FontWeight::SEMIBOLD))
         .when(!chosen, |d| d.hover(|s| s.bg(Theme::hover())))
         .child(icon(picture, 16., color))
-        .child(label)
+        .when(words, |d| d.child(word(id, label)))
 }
 
 /// The Rustle icon, decoded once. Drawn from the big picture so it stays sharp.
@@ -200,15 +307,55 @@ fn app_icon() -> Arc<gpui::Image> {
 }
 
 impl MailView {
+    /// Which of `SPACINGS` the row uses this frame, and whether it shows its words. It
+    /// is worked out from the words themselves before anything is drawn, so the first
+    /// frame after a resize or a new button is right.
+    fn bar_shape(&self, activity: &'static str, window: &Window) -> (usize, bool) {
+        let font = self.font_family();
+        // The row is in small text (`text_sm`).
+        let size = window.rem_size() * 0.875;
+        let measure = |text: SharedString, weight: FontWeight| {
+            let run = TextRun {
+                len: text.len(),
+                font: gpui::Font { weight, ..gpui::font(font.clone()) },
+                color: Theme::text(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            f32::from(window.text_system().shape_line(text, size, &[run], None).width).ceil()
+        };
+        let plain = |label: &'static str| measure(label.into(), FontWeight::NORMAL);
+        let counts = [("Snoozed", self.snoozed.len()), ("Drafts", self.drafts.len()), ("Outbox", self.outbox.len())];
+        let new_mail = (self.screen != Screen::Mail).then_some("New mail");
+        let contents = Contents {
+            // The chosen part is in bold.
+            switch: SWITCH.map(|(_, _, label, _, screen)| {
+                let weight = if self.screen == screen { FontWeight::SEMIBOLD } else { FontWeight::NORMAL };
+                measure(label.into(), weight)
+            }),
+            pills: counts
+                .into_iter()
+                .filter(|(_, count)| *count > 0)
+                .map(|(label, count)| (plain(label), measure(count.to_string().into(), FontWeight::SEMIBOLD)))
+                .collect(),
+            buttons: new_mail.into_iter().chain(["Sync", "Settings", activity]).map(plain).collect(),
+            search: self.screen == Screen::Mail,
+            own_title_bar: self.own_title_bar,
+            scale: self.text_scale(),
+        };
+        let extra = contents.pills.len() + usize::from(new_mail.is_some());
+        let room = f32::from(window.viewport_size().width);
+        let roomy = roomy_spacing(room / contents.scale, extra, self.layout.show_activity, self.own_title_bar);
+        contents.shape(room, roomy)
+    }
+
     pub(super) fn render_title_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let font = self.font_family();
         let own = self.own_title_bar;
-        let buttons =
-            [!self.snoozed.is_empty(), !self.drafts.is_empty(), !self.outbox.is_empty(), self.screen != Screen::Mail];
-        let buttons = buttons.into_iter().filter(|shown| *shown).count();
-        let width = f32::from(window.viewport_size().width) / self.text_scale();
-        let space = spacing(width, buttons, self.layout.show_activity, own);
-        let part = |id, picture, label, chosen| snug(switch_part(id, picture, label, chosen), space.switch_part);
+        let activity = if self.layout.show_activity { "Hide activity" } else { "Activity" };
+        let (level, words) = self.bar_shape(activity, window);
+        let space = &SPACINGS[level];
         let button = |b| snug(b, space.button);
         let pill = |b| snug(b, space.pill);
         let switch = div()
@@ -220,18 +367,12 @@ impl MailView {
             .border_1()
             .border_color(Theme::border())
             .bg(Theme::bg())
-            .child(
-                part("screen-mail", Icon::Envelope, "Mail", self.screen == Screen::Mail)
-                    .on_click(cx.listener(|this, _, _, cx| this.show_screen(Screen::Mail, cx))),
-            )
-            .child(
-                part("screen-calendar", Icon::Calendar, "Calendar", self.screen == Screen::Calendar)
-                    .on_click(cx.listener(|this, _, _, cx| this.show_screen(Screen::Calendar, cx))),
-            )
-            .child(
-                part("screen-contacts", Icon::Person, "Contacts", self.screen == Screen::Contacts)
-                    .on_click(cx.listener(|this, _, _, cx| this.show_screen(Screen::Contacts, cx))),
-            );
+            .children(SWITCH.map(|(id, picture, label, key, screen)| {
+                let part = switch_part(id, picture, label, self.screen == screen, words);
+                let part = snug(part, space.switch_part)
+                    .on_click(cx.listener(move |this, _, _, cx| this.show_screen(screen, cx)));
+                if words { part } else { tipped(part, label, key, font.clone()) }
+            }));
         let search = div()
             .id("search")
             .debug_selector(|| "search".into())
@@ -258,7 +399,6 @@ impl MailView {
                     gpui::anchored().snap_to_window_with_margin(px(8.)).child(self.render_suggestions(cx)),
                 )))
             });
-        let activity = if self.layout.show_activity { "Hide activity" } else { "Activity" };
         div()
             .id("title-bar")
             .debug_selector(|| "title-bar".into())
@@ -291,37 +431,53 @@ impl MailView {
             // On the mail screen the orange New mail button of the folder list does this.
             .when(self.screen != Screen::Mail, |d| {
                 d.child(
-                    button(bar_button("new-message", Icon::Plus, "New mail", "Ctrl N", font.clone()))
+                    button(bar_button("new-message", Icon::Plus, "New mail", "Ctrl N", words, font.clone()))
                         .on_click(cx.listener(|this, _, _, cx| this.start_compose(ComposeKind::New, cx))),
                 )
             })
-            .children(self.snoozed_button(cx).map(pill))
+            .children(self.snoozed_button(words, cx).map(pill))
             .when(!self.drafts.is_empty(), |d| {
                 d.child(
-                    pill(bar_pill("drafts-button", Icon::Drafts, "Drafts", self.drafts.len(), self.show_drafts))
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_drafts(cx))),
+                    pill(bar_pill(
+                        "drafts-button",
+                        Icon::Drafts,
+                        "Drafts",
+                        self.drafts.len(),
+                        self.show_drafts,
+                        words,
+                        font.clone(),
+                    ))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_drafts(cx))),
                 )
             })
             .when(!self.outbox.is_empty(), |d| {
                 let stuck = self.outbox.iter().any(crate::problems::needs_attention);
                 let picture = if stuck { Icon::Warning } else { Icon::Sent };
                 d.child(
-                    pill(bar_pill("outbox-button", picture, "Outbox", self.outbox.len(), self.show_outbox))
-                        // Mail that will not go out by itself turns the button red.
-                        .when(stuck, |d| d.bg(Theme::scam_bg()).border_color(Theme::error()))
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_outbox(cx))),
+                    pill(bar_pill(
+                        "outbox-button",
+                        picture,
+                        "Outbox",
+                        self.outbox.len(),
+                        self.show_outbox,
+                        words,
+                        font.clone(),
+                    ))
+                    // Mail that will not go out by itself turns the button red.
+                    .when(stuck, |d| d.bg(Theme::scam_bg()).border_color(Theme::error()))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_outbox(cx))),
                 )
             })
             .child(
-                button(bar_button("sync", Icon::Sync, "Sync", "F5", font.clone()))
+                button(bar_button("sync", Icon::Sync, "Sync", "F5", words, font.clone()))
                     .on_click(cx.listener(|this, _, w, cx| this.sync_all(&SyncAll, w, cx))),
             )
             .child(
-                button(bar_button("settings-button", Icon::Gear, "Settings", "Ctrl ,", font.clone()))
+                button(bar_button("settings-button", Icon::Gear, "Settings", "Ctrl ,", words, font.clone()))
                     .on_click(cx.listener(|this, _, _, cx| this.show_settings(cx))),
             )
             .child(
-                button(bar_button("activity", Icon::Activity, activity, "Ctrl `", font))
+                button(bar_button("activity", Icon::Activity, activity, "Ctrl `", words, font))
                     .on_click(cx.listener(|this, _, w, cx| this.toggle_activity(&ToggleActivity, w, cx))),
             )
     }
