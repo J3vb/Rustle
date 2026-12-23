@@ -80,6 +80,24 @@ pub struct OAuthClients {
     pub microsoft: Option<ClientConfig>,
 }
 
+/// Where the file is wrong, without quoting it: toml's own text repeats the bad line, and
+/// that line can hold the client secret. The error is logged and goes in the support bundle.
+fn toml_problem(text: &str, e: &toml::de::Error) -> String {
+    // Names one of Rustle's own fields; every other message can quote the file.
+    let what = if e.message().starts_with("missing field `") {
+        e.message()
+    } else {
+        "it is not written right; each value goes between quotes, like client_id = \"...\""
+    };
+    match e.span() {
+        Some(span) => {
+            let line = text.bytes().take(span.start).filter(|b| *b == b'\n').count() + 1;
+            format!("line {line}: {what}")
+        }
+        None => what.to_owned(),
+    }
+}
+
 /// The first lines of an `oauth_clients.toml` that Rustle writes.
 const FILE_HEADER: &str = "# Your own Gmail and Outlook sign-in ids. Settings > Accounts and folders writes this file;\n\
                            # changing it by hand works too. How to get the ids: docs/oauth-setup.md.\n\n";
@@ -98,7 +116,7 @@ impl OAuthClients {
     }
 
     pub fn parse(text: &str) -> Result<Self, OAuthError> {
-        toml::from_str(text).map_err(|e| OAuthError::Config(e.to_string()))
+        toml::from_str(text).map_err(|e| OAuthError::Config(toml_problem(text, &e)))
     }
 
     /// Write the ids to `path`: first to a fresh private `.part` file next to it, then
@@ -856,6 +874,29 @@ mod tests {
         assert!(g.calendar_scopes.is_empty(), "Google's one token covers mail and calendar");
         assert!(g.scopes.iter().any(|s| s.ends_with("/auth/calendar")));
         assert!(g.scopes.iter().any(|s| s.ends_with("/auth/contacts.readonly")));
+    }
+
+    /// SEC-2: toml's own message quotes the bad line, and the error is logged.
+    #[test]
+    fn a_typo_in_the_clients_file_keeps_the_secret_out_of_the_error() {
+        let secret = "GOCSPX-Sup3rS3cretValue";
+        let head = "[google]\nclient_id = \"123-abc.apps.googleusercontent.com\"\n";
+        let broken = [
+            format!("{head}client_secret = {secret}\n"),
+            format!("{head}client_secret = \"{secret}\n"),
+            format!("{head}client_secret {secret}\n"),
+            // A value of the wrong kind is quoted by the message itself.
+            format!("google = \"{secret}\"\n"),
+        ];
+        for text in broken {
+            let error = OAuthClients::parse(&text).unwrap_err();
+            let shown = format!("{error} {error:?}");
+            assert!(!shown.contains("Sup3r"), "{shown}");
+            let line = if text.starts_with("google") { "line 1" } else { "line 3" };
+            assert!(shown.contains(line), "says where to look: {shown}");
+        }
+        let error = OAuthClients::parse("[google]\n").unwrap_err().to_string();
+        assert!(error.contains("missing field `client_id`"), "{error}");
     }
 
     #[test]
