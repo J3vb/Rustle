@@ -358,3 +358,42 @@ fn joining_a_row_neither_hides_shown_text_nor_shows_hidden_text() {
     let lines: Vec<_> = lines.iter().filter(|line| !line.is_empty()).collect();
     assert_eq!(lines, ["Hi", "AMOUNT", "Soup", "Bread"]);
 }
+
+/// Review 23 Dec 2026 (PROTOCOL-R2-2): no height with the overflow cut off takes nothing
+/// away where a browser ignores the height, or where padding keeps the box open.
+#[test]
+fn zero_height_that_a_browser_ignores_hides_nothing() {
+    for html in [
+        "<p>Hi</p><span style='max-height:0;overflow:hidden'>AMOUNT</span>",
+        "<p>Hi</p><a style='height:0;overflow:hidden'>AMOUNT</a>",
+        "<p>Hi</p><b style='height:0;overflow:hidden'>AMOUNT</b>",
+        "<p>Hi</p><o:p style='height:0;overflow:hidden'>AMOUNT</o:p>",
+        "<p>Hi</p><table style='height:0;overflow:hidden'><tr><td>AMOUNT</td></tr></table>",
+        "<p>Hi</p><table><tr style='max-height:0;overflow:hidden'><td>AMOUNT</td></tr></table>",
+        "<p>Hi</p><table><tr><td style='height:0;overflow:hidden'>AMOUNT</td></tr></table>",
+        "<p>Hi</p><div style='display:inline;height:0;overflow:hidden'>AMOUNT</div>",
+        "<p>Hi</p><div style='display:contents;height:0;overflow:hidden'>AMOUNT</div>",
+        "<p>Hi</p><div style='display:table;height:0;overflow:hidden'>AMOUNT</div>",
+        "<p>Hi</p><div style='height:0;padding-bottom:60px;overflow:hidden'>AMOUNT</div>",
+        "<p>Hi</p><div style='height:0;padding-top:56.25%;overflow:hidden'>AMOUNT</div>",
+        "<p>Hi</p><div style='max-height:0;padding:10px 0;overflow:hidden'>AMOUNT</div>",
+        "<p>Hi</p><div style='max-height:0;padding:0 0 1em;overflow:hidden'>AMOUNT</div>",
+        "<style>.x{height:0;overflow:hidden} .x{display:inline}</style><p>Hi</p><div class=x>AMOUNT</div>",
+        "<style>.x{height:0;overflow:hidden;padding:20px}</style><p>Hi</p><div class=x>AMOUNT</div>",
+    ] {
+        assert_eq!(words(html).replace('*', ""), "Hi AMOUNT", "{html}");
+    }
+    for html in [
+        "<p>Hi</p><div style='max-height:0;overflow:hidden'>Gone</div>",
+        "<p>Hi</p><div style='height:0;padding:0;overflow:hidden'>Gone</div>",
+        "<p>Hi</p><div style='height:0;padding:0 24px;overflow:hidden'>Gone</div>",
+        "<p>Hi</p><div style='height:0;padding:0px 5px 0 5px;padding-left:9px;overflow:hidden'>Gone</div>",
+        "<p>Hi</p><div style='padding:9px;padding:0;height:0;overflow:hidden'>Gone</div>",
+        "<p>Hi</p><span style='display:block;max-height:0;overflow:hidden'>Gone</span>",
+        "<p>Hi</p><span style='display:inline-block;height:0;overflow:hidden'>Gone</span>",
+        "<p>Hi</p><table style='display:block;height:0;overflow:hidden'><tr><td>Gone</td></tr></table>",
+        "<style>a{display:block} .x{max-height:0;overflow:hidden}</style><p>Hi</p><a class=x>Gone</a>",
+    ] {
+        assert_eq!(words(html), "Hi", "{html}");
+    }
+}
