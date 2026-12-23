@@ -66,10 +66,25 @@ pub(super) fn strip_prefixes(mut spans: Vec<Span>) -> BodyLine {
     line
 }
 
-/// Plain text: quote depth from leading ">", and web addresses made clickable.
+/// A mail shows at most this many lines. Each one takes memory far beyond its own few
+/// bytes: 9 MB of short lines took 1.4 GB.
+pub(super) const MAX_LINES: usize = 200_000;
+
+/// Cuts a text that is too long and says so, in the words for a mail that was cut.
+pub(super) fn cap_lines(lines: &mut Vec<BodyLine>) {
+    if lines.len() > MAX_LINES {
+        tracing::warn!("a mail has too many lines, the rest is left out");
+        lines.truncate(MAX_LINES);
+        lines.extend(plain_lines(crate::bounded::CUT_NOTE));
+    }
+}
+
+/// Plain text: quote depth from leading ">", and web addresses made clickable. At most one
+/// line more than [`MAX_LINES`] is read, so that [`cap_lines`] sees there was more.
 pub(super) fn plain_lines(text: &str) -> Vec<BodyLine> {
     text.replace(['\u{2028}', '\u{2029}'], "\n")
         .lines()
+        .take(MAX_LINES + 1)
         .map(|raw| {
             let mut rest = raw;
             let mut quote = 0u8;

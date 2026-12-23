@@ -14,7 +14,7 @@ mod text;
 pub use file::{AttachmentSource, eml_as_text, every_file_part, shown_name};
 use html::html_lines;
 use pictures::Pictures;
-use text::{plain_lines, tidy};
+use text::{MAX_LINES, cap_lines, plain_lines, tidy};
 
 /// Parse a full message. Never fails: unreadable input gives the raw bytes as text.
 pub fn parse_body(raw: &[u8]) -> MessageBody {
@@ -215,7 +215,8 @@ fn invite_in(msg: &Message<'_>) -> Option<String> {
     })
 }
 
-fn from_lines(lines: Vec<BodyLine>, from_html: bool, attachments: Vec<AttachmentInfo>) -> MessageBody {
+fn from_lines(mut lines: Vec<BodyLine>, from_html: bool, attachments: Vec<AttachmentInfo>) -> MessageBody {
+    cap_lines(&mut lines);
     let lines = tidy(lines);
     let text = lines
         .iter()

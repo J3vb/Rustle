@@ -8,7 +8,7 @@ use html2text::render::{RichAnnotation, TaggedLine};
 use markup5ever_rcdom::RcDom;
 use rustle_domain::{BodyImage, BodyLine, Span};
 
-use super::text::{clean, plain_lines, push_span, strip_prefixes};
+use super::text::{MAX_LINES, clean, plain_lines, push_span, strip_prefixes};
 use super::{is_shown_image, is_web_link};
 
 mod prepare;
@@ -33,7 +33,7 @@ pub(super) fn html_lines(html: &str) -> (Vec<BodyLine>, bool) {
             tracing::debug!(rows, "short table rows put on one line");
         }
     }
-    let size = prepare::for_text(&dom);
+    let prepare::Prepared { size, cut } = prepare::for_text(&dom);
     let lines = if size > MAX_CONVERTED {
         tracing::warn!(size, "HTML too large for the text converter, showing its plain text");
         None
@@ -41,7 +41,9 @@ pub(super) fn html_lines(html: &str) -> (Vec<BodyLine>, bool) {
         converted(&dom)
     };
     let Some(lines) = lines else {
-        return (plain_lines(&prepare::text_of(&dom)), images.embedded);
+        let mut out = plain_lines(&prepare::text_of(&dom));
+        note_the_cut(&mut out, cut);
+        return (out, images.embedded);
     };
     let mut out = Vec::new();
     for line in &lines {
@@ -91,7 +93,16 @@ pub(super) fn html_lines(html: &str) -> (Vec<BodyLine>, bool) {
             out.push(strip_prefixes(spans));
         }
     }
+    note_the_cut(&mut out, cut);
     (out, images.embedded)
+}
+
+/// Says that lines were left out, when preparing the page dropped some.
+fn note_the_cut(lines: &mut Vec<BodyLine>, cut: bool) {
+    if cut {
+        lines.truncate(MAX_LINES);
+        lines.extend(plain_lines(crate::bounded::CUT_NOTE));
+    }
 }
 
 /// The prepared page through the text converter. `None` when it failed: an error, or a

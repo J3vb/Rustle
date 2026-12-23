@@ -3,7 +3,8 @@
 use std::time::{Duration, Instant};
 
 use super::{
-    Message, MessageBody, PartKind, Pictures, attachment_list, from_lines, html_lines, invite_in, plain_lines,
+    MAX_LINES, Message, MessageBody, PartKind, Pictures, attachment_list, from_lines, html_lines, invite_in,
+    plain_lines,
 };
 
 /// A mail can hold any number of HTML parts, each read within its own limits. When reading
@@ -50,11 +51,15 @@ pub(super) fn read(msg: &Message<'_>) -> (MessageBody, Option<Vec<String>>) {
                         }
                     });
                     lines.extend(rendered);
+                    // One line more than the limit is enough for the note that the rest is gone.
+                    lines.truncate(MAX_LINES + 1);
                     page.push(html.into_owned());
                 }
                 PartKind::Text => {
                     let text = part.text().unwrap_or_default();
-                    lines.extend(plain_lines(&text));
+                    if lines.len() <= MAX_LINES {
+                        lines.extend(plain_lines(&text));
+                    }
                     let safe = text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
                     page.push(format!("<pre>{safe}</pre>"));
                 }
@@ -67,6 +72,9 @@ pub(super) fn read(msg: &Message<'_>) -> (MessageBody, Option<Vec<String>>) {
         let mut plain = Vec::new();
         for part in msg.text_body().filter(|p| matches!(p.kind(), PartKind::Text)) {
             plain.extend(plain_lines(&part.text().unwrap_or_default()));
+            if plain.len() > MAX_LINES {
+                break;
+            }
         }
         // A line of dashes will disappear in tidy(). Keep the HTML's alt text
         // unless some actual text survives that cleanup.
