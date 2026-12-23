@@ -3,6 +3,7 @@
 pub mod authorizer;
 pub mod credentials;
 pub mod help;
+mod long_secret;
 pub mod oauth;
 pub mod presets;
 pub mod secrets;

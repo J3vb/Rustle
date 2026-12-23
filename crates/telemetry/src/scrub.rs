@@ -139,10 +139,19 @@ impl Scrubber {
         let mut rest = text;
         while let Some(sep) = rest.find([':', '=']) {
             let (before, after) = rest.split_at(sep);
-            let key = key_before(before);
-            let lower = key.to_ascii_lowercase();
-            let secret = !key.is_empty() && SECRET_WORDS.iter().any(|w| lower.contains(w));
-            let content = !secret && CONTENT_KEYS.contains(&lower.as_str());
+            let is_secret = |key: &str| {
+                let lower = key.to_ascii_lowercase();
+                !key.is_empty() && SECRET_WORDS.iter().any(|w| lower.contains(w))
+            };
+            let mut key = key_before(before);
+            // `client_secret = x`, as TOML writes it. Only for secrets: elsewhere a space
+            // before the sign means the word is not a field name.
+            let spaced = key_before(before.trim_end_matches(' '));
+            if key.is_empty() && is_secret(spaced) {
+                key = spaced;
+            }
+            let secret = is_secret(key);
+            let content = !secret && CONTENT_KEYS.contains(&key.to_ascii_lowercase().as_str());
             out.push_str(before);
             out.push_str(&after[..1]);
             rest = &after[1..];
@@ -638,6 +647,21 @@ mod tests {
 
     fn scrub(text: &str) -> String {
         Scrubber::new().scrub(text)
+    }
+
+    /// SEC-2: log files written by 0.4.0 quote a broken `oauth_clients.toml` line, where
+    /// TOML puts spaces around the `=`.
+    #[test]
+    fn a_secret_written_with_spaces_around_the_sign_is_blanked() {
+        for line in [
+            "client_secret = GOCSPX-Sup3rS3cretValue",
+            r#"error="TOML parse error\n3 | client_secret = GOCSPX-Sup3rS3cretValue\n  |  ^""#,
+            r#"{"error":"3 | client_secret = \"GOCSPX-Sup3rS3cretValue\n"}"#,
+            "password : Sup3rS3cretValue",
+        ] {
+            let clean = Scrubber::new().scrub(line);
+            assert!(!clean.contains("Sup3r") && clean.contains("[removed]"), "{clean}");
+        }
     }
 
     #[test]

@@ -26,7 +26,7 @@
 | `rustle-calendar` | Reads iCalendar (`.ics`) events and works out when repeating events happen (`rrule`, time zones via `chrono-tz`). No I/O. | no |
 | `rustle-telemetry` | `tracing` setup: console, rotating JSON log files, ring buffer for the Activity panel, panic logging. | no |
 | `rustle-storage` | Encrypted SQLite store (SQLCipher) with numbered migrations, the database key (`vault.rs`), one-time encryption of old databases (`encrypt.rs`). Paths for data/config/logs. | no |
-| `rustle-accounts` | Provider presets (Gmail, Microsoft, known IMAP providers), secrets in Windows Credential Manager, loopback OAuth2 browser sign-in (`no-proxy`, strict header/body read bounds) and per-account serialized token refresh (`RefreshLocks`). | OAuth only |
+| `rustle-accounts` | Provider presets (Gmail, Microsoft, known IMAP providers), secrets in Windows Credential Manager (one entry takes 1280 characters, so a longer one, such as some Microsoft refresh tokens, is split over several: `long_secret.rs`), loopback OAuth2 browser sign-in (`no-proxy`, strict header/body read bounds) and per-account serialized token refresh (`RefreshLocks`). | OAuth only |
 | `rustle-protocol` | IMAP (`async-imap`), SMTP (`lettre`), CalDAV (`reqwest` + `roxmltree`), Graph/People APIs, and shared public-host/SSRF checks (`net.rs`), with `no-proxy` HTTP clients. | yes |
 | `rustle-engine` | Sync logic and the background runtime. `MailBackend` trait so tests use an in-memory fake server. | through protocol |
 | `rustle-cli` | Command-line front end: add accounts, sync, list mail, send a test message. | yes |

@@ -80,6 +80,24 @@ pub struct OAuthClients {
     pub microsoft: Option<ClientConfig>,
 }
 
+/// Where the file is wrong, without quoting it: toml's own text repeats the bad line, and
+/// that line can hold the client secret. The error is logged and goes in the support bundle.
+fn toml_problem(text: &str, e: &toml::de::Error) -> String {
+    // Names one of Rustle's own fields; every other message can quote the file.
+    let what = if e.message().starts_with("missing field `") {
+        e.message()
+    } else {
+        "it is not written right; each value goes between quotes, like client_id = \"...\""
+    };
+    match e.span() {
+        Some(span) => {
+            let line = text.bytes().take(span.start).filter(|b| *b == b'\n').count() + 1;
+            format!("line {line}: {what}")
+        }
+        None => what.to_owned(),
+    }
+}
+
 /// The first lines of an `oauth_clients.toml` that Rustle writes.
 const FILE_HEADER: &str = "# Your own Gmail and Outlook sign-in ids. Settings > Accounts and folders writes this file;\n\
                            # changing it by hand works too. How to get the ids: docs/oauth-setup.md.\n\n";
@@ -98,7 +116,7 @@ impl OAuthClients {
     }
 
     pub fn parse(text: &str) -> Result<Self, OAuthError> {
-        toml::from_str(text).map_err(|e| OAuthError::Config(e.to_string()))
+        toml::from_str(text).map_err(|e| OAuthError::Config(toml_problem(text, &e)))
     }
 
     /// Write the ids to `path`: first to a fresh private `.part` file next to it, then
@@ -429,9 +447,18 @@ pub async fn refresh_with(p: &OAuthProvider, refresh_token: &str, scopes: &[Stri
     Ok(to_token_set(&token))
 }
 
-fn describe_token_error<E: std::error::Error>(e: &E) -> String {
+fn describe_token_error<RE, T>(e: &oauth2::RequestTokenError<RE, T>) -> String
+where
+    RE: std::error::Error + 'static,
+    T: oauth2::ErrorResponse + 'static,
+    oauth2::RequestTokenError<RE, T>: std::error::Error,
+{
+    // serde's message quotes values out of the answer, and a token answer holds tokens.
+    if matches!(e, oauth2::RequestTokenError::Parse(..)) {
+        return "the sign-in server sent an answer Rustle cannot read".into();
+    }
     let mut s = e.to_string();
-    let mut src = e.source();
+    let mut src = std::error::Error::source(e);
     while let Some(inner) = src {
         s.push_str(": ");
         s.push_str(&inner.to_string());
@@ -757,6 +784,20 @@ mod tests {
         assert!(matches!(refresh(&p, "rt").await.unwrap_err(), OAuthError::Token(_)));
     }
 
+    /// SEC-1: serde's message quotes a value of the wrong kind out of the token answer.
+    #[tokio::test]
+    async fn an_unreadable_token_answer_is_not_repeated() {
+        let p = test_provider(
+            "200 OK",
+            r#"{"access_token":"a","token_type":"Bearer","expires_in":"jan.peeters-Sup3rS3cret"}"#,
+        )
+        .await;
+        let err = refresh(&p, "rt").await.unwrap_err();
+        let shown = format!("{err} {err:?}");
+        assert!(!shown.contains("Sup3r"), "{shown}");
+        assert!(shown.contains("cannot read"), "{shown}");
+    }
+
     #[tokio::test]
     async fn a_good_refresh_returns_the_new_token() {
         let p = test_provider("200 OK", r#"{"access_token":"new","token_type":"Bearer","expires_in":3600}"#).await;
@@ -856,6 +897,29 @@ mod tests {
         assert!(g.calendar_scopes.is_empty(), "Google's one token covers mail and calendar");
         assert!(g.scopes.iter().any(|s| s.ends_with("/auth/calendar")));
         assert!(g.scopes.iter().any(|s| s.ends_with("/auth/contacts.readonly")));
+    }
+
+    /// SEC-2: toml's own message quotes the bad line, and the error is logged.
+    #[test]
+    fn a_typo_in_the_clients_file_keeps_the_secret_out_of_the_error() {
+        let secret = "GOCSPX-Sup3rS3cretValue";
+        let head = "[google]\nclient_id = \"123-abc.apps.googleusercontent.com\"\n";
+        let broken = [
+            format!("{head}client_secret = {secret}\n"),
+            format!("{head}client_secret = \"{secret}\n"),
+            format!("{head}client_secret {secret}\n"),
+            // A value of the wrong kind is quoted by the message itself.
+            format!("google = \"{secret}\"\n"),
+        ];
+        for text in broken {
+            let error = OAuthClients::parse(&text).unwrap_err();
+            let shown = format!("{error} {error:?}");
+            assert!(!shown.contains("Sup3r"), "{shown}");
+            let line = if text.starts_with("google") { "line 1" } else { "line 3" };
+            assert!(shown.contains(line), "says where to look: {shown}");
+        }
+        let error = OAuthClients::parse("[google]\n").unwrap_err().to_string();
+        assert!(error.contains("missing field `client_id`"), "{error}");
     }
 
     #[test]
