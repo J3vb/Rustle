@@ -71,6 +71,8 @@ pub struct CalendarView {
     pub week_numbers: bool,
     focus: FocusHandle,
     week_scroll: ScrollHandle,
+    /// The column with the calendars and the tasks.
+    list_scroll: ScrollHandle,
     /// The week view was just opened: scroll to the morning at the next draw.
     scroll_to_morning: bool,
     /// The task list under the calendars.
@@ -93,6 +95,7 @@ impl CalendarView {
             week_numbers: true,
             focus: cx.focus_handle(),
             week_scroll: ScrollHandle::new(),
+            list_scroll: ScrollHandle::new(),
             scroll_to_morning: false,
             tasks,
             clock_today: today,
@@ -239,9 +242,19 @@ impl CalendarView {
             .unwrap_or_else(|| Theme::account_color(ix))
     }
 
+    /// Scroll the list of calendars so this one is in sight.
+    pub fn show_in_list(&mut self, id: CalendarId, cx: &mut Context<Self>) {
+        if let Some(ix) = self.state.calendars.iter().position(|c| c.id == id) {
+            // The rows above the first calendar: the heading, and the warning when shown.
+            self.list_scroll.scroll_to_item(1 + usize::from(self.state.truncated) + ix);
+            cx.notify();
+        }
+    }
+
     fn render_calendar_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut col = div()
             .id("calendar-list")
+            .track_scroll(&self.list_scroll)
             .flex()
             .flex_col()
             .flex_none()

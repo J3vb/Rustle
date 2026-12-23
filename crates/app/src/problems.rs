@@ -1,6 +1,7 @@
-//! What in the Outbox the user has to hear about: mail that will not go out, and mail
-//! that waits while Rustle is closed or locked.
+//! What the user has to hear about, in words: mail that will not go out, mail that waits
+//! while Rustle is closed or locked, and web calendars that stopped updating.
 
+use chrono::{Datelike, TimeZone};
 use rustle_domain::{OutboxItem, OutboxState};
 
 use crate::compose_logic::local_time;
@@ -66,6 +67,24 @@ pub fn unsent_line(items: &[&OutboxItem]) -> String {
     match items {
         [one] => format!("\"{}\" is waiting in your Outbox.", subject(one)),
         _ => format!("{} mails are waiting in your Outbox.", items.len()),
+    }
+}
+
+/// The line on the card about web calendars that stopped updating: how many, and the name
+/// of the first with when it last downloaded (Unix seconds).
+pub fn calendar_line(count: usize, name: &str, ok_at: i64, now: i64) -> String {
+    if count > 1 {
+        return format!("{count} calendars have not updated for 3 days or more.");
+    }
+    let local = |at| chrono::Local.timestamp_opt(at, 0).single();
+    let since = local(ok_at).map(|day| {
+        let this_year = local(now).is_some_and(|now| now.year() == day.year());
+        day.format(if this_year { "%-d %b" } else { "%-d %b %Y" }).to_string()
+    });
+    let name = short_subject(name);
+    match since {
+        Some(since) => format!("\"{name}\" has not updated since {since}."),
+        None => format!("\"{name}\" has not updated for 3 days or more."),
     }
 }
 
@@ -138,6 +157,18 @@ mod tests {
         let soon = [item(OutboxState::Waiting, now + 9_000, 0, "secret subject")];
         assert_eq!(lock_line(&soon, now).unwrap(), "1 mail waits until you unlock (due now).");
         assert_eq!(lock_line(&items[3..5], now), None);
+    }
+
+    #[test]
+    fn the_calendar_card_names_one_calendar_and_its_day() {
+        let at = |y, m, d| chrono::Local.with_ymd_and_hms(y, m, d, 12, 0, 0).unwrap().timestamp();
+        let now = at(2026, 12, 23);
+        assert_eq!(calendar_line(1, "Football", at(2026, 12, 18), now), "\"Football\" has not updated since 18 Dec.");
+        assert_eq!(calendar_line(1, "Football", at(2025, 1, 5), now), "\"Football\" has not updated since 5 Jan 2025.");
+        assert_eq!(
+            calendar_line(2, "Football", at(2026, 12, 18), now),
+            "2 calendars have not updated for 3 days or more."
+        );
     }
 
     #[test]

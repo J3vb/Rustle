@@ -16,6 +16,11 @@ use crate::backend::MailBackend;
 pub const MAX_BYTES: usize = 5 * 1024 * 1024;
 /// A feed is downloaded again after this long.
 pub const REFRESH_SECS: i64 = 6 * 60 * 60;
+/// The user hears about a calendar once it has failed for this long after its last download ...
+pub const STALE_SECS: i64 = 3 * 24 * 60 * 60;
+/// ... and at least this many tries failed: one try just after start-up, when the network is
+/// not up yet, says nothing.
+pub const STALE_FAILURES: u32 = 3;
 
 /// Check a link the user typed. `webcal://` is the same as `https://`.
 pub fn check_feed_url(text: &str) -> Result<String, String> {
@@ -423,6 +428,8 @@ pub async fn subscribe(
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Refreshed {
     pub changed: bool,
+    /// Some feed was due and was tried, so what is known about its health is new.
+    pub tried: bool,
     /// Name and number of left-out events of each feed that had any.
     pub left_out: Vec<(String, usize)>,
 }
@@ -441,6 +448,7 @@ pub async fn refresh(
         if fetched.is_some_and(|t| now - t < REFRESH_SECS && t <= now) {
             continue;
         }
+        done.tried = true;
         let old = store.calendar_files(cal.id).ok().and_then(|f| f.into_iter().next()).map(|(_, ics)| ics);
         let got = match backend.fetch_feed(&cal.url).await {
             Ok(data) => check_feed(data, old.as_deref()),

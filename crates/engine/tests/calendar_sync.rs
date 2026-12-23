@@ -26,6 +26,8 @@ mod rights;
 mod skipped;
 #[path = "calendar_sync/webcal_dates.rs"]
 mod webcal_dates;
+#[path = "calendar_sync/webcal_stale.rs"]
+mod webcal_stale;
 
 const HOME: &str = "https://dav.example.org/cal/me/";
 const WORK: &str = "https://dav.example.org/cal/me/work/";

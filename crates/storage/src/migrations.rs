@@ -996,4 +996,5 @@ pub const MIGRATIONS: &[&str] = &[
     // 68, 69: An open forward keeps its original. A mail a rule moved, moved back, is not new.
     include_str!("migrations/forward_sources.sql"),
     include_str!("migrations/rule_moved.sql"),
+    include_str!("migrations/web_calendar_health.sql"), // 70
 ];

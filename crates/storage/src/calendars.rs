@@ -302,7 +302,10 @@ impl Store {
             "INSERT INTO calendar_objects (calendar_id, url, etag, ics, uid) VALUES (?1, ?2, '', ?3, '')",
             params![id.0, url, ics],
         )?;
-        tx.execute("UPDATE calendars SET ctag = ?2 WHERE id = ?1", params![id.0, fetched_at.to_string()])?;
+        tx.execute(
+            "UPDATE calendars SET ctag = ?2, web_ok_at = ?3, web_failures = 0 WHERE id = ?1",
+            params![id.0, fetched_at.to_string(), fetched_at],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -310,10 +313,26 @@ impl Store {
     /// Mark a web calendar as looked at, without new content (download failed).
     pub fn web_calendar_tried(&self, id: CalendarId, at: i64) -> Result<()> {
         self.conn().execute(
-            "UPDATE calendars SET ctag = ?2 WHERE id = ?1 AND source = 'web'",
+            "UPDATE calendars SET ctag = ?2, web_failures = web_failures + 1 WHERE id = ?1 AND source = 'web'",
             params![id.0, at.to_string()],
         )?;
         Ok(())
+    }
+
+    /// Web calendars that have stopped updating, with when each last downloaded, the longest
+    /// ago first: at least `failures` tries failed since, and the last of them came `age`
+    /// seconds or more after it. Only tries count, so time without Rustle running does not.
+    pub fn stale_web_calendars(&self, age: i64, failures: u32) -> Result<Vec<(Calendar, i64)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {COLUMNS}, web_ok_at FROM calendars
+             WHERE source = 'web' AND web_failures >= ?2 AND CAST(ctag AS INTEGER) - web_ok_at >= ?1
+             ORDER BY web_ok_at, id"
+        ))?;
+        let rows = stmt
+            .query_map(params![age, failures], |r| Ok((read_calendar(r)?, r.get("web_ok_at")?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     /// Remove a web calendar and its events. Calendars from a server are not touched.

@@ -91,7 +91,7 @@ impl Engine {
         {
             Ok(Some(snapshot)) => {
                 let declines = self.retry_calendar_declines(account, &snapshot).await;
-                let web = self.refresh_web_calendars(account).await;
+                let web = self.refresh_web_calendars(account).await.changed;
                 let report = snapshot.report;
                 self.tell_skipped(account, Skipped::Events, report.unreadable).await;
                 if report.failed > 0 {
@@ -105,7 +105,10 @@ impl Engine {
                     Some(Event::CalendarSynced { account, changed: report.changed() || declines || web })
                 }
             }
-            Ok(None) => self.refresh_web_calendars(account).await.then_some(Event::WebCalendarsChanged { account }),
+            // Also after a try that failed: the app then looks at what has stopped updating.
+            Ok(None) => {
+                self.refresh_web_calendars(account).await.tried.then_some(Event::WebCalendarsChanged { account })
+            }
             Err(e) => {
                 let needs_sign_in = e.needs_sign_in();
                 warn!(%account, error = %e, needs_sign_in, "calendar sync failed");
@@ -121,18 +124,18 @@ impl Engine {
         }
     }
 
-    /// The account's web calendars that are due. True when one changed.
-    pub(super) async fn refresh_web_calendars(&self, account: AccountId) -> bool {
+    /// Download the account's web calendars that are due.
+    pub(super) async fn refresh_web_calendars(&self, account: AccountId) -> crate::webcal::Refreshed {
         let now = chrono::Utc::now().timestamp();
         let done = crate::webcal::refresh(&self.cfg.store, self.cfg.backend.as_ref(), account, now).await;
         let done = done.unwrap_or_else(|e| {
             warn!(%account, error = %e, "web calendars not refreshed");
             Default::default()
         });
-        for (calendar, count) in done.left_out {
-            self.tell_skipped(account, Skipped::FeedEvents { calendar }, count).await;
+        for (calendar, count) in &done.left_out {
+            self.tell_skipped(account, Skipped::FeedEvents { calendar: calendar.clone() }, *count).await;
         }
-        done.changed
+        done
     }
 
     /// Subscribe to a web calendar (`Command::SubscribeCalendar`; runs in the background).

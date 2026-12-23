@@ -1,15 +1,18 @@
 //! Problems the user has to hear about: the card in the bottom right corner for mail that
-//! was not sent or a rule that did not run, and the question before closing with mail still
-//! waiting.
+//! was not sent, a rule that did not run or a web calendar that stopped updating, and the
+//! question before closing with mail still waiting.
 
 use std::collections::HashSet;
 
 use gpui::prelude::*;
 use gpui::{AnyElement, Context, Div, FocusHandle, FontWeight, Hsla, SharedString, Window, div, px};
-use rustle_domain::{OutboxId, OutboxItem};
+use rustle_domain::{Calendar, CalendarId, OutboxId, OutboxItem};
+use rustle_engine::Event;
+use rustle_engine::webcal::{STALE_FAILURES, STALE_SECS};
+use rustle_storage::Store;
 
-use super::MailView;
 use super::frame::STATUS_BAR_H;
+use super::{MailView, Screen};
 use crate::account_form::button;
 use crate::icons::{Icon, icon};
 use crate::problems;
@@ -33,8 +36,36 @@ const LISTED: usize = 5;
 pub(super) struct Problems {
     /// Unsent mail whose card was closed. The Outbox button stays marked.
     seen: HashSet<OutboxId>,
+    /// Web calendars that stopped updating, with when each last downloaded.
+    stale: Vec<(Calendar, i64)>,
+    /// Those whose card was closed, until they update again or are removed.
+    calendars_seen: HashSet<CalendarId>,
     close_ask: Option<CloseAsk>,
     close_confirmed: bool,
+}
+
+impl Problems {
+    /// What is wrong when the window opens.
+    pub(super) fn new(store: &Store) -> Self {
+        let mut problems = Self::default();
+        problems.read_calendars(store);
+        problems
+    }
+
+    fn read_calendars(&mut self, store: &Store) {
+        match store.stale_web_calendars(STALE_SECS, STALE_FAILURES) {
+            Ok(stale) => {
+                self.calendars_seen.retain(|id| stale.iter().any(|(c, _)| c.id == *id));
+                for (calendar, _) in &stale {
+                    if !self.stale.iter().any(|(c, _)| c.id == calendar.id) {
+                        tracing::warn!(calendar = calendar.id.0, "web calendar has stopped updating");
+                    }
+                }
+                self.stale = stale;
+            }
+            Err(e) => tracing::error!(error = %e, "could not look for web calendars that stopped updating"),
+        }
+    }
 }
 
 /// The question before closing. It has the keyboard while it is open: what is under it (a
@@ -169,6 +200,38 @@ impl MailView {
         !self.show_outbox && !self.unsent().is_empty()
     }
 
+    /// News about calendars: look again at which web calendars have stopped updating.
+    pub(super) fn stale_calendars_see(&mut self, event: &Event, cx: &mut Context<Self>) {
+        if matches!(
+            event,
+            Event::CalendarSynced { .. }
+                | Event::CalendarFailed { .. }
+                | Event::WebCalendarsChanged { .. }
+                | Event::WebCalendarAdded { .. }
+                | Event::AccountRemoved { .. }
+        ) {
+            self.problems.read_calendars(self.state.store());
+            cx.notify();
+        }
+    }
+
+    /// Stopped calendars the user has not closed the card for yet.
+    fn stale_unseen(&self) -> Vec<&(Calendar, i64)> {
+        self.problems.stale.iter().filter(|(c, _)| !self.problems.calendars_seen.contains(&c.id)).collect()
+    }
+
+    fn calendar_card_line(&self) -> Option<String> {
+        let stale = self.stale_unseen();
+        let (first, ok_at) = stale.first()?;
+        Some(problems::calendar_line(stale.len(), &first.name, *ok_at, chrono::Utc::now().timestamp()))
+    }
+
+    fn close_calendar_card(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<CalendarId> = self.stale_unseen().iter().map(|(c, _)| c.id).collect();
+        self.problems.calendars_seen.extend(ids);
+        cx.notify();
+    }
+
     /// Forget closed cards of mail that left the Outbox or is on its way again, so a
     /// later failure of the same mail is told again.
     pub(super) fn prune_problems(&mut self) {
@@ -181,7 +244,10 @@ impl MailView {
     pub(super) fn corner_card_visible(&self) -> bool {
         !self.reader
             && !self.undo_send_showing()
-            && (self.unsent_card_shown() || self.state.rule_card().is_some() || self.state.update_card().is_some())
+            && (self.unsent_card_shown()
+                || self.state.rule_card().is_some()
+                || !self.stale_unseen().is_empty()
+                || self.state.update_card().is_some())
     }
 
     /// Extra vertical room (in logical pixels) needed below `#page-slot` so the native
@@ -194,8 +260,10 @@ impl MailView {
         let easy_font = self.settings.font.to_ascii_lowercase().contains("opendyslexic");
         let line = if self.unsent_card_shown() {
             problems::unsent_line(&self.unsent()).len()
+        } else if let Some((_, line)) = self.state.rule_card() {
+            line.len()
         } else {
-            self.state.rule_card().map_or(0, |(_, line)| line.len())
+            self.calendar_card_line().map_or(0, |line| line.len())
         };
         let third_row = if line > TWO_ROWS_HOLD { ROW_ROOM } else { 0. };
         let normal = if easy_font { CARD_ROOM_EASY_FONT } else { CARD_ROOM_NORMAL };
@@ -204,13 +272,16 @@ impl MailView {
         (above_status - below_pane).max(0.)
     }
 
-    /// One card at a time: unsent mail, then a rule, then the update.
+    /// One card at a time: unsent mail, then a rule, a calendar, then the update.
     pub(super) fn render_corner_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.corner_card_visible() {
             return None;
         }
         if !self.unsent_card_shown() {
-            return self.render_rule_card(cx).or_else(|| self.render_update_card(cx));
+            return self
+                .render_rule_card(cx)
+                .or_else(|| self.render_calendar_card(cx))
+                .or_else(|| self.render_update_card(cx));
         }
         let line = problems::unsent_line(&self.unsent());
         let buttons = div()
@@ -248,6 +319,25 @@ impl MailView {
             })));
         let tile = card_tile(Icon::Warning, Theme::accent());
         Some(corner_card("rule-card", "rule-card-title", tile, "Rule did not run", line.to_string(), buttons))
+    }
+
+    fn render_calendar_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let line = self.calendar_card_line()?;
+        let calendar = self.stale_unseen().first()?.0.id;
+        let buttons = div()
+            .flex()
+            .justify_end()
+            .gap_2()
+            .child(button("calendar-later", "Later", false).on_click(cx.listener(|this, _, _, cx| {
+                this.close_calendar_card(cx);
+            })))
+            .child(button("calendar-open", "Open calendar", true).on_click(cx.listener(move |this, _, _, cx| {
+                this.close_calendar_card(cx);
+                this.show_screen(Screen::Calendar, cx);
+                this.calendar.update(cx, |c, cx| c.show_in_list(calendar, cx));
+            })));
+        let tile = card_tile(Icon::Warning, Theme::error());
+        Some(corner_card("calendar-card", "calendar-card-title", tile, "Calendar not updated", line, buttons))
     }
 
     fn close_unsent_card(&mut self, cx: &mut Context<Self>) {

@@ -681,7 +681,7 @@ impl MailView {
             #[cfg(test)]
             opened_links: Some(Vec::new()),
             unsubscribe_ask: None,
-            problems: Default::default(),
+            problems: problem_card::Problems::new(&store),
             removal: Default::default(),
             scam_dismissed: Default::default(),
             rules_dialog: None,
