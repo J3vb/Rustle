@@ -18,9 +18,9 @@ pub const MAX_BYTES: usize = 5 * 1024 * 1024;
 pub const REFRESH_SECS: i64 = 6 * 60 * 60;
 /// The user hears about a calendar once it has failed for this long after its last download ...
 pub const STALE_SECS: i64 = 3 * 24 * 60 * 60;
-/// ... and at least this many tries failed: one try just after start-up, when the network is
-/// not up yet, says nothing.
-pub const STALE_FAILURES: u32 = 3;
+/// ... and at least this many tries failed. The first tries follow each other fast (see
+/// `wait_secs`), so it takes this many to mean more than an hour or two without network.
+pub const STALE_FAILURES: u32 = 5;
 
 /// Check a link the user typed. `webcal://` is the same as `https://`.
 pub fn check_feed_url(text: &str) -> Result<String, String> {
