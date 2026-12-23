@@ -4,8 +4,8 @@ use crate::click::once;
 use chrono::NaiveDate;
 use gpui::prelude::*;
 use gpui::{
-    App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyBinding, SharedString, Subscription,
-    Window, actions, div, px,
+    App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyBinding, ScrollHandle, SharedString,
+    Subscription, Window, actions, div, px,
 };
 use rustle_calendar::DisplayZone;
 use rustle_domain::{Calendar, CalendarId};
@@ -21,6 +21,12 @@ use crate::textarea::TextArea;
 use crate::theme::{Theme, scaled};
 
 actions!(event_form, [FocusNext, FocusPrev, Submit, Cancel]);
+
+// Where the rows with a field are among the rows that scroll (see `render_body`).
+const TITLE_ROW: usize = 0;
+const TIMES_ROW: usize = 1;
+const LOCATION_ROW: usize = 3;
+const NOTES_ROW: usize = 4;
 
 pub fn key_bindings() -> Vec<KeyBinding> {
     let ctx = Some("EventForm");
@@ -82,6 +88,8 @@ pub struct EventForm {
     pub error: Option<String>,
     confirm_delete: bool,
     focus: FocusHandle,
+    /// The fields between the title and the buttons, which scroll in a short window.
+    scroll: ScrollHandle,
     /// The keyboard was moved here for this wait. Once is enough: a question on top keeps it.
     keys_moved: bool,
     _subs: Vec<Subscription>,
@@ -130,13 +138,27 @@ impl EventForm {
             a
         });
         let mut subs = Vec::new();
-        for field in [&title, &start_date, &start_time, &end_date, &end_time, &location] {
-            subs.push(cx.subscribe(field, |this: &mut Self, _, _: &Changed, cx| {
+        let fields = [
+            (&title, TITLE_ROW),
+            (&start_date, TIMES_ROW),
+            (&start_time, TIMES_ROW),
+            (&end_date, TIMES_ROW),
+            (&end_time, TIMES_ROW),
+            (&location, LOCATION_ROW),
+        ];
+        for (field, row) in fields {
+            subs.push(cx.subscribe(field, move |this: &mut Self, _, _: &Changed, cx| {
                 this.error = None;
                 this.confirm_delete = false;
+                // Typing in a field that was scrolled away brings it back.
+                this.scroll.scroll_to_item(row);
                 cx.notify();
             }));
         }
+        subs.push(cx.subscribe(&notes, |this: &mut Self, _, _: &Changed, cx| {
+            this.scroll.scroll_to_item(NOTES_ROW);
+            cx.notify();
+        }));
         Self {
             calendar,
             calendars,
@@ -161,6 +183,7 @@ impl EventForm {
             error: None,
             confirm_delete: false,
             focus: cx.focus_handle(),
+            scroll: ScrollHandle::new(),
             keys_moved: false,
             _subs: subs,
         }
@@ -328,10 +351,31 @@ impl EventForm {
 
     fn focus_next(&mut self, _: &FocusNext, window: &mut Window, cx: &mut Context<Self>) {
         tab_inside(&self.focus, true, window, cx);
+        self.show_focused(window, cx);
     }
 
     fn focus_prev(&mut self, _: &FocusPrev, window: &mut Window, cx: &mut Context<Self>) {
         tab_inside(&self.focus, false, window, cx);
+        self.show_focused(window, cx);
+    }
+
+    /// Scroll to the field the keys just went to.
+    fn show_focused(&self, window: &Window, cx: &mut Context<Self>) {
+        let focused = |field: &Entity<TextInput>| field.focus_handle(cx).is_focused(window);
+        let times = [&self.start_date, &self.start_time, &self.end_date, &self.end_time];
+        let row = if focused(&self.title) {
+            TITLE_ROW
+        } else if times.into_iter().any(focused) {
+            TIMES_ROW
+        } else if focused(&self.location) {
+            LOCATION_ROW
+        } else if self.notes.focus_handle(cx).is_focused(window) {
+            NOTES_ROW
+        } else {
+            return;
+        };
+        self.scroll.scroll_to_item(row);
+        cx.notify();
     }
 
     fn render_times(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -359,8 +403,10 @@ impl EventForm {
             div()
                 .flex()
                 .gap_2()
-                .child(div().w(scaled(130.)).child(date.clone()))
-                .when(!all_day, |d| d.child(div().w(scaled(80.)).child(time.clone())))
+                // The date box gives the few pixels the two columns are short: what
+                // sticks out of the fields is cut off.
+                .child(div().w(scaled(130.)).min_w_0().flex_shrink(1.).child(date.clone()))
+                .when(!all_day, |d| d.child(div().w(scaled(80.)).flex_none().child(time.clone())))
         };
         div()
             .flex()
@@ -370,8 +416,17 @@ impl EventForm {
                 div()
                     .flex()
                     .gap_4()
-                    .child(label("Starts", date_time(&self.start_date, &self.start_time, self.all_day)))
-                    .child(label("Ends", date_time(&self.end_date, &self.end_time, self.all_day))),
+                    .child(
+                        div()
+                            .min_w_0()
+                            .child(label("Starts", date_time(&self.start_date, &self.start_time, self.all_day))),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "event-ends".into())
+                            .min_w_0()
+                            .child(label("Ends", date_time(&self.end_date, &self.end_time, self.all_day))),
+                    ),
             )
             .child(
                 div()
@@ -430,8 +485,22 @@ impl Focusable for EventForm {
 }
 
 impl EventForm {
-    fn render_body(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let mut body = div().flex().flex_col().gap_3().px(px(20.)).py(px(18.)).text_sm();
+    /// The fields, between the title and the buttons. They scroll when the window is
+    /// too short for them.
+    fn render_body(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let mut body = div()
+            .id("event-body")
+            .debug_selector(|| "event-body".into())
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .gap_3()
+            .px(px(20.))
+            // With an error under it, the error keeps the space at the bottom.
+            .pb(px(if self.error.is_some() && !self.busy { 12. } else { 18. }))
+            .text_sm();
         // Keep the submitted values visible without accepting edits that a successful write would discard.
         if self.busy {
             let v = self.values(cx);
@@ -460,11 +529,14 @@ impl EventForm {
                 );
         }
         body = body
-            .child(label("Title", self.title.clone()))
+            .child(label("Title", div().debug_selector(|| "event-title".into()).child(self.title.clone())))
             .child(self.render_times(cx))
             .child(label("Reminder", self.render_reminder(cx)))
-            .child(label("Location", self.location.clone()))
-            .child(label("Notes", div().h(scaled(90.)).child(self.notes.clone())));
+            .child(label("Location", div().debug_selector(|| "event-location".into()).child(self.location.clone())))
+            .child(label(
+                "Notes",
+                div().debug_selector(|| "event-notes".into()).h(scaled(90.)).flex_none().child(self.notes.clone()),
+            ));
 
         if self.is_new() && self.calendars.len() > 1 {
             let mut chips = div().flex().flex_wrap().gap(px(6.));
@@ -480,13 +552,22 @@ impl EventForm {
             body = body.child(label("Calendar", chips));
         }
 
-        if let Some(err) = &self.error {
-            body = body.child(
-                div().debug_selector(|| "event-error".into()).text_xs().text_color(Theme::error()).child(err.clone()),
-            );
-        }
-
         body
+    }
+
+    /// What went wrong. Under the fields and outside what scrolls, so it is always in sight.
+    fn render_error(&self) -> Option<gpui::Div> {
+        let err = self.error.clone().filter(|_| !self.busy)?;
+        Some(
+            div()
+                .debug_selector(|| "event-error".into())
+                .flex_none()
+                .px(px(20.))
+                .pb(px(18.))
+                .text_xs()
+                .text_color(Theme::error())
+                .child(err),
+        )
     }
 }
 
@@ -497,11 +578,22 @@ impl Render for EventForm {
             window.focus(&self.focus, cx);
         } else if !self.busy && self.focus.is_focused(window) {
             window.focus(&self.first_field(cx), cx);
+            // Back from the server: show the field the keys are in.
+            if self.keys_moved {
+                self.scroll.scroll_to_item(TITLE_ROW);
+            }
         }
         self.keys_moved = self.busy;
         let body = self.render_body(cx);
-        let mut buttons =
-            div().flex().items_center().gap_2().px(px(20.)).py(px(14.)).border_t_1().border_color(Theme::border());
+        let mut buttons = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .px(px(20.))
+            .py(px(14.))
+            .border_t_1()
+            .border_color(Theme::border());
         if !self.busy && !self.is_new() && !self.exception() {
             let text = match (self.repeats, self.confirm_delete) {
                 (true, false) => "Delete series",
@@ -534,6 +626,7 @@ impl Render for EventForm {
             .on_action(cx.listener(Self::focus_next))
             .on_action(cx.listener(Self::focus_prev))
             .w(scaled(460.))
+            .max_h(gpui::relative(0.94))
             .flex()
             .flex_col()
             .bg(Theme::bar())
@@ -544,13 +637,18 @@ impl Render for EventForm {
             .text_color(Theme::text())
             .child(
                 div()
+                    .debug_selector(|| "event-heading".into())
+                    .flex_none()
                     .px(px(20.))
                     .pt(px(16.))
+                    // The space under the title stays when the fields below it scroll.
+                    .pb(px(18.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(Theme::bright())
                     .child(heading),
             )
             .child(body)
+            .children(self.render_error())
             .child(buttons)
     }
 }

@@ -95,3 +95,127 @@ fn window_buttons_stay_on_top_of_a_dialog(cx: &mut TestAppContext) {
     let dialog = cx.debug_bounds("settings-overlay").expect("settings drawn");
     assert!(dialog.top() >= bar.bottom(), "the dialog lies under the top row, clear of the strip");
 }
+
+/// Everything in the row that is not the search box, on the mail screen.
+const BAR: [&str; 7] =
+    ["app-icon", "screen-mail", "screen-calendar", "screen-contacts", "sync", "settings-button", "activity"];
+
+fn at_width(cx: &mut VisualTestContext, w: f32) {
+    cx.simulate_resize(gpui::size(px(w), px(700.)));
+    cx.run_until_parked();
+}
+
+/// APP-3 (pick 6A): in half a screen Sync, Settings and Activity slid under the window
+/// buttons. Only the search box gets narrower.
+#[gpui::test]
+fn app3_only_the_search_box_shrinks_in_a_narrow_window(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx);
+    own_title_bar(&view, cx);
+    at_width(cx, 1600.);
+    let wide: Vec<f32> = BAR.iter().map(|name| width(cx, name)).collect();
+    assert_eq!(width(cx, "search"), 400.0, "as before where there is room");
+    let (search, key) = (cx.debug_bounds("search").unwrap(), cx.debug_bounds("search-key").expect("the key"));
+    assert!(key.top() >= search.top() && key.bottom() <= search.bottom() && key.right() <= search.right());
+    // The test's letters are wider than real ones: with a real font this row fits down to
+    // about 920, here to about 990.
+    at_width(cx, 1000.);
+    for (name, was) in BAR.iter().zip(&wide) {
+        assert_eq!(width(cx, name), *was, "{name} keeps its size and words");
+    }
+    let buttons = cx.debug_bounds("window-minimise").expect("minimise");
+    let mut right = px(0.);
+    for name in [
+        "app-icon",
+        "screen-mail",
+        "screen-calendar",
+        "screen-contacts",
+        "search",
+        "sync",
+        "settings-button",
+        "activity",
+    ] {
+        let b = cx.debug_bounds(name).expect(name);
+        assert!(b.left() >= right, "{name} does not lie on its neighbour");
+        right = b.right();
+    }
+    assert!(right <= buttons.left(), "clear of the window buttons: {right:?} {:?}", buttons.left());
+    assert!(width(cx, "search") < 400.0, "the search box gave the room");
+    // The narrow box keeps its text; the printed key moves out of sight.
+    let (search, key) = (cx.debug_bounds("search").unwrap(), cx.debug_bounds("search-key").expect("the key"));
+    assert!(key.top() >= search.bottom() - px(1.), "gives way: {key:?} {search:?}");
+
+    // The clear button of the narrow box still works.
+    click(cx, "search");
+    cx.simulate_input("hello");
+    cx.run_until_parked();
+    let (search, clear) = (cx.debug_bounds("search").unwrap(), cx.debug_bounds("search-empty").expect("clear"));
+    assert!(clear.left() >= search.left() && clear.right() <= search.right(), "inside the box: {clear:?} {search:?}");
+    click(cx, "search-empty");
+    view.read_with(cx, |v, cx| assert!(v.search.read(cx).text().is_empty()));
+}
+
+/// Mail waiting in every way the row has a button for: snoozed, a draft, the Outbox.
+fn something_waits(view: &Entity<MailView>, cx: &mut VisualTestContext, drafts: bool, others: bool) {
+    view.update(cx, |v, cx| {
+        let store = v.state.store().clone();
+        let account = store.list_accounts().unwrap()[0].id;
+        if drafts {
+            let draft = rustle_domain::DraftContent { subject: "Unfinished".into(), ..Default::default() };
+            store.save_draft(None, account, &draft).unwrap();
+            v.drafts = store.list_drafts().unwrap();
+        }
+        if others {
+            let queued = rustle_domain::OutgoingDraft { to: vec!["a@example.org".into()], ..Default::default() };
+            store.outbox_add(account, &queued, None).unwrap();
+            v.outbox = store.outbox_list().unwrap();
+            store.snooze(&[v.state.messages[0].id], i64::MAX / 2).unwrap();
+            v.snoozed = store.snoozed().unwrap();
+        }
+        cx.notify();
+    });
+    cx.run_until_parked();
+}
+
+/// With the buttons of `pills` showing, nothing in a window `w` wide lies under the
+/// window buttons or on a neighbour.
+fn row_fits(cx: &mut TestAppContext, w: f32, drafts: bool, others: bool, pills: &[&'static str]) {
+    let (view, cx) = open(cx);
+    own_title_bar(&view, cx);
+    something_waits(&view, cx, drafts, others);
+    at_width(cx, w);
+    let mut row = vec!["app-icon", "screen-mail", "screen-calendar", "screen-contacts", "search"];
+    row.extend(pills);
+    row.extend(["sync", "settings-button", "activity"]);
+    let mut right = px(0.);
+    for name in row {
+        let b = cx.debug_bounds(name).unwrap_or_else(|| panic!("{name} not drawn"));
+        assert!(b.left() >= right, "{name} does not lie on its neighbour");
+        right = b.right();
+    }
+    let buttons = cx.debug_bounds("window-minimise").expect("minimise").left();
+    assert!(right <= buttons, "clear of the window buttons: {right:?} {buttons:?}");
+    // Still a place to click, and its clear button fits in it.
+    click(cx, "search");
+    cx.simulate_input("hello");
+    cx.run_until_parked();
+    let (search, clear) = (cx.debug_bounds("search").unwrap(), cx.debug_bounds("search-empty").expect("clear"));
+    assert!(clear.left() >= search.left() && clear.right() <= search.right(), "{clear:?} in {search:?}");
+}
+
+/// Half a 1920 screen.
+#[gpui::test]
+fn app3_half_a_screen_fits_with_nothing_waiting(cx: &mut TestAppContext) {
+    row_fits(cx, 960., false, false, &[]);
+}
+
+#[gpui::test]
+fn app3_half_a_screen_fits_with_drafts(cx: &mut TestAppContext) {
+    row_fits(cx, 960., true, false, &["drafts-button"]);
+}
+
+/// Every button at once. The test's letters are wider than real ones, so this is checked
+/// 50 px above half a screen: with a real font (Noto Sans) the same row fits in 960.
+#[gpui::test]
+fn app3_the_row_fits_with_drafts_outbox_and_snoozed(cx: &mut TestAppContext) {
+    row_fits(cx, 1010., true, true, &["snoozed-button", "drafts-button", "outbox-button"]);
+}

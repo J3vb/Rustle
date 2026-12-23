@@ -444,3 +444,63 @@ fn a_follow_up_on_your_own_mail_goes_from_the_alias_it_was_sent_from(cx: &mut Te
     let editor = compose_of(&view, cx).unwrap();
     editor.read_with(cx, |c, _| assert_eq!(c.sender().unwrap().email, "info@shop.example"));
 }
+
+/// Send and its arrow are whole, between `left` and `right`.
+fn send_is_whole(cx: &mut VisualTestContext, left: f32, right: f32) {
+    let shown = |name: &'static str, cx: &mut VisualTestContext| cx.debug_bounds(name).expect(name);
+    let (send, later) = (shown("compose-send", cx), shown("compose-later", cx));
+    assert!(send.left() >= px(left) && later.right() <= px(right), "{send:?} {later:?} in {left}..{right}");
+    assert!(f32::from(send.size.width) > 60. && f32::from(later.size.width) >= 28., "not squeezed: {send:?} {later:?}");
+}
+
+/// "Draft saved" is drawn whole in the title's part of the row, or not at all.
+fn saved_shows(cx: &mut VisualTestContext) -> bool {
+    let room = cx.debug_bounds("compose-title-row").expect("the title's part");
+    let saved = cx.debug_bounds("compose-draft-saved").expect("saved");
+    let whole = saved.top() >= room.top() && saved.bottom() <= room.bottom() && saved.right() <= room.right();
+    assert!(whole || saved.top() >= room.bottom(), "never half: {saved:?} in {room:?}");
+    whole
+}
+
+/// APP-2 (pick 5A): in a narrow window Send slid off the right edge once "Draft saved"
+/// showed. Send comes first now, and "Draft saved" is what gives way.
+#[gpui::test]
+fn app2_send_comes_first_and_stays_in_a_narrow_window(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("anna@example.be");
+    let compose = compose_of(&view, cx).unwrap();
+    compose.update(cx, |c, cx| {
+        c.set_body_for_test("See you.", cx);
+        assert!(c.save_draft(cx));
+    });
+    cx.run_until_parked();
+
+    cx.simulate_resize(gpui::size(px(1600.), px(700.)));
+    cx.run_until_parked();
+    let order = ["compose-send", "compose-later", "compose-discard", "compose-pop-out", "compose-close"];
+    let bounds: Vec<_> = order.iter().map(|name| cx.debug_bounds(name).expect(name)).collect();
+    assert!(bounds.windows(2).all(|p| p[0].right() <= p[1].left()), "Send first, then the rest: {bounds:?}");
+    assert!(saved_shows(cx), "there is room for it");
+    assert!(cx.debug_bounds("compose-draft-saved").unwrap().left() > bounds[4].right(), "and it comes last");
+
+    // The smallest main window.
+    let (w, h) = (crate::window_place::MIN_W, crate::window_place::MIN_H);
+    cx.simulate_resize(gpui::size(px(w), px(h)));
+    cx.run_until_parked();
+    let pane = f32::from(cx.debug_bounds("compose-send").unwrap().left()) - 20.;
+    send_is_whole(cx, pane, w);
+    assert!(!saved_shows(cx), "no room: it gives way");
+    let close = cx.debug_bounds("compose-close").expect("close");
+    assert!(close.right() <= px(w), "the other buttons fit too: {close:?}");
+
+    // Send later, from its new place, shows its whole row.
+    click(cx, "compose-later");
+    for name in ["compose-later-0", "compose-later-1", "compose-later-2", "compose-later-go"] {
+        let b = cx.debug_bounds(name).expect(name);
+        assert!(b.left() >= px(pane) && b.right() <= px(w) && b.bottom() <= px(h), "{name} on screen: {b:?}");
+    }
+    click(cx, "compose-later");
+    click(cx, "compose-send");
+    assert!(matches!(&rec.take()[..], [Command::Send { .. }]));
+}

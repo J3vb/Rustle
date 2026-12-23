@@ -502,3 +502,108 @@ fn everyday1_a_new_event_starts_in_the_default_calendar(cx: &mut TestAppContext)
     assert!(!calendar.read_with(cx, |c, _| c.state.hidden.contains(&holidays)));
     assert_eq!(starts_in(cx), extra);
 }
+
+/// The bounds of `selector`, which has to be drawn.
+fn shown(cx: &mut VisualTestContext, selector: &'static str) -> gpui::Bounds<gpui::Pixels> {
+    cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} not drawn"))
+}
+
+/// The field `name` is wholly inside the part of the dialog that scrolls.
+fn in_view(cx: &mut VisualTestContext, name: &'static str) -> bool {
+    let (area, field) = (shown(cx, "event-body"), shown(cx, name));
+    field.top() >= area.top() && field.bottom() <= area.bottom()
+}
+
+/// The title and the buttons are on screen, and the fields lie between them.
+fn frame_stays(cx: &mut VisualTestContext, window_h: f32, buttons: &[&'static str]) {
+    let form = shown(cx, "event-form");
+    assert!(form.top() >= px(0.) && form.bottom() <= px(window_h), "the dialog fits: {form:?}");
+    let (heading, area) = (shown(cx, "event-heading"), shown(cx, "event-body"));
+    assert!(heading.top() >= form.top() && heading.bottom() <= area.top(), "the title stays on top");
+    for name in buttons {
+        let button = shown(cx, name);
+        assert!(button.top() >= area.bottom() && button.bottom() <= form.bottom(), "{name} stays below the fields");
+    }
+}
+
+/// APP-1 (pick 4A): in a short window Save and Cancel fell below the bottom edge. The
+/// fields now scroll between the title and the buttons, and Tab scrolls them into view.
+#[gpui::test]
+fn app1_the_event_dialog_fits_a_short_window_and_tab_scrolls(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_calendar(cx);
+    cx.simulate_resize(gpui::size(px(900.), px(420.)));
+    click(cx, "new-event");
+    frame_stays(cx, 420., &["event-save", "event-cancel"]);
+    assert!(in_view(cx, "event-title"));
+    assert!(!in_view(cx, "event-notes"), "the window is too short for all fields at once");
+    // What scrolls also cuts off at its sides: the end time must not stick out.
+    assert!(shown(cx, "event-ends").right() <= shown(cx, "event-body").right() - px(20.), "start and end fit");
+
+    // Title, start date and time, end date and time, location, notes.
+    cx.simulate_keystrokes("tab tab tab tab tab");
+    assert!(in_view(cx, "event-location"), "Tab scrolls to the location");
+    cx.simulate_keystrokes("tab");
+    assert!(in_view(cx, "event-notes"), "and on to the notes");
+    assert_eq!(f32::from(shown(cx, "event-notes").size.height), 90., "the notes box is not squeezed");
+    frame_stays(cx, 420., &["event-save", "event-cancel"]);
+    let form = event_form_of(&view, cx).unwrap();
+    let dialog = form.read_with(cx, gpui::Focusable::focus_handle);
+    cx.update(|window, cx| assert!(dialog.contains_focused(window, cx), "Tab stays in the dialog"));
+    cx.simulate_keystrokes("tab");
+    assert!(in_view(cx, "event-title"), "round again to the title");
+    cx.simulate_keystrokes("shift-tab");
+    assert!(in_view(cx, "event-notes"), "and back");
+
+    // What went wrong is in sight wherever the fields were scrolled to.
+    cx.simulate_keystrokes("tab");
+    cx.simulate_keystrokes("tab");
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("nonsense");
+    cx.simulate_keystrokes("enter");
+    assert!(rec.take().is_empty());
+    let (error, save) = (shown(cx, "event-error"), shown(cx, "event-save"));
+    assert!(error.top() >= shown(cx, "event-body").bottom() && error.bottom() <= save.top(), "above the buttons");
+    frame_stays(cx, 420., &["event-save", "event-cancel"]);
+}
+
+/// Typing in a field that was scrolled away brings it back: a click on a choice further
+/// down gives the keys to the title again.
+#[gpui::test]
+fn app1_typing_in_a_field_out_of_sight_shows_it(cx: &mut TestAppContext) {
+    let (_view, _rec, cx) = open_calendar(cx);
+    cx.simulate_resize(gpui::size(px(900.), px(420.)));
+    click(cx, "new-event");
+    cx.simulate_keystrokes("tab tab tab tab tab tab");
+    assert!(!in_view(cx, "event-title"));
+    let reminder = center(cx, "event-reminder-60");
+    cx.simulate_click(reminder, Modifiers::none());
+    cx.run_until_parked();
+    assert!(!in_view(cx, "event-title"), "picking a reminder does not jump");
+    cx.simulate_input("Dentist");
+    assert!(in_view(cx, "event-title"));
+}
+
+/// An event that exists has Delete in the same row, and the server's refusal shows too.
+#[gpui::test]
+fn app1_delete_stays_with_save_and_cancel(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_calendar(cx);
+    select_day(&view, cx, 24);
+    cx.simulate_resize(gpui::size(px(900.), px(420.)));
+    cx.run_until_parked();
+    let day = view.read_with(cx, |v, cx| v.calendar.read(cx).state.day(v.calendar.read(cx).state.selected)[0].clone());
+    view.update(cx, |v, cx| v.open_event_form(crate::event_form::Target::Existing(Box::new(day)), cx));
+    cx.run_until_parked();
+    let buttons = ["event-delete", "event-save", "event-cancel"];
+    frame_stays(cx, 420., &buttons);
+
+    cx.simulate_keystrokes("shift-tab");
+    assert!(in_view(cx, "event-notes"));
+    let request = save_event_form(&rec, cx).request;
+    let failed = Event::EventFailed { error: "the server said no".into(), needs_sign_in: false, request };
+    rec.events.try_send(failed).unwrap();
+    cx.run_until_parked();
+    let (error, save) = (shown(cx, "event-error"), shown(cx, "event-save"));
+    assert!(error.bottom() <= save.top());
+    assert!(in_view(cx, "event-title"), "the keys went back to the title, so it shows");
+    frame_stays(cx, 420., &buttons);
+}

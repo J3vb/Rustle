@@ -76,7 +76,7 @@ If a message disappears from **Unread** while you're reading it, its text stays 
 
 ## The search panel
 
-Click in the search box (or press Ctrl+E) and a panel opens under it while the box is empty. **Look in** picks where to search: **All accounts**, **This account** (the account of the open folder) or **This folder** (over All inboxes: every Inbox). The choice stays until you change it. **Add a filter** puts filter words in the box for you: **From…**, **To…** and **Subject…** wait for you to type the name or word, **Has file**, **Unread** and **Flagged** search right away, **Date** and **Tag** open a row to pick from. **Recent** lists the last 8 searches you used (by Enter, ↓, or opening a result): click one to run it again, × forgets it, **Clear** forgets all. Recent searches are kept in the encrypted store on this PC. Esc or a click elsewhere closes the panel; once you type, the results show instead.
+Click in the search box (or press Ctrl+E) and a panel opens under it while the box is empty. **Look in** picks where to search: **All accounts**, **This account** (the account of the open folder) or **This folder** (over All inboxes: every Inbox). The choice stays until you change it. **Add a filter** puts filter words in the box for you: **From…**, **To…** and **Subject…** wait for you to type the name or word, **Has file**, **Unread** and **Flagged** search right away, **Date** and **Tag** open a row to pick from. **Recent** lists the last 8 searches you used (by Enter, ↓, or opening a result): click one to run it again, × forgets it, **Clear** forgets all. Recent searches are kept in the encrypted store on this PC. Esc or a click elsewhere closes the panel; once you type, the results show instead. In a narrow window, such as half a screen, the search box gets narrower and the buttons move closer together, so that they all stay in sight.
 
 While you type, a list under the box suggests what the word could be: people from your address book and your mail (pick one for `from:` and the address; after `to:` it gives `to:`), folders whose name has the word (`in:Jobs`, a space in a name is written `_`), and the word in the subject only. ↓ and ↑ pick one, Enter or a click puts it in the box in place of the word; Enter with nothing picked searches as you typed. ↓ past the last one goes to the results.
 
@@ -112,7 +112,7 @@ Esc closes the window. It also closes by itself when its mail is deleted or move
 
 ## Writing in its own window
 
-**Own window** at the top of the message you are writing moves it to a window of its own. The main window is free again, so you can read other mail while you write. You can have several of these windows at once. Send, Esc and Discard work there as usual. Closing the window with the X, or closing Rustle, keeps what you wrote as a draft.
+**Own window** at the top of the message you are writing moves it to a window of its own. The main window is free again, so you can read other mail while you write. You can have several of these windows at once. Send, Esc and Discard work there as usual. Closing the window with the X, or closing Rustle, keeps what you wrote as a draft. **Send** is at the top left of a message, so it stays in sight however narrow the window is.
 
 ## Writing with bold and lists
 
@@ -150,7 +150,7 @@ Under the calendars on the Calendar screen is a short task list. Type a task in 
 
 ## Reminders
 
-An event that has a reminder (set in Google Calendar, Outlook, your phone or any CalDAV program) shows a Windows notification and a line at the top of the Rustle window, at the moment the event asks for, for example 15 minutes before. **Snooze 10 min** hides it for ten minutes, **Dismiss** takes it away for good, **Show in calendar** opens that day. A click on the notification opens the day too; its buttons snooze or dismiss without opening Rustle. A reminder you did not dismiss leaves by itself when the event is over. Rustle must be running to remind you. Settings has a switch to turn reminders off. When you make or change an event, the **Reminder** row sets it: none, at the start, 5, 15 or 30 minutes, 1 hour or 1 day before. A new event starts with none.
+An event that has a reminder (set in Google Calendar, Outlook, your phone or any CalDAV program) shows a Windows notification and a line at the top of the Rustle window, at the moment the event asks for, for example 15 minutes before. **Snooze 10 min** hides it for ten minutes, **Dismiss** takes it away for good, **Show in calendar** opens that day. A click on the notification opens the day too; its buttons snooze or dismiss without opening Rustle. A reminder you did not dismiss leaves by itself when the event is over. Rustle must be running to remind you. Settings has a switch to turn reminders off. When you make or change an event, the **Reminder** row sets it: none, at the start, 5, 15 or 30 minutes, 1 hour or 1 day before. A new event starts with none. In a window too short for the whole event, the fields scroll and **Save** and **Cancel** stay at the bottom; Tab brings the next field into view.
 
 **Dates of an event** are typed as day/month/year (`15/12/2026`, `15-12-26`, or year first with four digits, `2026-12-15`). Without a year, a day more than 60 days past means next year. An end date without a year is read from the start date, so `30/12` to `2/1` works.
 
