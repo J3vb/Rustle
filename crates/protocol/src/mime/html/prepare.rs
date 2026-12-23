@@ -4,13 +4,14 @@
 //!
 //! So Rustle works out here what the mail's styles hide, with a limit on the work, and takes
 //! that out of the page. The converter gets a page without styles, without cells that span,
-//! without bold in bold in bold a hundred deep and without addresses of many kilobytes.
+//! without bold in bold in bold or a quote in a quote a hundred deep and without addresses of
+//! many kilobytes.
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use html5ever::{Attribute, QualName};
-use markup5ever_rcdom::{Handle, NodeData, RcDom};
+use markup5ever_rcdom::{Handle, Node, NodeData, RcDom};
 
 /// More CSS than this in one HTML part is not read.
 const MAX_CSS: usize = 512 * 1024;
@@ -20,6 +21,11 @@ const MAX_RULES: usize = 5_000;
 const MAX_WORK: usize = 2_000_000;
 /// Bold in italic in a link and so on. A wrapper deeper than this goes, its text stays.
 const MAX_MARKS: usize = 12;
+/// Quotes, lists and headings inside each other. The converter puts the marks of every level
+/// in front of every line, so deeper ones become plain blocks.
+const MAX_NESTS: usize = 20;
+/// The converter puts the number of a list item in front of its line: no longer than this.
+const MAX_START_DIGITS: usize = 6;
 /// A longer link or picture address is left out of the text view.
 const MAX_ADDRESS: usize = 4096;
 /// The converter copies a link's address for every piece of text in it. All copies together.
@@ -503,12 +509,46 @@ fn attribute(name: &str, value: &str) -> Attribute {
     Attribute { name: QualName::new(None, Default::default(), name.into()), value: value.into() }
 }
 
+/// How many levels of marks in front of its lines the element adds.
+fn nest_of(tag: &str) -> usize {
+    usize::from(matches!(tag, "blockquote" | "ul" | "ol" | "dd" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"))
+}
+
+/// An element with this name and these children. The name of an element cannot be changed.
+fn element(tag: &str, attrs: Vec<Attribute>, children: Vec<Handle>) -> Handle {
+    let name = QualName::new(None, "http://www.w3.org/1999/xhtml".into(), tag.into());
+    let node = Node::new(NodeData::Element {
+        name,
+        attrs: attrs.into(),
+        template_contents: Default::default(),
+        mathml_annotation_xml_integration_point: false,
+    });
+    for child in &children {
+        child.parent.set(Some(Rc::downgrade(&node)));
+    }
+    *node.children.borrow_mut() = children;
+    node
+}
+
+/// The same element under another name.
+fn renamed(node: &Handle, tag: &str) -> Handle {
+    let attrs = match &node.data {
+        NodeData::Element { attrs, .. } => std::mem::take(&mut *attrs.borrow_mut()),
+        _ => Vec::new(),
+    };
+    let children = std::mem::take(&mut *node.children.borrow_mut());
+    node.parent.set(None);
+    element(tag, attrs, children)
+}
+
 /// What to do with one child while its parent is tidied.
 enum Fate {
     Keep,
     Drop,
     /// The element goes, what is in it moves up in its place.
     Unwrap,
+    /// The element gets another name.
+    Rename(&'static str),
 }
 
 struct Walk {
@@ -523,6 +563,7 @@ struct Place {
     node: Handle,
     depth: usize,
     marks: usize,
+    nests: usize,
     link: Option<(Handle, usize)>,
 }
 
@@ -549,7 +590,7 @@ pub(super) fn for_text(dom: &RcDom) -> usize {
         todo.extend(node.children.borrow().iter().rev().cloned());
     }
     let mut path: Vec<Keys> = Vec::new();
-    let mut todo = vec![Place { node: dom.document.clone(), depth: 0, marks: 0, link: None }];
+    let mut todo = vec![Place { node: dom.document.clone(), depth: 0, marks: 0, nests: 0, link: None }];
     while let Some(place) = todo.pop() {
         path.truncate(place.depth);
         let depth = match Keys::of(&place.node) {
@@ -565,24 +606,33 @@ pub(super) fn for_text(dom: &RcDom) -> usize {
         let mut below = Vec::new();
         while let Some(child) = waiting.pop() {
             let marks = place.marks + usize::from(tag_of(&child).is_some_and(is_mark));
-            match walk.fate(&child, &path, &place, marks) {
-                Fate::Drop => child.parent.set(None),
+            let nests = place.nests + tag_of(&child).map_or(0, nest_of);
+            let child = match walk.fate(&child, &path, &place, marks, nests) {
+                Fate::Drop => {
+                    child.parent.set(None);
+                    continue;
+                }
                 Fate::Unwrap => {
                     for inner in std::mem::take(&mut *child.children.borrow_mut()).into_iter().rev() {
                         inner.parent.set(Some(Rc::downgrade(&place.node)));
                         waiting.push(inner);
                     }
                     child.parent.set(None);
+                    continue;
                 }
-                Fate::Keep => {
-                    walk.kept += 1;
-                    if tag_of(&child).is_some() {
-                        let link = walk.link_of(&child, &place).or_else(|| place.link.clone());
-                        below.push(Place { node: child.clone(), depth, marks, link });
-                    }
-                    kept.push(child);
+                Fate::Rename(tag) => {
+                    let new = renamed(&child, tag);
+                    new.parent.set(Some(Rc::downgrade(&place.node)));
+                    new
                 }
+                Fate::Keep => child,
+            };
+            walk.kept += 1;
+            if tag_of(&child).is_some() {
+                let link = walk.link_of(&child, &place).or_else(|| place.link.clone());
+                below.push(Place { node: child.clone(), depth, marks, nests, link });
             }
+            kept.push(child);
         }
         *place.node.children.borrow_mut() = kept;
         todo.extend(below.into_iter().rev());
@@ -591,7 +641,7 @@ pub(super) fn for_text(dom: &RcDom) -> usize {
 }
 
 impl Walk {
-    fn fate(&mut self, child: &Handle, path: &[Keys], place: &Place, marks: usize) -> Fate {
+    fn fate(&mut self, child: &Handle, path: &[Keys], place: &Place, marks: usize, nests: usize) -> Fate {
         let NodeData::Element { name, attrs, .. } = &child.data else {
             return match &child.data {
                 NodeData::Text { .. } => {
@@ -634,6 +684,9 @@ impl Walk {
                 _ => {}
             }
         }
+        if tag == "ol" {
+            attrs.retain(|a| &*a.name.local != "start" || a.value.trim().len() <= MAX_START_DIGITS);
+        }
         if tag == "a" {
             attrs.retain(|a| &*a.name.local != "href" || !(self.links_off || a.value.is_empty()));
         }
@@ -644,6 +697,11 @@ impl Walk {
                 Space::Normal => "normal",
             };
             attrs.push(attribute(WHITE_SPACE, value));
+        }
+        // A list of terms adds no marks itself, but its `dd` does, and the converter shows
+        // nothing but `dt` and `dd` of it: both go at the same depth.
+        if nest_of(tag) > 0 && nests > MAX_NESTS || tag == "dl" && nests >= MAX_NESTS {
+            return Fate::Rename("div");
         }
         Fate::Keep
     }

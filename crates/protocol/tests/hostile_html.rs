@@ -316,3 +316,26 @@ fn many_references_stay_quick_and_are_bounded() {
     assert_eq!(headers.references[0], "<0000000@x.example>", "where the thread started");
     assert_eq!(headers.references[999], "<last@x>", "what is answered");
 }
+
+#[test]
+fn deep_quotes_and_lists_do_not_multiply_the_text() {
+    // Every level put its marks in front of every line: 982 KB of mail made 129 MB of text.
+    for (open, close) in [
+        ("<blockquote>", "</blockquote>"),
+        ("<ul><li>", "</li></ul>"),
+        ("<ol start=999999999999><li>", "</li></ol>"),
+        ("<dl><dd>", "</dd></dl>"),
+        ("<blockquote><h6>", "</h6></blockquote>"),
+    ] {
+        let html = format!("{}<pre>{}</pre>{}", open.repeat(120), "a\n".repeat(20_000), close.repeat(120));
+        let text = opened(mail(&html)).body.text;
+        assert!(text.len() < 2 * 1024 * 1024, "{open}: {} KB of text", text.len() / 1024);
+        assert_eq!(text.matches('a').count(), 20_000, "{open}: every line is still there");
+    }
+}
+
+#[test]
+fn a_quote_a_few_levels_deep_keeps_all_its_marks() {
+    let html = format!("{}<p>deep</p>", "<blockquote>".repeat(12));
+    assert_eq!(opened(mail(&html)).body.text, format!("{} deep", ">".repeat(12)));
+}
