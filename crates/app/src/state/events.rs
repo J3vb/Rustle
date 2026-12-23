@@ -29,6 +29,15 @@ impl MailState {
     #[expect(clippy::too_many_lines, reason = "one match over every engine event; each arm is short")]
     pub fn apply_event(&mut self, event: &Event) {
         match event {
+            // Removed while it synced: how that ended is nobody's concern any more.
+            Event::SyncFinished { account, .. }
+            | Event::SyncFailed { account, .. }
+            | Event::CalendarFailed { account, .. }
+            | Event::ContactsFailed { account, .. }
+                if !self.accounts.iter().any(|t| t.account.id == *account) =>
+            {
+                self.drop_syncing(*account);
+            }
             Event::SyncStarted { account } => {
                 self.syncing.insert(*account);
             }
@@ -216,6 +225,7 @@ impl MailState {
                 if self.rule_card().is_some_and(|(of, _)| of == *account) {
                     self.close_rule_card();
                 }
+                self.drop_syncing(*account);
                 self.status = Status::Ok("Account removed".into());
                 self.reload();
             }
@@ -383,6 +393,13 @@ impl MailState {
     /// How many accounts are syncing right now.
     pub fn syncing_accounts(&self) -> usize {
         self.syncing.len()
+    }
+
+    fn drop_syncing(&mut self, account: AccountId) {
+        self.syncing.remove(&account);
+        if self.syncing.is_empty() && matches!(self.status, Status::Syncing(_)) {
+            self.status = Status::Idle;
+        }
     }
 
     pub(super) fn set_sign_in(&mut self, account: AccountId, value: bool) {
