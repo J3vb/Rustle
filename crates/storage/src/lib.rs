@@ -19,6 +19,7 @@ pub mod paths;
 mod queue_invite;
 mod recent_searches;
 mod reminders;
+mod reread;
 mod rules;
 mod saved_searches;
 mod search;

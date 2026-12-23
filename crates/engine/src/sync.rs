@@ -582,6 +582,16 @@ async fn sync_folder_locked(
         }
     }
 
+    // Once per folder, after an update: subjects and names that the older version could
+    // not read (their character set) are read from the server once more.
+    if let Some(uids) = store.garbled_headers(folder)? {
+        let headers = if uids.is_empty() { Vec::new() } else { session.fetch_headers(&uids).await? };
+        store.save_reread_headers(folder, &headers)?;
+        if !uids.is_empty() {
+            info!(count = headers.len(), "garbled subjects and names read again");
+        }
+    }
+
     let mark = status.mark().filter(|_| opts.skip_unchanged);
     let stored_mark = store.sync_mark(folder)?;
     if !renumbered && mark.is_some() && stored_mark == mark {
