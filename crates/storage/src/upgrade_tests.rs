@@ -154,3 +154,19 @@ fn an_upgrade_from_every_release_keeps_what_the_user_made() {
         assert!(!store.people_in(None).unwrap().is_empty(), "{version}");
     }
 }
+
+#[test]
+fn an_upgraded_web_calendar_counts_from_its_last_try() {
+    const HEALTH: usize = 69;
+    let mut conn = release(HEALTH);
+    conn.execute_batch(
+        "INSERT INTO calendars (id, account_id, url, name, color, source, ctag)
+         VALUES (2, 1, 'https://club.example.org/a.ics', 'Football', '#3A87AD', 'web', '1000')",
+    )
+    .unwrap();
+    let tx = conn.transaction().unwrap();
+    apply_migration(&tx, HEALTH as u32 + 1, MIGRATIONS[HEALTH]).unwrap();
+    tx.commit().unwrap();
+    let ok_at: Option<i64> = conn.query_row("SELECT web_ok_at FROM calendars WHERE id = 2", [], |r| r.get(0)).unwrap();
+    assert_eq!(ok_at, Some(1000));
+}

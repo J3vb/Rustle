@@ -110,6 +110,9 @@ pub fn apply(ask: PasswordAsk, security: &Security, typed: &Typed) -> Result<&'s
     }
 }
 
+/// What the second click on "Start fresh" does, with everything that is lost by it.
+const FRESH_WARNING: &str = "Click again to start fresh: mail downloads again from the server. Lost for good: drafts, unsent mail, signatures, send-as addresses, your own contacts and groups, tasks, rules, templates, saved searches, snoozes, calendar links and colour tags kept on this PC. Your accounts must be added again, and there is no unlock password until you set one in Settings.";
+
 /// Account ids "start fresh" clears secrets for. The old database cannot be read,
 /// so the ids are not known; accounts get small ids, counted from 1.
 const OLD_ACCOUNT_IDS: i64 = 200;
@@ -371,11 +374,7 @@ impl Render for UnlockView {
                 "The key for the encrypted mail on this PC is missing from Windows. Without it the mail cannot be read.",
             ),
         };
-        let fresh_text = if self.confirm_fresh {
-            "Click again to start fresh: mail downloads again from the server. Drafts and unsent mail that were only on this PC are lost. Your accounts must be added again, and there is no unlock password until you set one in Settings."
-        } else {
-            "Forgot it? You can start fresh."
-        };
+        let fresh_text = if self.confirm_fresh { FRESH_WARNING } else { "Forgot it? You can start fresh." };
         div()
             .id("unlock")
             .role(gpui::Role::Dialog)
@@ -872,5 +871,46 @@ mod recovery_tests {
         cx.simulate_event(gpui::MouseUpEvent { position, modifiers, button, click_count });
         cx.run_until_parked();
         assert!(!started.get(), "started fresh without a real confirm");
+    }
+
+    /// Pick 7A (23 Dec 2026): the warning names everything that is lost, and the screen still fits
+    /// the window it opens in.
+    #[gpui::test]
+    fn the_start_fresh_warning_names_all_that_is_lost_and_fits(cx: &mut TestAppContext) {
+        for lost in [
+            "drafts",
+            "unsent mail",
+            "your own contacts and groups",
+            "tasks",
+            "rules",
+            "templates",
+            "saved searches",
+            "snoozes",
+            "signatures",
+            "send-as addresses",
+            "calendar links",
+            "colour tags kept on this PC",
+        ] {
+            assert!(FRESH_WARNING.contains(lost), "{lost}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("mail.db");
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let slot = Arc::new(rustle_storage::MemorySlot::default());
+            let secrets = Arc::new(rustle_accounts::MemorySecrets::default());
+            UnlockView::new(UnlockMode::Password, slot, secrets, db, cx)
+        });
+        // The size `main.rs` opens it with.
+        cx.simulate_resize(gpui::size(px(560.), px(420.)));
+        view.update(cx, |v, cx| {
+            v.confirm_fresh = true;
+            v.fail("That password is not right. Try again.", cx);
+        });
+        cx.run_until_parked();
+        let screen = cx.update(|window, _| window.viewport_size());
+        for button in ["unlock-ok", "unlock-fresh"] {
+            let at = cx.debug_bounds(button).unwrap_or_else(|| panic!("{button} not drawn"));
+            assert!(at.top() >= px(0.) && at.bottom() <= screen.height, "{button} at {at:?} in {screen:?}");
+        }
     }
 }

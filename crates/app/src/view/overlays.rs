@@ -12,12 +12,14 @@ impl MailView {
         let link_warning = self.render_link_warning(cx);
         let delete_question = self.render_delete_question(cx);
         let unsubscribe = self.render_unsubscribe_card(cx);
+        let remove_question = self.render_remove_question(cx);
         let close_question = self.render_close_question(cx);
         let covered = self.dims_window(
             pdf_big.is_some()
                 || link_warning.is_some()
                 || delete_question.is_some()
                 || unsubscribe.is_some()
+                || remove_question.is_some()
                 || close_question.is_some(),
         );
         div()
@@ -118,6 +120,7 @@ impl MailView {
                     .children(link_warning)
                     .children(delete_question)
                     .children(unsubscribe)
+                    .children(remove_question)
                     .children(close_question),
             )
             .when(self.own_title_bar, |d| d.child(self.render_window_buttons(covered, window)))

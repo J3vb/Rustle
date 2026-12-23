@@ -153,26 +153,129 @@ fn closing_with_mail_waiting_asks_first(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn the_restart_for_an_update_does_not_ask_about_waiting_mail(cx: &mut TestAppContext) {
+fn the_restart_for_an_update_asks_about_waiting_mail_too(cx: &mut TestAppContext) {
     let store = store_with_mail();
     queue_later(&store);
     let (view, _rec, cx) = open_with(cx, store);
-    view.update(cx, |v, cx| {
-        v.installing.replaced = Some(("rustle-new".into(), "9.9.9".into()));
-        let ready = crate::state::Update::Ready { version: "9.9.9".into(), path: "download".into() };
-        v.state.update = ready.clone();
-        v.update_clicked(&ready, cx);
+    let ready = crate::state::Update::Ready { version: "9.9.9".into(), path: "download".into() };
+    let restart = |view: &Entity<MailView>, cx: &mut VisualTestContext| {
+        view.update(cx, |v, cx| {
+            v.installing.replaced = Some(("rustle-new".into(), "9.9.9".into()));
+            v.state.update = ready.clone();
+            v.update_clicked(&ready, cx);
+        });
+        cx.run_until_parked();
+    };
+    restart(&view, cx);
+    assert!(cx.debug_bounds("close-question").is_some(), "asked, not restarted at once");
+    view.read_with(cx, |v, _| assert!(!v.has_quit));
+
+    click(cx, "close-keep");
+    view.read_with(cx, |v, _| {
+        assert!(!v.has_quit);
+        assert!(!v.updating && !v.installing.restarting, "the button works again");
     });
-    cx.run_until_parked();
-    assert!(cx.debug_bounds("close-question").is_none());
-    view.read_with(cx, |v, _| assert!(v.has_quit));
+
+    restart(&view, cx);
+    click(cx, "close-anyway");
+    view.read_with(cx, |v, _| {
+        assert!(v.has_quit);
+        assert!(v.installing.restarting, "Close anyway goes on with the restart");
+    });
     crate::installer::cancel_restart();
 }
 
 #[gpui::test]
-fn the_lock_says_that_mail_waits(cx: &mut TestAppContext) {
+fn quitting_while_the_restart_question_is_open_does_not_restart(cx: &mut TestAppContext) {
     let store = store_with_mail();
     queue_later(&store);
+    let (view, _rec, cx) = open_with(cx, store);
+    let ready = crate::state::Update::Ready { version: "9.9.9".into(), path: "download".into() };
+    view.update(cx, |v, cx| {
+        v.installing.replaced = Some(("rustle-new".into(), "9.9.9".into()));
+        v.state.update = ready.clone();
+        v.update_clicked(&ready, cx);
+        v.quit_app(cx);
+    });
+    cx.run_until_parked();
+    click(cx, "close-anyway");
+    view.read_with(cx, |v, _| {
+        assert!(v.has_quit);
+        assert!(!v.installing.restarting, "the last thing asked was to quit");
+    });
+}
+
+/// A mail that is going out now, and one that waits behind it (review 23 Dec 2026, ENGINE-SEND-1).
+fn queue_going_out(store: &Store) -> (OutboxId, OutboxId) {
+    let sending = queue(store, "Offer for Friday");
+    assert!(store.outbox_claim(sending).unwrap());
+    (sending, queue(store, "Happy birthday"))
+}
+
+#[gpui::test]
+fn closing_while_mail_is_going_out_asks_first(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    queue_going_out(&store);
+    let (view, _rec, cx) = open_with(cx, store);
+    view.update(cx, |v, cx| assert!(!v.prepare_main_close(cx), "the window stays"));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("close-question").is_some());
+    let first = cx.debug_bounds("close-row-Offer for Friday-sending now").expect("the one going out");
+    let second = cx.debug_bounds("close-row-Happy birthday-waiting").expect("the one behind it");
+    assert!(first.top() < second.top(), "the one going out comes first");
+
+    cx.simulate_keystrokes("escape");
+    view.update(cx, |v, cx| v.quit_app(cx));
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| assert!(!v.has_quit, "Ctrl+Q asks too"));
+}
+
+#[gpui::test]
+fn the_close_question_drops_mail_that_has_gone_out(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let (sending, waiting) = queue_going_out(&store);
+    let (view, rec, cx) = open_with(cx, store.clone());
+    view.update(cx, |v, cx| assert!(!v.prepare_main_close(cx)));
+    cx.run_until_parked();
+
+    store.outbox_sent(sending).unwrap();
+    assert!(store.outbox_claim(waiting).unwrap());
+    rec.events.try_send(Event::OutboxChanged).unwrap();
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("close-question").is_some());
+    assert!(cx.debug_bounds("close-row-Offer for Friday-sending now").is_none(), "it went out");
+    assert!(cx.debug_bounds("close-row-Happy birthday-sending now").is_some(), "the next one goes now");
+
+    store.outbox_sent(waiting).unwrap();
+    rec.events.try_send(Event::OutboxChanged).unwrap();
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("close-question").is_none(), "nothing left to ask about");
+    view.read_with(cx, |v, _| assert!(!v.has_quit, "Rustle does not close by itself"));
+    cx.simulate_keystrokes("ctrl-n");
+    assert!(compose_of(&view, cx).is_some(), "the keyboard is back");
+}
+
+#[gpui::test]
+fn closing_right_after_send_lists_the_mail_not_yet_in_the_outbox(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("anna@example.be");
+    cx.simulate_keystrokes("ctrl-enter");
+    assert!(compose_of(&view, cx).unwrap().read_with(cx, |c, _| c.busy), "the engine has not answered");
+    view.update(cx, |v, cx| assert!(!v.prepare_main_close(cx)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("close-row-(no subject)-waiting").is_some());
+}
+
+#[gpui::test]
+fn the_lock_counts_mail_that_is_going_out(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    queue_going_out(&store);
+    let line = lock_line_of(cx, store);
+    assert_eq!(line, "1 mail was still being sent. 1 mail waits until you unlock (due now).");
+}
+
+fn lock_line_of(cx: &mut TestAppContext, store: Store) -> String {
     let (view, _rec, cx) = open_with(cx, store);
     let slot: Arc<dyn KeySlot> = Arc::new(MemorySlot::default());
     let key = Vault::new(&*slot).open_without_password().unwrap().unwrap();
@@ -187,7 +290,14 @@ fn the_lock_says_that_mail_waits(cx: &mut TestAppContext) {
         v.lock_now(Why::Asked, cx);
     });
     cx.run_until_parked();
-    let line = seen.borrow()[0].mail_waits.clone().expect("the unlock screen is told");
+    seen.borrow()[0].mail_waits.clone().expect("the unlock screen is told")
+}
+
+#[gpui::test]
+fn the_lock_says_that_mail_waits(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    queue_later(&store);
+    let line = lock_line_of(cx, store);
     assert!(line.starts_with("1 mail waits until you unlock"), "{line}");
     assert!(!line.contains("Offer") && !line.contains("anna"), "no names or subjects: {line}");
 }

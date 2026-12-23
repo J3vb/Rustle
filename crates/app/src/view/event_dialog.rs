@@ -36,6 +36,7 @@ impl MailView {
     /// Close the dialog when its job is done, or show why it failed.
     pub(super) fn calendar_sees(&mut self, event: &rustle_engine::Event, cx: &mut Context<Self>) {
         use rustle_engine::Event;
+        self.stale_calendars_see(event, cx);
         match event {
             Event::CalendarSynced { account, changed } => self.calendar.update(cx, |c, cx| {
                 c.problems.remove(account);

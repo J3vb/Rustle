@@ -275,3 +275,24 @@ fn failed_windows_keep_every_unsaved_editor_until_it_can_return(cx: &mut TestApp
     }
     assert!(compose_of(&view, cx).is_none());
 }
+
+/// APP-2 (pick 5A): the own window can be made narrow too; Send stays whole in it.
+#[gpui::test]
+fn app2_send_stays_in_a_narrow_own_window(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    cx.simulate_keystrokes("ctrl-n");
+    cx.simulate_input("anna@example.be");
+    let pop = center(cx, "compose-pop-out");
+    cx.simulate_click(pop, Modifiers::none());
+    cx.run_until_parked();
+    let mut windows = popped(&view, cx);
+    let (compose, own) = &mut windows[0];
+    compose.update(own, |c, cx| assert!(c.save_draft(cx)));
+    own.simulate_resize(gpui::size(px(280.), px(400.)));
+    own.run_until_parked();
+    let send = own.debug_bounds("compose-send").expect("send");
+    let later = own.debug_bounds("compose-later").expect("later");
+    let discard = own.debug_bounds("compose-discard").expect("discard");
+    assert!(send.left() >= px(0.) && later.right() <= px(280.), "{send:?} {later:?}");
+    assert!(later.right() <= discard.left(), "Send first");
+}

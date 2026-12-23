@@ -247,6 +247,12 @@ impl MailView {
         if matches!(event, Event::DraftCopyFailed | Event::SignedIn { .. }) {
             self.refresh_drafts(cx);
         }
+        // The main window does this for every window, so a one-mail window has nothing to do.
+        if let Event::AccountRemoved { account } = event
+            && !self.reader
+        {
+            self.editors_lose_account(*account, cx);
+        }
         if !matches!(event, Event::SendQueued { .. } | Event::SendFailed { kept: rustle_engine::Kept::No, .. }) {
             return;
         }

@@ -41,6 +41,7 @@ impl MailView {
     pub(super) fn render_search_field(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focus = self.search.focus_handle(cx);
         let typed = !self.search.read(cx).text().is_empty();
+        let line = scaled(28.);
         div()
             .flex()
             .items_center()
@@ -58,7 +59,45 @@ impl MailView {
                 window.focus(&focus, cx);
                 window.prevent_default();
             })
-            .child(div().flex().flex_1().min_w_0().h_full().items_center().child(self.search.clone()))
+            // The text, and the key beside it. In a narrow box the key gives way: it moves
+            // to a second line that is cut off.
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .content_start()
+                    .flex_1()
+                    .min_w_0()
+                    .h(line)
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .h(line)
+                            .items_center()
+                            .when(typed, |d| d.min_w_0())
+                            .when(!typed, |d| d.min_w(scaled(60.)))
+                            .child(self.search.clone()),
+                    )
+                    .when(!typed, |d| {
+                        d.child(
+                            div().flex().flex_none().h(line).items_center().pl(px(6.)).child(
+                                div()
+                                    .debug_selector(|| "search-key".into())
+                                    .mr(px(3.))
+                                    .px(px(5.))
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(Theme::input_border())
+                                    .font_family(Theme::mono_family())
+                                    .text_xs()
+                                    .text_color(Theme::muted())
+                                    .child("Ctrl E"),
+                            ),
+                        )
+                    }),
+            )
             .when(typed, |d| {
                 d.child(
                     div()
@@ -78,22 +117,6 @@ impl MailView {
                         .hover(|s| s.bg(Theme::hover()))
                         .child(icon(Icon::WinClose, 12., Theme::muted()))
                         .on_click(cx.listener(|this, _, window, cx| this.empty_search(window, cx))),
-                )
-            })
-            .when(!typed, |d| {
-                d.child(
-                    div()
-                        .debug_selector(|| "search-key".into())
-                        .flex_none()
-                        .mr(px(3.))
-                        .px(px(5.))
-                        .rounded(px(4.))
-                        .border_1()
-                        .border_color(Theme::input_border())
-                        .font_family(Theme::mono_family())
-                        .text_xs()
-                        .text_color(Theme::muted())
-                        .child("Ctrl E"),
                 )
             })
     }
