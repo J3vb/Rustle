@@ -155,6 +155,13 @@ fn write_zip(parts: &BundleParts, file: std::fs::File) -> std::io::Result<Summar
     Ok(Summary { files, blanked, bytes })
 }
 
+/// Activity panel lines as the bundle holds them, for the clipboard: the same
+/// layout, with the same things blanked.
+pub fn scrubbed_activity(entries: &[LogEntry], names: impl IntoIterator<Item = String>) -> String {
+    let text: String = entries.iter().map(activity_line).collect();
+    scrub_lines(&mut Scrubber::new().with_names(names), &text)
+}
+
 fn scrub_lines(scrubber: &mut Scrubber, text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for line in text.lines() {

@@ -20,8 +20,7 @@ use rustle_domain::{
 };
 use rustle_engine::Command;
 use rustle_storage::Store;
-use rustle_telemetry::{LogBuffer, LogEntry};
-use tracing::Level;
+use rustle_telemetry::LogBuffer;
 
 use crate::account_form::{AccountForm, FormEvent, Mode};
 use crate::body_window::Piece;
@@ -85,6 +84,7 @@ mod format;
 mod frame;
 mod link_hover;
 mod list;
+mod log_panel;
 mod mail_actions;
 mod menu;
 mod menu_look;
@@ -202,6 +202,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
     vec![
         KeyBinding::new("f5", SyncAll, ctx),
         KeyBinding::new("ctrl-`", ToggleActivity, ctx),
+        KeyBinding::new("escape", log_panel::ClearLogSearch, Some("LogSearch")),
         KeyBinding::new("ctrl-,", OpenSettings, ctx),
         KeyBinding::new("down", SelectNext, mail),
         KeyBinding::new("j", SelectNext, mail),
@@ -284,6 +285,7 @@ pub struct MailView {
     engine: EngineLink,
     logs: LogBuffer,
     log_seen: u64,
+    log_filter: log_panel::LogFilter,
     layout: Layout,
     /// Sidebar and list widths that fit the current window (see `Layout::fit`).
     fitted: (f32, f32),
@@ -524,6 +526,7 @@ impl MailView {
         let layout = layout_file.0.as_deref().map(Layout::load).unwrap_or_default();
         let search = cx.new(|cx| TextInput::new("Search all mail", 0, cx).named("Search all mail").bare());
         let (quick_text, quick_sub) = quick_filter::text_box(cx);
+        let log_filter = log_panel::LogFilter::new(cx);
         let search_sub = cx.subscribe(&search, |this: &mut Self, input, _: &Changed, cx| {
             let query = input.read(cx).text().to_string();
             this.move_menu = false;
@@ -643,6 +646,7 @@ impl MailView {
             search,
             _search_sub: search_sub,
             quick_text,
+            log_filter,
             _quick_sub: quick_sub,
             _quit_sub: quit_sub,
             quit_wanted: false,
@@ -977,7 +981,7 @@ impl Render for MailView {
             .when(self.screen == Screen::Calendar, |d| d.child(self.calendar.clone()))
             .when(self.screen == Screen::Contacts, |d| d.child(self.contacts.clone()))
             .when(self.layout.show_activity, |d| {
-                d.child(resize_handle("activity-handle", ResizeHandle::Activity)).child(self.render_activity())
+                d.child(resize_handle("activity-handle", ResizeHandle::Activity)).child(self.render_activity(cx))
             })
             .children(self.render_undo_send(cx))
             .child(self.render_status_bar(cx))
