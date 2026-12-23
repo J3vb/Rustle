@@ -502,7 +502,9 @@ impl MailSession for FakeSession {
     }
 
     async fn noop(&mut self) -> Result<(), EngineError> {
-        if self.state.lock().unwrap().generation != self.generation {
+        let st = self.state.lock().unwrap();
+        // A stale session still answers, as to "are you there" (both are NOOP on a real line).
+        if st.generation != self.generation && !st.half_alive {
             return Err(EngineError::Server("connection closed by server".into()));
         }
         Ok(())

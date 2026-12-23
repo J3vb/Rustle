@@ -3,6 +3,9 @@
 //! went out it is never sent again (see `SessionPool::run_until_sent`).
 
 use super::*;
+use rustle_accounts::CredentialSource;
+use rustle_engine::MailBackend;
+use rustle_engine::sync::sync_account_kept;
 
 /// How the pooled connection is lost between two clicks.
 #[derive(Clone, Copy, Debug)]
@@ -118,4 +121,26 @@ async fn a_delete_gives_up_after_one_new_login() {
     assert_eq!(s.server.connect_count(), logins + 1);
     assert_eq!(s.server.uids("INBOX").len(), 3, "nothing left the Inbox");
     assert_eq!(s.store.count_messages(s.inbox().id).unwrap(), 3, "and the list shows it again");
+}
+
+/// Review 23 Dec 2026 (ES-3): the timed sync kept a connection that had gone stale, for
+/// ever: it answers NOOP, and says BAD to every folder. Only a restart helped.
+#[tokio::test]
+async fn a_stale_connection_is_not_kept_for_the_next_timed_sync() {
+    let s = mailbox();
+    let creds = s.creds.credentials(&s.account).await.unwrap();
+    let session = s.server.connect(&s.account, &creds).await.unwrap();
+    let opts = SyncOptions::default();
+    let sync = async |kept| sync_account_kept(&s.store, &s.server, s.creds.as_ref(), &s.account, &opts, kept).await;
+    let (first, kept) = sync(Some(session)).await;
+    first.unwrap();
+
+    s.server.sessions_go_stale();
+    s.server.deliver("Archive", "New in Archive", "a@example.org", 300);
+    let (stale, kept) = sync(kept).await;
+    assert!(!stale.unwrap().folder_errors.is_empty());
+    assert!(kept.is_none(), "not kept");
+    let (next, _) = sync(kept).await;
+    assert!(next.unwrap().folder_errors.is_empty());
+    assert_eq!(s.store.visible_mail_ids(folder_id(&s, "Archive")).unwrap().len(), 1);
 }
