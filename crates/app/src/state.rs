@@ -251,6 +251,11 @@ pub struct MailState {
     list_reads: Vec<usize>,
 }
 
+/// Chosen mail as a set. Asking a list once per mail takes seconds for a very big selection.
+fn as_set(ids: &[MessageId]) -> HashSet<MessageId> {
+    ids.iter().copied().collect()
+}
+
 /// What groups messages into one conversation. Mail without a number is on its own.
 fn thread_key(m: &MessageSummary) -> i64 {
     if m.thread == 0 { -m.id.0 } else { m.thread }
@@ -293,7 +298,7 @@ impl MailState {
     /// Another window deleted or moved these: they leave the list as after a delete here.
     /// False when none of them is on the list.
     pub fn removed_elsewhere(&mut self, ids: &[MessageId]) -> bool {
-        let set: HashSet<MessageId> = ids.iter().copied().collect();
+        let set = as_set(ids);
         if !self.loaded().chain(self.reading()).any(|m| set.contains(&m.id)) {
             return false;
         }

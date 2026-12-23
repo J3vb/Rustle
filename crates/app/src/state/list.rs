@@ -289,7 +289,7 @@ impl MailState {
         } else {
             self.opened.remove(&key);
             // Its rows disappear into one: marks on them go, the selection moves to that one.
-            let gone: Vec<MessageId> =
+            let gone: HashSet<MessageId> =
                 self.messages.iter().filter(|m| thread_key(m) == key && Some(m.id) != lead).map(|m| m.id).collect();
             self.marked.retain(|id| !gone.contains(id));
             if self.anchor.is_some_and(|a| gone.contains(&a)) {
