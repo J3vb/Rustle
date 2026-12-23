@@ -88,7 +88,9 @@ impl SessionPool {
                 info!("no Drafts folder on the server; the draft stays on this computer");
                 return Ok(());
             };
-            if let Some(src) = draft.attachments_from {
+            if let Some(src) = draft.attachments_from
+                && !self.store.has_forward_source(src)?
+            {
                 self.fetch_body(src).await?;
             }
             let local = self.local_draft_parts(&draft).await?;
@@ -120,7 +122,7 @@ impl SessionPool {
     ) -> Result<Vec<u8>, EngineError> {
         let mut attachments = Vec::new();
         if let Some(src) = draft.attachments_from {
-            let raw = self.store.get_body(src)?.ok_or_else(|| {
+            let raw = self.store.forward_source(src)?.ok_or_else(|| {
                 EngineError::Invalid("The original message whose attachments were forwarded is unavailable.".into())
             })?;
             attachments = rustle_protocol::mime::all_attachments(&raw);
@@ -238,7 +240,7 @@ impl SessionPool {
         }
         let local = snapshot(self.local_draft_parts(&draft)).await?;
         if let Some(src) = draft.attachments_from
-            && !self.store.has_body(src)?
+            && !self.store.has_forward_source(src)?
         {
             // A server change can remove the source while the editor is still
             // open. Never queue a download for a message that no longer exists.
@@ -259,7 +261,9 @@ impl SessionPool {
             let Some(src) = draft.attachments_from else {
                 return Err(EngineError::Invalid("missing forwarded message".into()));
             };
-            self.fetch_body(src).await?;
+            if !self.store.has_forward_source(src)? {
+                self.fetch_body(src).await?;
+            }
             let raw = self.compose_draft_copy(account, &draft, &token, local)?;
             self.store.finish_server_forward(account, id, &raw)?;
         }

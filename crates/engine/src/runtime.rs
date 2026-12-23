@@ -148,6 +148,10 @@ impl Engine {
         if let Err(e) = cfg.store.drop_sent_drafts() {
             warn!(error = %e, "could not remove the drafts of sent mail");
         }
+        // Also before the windows: none has a forward open yet.
+        if let Err(e) = cfg.store.release_unused_forward_sources() {
+            warn!(error = %e, "could not remove the copies kept for closed forwards");
+        }
         let thread = std::thread::Builder::new()
             .name("rustle-engine".into())
             .spawn(move || {

@@ -993,4 +993,6 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("migrations/kept_tags.sql"),
     // 67: Which calendar can be changed and which is the server's default one.
     include_str!("migrations/calendar_rights.sql"),
+    // 68: An open forward keeps its original mail when that moves or is deleted.
+    include_str!("migrations/forward_sources.sql"),
 ];
