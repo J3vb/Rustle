@@ -12,6 +12,7 @@ use wry::http::{Request, Response};
 use wry::{Rect, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows};
 
 // wry serves the custom scheme `rustle` on Windows as the web address `ORIGIN`.
+use crate::windows_focus::{self, Keyboard};
 use crate::windows_tip::LinkTipWindow;
 use crate::{FromPage, Going, ORIGIN, PAGE_PATH, Page, ServedPage, Tip, WebPane, going_to, hovered_link};
 
@@ -57,6 +58,8 @@ pub struct SystemPane {
     parent_hwnd: Option<::windows::Win32::Foundation::HWND>,
     /// The box under the mouse for the link it rests on.
     tip: Option<LinkTipWindow>,
+    /// Brings the keyboard back to the window after a click in the web view.
+    keyboard: Option<Keyboard>,
     /// COM event registration tokens removed on `Drop`.
     status_token: Option<i64>,
     nav_token: Option<i64>,
@@ -65,6 +68,9 @@ pub struct SystemPane {
     resource_token: Option<i64>,
     download_token: Option<i64>,
     permission_token: Option<i64>,
+    key_token: Option<i64>,
+    /// Set once the print dialog is asked for: its keys are its own.
+    printing: std::rc::Rc<std::cell::Cell<bool>>,
     loads: u64,
     visible: bool,
     bounds: (f32, f32, f32, f32),
@@ -111,6 +117,7 @@ impl SystemPane {
         let view = WebViewBuilder::new_with_web_context(&mut context)
             .with_visible(false)
             // The keyboard stays with the window (the message list), also when a mail is opened.
+            // A click in the mail still moves it: `windows_focus` brings it back.
             .with_focused(false)
             .with_incognito(true)
             .with_javascript_disabled()
@@ -166,7 +173,9 @@ impl SystemPane {
         let resource_token = block_external_requests(&view)?;
         let download_token = block_downloads(&view)?;
         let permission_token = deny_permissions(&view)?;
-        let (nav_token, frame_nav_token, new_window_token) = watch_navigation(&view, clicked, opened)?;
+        let (nav_token, frame_nav_token, new_window_token) = watch_navigation(&view, clicked, opened, parent_hwnd)?;
+        let printing = std::rc::Rc::new(std::cell::Cell::new(false));
+        let key_token = parent_hwnd.and_then(|hwnd| windows_focus::watch_keys(&view, hwnd, printing.clone()));
         tracing::info!("web view for the original look is ready");
         let (status_token, tip) = match parent_hwnd {
             Some(hwnd) => (watch_hovered_links(&view, hovered), LinkTipWindow::create(hwnd)),
@@ -180,6 +189,9 @@ impl SystemPane {
             asked,
             parent_hwnd,
             tip,
+            keyboard: parent_hwnd.map(Keyboard::watch),
+            key_token,
+            printing,
             status_token,
             nav_token: Some(nav_token),
             frame_nav_token: Some(frame_nav_token),
@@ -196,8 +208,28 @@ impl SystemPane {
     }
 }
 
+impl SystemPane {
+    /// The window the web view draws in, a child of the app's window.
+    fn view_hwnd(&self) -> ::windows::Win32::Foundation::HWND {
+        use wry::WebViewExtWindows;
+        // wry is built on another version of the `windows` crate: only the number is the same.
+        ::windows::Win32::Foundation::HWND(self.view.hwnd().0 as *mut _)
+    }
+
+    /// If the keyboard is in the web view, give it back to the app's window.
+    fn give_back_keyboard(&self) {
+        if let Some(keyboard) = &self.keyboard {
+            keyboard.take_back_from(self.view_hwnd());
+        }
+    }
+}
+
 impl Drop for SystemPane {
     fn drop(&mut self) {
+        // While the web view's window is still there: gone with the keyboard in it, no
+        // window would have it.
+        self.give_back_keyboard();
+
         use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2_4, ICoreWebView2_12};
         use windows_core_wv::Interface;
         use wry::WebViewExtWindows;
@@ -205,6 +237,9 @@ impl Drop for SystemPane {
         let core = self.view.webview();
         // SAFETY: each token was obtained from a successful `add_*` call on this live WebView2.
         unsafe {
+            if let Some(token) = self.key_token.take() {
+                let _ = self.view.controller().remove_AcceleratorKeyPressed(token);
+            }
             if let Some(token) = self.status_token.take()
                 && let Ok(core12) = core.cast::<ICoreWebView2_12>()
             {
@@ -278,6 +313,7 @@ impl WebPane for SystemPane {
 
     fn hide(&mut self) {
         self.show_tip(None);
+        self.give_back_keyboard();
         if self.visible {
             match self.view.set_visible(false) {
                 Ok(()) => self.visible = false,
@@ -338,6 +374,7 @@ impl WebPane for SystemPane {
     }
 
     fn print(&mut self) -> Result<(), String> {
+        self.printing.set(true);
         // Runs from the app (ExecuteScript), not from the page: page scripts stay off.
         self.view.print().map_err(|e| e.to_string())
     }
@@ -507,6 +544,7 @@ fn watch_navigation(
     view: &WebView,
     clicked: async_channel::Sender<FromPage>,
     opened: async_channel::Sender<FromPage>,
+    parent: Option<::windows::Win32::Foundation::HWND>,
 ) -> Result<(i64, i64, i64), String> {
     use webview2_com::{NavigationStartingEventHandler, NewWindowRequestedEventHandler};
     use windows_core_wv::{BOOL, PWSTR};
@@ -530,6 +568,8 @@ fn watch_navigation(
                 Going::Load => true,
                 Going::HandToApp(link) => {
                     if user.as_bool() {
+                        // The app answers (maybe with a warning card): its keys must work.
+                        parent.inspect(|&window| windows_focus::ask_back(window));
                         let _ = clicked.try_send(FromPage::Clicked(link));
                     }
                     false
@@ -571,6 +611,7 @@ fn watch_navigation(
         if user.as_bool()
             && let Going::HandToApp(link) = going_to(&url)
         {
+            parent.inspect(|&window| windows_focus::ask_back(window));
             let _ = opened.try_send(FromPage::Clicked(link));
         }
         Ok(())
@@ -831,6 +872,60 @@ mod tests {
         drop(pane);
         // SAFETY: our own window, made above.
         unsafe { DestroyWindow(hwnd).unwrap() };
+    }
+
+    /// A click in the mail gives the web view the keyboard; it must come back.
+    #[test]
+    #[ignore = "needs the WebView2 runtime and a desktop session"]
+    fn the_keyboard_comes_back_from_the_real_web_view() {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
+        use windows::Win32::UI::WindowsAndMessaging::{IsChild, SendMessageW, WM_KEYDOWN, WM_LBUTTONDOWN};
+
+        let (hwnd, parent) = test_window();
+        let dir = tempfile::tempdir().unwrap();
+        let (links, _) = async_channel::unbounded::<FromPage>();
+        let mut pane = SystemPane::create(parent, dir.path().join("webview"), links).expect("WebView2 can be made");
+        let page = Page { id: 1, html: "<p>Hello</p>".into(), policy: "default-src 'none'".into(), ..Page::default() };
+        pane.show(&page).unwrap();
+        pane.place(0., 0., 600., 400.);
+        pump_until("the page", &pane, |asked| asked.iter().any(|a| a.starts_with("/mail?v=1")));
+        // SAFETY: `GetFocus` only reads which window has the keyboard.
+        let focus = || unsafe { GetFocus() };
+        // What a click in the mail does: the keyboard is in the web view's window.
+        let into_the_mail = |pane: &SystemPane| {
+            // SAFETY: the web view's own window, alive as long as `pane`.
+            unsafe {
+                let _ = SetFocus(Some(pane.view_hwnd()));
+            }
+            // SAFETY: only looks at window handles.
+            let inside = focus() == pane.view_hwnd() || unsafe { IsChild(pane.view_hwnd(), focus()) }.as_bool();
+            assert!(inside, "the test could not give the web view the keyboard");
+        };
+
+        into_the_mail(&pane);
+        // SAFETY: a mouse button message to our own window, as GPUI gets it for a click outside the mail.
+        unsafe {
+            SendMessageW(hwnd, WM_LBUTTONDOWN, Some(WPARAM(1)), Some(LPARAM(0)));
+        }
+        assert_eq!(focus(), hwnd, "a click on the app");
+
+        into_the_mail(&pane);
+        windows_focus::pass_key(hwnd, WM_KEYDOWN, 0x2E, 1);
+        pump_until("the keyboard after a key press", &pane, |_| focus() == hwnd);
+
+        into_the_mail(&pane);
+        pane.hide();
+        assert_eq!(focus(), hwnd, "a dialog over the mail");
+
+        pane.place(0., 0., 600., 400.);
+        into_the_mail(&pane);
+        drop(pane);
+        assert_eq!(focus(), hwnd, "the web view is gone");
+        // SAFETY: our own window, made above.
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
     }
 
     /// Jeroen, Dec 2026: hovering a link, button or picture in a mail shows where it goes.

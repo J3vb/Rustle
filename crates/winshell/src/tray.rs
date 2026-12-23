@@ -63,18 +63,41 @@ impl Tray {
     }
 }
 
-/// Explorer discarded its icons. If it refuses the replacement, rescue any hidden
-/// window and disable close-to-tray immediately, before the next GPUI event.
+/// Explorer (maybe) discarded its icons: it restarted, or the main screen's scaling
+/// changed. If it refuses the replacement, rescue any hidden window and disable
+/// close-to-tray immediately, before the next GPUI event.
 #[cfg(any(windows, test))]
 fn restore_icon(registered: &std::cell::Cell<bool>, add: impl FnOnce() -> bool, send: impl FnOnce(TrayEvent)) {
     registered.set(false);
     if add() {
         registered.set(true);
-        tracing::info!("taskbar restarted: tray icon added again");
+        tracing::info!("taskbar announced itself: tray icon added again");
     } else {
-        tracing::warn!("taskbar restarted without the tray icon");
+        tracing::warn!("the taskbar did not take the tray icon back");
         send(TrayEvent::Lost);
     }
+}
+
+/// One request to Windows about the icon.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IconCall {
+    Delete,
+    Add,
+    SetVersion,
+}
+
+/// Put the icon in the tray. `None`: Windows refused it. Else: whether it took version 4.
+#[cfg(any(windows, test))]
+fn add_icon(mut call: impl FnMut(IconCall) -> bool) -> Option<bool> {
+    // Windows refuses to add an icon that is there already, and it can be: TaskbarCreated
+    // also comes when the main screen's scaling changes. So take it away first (this
+    // fails harmlessly when there is none).
+    let _ = call(IconCall::Delete);
+    if !call(IconCall::Add) {
+        return None;
+    }
+    Some(call(IconCall::SetVersion))
 }
 
 /// The tooltip: the app's name and the unread mail.
@@ -170,7 +193,7 @@ mod windows_impl {
     };
     use windows::core::{PCWSTR, w};
 
-    use super::{TrayEvent, copy_tooltip};
+    use super::{IconCall, TrayEvent, copy_tooltip};
 
     const CALLBACK: u32 = WM_APP + 1;
     const ICON_ID: u32 = 1;
@@ -353,17 +376,24 @@ mod windows_impl {
         let mut nid = data(hwnd);
         nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
         nid.hIcon = app_icon();
-        // SAFETY: `nid` is a filled-in NOTIFYICONDATAW for our own window, alive during the calls.
-        unsafe {
-            if !Shell_NotifyIconW(NIM_ADD, &nid).as_bool() {
-                return false;
-            }
-            nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-            let v4 = Shell_NotifyIconW(NIM_SETVERSION, &nid).as_bool();
-            V4_ACTIVE.set(v4);
-            if v4 {
-                let mut tip = data(hwnd);
-                tip.uFlags = NIF_TIP | NIF_SHOWTIP;
+        let mut version = nid;
+        version.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+        let added = super::add_icon(|call| {
+            let (message, data) = match call {
+                IconCall::Delete => (NIM_DELETE, &nid),
+                IconCall::Add => (NIM_ADD, &nid),
+                IconCall::SetVersion => (NIM_SETVERSION, &version),
+            };
+            // SAFETY: `data` is a filled-in NOTIFYICONDATAW for our own window, alive during the call.
+            unsafe { Shell_NotifyIconW(message, data).as_bool() }
+        });
+        let Some(v4) = added else { return false };
+        V4_ACTIVE.set(v4);
+        if v4 {
+            let mut tip = data(hwnd);
+            tip.uFlags = NIF_TIP | NIF_SHOWTIP;
+            // SAFETY: as above.
+            unsafe {
                 let _ = Shell_NotifyIconW(NIM_MODIFY, &tip);
             }
         }
@@ -513,6 +543,24 @@ mod tests {
         restore_icon(&registered, || true, |event| events.push(event));
         assert!(registered.get());
         assert_eq!(events, [TrayEvent::Lost]);
+    }
+
+    /// Windows also sends TaskbarCreated when the main screen's scaling changes. The
+    /// icon is still there then, and Windows refuses to add the same icon twice.
+    #[test]
+    fn a_new_taskbar_message_for_an_icon_that_is_still_there_keeps_it() {
+        let there = std::cell::Cell::new(true);
+        let shell = |call| match call {
+            IconCall::Delete => there.replace(false),
+            IconCall::Add => !there.replace(true),
+            IconCall::SetVersion => there.get(),
+        };
+        let registered = std::cell::Cell::new(true);
+        let mut events = Vec::new();
+        restore_icon(&registered, || add_icon(shell).is_some(), |event| events.push(event));
+        assert!(registered.get(), "closing the window must still hide it to the tray");
+        assert_eq!(events, [], "the hidden window must not pop up");
+        assert!(there.get());
     }
 
     #[test]

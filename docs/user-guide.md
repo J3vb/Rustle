@@ -222,7 +222,7 @@ Good to know:
 - A few rarely used parts of a web page are left out, because they can hide things from Rustle's checks: formulas written as MathML, pop-up boxes that lie on top of the page, and some very old tags.
 - Pictures from the web follow the same rule as in the clean view (see below). Tracking pixels are never loaded.
 - The page follows the text size of the window and the mail zoom (Ctrl and + / -). Your font and line spacing only count in the clean view.
-- After a click inside the page, the keys (Delete, arrows, R) work again once you click in the message list.
+- After a click inside the page, the arrows, Page Up / Page Down, Home and End scroll the mail, Ctrl+C copies the text you marked in it and Ctrl+A marks all of it. Delete, Esc and the other keys with Ctrl still work for Rustle. To move to another mail with the arrows, or to use single letters (like R), click anywhere outside the page first.
 - While a menu or a window like Settings is open, the card is empty for that moment.
 - The original look uses the web view that comes with Windows (WebView2). If it is missing, Rustle says so above the mail and shows the clean view.
 - Rarely, a mail's page cannot be made safe. Rustle then shows its text and says **Shown as plain text** above it.
