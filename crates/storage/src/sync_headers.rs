@@ -621,6 +621,7 @@ impl Store {
                             queue.execute([id.0])?;
                         }
                     }
+                    returns::protect_rule_moved(&tx, folder, msgs, &added)?;
                 }
             }
             tx.execute(

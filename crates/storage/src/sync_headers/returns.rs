@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use aws_lc_rs::digest::{SHA256, digest};
-use rusqlite::{Transaction, params};
+use rusqlite::{OptionalExtension, Transaction, params};
 use rustle_domain::{AccountId, Address, Folder, FolderId, MessageHeaders, MessageId, MessageSummary};
 
 use crate::{Result, Store, StoreError, write_tx};
@@ -75,6 +75,28 @@ impl Store {
                 if Some(validity) == dest.uid_validity {
                     add.execute(params![dest.id.0, uid])?;
                 }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The rules are about to move these mails. Should one come back to the Inbox from
+    /// another device, the automatic rules leave it there. Mail without a Message-ID
+    /// cannot be told apart from a new one, and is not remembered.
+    pub fn remember_rule_moves(&self, ids: impl Iterator<Item = MessageId>) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = write_tx(&mut conn)?;
+        {
+            let mut find = tx.prepare(&format!("SELECT {} FROM messages WHERE id = ?1", crate::SUMMARY_COLUMNS))?;
+            let mut owner = tx.prepare("SELECT account_id FROM folders WHERE id = ?1")?;
+            let mut add = tx.prepare("INSERT OR IGNORE INTO rule_moved (account_id, signature) VALUES (?1, ?2)")?;
+            for id in ids {
+                let Some(m) = find.query_row([id.0], crate::summary_row).optional()? else { continue };
+                let Some(header) = m.message_id_header.as_deref().filter(|h| !h.trim().is_empty()) else { continue };
+                let key = signature(Some(header), &m.subject, m.from.as_ref(), Some(&m.to), m.date, m.size);
+                let account: i64 = owner.query_row([m.folder_id.0], |r| r.get(0))?;
+                add.execute(params![account, key])?;
             }
         }
         tx.commit()?;
@@ -188,6 +210,33 @@ pub(super) fn exclude(
         }
     }
     added.retain(|(uid, _)| !returned.contains(uid));
+    Ok(())
+}
+
+/// New rows in the Inbox that a rule moved away before: the automatic rules skip them,
+/// as they do a possible return. The new-mail notice still comes.
+pub(super) fn protect_rule_moved(
+    tx: &Transaction<'_>,
+    folder: FolderId,
+    msgs: &[MessageHeaders],
+    added: &[(u32, MessageId)],
+) -> Result<()> {
+    let account: i64 = tx.query_row("SELECT account_id FROM folders WHERE id = ?1", [folder.0], |r| r.get(0))?;
+    let any = "SELECT EXISTS(SELECT 1 FROM rule_moved WHERE account_id = ?1)";
+    if added.is_empty() || !tx.query_row(any, [account], |r| r.get::<_, bool>(0))? {
+        return Ok(());
+    }
+    let new: HashMap<u32, MessageId> = added.iter().copied().collect();
+    let mut moved = tx.prepare("SELECT 1 FROM rule_moved WHERE account_id = ?1 AND signature = ?2")?;
+    let mut protect = tx.prepare("INSERT OR IGNORE INTO ambiguous_returns (message_id) VALUES (?1)")?;
+    for m in msgs {
+        let Some(id) = new.get(&m.uid) else { continue };
+        let header = m.message_id_header.as_deref();
+        let key = signature(header, &m.subject, m.from.as_ref(), Some(&m.to), m.date, m.size);
+        if moved.exists(params![account, key])? {
+            protect.execute([id.0])?;
+        }
+    }
     Ok(())
 }
 
