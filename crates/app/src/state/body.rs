@@ -182,9 +182,7 @@ impl MailState {
         if ids.is_empty() {
             return Vec::new();
         }
-        for id in ids {
-            self.set_seen_locally(*id, true);
-        }
+        self.set_seen_many(ids, true);
         info!(count = ids.len(), "marked read from a notice");
         vec![Command::SetFlagsMany {
             messages: ids.to_vec(),

@@ -49,10 +49,10 @@ impl MailView {
         let mut texts: Vec<String> = Vec::new();
         if let BodyView::Ready(_, body) = &self.state.body {
             for line in &body.lines {
-                let text: String =
-                    line.spans.iter().filter(|s| s.link.as_deref() == Some(url)).map(|s| s.text.as_str()).collect();
-                if !text.trim().is_empty() && !texts.contains(&text) {
-                    texts.push(text);
+                for (link, text) in safelink::link_runs(&line.spans) {
+                    if link == url && !text.trim().is_empty() && !texts.contains(&text) {
+                        texts.push(text);
+                    }
                 }
             }
         }

@@ -4,7 +4,7 @@ use rustle_domain::TAGS;
 use rustle_engine::{Command, FlagChange};
 use tracing::info;
 
-use super::MailState;
+use super::{MailState, as_set};
 
 impl MailState {
     /// Put tag `ix` on the selected mail, or take it off when all of it has the tag.
@@ -17,7 +17,8 @@ impl MailState {
             return Vec::new();
         }
         let on = !self.selection_all(|m| m.flags.has_tag(ix));
-        for m in self.loaded_mut().filter(|m| ids.contains(&m.id)) {
+        let chosen = as_set(&ids);
+        for m in self.loaded_mut().filter(|m| chosen.contains(&m.id)) {
             m.flags = m.flags.with_tag(ix, on);
         }
         info!(count = ids.len(), tag = ix + 1, on, "tag change requested");

@@ -1,7 +1,9 @@
 //! Regression tests for sending messages and the background outbox.
 
 use super::*;
+use rustle_accounts::CredentialSource;
 use rustle_domain::OutgoingDraft;
+use rustle_engine::MailBackend;
 
 const INVOICE: &[u8] = b"From: billing@example.com\r\nSubject: Invoice\r\nMIME-Version: 1.0\r\n\
     Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n\
@@ -732,4 +734,40 @@ fn servers_that_changed_ask_for_a_new_sign_in() {
     let e = rustle_engine::EngineError::Accounts(rustle_accounts::AccountsError::ServersChanged);
     assert!(e.needs_sign_in());
     assert_eq!(e.to_string(), "The saved servers changed. Please sign in again.");
+}
+
+/// Round 8 (ATONCE-1): a forward could not be sent once the original was archived, here or
+/// on the phone: the send said it "was deleted".
+#[tokio::test]
+async fn a_forward_can_still_be_sent_after_the_original_moved() {
+    for on_the_phone in [false, true] {
+        let s = setup();
+        s.server.add_folder("Archive", Some(FolderRole::Archive));
+        s.server.add_folder("Drafts", Some(FolderRole::Drafts));
+        let uid = s.server.deliver_with_raw("INBOX", "Invoice", "billing@example.com", 100, INVOICE.to_vec());
+        s.sync().await;
+        let (src, pool) = (s.first_inbox_message().id, s.pool());
+        pool.fetch_body(src).await.unwrap();
+        // The forward opens, and the original is archived while it is written.
+        s.store.keep_forward_source(src).unwrap();
+        if on_the_phone {
+            let creds = s.creds.credentials(&s.account).await.unwrap();
+            let mut phone = s.server.connect(&s.account, &creds).await.unwrap();
+            phone.select("INBOX").await.unwrap();
+            phone.move_messages(&[uid], "Archive").await.unwrap();
+            s.sync().await;
+        } else {
+            pool.move_messages(&[src], folder_id(&s, "Archive")).await.unwrap();
+        }
+        assert!(s.store.get_body(src).unwrap().is_none(), "the row is gone, and its body with it");
+
+        let forward = OutgoingDraft { attachments_from: Some(src), ..draft("anna@example.be") };
+        let token = rustle_protocol::smtp::draft_token();
+        pool.save_draft_on_server(s.account.id, forward.clone(), token).await.unwrap();
+        assert_eq!(s.server.uids("Drafts").len(), 1, "on_the_phone={on_the_phone}");
+        pool.send(s.account.id, forward).await.unwrap();
+        let sent = rustle_protocol::mime::all_attachments(&s.server.sent()[0]);
+        assert_eq!(sent, rustle_protocol::mime::all_attachments(INVOICE));
+        assert_eq!(sent[0].filename, "inv.pdf");
+    }
 }

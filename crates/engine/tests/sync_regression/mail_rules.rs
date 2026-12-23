@@ -1,7 +1,10 @@
 //! Mail rules run by the engine on new mail and on command (see `engine/src/rules.rs`).
 
 use super::*;
+use rustle_accounts::CredentialSource;
 use rustle_domain::{FolderId, Rule, RuleAction, RuleField};
+use rustle_engine::MailBackend;
+use rustle_engine::rules::{on_folder, on_new_mail};
 
 pub(crate) fn rule(s: &Setup, field: RuleField, contains: &str, action: RuleAction) {
     s.store
@@ -919,4 +922,39 @@ async fn renumbering_preserves_the_notice_and_rule_exception_for_an_uncertain_re
     assert_eq!(s.server.uids("INBOX"), [fresh + 1]);
     assert_eq!(s.server.uids("Archive"), [1]);
     assert!(s.sync().await.new_mail.is_empty());
+}
+
+/// Round 8: a mail a rule moved, moved back to the Inbox on the phone, counted as new mail
+/// and was moved again. Rules act on new mail.
+#[tokio::test]
+async fn a_mail_moved_back_to_the_inbox_elsewhere_is_left_there_by_the_rules() {
+    let s = setup();
+    s.server.add_folder("Work", None);
+    s.sync().await;
+    let (account, pool) = (s.account.id, s.pool());
+    rule(&s, RuleField::From, "boss@example.org", RuleAction::Move(folder_id(&s, "Work")));
+    s.server.deliver("INBOX", "Plan", "boss@example.org", 1);
+    on_new_mail(&s.store, &pool, account, s.sync().await.new_mail).await;
+    let moved = s.server.uids("Work");
+    assert_eq!(moved.len(), 1);
+
+    let creds = s.creds.credentials(&s.account).await.unwrap();
+    let mut phone = s.server.connect(&s.account, &creds).await.unwrap();
+    phone.select("Work").await.unwrap();
+    phone.move_messages(&moved, "INBOX").await.unwrap();
+    // A rule added since does not make it new mail either.
+    rule(&s, RuleField::Subject, "plan", RuleAction::Flag);
+    s.server.deliver("INBOX", "Budget", "boss@example.org", 2);
+    let arrivals = s.sync().await.new_mail;
+    assert_eq!(arrivals.len(), 2);
+    let (notices, report) = on_new_mail(&s.store, &pool, account, arrivals).await;
+    assert_eq!(report.moved.len(), 1, "only the mail that is new");
+    assert_eq!(notices.iter().map(|n| n.subject.as_str()).collect::<Vec<_>>(), ["Plan"]);
+    let kept = s.first_inbox_message();
+    assert_eq!((kept.subject.as_str(), kept.flags.flagged), ("Plan", false));
+
+    // Asked for by hand, the rules run on it as before.
+    let report = on_folder(&s.store, &pool, s.inbox().id).await.unwrap();
+    assert_eq!(report.moved.len(), 1);
+    assert_eq!(s.server.uids("Work").len(), 2);
 }

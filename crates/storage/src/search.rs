@@ -2,8 +2,15 @@
 //! `has:attachment`, `is:unread`, `is:flagged`, `tag:work`, `after:2026-12-01`,
 //! `before:2026-12-31`, `after:today`, `after:7d`. And where a search looks.
 
+use std::collections::HashSet;
+
 use chrono::{Duration, Local, NaiveDate, TimeZone};
-use rustle_domain::{AccountId, FolderId, TAGS, decode_folder_name};
+use rustle_domain::{
+    AccountId, Address, Flags, FolderId, FolderRole, MessageId, MessageSummary, TAGS, decode_folder_name,
+};
+use tracing::{debug, instrument};
+
+use crate::{Result, Store, StoreError};
 
 /// The order of search results.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -181,7 +188,7 @@ impl crate::Store {
         &self,
         names: &[String],
         args: &mut Vec<rusqlite::types::Value>,
-    ) -> crate::Result<Option<String>> {
+    ) -> Result<Option<String>> {
         if names.is_empty() {
             return Ok(None);
         }
@@ -229,14 +236,15 @@ pub(crate) fn scope_condition(scope: &SearchScope, args: &mut Vec<rusqlite::type
     }
 }
 
-type SearchRow = ((i64, Option<String>), u8, rustle_domain::MessageSummary);
+/// One stored copy that matches: (account, Message-ID), the rank of its folder, the mail.
+type SearchRow = ((i64, Option<String>), u8, MessageSummary);
 
 /// Keep scanning until a full page of distinct messages is available. Preserve the existing
 /// preference for a normal folder over All Mail or Trash when copies appear together.
 pub(super) fn unique_results(
     rows: impl Iterator<Item = rusqlite::Result<SearchRow>>,
     limit: usize,
-) -> crate::Result<Vec<rustle_domain::MessageSummary>> {
+) -> Result<Vec<MessageSummary>> {
     let mut best = std::collections::HashMap::<(i64, String), (usize, u8)>::new();
     let mut kept = Vec::new();
     for (ix, row) in rows.enumerate() {
@@ -265,9 +273,188 @@ pub(super) fn unique_results(
     Ok(kept.into_iter().take(limit).map(|(_, mail)| mail).collect())
 }
 
+/// How many mails of the result list stand above the first of `wanted`. Copies of one
+/// mail count once, as `unique_results` lists them.
+fn rows_above(
+    rows: impl Iterator<Item = rusqlite::Result<SearchRow>>,
+    wanted: &HashSet<MessageId>,
+) -> Result<Option<usize>> {
+    let mut seen = HashSet::new();
+    let mut above = 0;
+    for row in rows {
+        let ((account, mid), _, mail) = row?;
+        if wanted.contains(&mail.id) {
+            return Ok(Some(above));
+        }
+        if mid.filter(|m| !m.trim().is_empty()).is_none_or(|mid| seen.insert((account, mid))) {
+            above += 1;
+        }
+    }
+    Ok(None)
+}
+
 /// The FTS5 query for the words of `input` (filters left out).
 pub fn search_query(input: &str) -> Option<String> {
     SearchQuery::parse(input).filter(|q| !q.too_long).and_then(|q| q.words)
+}
+
+/// `None` when there is nothing to search for.
+fn parsed(query: &str) -> Result<Option<SearchQuery>> {
+    let q = SearchQuery::parse(query);
+    if q.as_ref().is_some_and(|q| q.too_long) {
+        return Err(StoreError::InvalidInput("Use at most 128 search terms."));
+    }
+    Ok(q)
+}
+
+impl Store {
+    /// Search all accounts and folders, newest first. See [`SearchQuery`] for the syntax.
+    pub fn search(&self, query: &str, limit: u32) -> Result<Vec<MessageSummary>> {
+        self.search_in(query, &SearchScope::All, SearchOrder::Newest, limit)
+    }
+
+    /// Search where `scope` says, newest first.
+    #[instrument(skip(self, query), fields(len = query.len()))]
+    pub fn search_in(
+        &self,
+        query: &str,
+        scope: &SearchScope,
+        order: SearchOrder,
+        limit: u32,
+    ) -> Result<Vec<MessageSummary>> {
+        let Some(q) = parsed(query)? else { return Ok(Vec::new()) };
+        let found = self.search_rows(q, scope, order, |rows| unique_results(rows, limit as usize))?;
+        debug!(found = found.len(), "search done");
+        Ok(found)
+    }
+
+    /// The unread mail that [`Store::search_in`] finds for this search, in its order.
+    #[instrument(skip(self, query), fields(len = query.len()))]
+    pub fn search_unread(&self, query: &str, scope: &SearchScope, order: SearchOrder) -> Result<Vec<MessageSummary>> {
+        let Some(mut q) = parsed(query)? else { return Ok(Vec::new()) };
+        // `is:read` results hold no unread mail.
+        if q.unread == Some(false) {
+            return Ok(Vec::new());
+        }
+        q.unread = Some(true);
+        self.search_rows(q, scope, order, |rows| unique_results(rows, usize::MAX))
+    }
+
+    /// How many results of [`Store::search_in`] stand above the first of `wanted`.
+    /// `None` when none of them is a result. Reads only as far as that row.
+    #[instrument(skip(self, query, wanted), fields(len = query.len(), wanted = wanted.len()))]
+    pub fn search_rows_above(
+        &self,
+        query: &str,
+        scope: &SearchScope,
+        order: SearchOrder,
+        wanted: &HashSet<MessageId>,
+    ) -> Result<Option<usize>> {
+        let Some(q) = parsed(query)? else { return Ok(None) };
+        self.search_rows(q, scope, order, |rows| rows_above(rows, wanted))
+    }
+
+    /// Run a search and hand its rows, one per stored copy, to `take`.
+    fn search_rows<T>(
+        &self,
+        q: SearchQuery,
+        scope: &SearchScope,
+        order: SearchOrder,
+        take: impl FnOnce(&mut dyn Iterator<Item = rusqlite::Result<SearchRow>>) -> Result<T>,
+    ) -> Result<T> {
+        // bm25: a lower score is a better match. Columns: subject, sender, recipients, body.
+        let order_sql = match order {
+            SearchOrder::BestMatch if q.words.is_some() => {
+                "bm25(message_search, 4.0, 2.0, 1.0, 1.0), m.date DESC, m.id DESC"
+            }
+            _ => "m.date DESC, m.id DESC",
+        };
+        let mut from = String::from("messages m JOIN folders f ON f.id = m.folder_id");
+        let mut conds = vec!["m.id NOT IN (SELECT message_id FROM hidden_messages)"];
+        let mut args: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(words) = q.words {
+            from = "message_search s JOIN messages m ON m.id = s.rowid JOIN folders f ON f.id = m.folder_id".into();
+            conds.push("message_search MATCH ?");
+            args.push(words.into());
+        }
+        for address in q.correspondents {
+            conds.push(
+                "(rustle_lower(m.from_email) = ? OR EXISTS (
+                    SELECT 1 FROM json_each(CASE WHEN json_valid(m.to_json) THEN
+                        CASE WHEN json_type(m.to_json) = 'array' THEN m.to_json END END) j
+                    WHERE CASE WHEN j.type != 'object' THEN NULL
+                               WHEN json_type(j.value, '$.email') = 'text'
+                               THEN rustle_lower(j.value ->> 'email') END = ?
+                ))",
+            );
+            args.extend([address.clone().into(), address.into()]);
+        }
+        if q.has_attachment {
+            conds.push("m.has_attachments = 1");
+        }
+        match q.unread {
+            Some(true) => conds.push("(m.flags & 1) = 0"),
+            Some(false) => conds.push("(m.flags & 1) = 1"),
+            None => {}
+        }
+        if q.flagged {
+            conds.push("(m.flags & 2) = 2");
+        }
+        if let Some(t) = q.after {
+            conds.push("m.date >= ?");
+            args.push(t.into());
+        }
+        if let Some(t) = q.before {
+            conds.push("m.date < ?");
+            args.push(t.into());
+        }
+        if q.tags != 0 {
+            conds.push("((m.flags >> 8) & ?) = ?");
+            args.extend([i64::from(q.tags).into(), i64::from(q.tags).into()]);
+        }
+        let folders_sql = self.folders_condition(&q.folders, &mut args)?;
+        conds.extend(folders_sql.as_deref());
+        let scope_sql = scope_condition(scope, &mut args);
+        conds.extend(scope_sql.as_deref());
+        let sql = format!(
+            "SELECT m.id, m.uid, m.subject, m.from_name, m.from_email, m.to_json, m.date, m.flags, m.size,
+                    m.message_id_header, m.folder_id, f.account_id, f.role, m.has_attachments, m.thread
+             FROM {from} WHERE {} ORDER BY {order_sql}",
+            conds.join(" AND ")
+        );
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query_map(rusqlite::params_from_iter(args), |r| {
+            let from_email: Option<String> = r.get(4)?;
+            let to_json: String = r.get(5)?;
+            let role: Option<String> = r.get(12)?;
+            let copy_rank = match role.as_deref().and_then(FolderRole::parse) {
+                Some(FolderRole::Trash | FolderRole::Junk) => 2,
+                Some(FolderRole::All) => 1,
+                _ => 0,
+            };
+            let key = (r.get::<_, i64>(11)?, r.get::<_, Option<String>>(9)?);
+            Ok((
+                key,
+                copy_rank,
+                MessageSummary {
+                    id: MessageId(r.get(0)?),
+                    folder_id: FolderId(r.get(10)?),
+                    uid: r.get::<_, i64>(1)? as u32,
+                    subject: r.get(2)?,
+                    from: from_email.map(|email| Address { name: r.get(3).ok().flatten(), email }),
+                    to: serde_json::from_str(&to_json).unwrap_or_default(),
+                    date: r.get(6)?,
+                    flags: Flags::from_bits(r.get(7)?),
+                    size: r.get::<_, i64>(8)? as u32,
+                    message_id_header: r.get(9)?,
+                    has_attachments: r.get(13)?,
+                    thread: r.get(14)?,
+                },
+            ))
+        })?;
+        take(&mut rows)
+    }
 }
 
 #[cfg(test)]

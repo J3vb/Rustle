@@ -77,11 +77,13 @@ pub(super) fn subjects(s: &MailState) -> Vec<(&str, i64)> {
 }
 
 mod all_inboxes;
+mod bulk;
 mod conversations;
 mod filing;
 mod hidden;
 mod moving;
 mod navigation;
+mod next_unread;
 mod paging;
 mod pictures;
 mod reading;

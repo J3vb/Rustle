@@ -2,8 +2,10 @@
 //! user picked. Everything runs in SQL on the folder's rows, so it stays fast in big
 //! folders and needs no search index.
 
+use std::collections::HashSet;
+
 use rusqlite::types::Value;
-use rustle_domain::{FolderId, MessageSummary};
+use rustle_domain::{FolderId, MessageId, MessageSummary};
 
 use crate::{Result, SUMMARY_COLUMNS, Store, summary_row};
 
@@ -198,7 +200,7 @@ impl Store {
     pub fn filtered_message(
         &self,
         folder: FolderId,
-        id: rustle_domain::MessageId,
+        id: MessageId,
         filter: &QuickFilter,
     ) -> Result<Option<MessageSummary>> {
         filter.validate()?;
@@ -262,6 +264,71 @@ impl Store {
         );
         args.push(Value::Integer(limit.into()));
         self.list_rows(&sql, args)
+    }
+
+    /// Every unread mail of these folders that passes `filter`, loaded in a list or not:
+    /// its folder, its number on the server and its id.
+    pub fn unread_filtered(
+        &self,
+        folders: &[FolderId],
+        filter: &QuickFilter,
+    ) -> Result<Vec<(FolderId, u32, MessageId)>> {
+        filter.validate()?;
+        let filter = QuickFilter { unread: true, ..filter.clone() };
+        let conn = self.conn();
+        let mut found = Vec::new();
+        for folder in folders {
+            let mut args = Vec::new();
+            let sql = format!("SELECT uid, id FROM messages{}", folder_where(*folder, &filter, &mut args));
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| {
+                Ok((*folder, r.get::<_, i64>(0)? as u32, MessageId(r.get(1)?)))
+            })?;
+            for row in rows {
+                found.push(row?);
+            }
+        }
+        Ok(found)
+    }
+
+    /// How many rows stand above the first of `wanted` in the list of these folders, with
+    /// this filter and order. `None` when the list holds none of them. Only ids are read,
+    /// and only as far as that row.
+    pub fn rows_above(
+        &self,
+        folders: &[FolderId],
+        filter: &QuickFilter,
+        order: ListOrder,
+        wanted: &HashSet<MessageId>,
+    ) -> Result<Option<usize>> {
+        if folders.is_empty() || wanted.is_empty() {
+            return Ok(None);
+        }
+        filter.validate()?;
+        let mut args = Vec::new();
+        let sql = match folders {
+            [folder] => {
+                format!("SELECT id FROM messages{} ORDER BY {}", folder_where(*folder, filter, &mut args), order.sql())
+            }
+            _ => {
+                let arms: Vec<String> = folders
+                    .iter()
+                    .map(|f| format!("SELECT {SUMMARY_COLUMNS} FROM messages{}", folder_where(*f, filter, &mut args)))
+                    .collect();
+                format!("SELECT id FROM ({}) AS messages ORDER BY {}", arms.join(" UNION ALL "), order.sql())
+            }
+        };
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
+        let mut above = 0;
+        while let Some(row) = rows.next()? {
+            if wanted.contains(&MessageId(row.get(0)?)) {
+                return Ok(Some(above));
+            }
+            above += 1;
+        }
+        Ok(None)
     }
 
     fn list_rows(&self, sql: &str, args: Vec<Value>) -> Result<Vec<MessageSummary>> {

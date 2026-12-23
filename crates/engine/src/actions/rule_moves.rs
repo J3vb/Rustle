@@ -123,6 +123,8 @@ impl MoveGroup {
             return Err(error);
         }
         self.check_open_source(store, None)?;
+        // Moved back to the Inbox later, it is not new mail to the rules.
+        store.remember_rule_moves(self.messages.iter().map(|&(_, id)| id))?;
         // Once dispatch can begin, a lost reply must not cause another copy.
         store.finish_inbox_arrivals(self.messages.iter().map(|&(_, id)| id))?;
         sent.store(true, Ordering::SeqCst);

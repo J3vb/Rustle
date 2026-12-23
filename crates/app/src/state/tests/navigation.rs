@@ -178,3 +178,28 @@ fn out_of_range_selection_is_ignored() {
     s.select_message(99);
     assert_eq!(s.selected_message, None);
 }
+
+/// Round 8 (ATONCE-2): an account removed while it synced ended in "Synced with 4 folder
+/// errors" on the status line. A result can already be on its way when the account goes.
+#[test]
+fn a_sync_result_for_a_removed_account_says_nothing() {
+    let (store, acc, _, _) = store_with_mail();
+    let mut s = MailState::new(store.clone());
+    s.apply_event(&Event::SyncStarted { account: acc });
+    store.delete_account(acc).unwrap();
+    s.apply_event(&Event::AccountRemoved { account: acc });
+    let removed = Status::Ok("Account removed".into());
+    assert_eq!(s.status, removed, "no longer syncing");
+    let report = SyncReport { folder_errors: vec![("Junk".into(), "not found".into())], ..Default::default() };
+    let error = || "not found".to_string();
+    for event in [
+        Event::SyncFinished { account: acc, report },
+        Event::SyncFailed { account: acc, error: error(), needs_sign_in: false },
+        Event::CalendarFailed { account: acc, error: error(), needs_sign_in: false },
+        Event::ContactsFailed { account: acc, error: error(), needs_sign_in: false },
+    ] {
+        s.apply_event(&event);
+        assert_eq!(s.status, removed, "{event:?}");
+    }
+    assert_eq!(s.notices.len(), 0);
+}

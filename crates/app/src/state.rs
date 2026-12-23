@@ -29,6 +29,7 @@ mod search_place;
 mod selection;
 mod snooze;
 mod tags;
+mod unread_below;
 mod unsubscribe;
 
 /// How many messages the list loads at first, and how many more each time the
@@ -245,6 +246,14 @@ pub struct MailState {
     opened: HashSet<i64>,
     /// The older mail of each closed conversation, by the id of the row that stands for it.
     folded: HashMap<MessageId, Vec<MessageSummary>>,
+    /// Tests only: how many mails each read of the list took from the store.
+    #[cfg(test)]
+    list_reads: Vec<usize>,
+}
+
+/// Chosen mail as a set. Asking a list once per mail takes seconds for a very big selection.
+fn as_set(ids: &[MessageId]) -> HashSet<MessageId> {
+    ids.iter().copied().collect()
 }
 
 /// What groups messages into one conversation. Mail without a number is on its own.
@@ -289,7 +298,7 @@ impl MailState {
     /// Another window deleted or moved these: they leave the list as after a delete here.
     /// False when none of them is on the list.
     pub fn removed_elsewhere(&mut self, ids: &[MessageId]) -> bool {
-        let set: HashSet<MessageId> = ids.iter().copied().collect();
+        let set = as_set(ids);
         if !self.loaded().chain(self.reading()).any(|m| set.contains(&m.id)) {
             return false;
         }
@@ -368,6 +377,8 @@ impl MailState {
             conversations: true,
             opened: HashSet::new(),
             folded: HashMap::new(),
+            #[cfg(test)]
+            list_reads: Vec::new(),
         };
         s.reload();
         s

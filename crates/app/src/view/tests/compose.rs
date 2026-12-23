@@ -753,3 +753,36 @@ fn tab_and_escape_right_after_typing_still_meet_the_suggestions(cx: &mut TestApp
     cx.simulate_keystrokes("tab");
     assert_eq!(compose.read_with(cx, |c, cx| c.fields(cx).0), "Anna <anna@example.be>, ");
 }
+
+/// Round 8 (ATONCE-1): the original of an open forward is archived, here or on the phone,
+/// and its row goes. The forward can still be checked and sent; closing it lets go.
+#[gpui::test]
+fn a_forward_keeps_its_original_after_the_row_is_gone(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    let (id, folder, uid) =
+        view.read_with(cx, |v, _| (v.state.messages[0].id, v.state.messages[0].folder_id, v.state.messages[0].uid));
+    let store = view.read_with(cx, |v, _| v.state.store().clone());
+    store.save_body(id, RAW_WITH_ATTACHMENT).unwrap();
+    cx.simulate_keystrokes("down");
+    let fwd = center(cx, "forward");
+    cx.simulate_click(fwd, Modifiers::none());
+    cx.simulate_input("bookkeeper@example.be");
+    store.delete_uids(folder, &[uid]).unwrap();
+    // A forward opened again after that checks the kept copy.
+    view.update(cx, |v, _| v.forward_checks.clear());
+    rec.take();
+    cx.simulate_keystrokes("ctrl-enter");
+    cx.run_until_parked();
+    assert!(rec.take().is_empty(), "waits for the check");
+    cx.simulate_keystrokes("ctrl-enter");
+    assert_eq!(rec.take().len(), 1, "sent");
+
+    let compose = view.read_with(cx, |v, _| v.compose.as_deref().cloned().unwrap());
+    view.update(cx, |v, cx| v.close_compose_of(&compose, cx));
+    // The draft saved as it was sent still holds on to it.
+    for draft in store.list_drafts().unwrap() {
+        assert!(store.has_forward_source(id).unwrap());
+        store.delete_draft(draft.id).unwrap();
+    }
+    assert!(!store.has_forward_source(id).unwrap(), "nothing left once sent or thrown away");
+}

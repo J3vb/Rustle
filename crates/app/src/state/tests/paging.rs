@@ -144,6 +144,18 @@ fn next_unread_loads_the_next_page_before_wrapping() {
     assert_eq!(s.selected().unwrap().uid, 1);
 }
 
+/// SWEEP-1: N with nothing unread read the whole folder on the window thread.
+#[test]
+fn next_unread_with_nothing_unread_does_not_load_the_whole_folder() {
+    let (store, inbox, _) = store_with_many(MESSAGE_PAGE * 3);
+    let read = Flags { seen: true, ..Default::default() };
+    let flags: Vec<_> = (1..=MESSAGE_PAGE * 3).map(|uid| (uid, read)).collect();
+    store.update_flags(inbox, &flags, i64::MAX).unwrap();
+    let mut s = MailState::new(store);
+    assert_eq!(s.select_next_unread(), None);
+    assert_eq!(s.limit, MESSAGE_PAGE);
+}
+
 #[test]
 fn the_open_mail_at_the_extra_row_is_kept() {
     let (store, _, _) = store_with_many(MESSAGE_PAGE + 1);

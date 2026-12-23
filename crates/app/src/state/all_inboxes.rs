@@ -226,7 +226,7 @@ impl MailState {
 
     /// Archive or Spam did nothing because the mail is of several accounts: say so.
     pub(super) fn say_if_mixed(&mut self) {
-        let ids = self.selection();
+        let ids = as_set(&self.selection());
         let first = self.loaded().find(|m| ids.contains(&m.id)).map(|m| m.folder_id);
         let Some(first) = first.and_then(|f| self.folder(f)).map(|f| f.account_id) else {
             return;

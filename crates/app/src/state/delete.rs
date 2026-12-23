@@ -7,7 +7,7 @@ use rustle_domain::{AccountId, FolderId, FolderRole, MessageId};
 use rustle_engine::Command;
 use tracing::info;
 
-use super::{MailState, Status};
+use super::{MailState, Status, as_set};
 
 /// Where a mail kept out of the list for a delete is: its folder and its number on the
 /// server. Not its row number: the store can give that to a new mail once the row is gone.
@@ -30,8 +30,9 @@ impl MailState {
     /// The delete of these was called off: they are back in the list.
     pub fn bring_back(&mut self, ids: &[MessageId]) {
         let in_store = self.held_in_store();
-        let back = self.held.iter().filter(|(place, id)| ids.contains(id) && in_store.contains(place)).count();
-        self.held.retain(|_, id| !ids.contains(id));
+        let chosen = as_set(ids);
+        let back = self.held.iter().filter(|(place, id)| chosen.contains(id) && in_store.contains(place)).count();
+        self.held.retain(|_, id| !chosen.contains(id));
         info!(count = ids.len(), "delete undone");
         self.reload();
         if let Some(ix) = ids.first().and_then(|id| self.messages.iter().position(|m| m.id == *id)) {
@@ -49,7 +50,8 @@ impl MailState {
 
     /// The engine did not take the delete of these: they show again.
     pub fn show_again(&mut self, ids: &[MessageId]) {
-        self.let_go(|_, id| ids.contains(id));
+        let chosen = as_set(ids);
+        self.let_go(|_, id| chosen.contains(id));
     }
 
     /// A move or delete ended. Mail whose delete still `waiting` for an undo stays hidden.
@@ -58,6 +60,7 @@ impl MailState {
     /// forgotten, or a new mail that gets its place would never show.
     pub fn a_delete_ended(&mut self, failed: &[MessageId], waiting: &[MessageId]) {
         let in_store = self.held_in_store();
+        let (failed, waiting) = (as_set(failed), as_set(waiting));
         self.let_go(|place, id| !waiting.contains(id) && (failed.contains(id) || !in_store.contains(place)));
     }
 
@@ -150,8 +153,9 @@ impl MailState {
             return Vec::new();
         }
         // (message, its folder) of everything chosen.
+        let asked = as_set(&ids);
         let chosen: Vec<(MessageId, FolderId)> =
-            self.loaded().filter(|m| ids.contains(&m.id)).map(|m| (m.id, m.folder_id)).collect();
+            self.loaded().filter(|m| asked.contains(&m.id)).map(|m| (m.id, m.folder_id)).collect();
         let permanent: Vec<_> =
             chosen.iter().filter(|(_, folder)| self.deletes_for_good(*folder)).map(|m| m.0).collect();
         let for_good = permanent.len();
@@ -179,7 +183,7 @@ impl MailState {
                 None => per_account.push((account, permanent, vec![*id])),
             }
         }
-        self.taken_seen = self.loaded().filter(|m| ids.contains(&m.id)).map(|m| (m.id, m.flags.seen)).collect();
+        self.taken_seen = self.loaded().filter(|m| asked.contains(&m.id)).map(|m| (m.id, m.flags.seen)).collect();
         self.take_out(&ids);
         info!(count = ids.len(), "delete requested");
         per_account
