@@ -58,7 +58,7 @@ pub fn show_time(t: NaiveTime) -> String {
 }
 
 /// `15/12/2026`, `15-12-2026`, `15.12.2026`, `2026-12-15`, or `15/12` (this
-/// year, from `today`).
+/// year from `today`, or the next when that day is half a year back).
 pub fn parse_date(s: &str, today: NaiveDate) -> Option<NaiveDate> {
     let s = s.trim();
     if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
@@ -67,7 +67,12 @@ pub fn parse_date(s: &str, today: NaiveDate) -> Option<NaiveDate> {
     let parts: Vec<&str> = s.split(['/', '-', '.']).map(str::trim).collect();
     let num = |p: &str| p.parse::<u32>().ok();
     match parts.as_slice() {
-        [d, m] => NaiveDate::from_ymd_opt(today.year(), num(m)?, num(d)?),
+        [d, m] => {
+            let (d, m) = (num(d)?, num(m)?);
+            NaiveDate::from_ymd_opt(today.year(), m, d)
+                .filter(|date| today - *date < Duration::days(183))
+                .or_else(|| NaiveDate::from_ymd_opt(today.year() + 1, m, d))
+        }
         [d, m, y] => {
             let y_num = i32::try_from(num(y)?).ok()?;
             let y = if y.len() <= 2 { 2000 + y_num } else { y_num };
@@ -262,6 +267,21 @@ mod tests {
 
     fn d(y: i32, m: u32, day: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, m, day).unwrap()
+    }
+
+    #[test]
+    fn a_date_without_a_year_is_not_read_a_year_off() {
+        use crate::compose_logic::parse_send_time;
+        let today = d(2026, 12, 23);
+        assert_eq!(parse_date("5/1", today), Some(d(2027, 1, 5)));
+        assert_eq!(parse_date("15/12", today), Some(d(2026, 12, 15)));
+        assert_eq!(parse_date("29/2", d(2027, 3, 1)), Some(d(2028, 2, 29)));
+        let now = chrono_tz::Europe::Brussels.with_ymd_and_hms(2026, 12, 23, 10, 0, 0).unwrap();
+        for slip in ["23/12 09:00", "22/12 14:00", "1/11 08:00"] {
+            let err = parse_send_time(slip, &now).unwrap_err();
+            assert!(err.contains("passed"), "{slip}: {err}");
+        }
+        assert_eq!(parse_send_time("2/1 09:00", &now).unwrap().to_rfc3339(), "2027-01-02T09:00:00+01:00");
     }
 
     #[test]
