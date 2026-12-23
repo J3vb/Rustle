@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use reqwest::{Method, StatusCode, header};
 use rustle_accounts::Credentials;
-use tracing::{debug, instrument};
+use tracing::{debug, instrument, warn};
 use url::Url;
 
 use crate::ProtocolError;
@@ -38,6 +38,9 @@ pub struct DavObject {
     pub etag: String,
     pub ics: Option<String>,
 }
+
+/// Reads one multiget answer: its text, its address and the items asked for.
+type ReadBatch = fn(&str, &Url, &[String]) -> Result<Vec<DavObject>, ProtocolError>;
 
 /// What a refused change means once reading the calendar worked.
 pub const READ_ONLY: &str = "this calendar is read-only: the server does not allow changes";
@@ -322,19 +325,44 @@ impl DavClient {
     /// Download these events (full URLs from `list_events`).
     #[instrument(skip_all, fields(count = urls.len()))]
     pub async fn fetch_events(&self, calendar: &str, urls: &[String]) -> Result<Vec<DavObject>, ProtocolError> {
-        let mut out = Vec::new();
-        for chunk in urls.chunks(MULTIGET_BATCH) {
-            let hrefs: String =
-                chunk.iter().map(|u| format!("<d:href>{}</d:href>", xml_escape(&href_from_url(u)))).collect();
-            let body = format!(
+        let body = |hrefs: &str| {
+            format!(
                 r#"<?xml version="1.0" encoding="utf-8"?>
 <c:calendar-multiget xmlns:d="DAV:" xmlns:c="{CALDAV}">
   <d:prop><d:getetag/><c:calendar-data/></d:prop>
   {hrefs}
 </c:calendar-multiget>"#
-            );
-            let (base, text) = self.request("REPORT", calendar, 1, body).await?;
-            out.extend(fetched_events(&text, &base)?);
+            )
+        };
+        self.multiget(calendar, urls, body, |text, base, _| fetched_events(text, base)).await
+    }
+
+    /// Ask for these items by name, a batch at a time. A batch whose answer is over the
+    /// size limit is asked for again in halves. One item too big by itself is not in the
+    /// result, and the callers treat it like any item that did not come.
+    async fn multiget(
+        &self,
+        collection: &str,
+        urls: &[String],
+        body: fn(&str) -> String,
+        read: ReadBatch,
+    ) -> Result<Vec<DavObject>, ProtocolError> {
+        let mut out = Vec::new();
+        // The next batch is at the end.
+        let mut waiting: Vec<&[String]> = urls.chunks(MULTIGET_BATCH).rev().collect();
+        while let Some(batch) = waiting.pop() {
+            let hrefs: String =
+                batch.iter().map(|u| format!("<d:href>{}</d:href>", xml_escape(&href_from_url(u)))).collect();
+            match self.request("REPORT", collection, 1, body(&hrefs)).await {
+                Ok((base, text)) => out.extend(read(&text, &base, batch)?),
+                Err(e) if !crate::answer::is_too_big(&e) => return Err(e),
+                Err(_) if batch.len() > 1 => {
+                    let (first, second) = batch.split_at(batch.len() / 2);
+                    debug!(count = batch.len(), "answer too big; asking in halves");
+                    waiting.extend([second, first]);
+                }
+                Err(e) => warn!(error = %e, "one item is too big to download; left out"),
+            }
         }
         Ok(out)
     }
@@ -375,21 +403,16 @@ impl DavClient {
     /// Download these cards; the vCard text comes in `DavObject::ics`.
     #[instrument(skip_all, fields(count = urls.len()))]
     pub async fn fetch_cards(&self, book: &str, urls: &[String]) -> Result<Vec<DavObject>, ProtocolError> {
-        let mut out = Vec::new();
-        for chunk in urls.chunks(MULTIGET_BATCH) {
-            let hrefs: String =
-                chunk.iter().map(|u| format!("<d:href>{}</d:href>", xml_escape(&href_from_url(u)))).collect();
-            let body = format!(
+        let body = |hrefs: &str| {
+            format!(
                 r#"<?xml version="1.0" encoding="utf-8"?>
 <card:addressbook-multiget xmlns:d="DAV:" xmlns:card="{CARDDAV}">
   <d:prop><d:getetag/><card:address-data/></d:prop>
   {hrefs}
 </card:addressbook-multiget>"#
-            );
-            let (base, text) = self.request("REPORT", book, 1, body).await?;
-            out.extend(card_objects(&text, &base, chunk)?);
-        }
-        Ok(out)
+            )
+        };
+        self.multiget(book, urls, body, card_objects).await
     }
 }
 

@@ -465,3 +465,20 @@ fn a_status_of_its_own_still_refuses_a_listing() {
         assert!(card_objects(&xml(status), &base(), &urls).is_err(), "{status}");
     }
 }
+
+/// Review 23 Dec 2026 (CAL-4): a batch of 50 big items was over the size limit, every
+/// time. It is asked for in smaller parts, and one item too big by itself is left out.
+#[tokio::test]
+async fn a_batch_that_is_too_big_is_asked_for_in_parts() {
+    let base = serve(|request| {
+        let names = asked(request);
+        // Three at a time are too much, and so is the huge one by itself.
+        (names.len() < 3 && !names.contains(&"/cal/huge")).then(|| items(&names))
+    })
+    .await;
+    let urls: Vec<String> = ["a", "b", "c", "huge", "d", "e"].iter().map(|n| format!("{base}{n}")).collect();
+    for got in [local_client().fetch_events(&base, &urls).await, local_client().fetch_cards(&base, &urls).await] {
+        let names: Vec<String> = got.unwrap().iter().map(|o| last_segment(&o.url)).collect();
+        assert_eq!(names, ["a", "b", "c", "d", "e"]);
+    }
+}
