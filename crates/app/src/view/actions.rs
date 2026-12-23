@@ -4,9 +4,10 @@
 //! stays on one line. When the pane gets narrow the words go first, one group at a
 //! time, and in the end the less used buttons move behind "More".
 
-use gpui::{Context, Pixels, Point, SharedString, TextRun, Window, div, px};
+use gpui::{Context, Hsla, Pixels, Point, SharedString, TextRun, Window, div, px};
 use std::time::Duration;
 
+use super::menu_look::kind_color;
 use super::*;
 
 /// Sizes in pixels at Normal text size.
@@ -53,7 +54,7 @@ pub(super) struct Button {
     pub(super) label: &'static str,
     /// The key that does the same, shown in the tip.
     key: &'static str,
-    /// Drawn in the accent colour: the flag of a flagged mail.
+    /// Drawn in the accent colour: the flag of a flagged mail, and Stop reading.
     pub(super) lit: bool,
     /// Stays in the row when it is folded.
     main: bool,
@@ -72,6 +73,16 @@ impl Button {
     pub(super) fn lit(mut self) -> Self {
         self.lit = true;
         self
+    }
+
+    /// The colour of the icon: the right-click menu's for the same action.
+    pub(super) fn icon_color(&self) -> Hsla {
+        if self.lit { Theme::accent() } else { kind_color(self.icon) }
+    }
+
+    /// Delete has its word in red too, as in the right-click menu.
+    pub(super) fn word_color(&self) -> Hsla {
+        if self.act == Act::Delete { Theme::error() } else { Theme::text() }
     }
 }
 
@@ -199,7 +210,11 @@ impl MailView {
             },
             Button {
                 lit: flagged,
-                ..Button::new(Act::ToggleFlag, "toggle-flag", Icon::Flag, if flagged { "Unflag" } else { "Flag" }, "F")
+                ..if flagged {
+                    Button::new(Act::ToggleFlag, "toggle-flag", Icon::FlagOn, "Unflag", "F")
+                } else {
+                    Button::new(Act::ToggleFlag, "toggle-flag", Icon::Flag, "Flag", "F")
+                }
             },
         ];
         if !several {
@@ -405,13 +420,14 @@ impl MailView {
                         .hover(|s| s.bg(Theme::hover()))
                         .when(b.act == Act::Move && self.move_menu, |d| d.bg(Theme::selected()))
                         .when(b.act == Act::Snooze && self.snooze_menu, |d| d.bg(Theme::selected()))
-                        .child(icon(b.icon, ICON, if b.lit { Theme::accent() } else { Theme::text() }))
+                        .child(icon(b.icon, ICON, b.icon_color()))
                         .when(words, |d| {
                             d.child(
                                 div()
                                     .debug_selector(move || format!("{}-words", b.name))
                                     .flex_none()
                                     .whitespace_nowrap()
+                                    .text_color(b.word_color())
                                     .child(b.label),
                             )
                         })
