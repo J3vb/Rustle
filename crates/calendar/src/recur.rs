@@ -770,7 +770,8 @@ fn expand_selected(
                 let days = shown_end.max(shown_start).min(to).signed_duration_since(shown_start.max(from)).num_days();
                 let days = usize::try_from(days).unwrap_or(0) + 1;
                 let text = eff_ev.uid.len() + eff_ev.summary.len() + eff_ev.location.len() + eff_ev.description.len();
-                if !Round::take(&round.text, (text + size_of::<Occurrence>()).saturating_mul(days)) {
+                let reminding = eff_ev.alarms.len() * size_of::<(NaiveDateTime, Option<DateTime<Utc>>)>();
+                if !Round::take(&round.text, (text + reminding + size_of::<Occurrence>()).saturating_mul(days)) {
                     debug!(shown = out.len(), "too much event text for one calendar view: the rest is left out");
                     truncated = true;
                     break 'events;

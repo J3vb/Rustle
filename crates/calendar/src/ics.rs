@@ -276,6 +276,10 @@ pub fn check_calendar_file(ics: &str) -> FileCheck {
     if readable && all_read { FileCheck::Complete } else { FileCheck::Unreadable }
 }
 
+/// Most reminders kept per event. Every one is compared with the others and worked out
+/// again for every repeat, so a file with a great many froze the window.
+const MAX_ALARMS: usize = 20;
+
 /// Read every VEVENT in an `.ics` text. Broken lines are skipped, not fatal.
 pub fn parse(text: &str) -> Vec<VEvent> {
     parse_events(text, false)
@@ -351,6 +355,7 @@ fn parse_event_lines(lines: Vec<String>, allow_undated: bool) -> Vec<VEvent> {
                 if nested == 0
                     && let (Some(draft), Some(ev)) = (alarm.take(), current.as_mut())
                     && let Some(a) = draft.finish()
+                    && ev.alarms.len() < MAX_ALARMS
                     && !ev.alarms.contains(&a)
                 {
                     ev.alarms.push(a);
