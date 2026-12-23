@@ -150,7 +150,7 @@ pub(crate) fn set(store: &dyn Entries, name: &str, value: &str) -> Result<(), Ac
     }
     tidy(store, name, other, 0);
     tidy(store, name, slot, head.count);
-    debug!(entry = name, parts = head.count, "long secret saved in parts");
+    debug!(parts = head.count, "long secret saved in parts");
     Ok(())
 }
 
