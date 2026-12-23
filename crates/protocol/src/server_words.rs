@@ -5,6 +5,9 @@
 use std::io;
 
 use async_imap::error::{Error as Imap, ParseError};
+use rustle_domain::ServerConfig;
+
+use crate::ProtocolError;
 
 /// What is said instead of the bytes that could not be read.
 const UNREADABLE: &str = "the server sent an answer Rustle cannot read";
@@ -36,6 +39,38 @@ pub(crate) fn imap(e: Imap) -> Imap {
         }),
         other => other,
     }
+}
+
+/// How a refused login starts when the server's own state is the reason: the codes of
+/// RFC 5530, as async-imap writes them after imap-proto (which knows none of these).
+const BUSY_CODES: [&str; 3] = ["info: some(\"[unavailable]", "info: some(\"[limit]", "info: some(\"[inuse]"];
+
+/// The same without a code, in the words of Gmail, Outlook and other large servers.
+const BUSY_WORDS: [&str; 5] = [
+    "too many simultaneous connections",
+    "too many connections",
+    "exceeded command or bandwidth limits",
+    "server busy",
+    "server unavailable",
+];
+
+/// What went wrong at IMAP login. Only a "no" from the server means the password or
+/// token is wrong. A dropped or silent connection is a network problem, and so is a "no"
+/// that says the server cannot take us now: neither is a reason to sign in again.
+pub(crate) fn login(e: Imap, server: &ServerConfig) -> ProtocolError {
+    let (Imap::No(said) | Imap::Bad(said)) = &e else { return e.into() };
+    let said = said.to_ascii_lowercase();
+    if BUSY_CODES.iter().chain(&BUSY_WORDS).any(|sign| said.contains(sign)) {
+        tracing::warn!("the server does not take a login now (busy or too many connections)");
+        // In Rustle's own words: the server's can hold an address.
+        let why = "the server is busy or has too many connections, try again later";
+        return ProtocolError::Connect {
+            host: server.host.clone(),
+            port: server.port,
+            source: io::Error::new(io::ErrorKind::ResourceBusy, why),
+        };
+    }
+    ProtocolError::Auth(e.to_string())
 }
 
 /// The text of an outgoing-server error. lettre quotes a reply line it cannot read
