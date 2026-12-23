@@ -2,8 +2,8 @@
 
 use lettre::Message;
 use lettre::message::{
-    Attachment, Mailbox, Mailboxes, MultiPart, SinglePart,
-    header::{Bcc, Cc, ContentType, To},
+    Attachment, Body, Mailbox, Mailboxes, MultiPart, SinglePart,
+    header::{Bcc, Cc, ContentTransferEncoding, ContentType, To},
 };
 use lettre::transport::smtp::authentication::{Credentials as SmtpCreds, Mechanism};
 use lettre::transport::smtp::client::{AsyncSmtpConnection, TlsParameters};
@@ -298,9 +298,17 @@ fn compose_inner(
             None => MultiPart::mixed().singlepart(text),
         };
         for a in attachments {
-            let ct =
-                ContentType::parse(&a.mime).unwrap_or(ContentType::parse("application/octet-stream").expect("valid"));
-            mixed = mixed.singlepart(Attachment::new(a.filename.clone()).body(a.data.clone(), ct));
+            let body = Body::new(a.data.clone());
+            // A mail inside a mail may not be encoded (RFC 2046). One that lettre has to
+            // encode (accents, very long lines) goes as a plain file, with the same name.
+            let encoded = body.encoding() != ContentTransferEncoding::SevenBit;
+            let mime = if encoded && a.mime.to_ascii_lowercase().starts_with("message/") {
+                "application/octet-stream"
+            } else {
+                &a.mime
+            };
+            let ct = ContentType::parse(mime).unwrap_or(ContentType::parse("application/octet-stream").expect("valid"));
+            mixed = mixed.singlepart(Attachment::new(a.filename.clone()).body(body, ct));
         }
         b.multipart(mixed)
     };
@@ -701,6 +709,34 @@ mod tests {
         assert_eq!(back.len(), 1);
         assert_eq!(back[0].filename, "factuur.pdf");
         assert_eq!(back[0].data, b"%PDF-1.4");
+    }
+
+    /// Review 23 Dec 2026: a forwarded mail file with accents or a very long line went out
+    /// base64, which the mail standard forbids for `message/rfc822`; some programs cannot read it.
+    #[test]
+    fn a_mail_inside_a_mail_is_never_encoded() {
+        let eml = |name: &str, data: Vec<u8>| OutgoingAttachment {
+            filename: name.into(),
+            mime: "message/rfc822".into(),
+            data,
+        };
+        let plain = b"Subject: hi\r\n\r\nHello".to_vec();
+        let accents = "Subject: hi\r\n\r\nCaf\u{e9}".as_bytes().to_vec();
+        let long = format!("Subject: hi\r\n\r\n{}", "a".repeat(2000)).into_bytes();
+        let files = [eml("plain.eml", plain), eml("accents.eml", accents), eml("long.eml", long)];
+        let raw = compose("", "me@example.com", &draft(), &files).unwrap().message.formatted();
+        let back = crate::mime::all_attachments(&raw);
+        assert_eq!(
+            back.iter().map(|a| (a.filename.as_str(), a.mime.as_str())).collect::<Vec<_>>(),
+            [
+                ("plain.eml", "message/rfc822"),
+                ("accents.eml", "application/octet-stream"),
+                ("long.eml", "application/octet-stream"),
+            ]
+        );
+        for (got, sent) in back.iter().zip(&files) {
+            assert_eq!(got.data, sent.data, "{}", got.filename);
+        }
     }
 
     /// Review: "Rich text compose". A mail with formatting holds the text twice.
