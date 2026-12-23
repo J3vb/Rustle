@@ -6,6 +6,24 @@ use gpui::{Div, Hsla, div, px};
 use super::menu::MenuItem;
 use super::*;
 
+/// The colour of a mail action, the same in the right-click menu and on the buttons
+/// above a mail. They are the colours of the folder list.
+pub(super) fn kind_color(icon: Icon) -> Hsla {
+    match icon {
+        Icon::Reply | Icon::ReplyAll | Icon::Forward => Icon::Inbox.folder_color(),
+        Icon::Download => Icon::Sent.folder_color(),
+        Icon::MailOpen | Icon::MailUnread | Icon::Clock => Icon::Drafts.folder_color(),
+        Icon::Flag | Icon::FlagOn | Icon::Spam | Icon::NotSpam => Icon::Spam.folder_color(),
+        Icon::Archive => Icon::Archive.folder_color(),
+        Icon::MoveTo => Icon::Folder.folder_color(),
+        Icon::Trash => Theme::error(),
+        Icon::Copy | Icon::Printer | Icon::Speaker | Icon::StopReading | Icon::PopOut | Icon::Code => {
+            Icon::Trash.folder_color()
+        }
+        _ => Theme::text(),
+    }
+}
+
 pub(super) struct Look {
     pub(super) group: u8,
     pub(super) icon: Option<(Icon, Hsla)>,
@@ -17,34 +35,31 @@ pub(super) struct Look {
 impl Look {
     /// `text` is the line's own words: some icons follow them (Spam or Not spam).
     pub(super) fn of(item: MenuItem, text: &str) -> Self {
-        // The colours of the folder list, so one kind has one colour everywhere.
         let blue = Icon::Inbox.folder_color();
-        let green = Icon::Sent.folder_color();
         let purple = Icon::Drafts.folder_color();
-        let orange = Icon::Spam.folder_color();
-        let gold = Icon::Archive.folder_color();
         let tan = Icon::Folder.folder_color();
         let grey = Icon::Trash.folder_color();
         let red = Theme::error();
+        let act = |icon| Some((icon, kind_color(icon)));
         let (group, icon, key) = match item {
-            MenuItem::Reply => (0, Some((Icon::Reply, blue)), "Ctrl R"),
-            MenuItem::ReplyAll => (0, Some((Icon::ReplyAll, blue)), "Ctrl Shift R"),
-            MenuItem::Forward => (0, Some((Icon::Forward, blue)), "Ctrl F"),
-            MenuItem::ToggleRead if text == "Mark unread" => (1, Some((Icon::MailUnread, purple)), "U"),
-            MenuItem::ToggleRead => (1, Some((Icon::MailOpen, purple)), "U"),
-            MenuItem::ToggleFlag => (1, Some((Icon::Flag, orange)), "F"),
-            MenuItem::Snooze => (1, Some((Icon::Clock, purple)), "B"),
-            MenuItem::Archive => (2, Some((Icon::Archive, gold)), "A"),
-            MenuItem::Spam if text == "Not spam" => (2, Some((Icon::NotSpam, orange)), ""),
-            MenuItem::Spam => (2, Some((Icon::Spam, orange)), ""),
-            MenuItem::Move => (2, Some((Icon::MoveTo, tan)), "M"),
-            MenuItem::Delete => (2, Some((Icon::Trash, red)), "Del"),
-            MenuItem::SaveEml => (3, Some((Icon::Download, green)), ""),
-            MenuItem::Print => (3, Some((Icon::Printer, grey)), ""),
-            MenuItem::CopyText => (3, Some((Icon::Copy, grey)), "Ctrl C"),
-            MenuItem::OpenWindow => (3, Some((Icon::PopOut, grey)), ""),
-            MenuItem::ReadAloud => (3, Some((Icon::Speaker, grey)), "Ctrl Shift U"),
-            MenuItem::ViewSource => (3, Some((Icon::Code, grey)), "Ctrl U"),
+            MenuItem::Reply => (0, act(Icon::Reply), "Ctrl R"),
+            MenuItem::ReplyAll => (0, act(Icon::ReplyAll), "Ctrl Shift R"),
+            MenuItem::Forward => (0, act(Icon::Forward), "Ctrl F"),
+            MenuItem::ToggleRead if text == "Mark unread" => (1, act(Icon::MailUnread), "U"),
+            MenuItem::ToggleRead => (1, act(Icon::MailOpen), "U"),
+            MenuItem::ToggleFlag => (1, act(Icon::Flag), "F"),
+            MenuItem::Snooze => (1, act(Icon::Clock), "B"),
+            MenuItem::Archive => (2, act(Icon::Archive), "A"),
+            MenuItem::Spam if text == "Not spam" => (2, act(Icon::NotSpam), ""),
+            MenuItem::Spam => (2, act(Icon::Spam), ""),
+            MenuItem::Move => (2, act(Icon::MoveTo), "M"),
+            MenuItem::Delete => (2, act(Icon::Trash), "Del"),
+            MenuItem::SaveEml => (3, act(Icon::Download), ""),
+            MenuItem::Print => (3, act(Icon::Printer), ""),
+            MenuItem::CopyText => (3, act(Icon::Copy), "Ctrl C"),
+            MenuItem::OpenWindow => (3, act(Icon::PopOut), ""),
+            MenuItem::ReadAloud => (3, act(Icon::Speaker), "Ctrl Shift U"),
+            MenuItem::ViewSource => (3, act(Icon::Code), "Ctrl U"),
             MenuItem::Rules(_, Some(_)) => (3, Some((Icon::Rule, grey)), ""),
             MenuItem::MarkFolderRead(_) => (0, Some((Icon::MailOpen, purple)), ""),
             MenuItem::NewFolder(_, Some(_)) => (1, Some((Icon::Plus, tan)), ""),

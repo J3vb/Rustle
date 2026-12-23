@@ -199,6 +199,7 @@ fn the_buttons_do_what_they_did_before(cx: &mut TestAppContext) {
     let groups = view.read_with(cx, |v, _| v.action_groups());
     let flag = groups.iter().flat_map(|g| &g.buttons).find(|b| b.name == "toggle-flag").unwrap();
     assert_eq!((flag.label, flag.lit), ("Unflag", true), "a flagged mail has a lit flag");
+    assert_eq!(flag.icon, crate::icons::Icon::FlagOn, "and it is filled");
 
     click(cx, "move");
     assert!(view.read_with(cx, |v, _| v.move_menu));
@@ -208,6 +209,25 @@ fn the_buttons_do_what_they_did_before(cx: &mut TestAppContext) {
     view.read_with(cx, |v, _| v.state.store().save_body(id, RAW_WITH_ATTACHMENT).unwrap());
     click(cx, "forward");
     assert!(view.read_with(cx, |v, _| v.compose.is_some()), "Forward opens the writing window");
+}
+
+#[gpui::test]
+fn the_buttons_have_the_colours_of_the_right_click_menu(cx: &mut TestAppContext) {
+    let (view, _rec, cx) = open_at(cx, WIDE as f32);
+    let groups = view.read_with(cx, |v, _| v.action_groups());
+    let buttons: Vec<_> = groups.iter().flat_map(|g| &g.buttons).collect();
+    let menu = view.read_with(cx, |v, _| v.menu_items(MenuAbout::Messages));
+    let mut compared = 0;
+    for (item, _, text) in menu {
+        let look = crate::view::menu_look::Look::of(item, text);
+        let Some((icon, colour)) = look.icon else { continue };
+        let Some(button) = buttons.iter().find(|b| b.icon == icon) else { continue };
+        assert_eq!(button.icon_color(), colour, "{}", button.name);
+        assert_eq!(button.word_color() == Theme::error(), look.danger, "{}", button.name);
+        compared += 1;
+    }
+    assert!(compared >= 9, "only {compared} buttons were found in the menu");
+    assert!(buttons.iter().all(|b| b.icon_color() != Theme::text()), "every button has a colour");
 }
 
 #[gpui::test]
