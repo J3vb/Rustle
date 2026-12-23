@@ -34,6 +34,10 @@ pub(crate) fn known_zone(tzid: &str) -> Option<Tz> {
 const MAX_DESCRIBED: usize = 16;
 /// Most `STANDARD` and `DAYLIGHT` parts read in one `VTIMEZONE`, and most dates in one.
 const MAX_PARTS: usize = 64;
+/// Longest rule read in a part. A real one is under 100 letters.
+const MAX_RULE: usize = 256;
+/// Most changes of the clock in one year that are compared. A real clock has up to four.
+const MAX_YEAR_CHANGES: usize = 16;
 /// A year that stands for "now" when the block itself does not say. Fixed, so that the
 /// same file always gives the same zone.
 const PRESENT: i32 = 2026;
@@ -131,7 +135,8 @@ fn described(lines: &[String], wanted: &HashSet<String>) -> HashMap<String, Tz> 
                     "DTSTART" => part.start = plain_date_time(value),
                     "TZOFFSETFROM" => part.from = offset_seconds(value),
                     "TZOFFSETTO" => part.to = offset_seconds(value),
-                    "RRULE" => part.rule = Some(value.to_ascii_uppercase()),
+                    // A longer one is padding: the part then counts from its start only.
+                    "RRULE" if value.len() <= MAX_RULE => part.rule = Some(value.to_ascii_uppercase()),
                     "RDATE" => {
                         let room = MAX_PARTS.saturating_sub(part.more.len());
                         part.more.extend(value.split(',').filter_map(plain_date_time).take(room));
@@ -179,15 +184,16 @@ fn same_clock(parts: &[Part]) -> Option<Tz> {
     // every change of the clock in that year.
     let noon = |month| NaiveDate::from_ymd_opt(year, month, 15).and_then(|d| d.and_hms_opt(12, 0, 0));
     let mut moments = vec![noon(1)?, noon(7)?];
-    for p in &usable {
-        for at in changes(p, year).into_iter().filter(|at| at.year() == year) {
-            let utc = at.checked_sub_signed(Duration::seconds(i64::from(p.from.or(p.to)?)))?;
-            moments.push(utc.checked_sub_signed(Duration::minutes(30))?);
-            moments.push(utc.checked_add_signed(Duration::minutes(30))?);
-        }
+    // Worked out once: a file can ask for thousands of moments.
+    let table = change_table(&usable, year);
+    for change in table.iter().filter(|c| c.in_year).take(MAX_YEAR_CHANGES) {
+        moments.push(change.utc.checked_sub_signed(Duration::minutes(30))?);
+        moments.push(change.utc.checked_add_signed(Duration::minutes(30))?);
     }
+    // Before the first change the clock was what that change moved away from.
+    let before = usable.iter().min_by_key(|p| p.start).and_then(|p| p.from);
     let wanted: Vec<(NaiveDateTime, i32)> =
-        moments.iter().map(|&at| Some((at, offset_at(&usable, at)?))).collect::<Option<_>>()?;
+        moments.iter().map(|&at| Some((at, offset_at(&table, before, at)?))).collect::<Option<_>>()?;
     let mut best: Option<(usize, Tz)> = None;
     for (_, iana) in windows::WINDOWS_ZONES {
         let Ok(zone) = iana.parse::<Tz>() else { continue };
@@ -219,23 +225,36 @@ fn fixed_zone(offset: i32) -> Option<Tz> {
         .find(|z| [at, summer].iter().all(|t| z.offset_from_utc_datetime(t).fix().local_minus_utc() == offset))
 }
 
-/// The offset the parts give at a moment in UTC.
-fn offset_at(parts: &[&Part], at: NaiveDateTime) -> Option<i32> {
-    let mut last: Option<(NaiveDateTime, i32)> = None;
+/// One change of the clock: from `utc` on it is `offset` seconds ahead.
+struct Change {
+    utc: NaiveDateTime,
+    offset: i32,
+    /// Whether it falls in the year that is compared, on the local clock.
+    in_year: bool,
+}
+
+/// Every change these parts make around `year`, in the order of time. Where two parts
+/// change at the same moment, the first one in the file counts.
+fn change_table(parts: &[&Part], year: i32) -> Vec<Change> {
+    let mut table = Vec::new();
     for p in parts {
-        let from = Duration::seconds(i64::from(p.from.or(p.to)?));
-        for change in changes(p, at.year()) {
-            let Some(utc) = change.checked_sub_signed(from) else { continue };
-            if utc <= at && last.is_none_or(|(top, _)| utc > top) {
-                last = Some((utc, p.to?));
-            }
-        }
+        let Some((from, offset)) = p.from.or(p.to).zip(p.to) else { continue };
+        let from = Duration::seconds(i64::from(from));
+        table.extend(
+            changes(p, year).into_iter().filter_map(|at| {
+                Some(Change { utc: at.checked_sub_signed(from)?, offset, in_year: at.year() == year })
+            }),
+        );
     }
-    match last {
-        Some((_, offset)) => Some(offset),
-        // Before the first change the clock was what that change moved away from.
-        None => parts.iter().min_by_key(|p| p.start).and_then(|p| p.from),
-    }
+    table.sort_by_key(|c| c.utc);
+    table.dedup_by_key(|c| c.utc);
+    table
+}
+
+/// The offset at a moment in UTC.
+fn offset_at(table: &[Change], before: Option<i32>, at: NaiveDateTime) -> Option<i32> {
+    let past = table.partition_point(|c| c.utc <= at);
+    past.checked_sub(1).and_then(|i| table.get(i)).map(|c| c.offset).or(before)
 }
 
 /// The local moments this part starts, up to and around `year`.
@@ -252,7 +271,8 @@ fn changes(p: &Part, year: i32) -> Vec<NaiveDateTime> {
     let month = value("BYMONTH").and_then(|m| m.parse().ok()).unwrap_or(start.month());
     // A rule that ended still says what the clock was left at: look at its last years too.
     let end = until.map_or(year, |u| u.year().min(year));
-    [end - 1, end, year - 1, year]
+    // The year after: a moment just past New Year in UTC can follow a change of that year.
+    [end - 1, end, year - 1, year, year + 1]
         .into_iter()
         .filter_map(|y| Some(day_in(y, month, value("BYDAY"), value("BYMONTHDAY"), start)?.and_time(start.time())))
         .filter(|at| *at >= start && until.is_none_or(|u| at.date() <= u))
