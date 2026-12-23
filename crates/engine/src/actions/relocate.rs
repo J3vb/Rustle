@@ -71,7 +71,6 @@ impl SessionPool {
     /// Keep the source rows and their identities until the server confirms the change.
     /// The window hides a pending delete immediately.
     async fn relocate(&self, ids: &[MessageId], account: AccountId, target: Target) -> Result<AccountId, EngineError> {
-        self.wait_for_flags(account).await;
         let mut groups: Vec<MoveGroup> = Vec::new();
         for id in ids {
             let loc = self.store.message_location(*id)?;
@@ -86,6 +85,10 @@ impl SessionPool {
         }
         let span = info_span!("relocate", %account, count = ids.len());
         async {
+            // Claim the mail before any waiting: an "Empty" meanwhile must leave it alone.
+            // A mail another move or delete already holds is left to that one. Sending a
+            // second command for it could leave two copies on a server without MOVE.
+            let mut claimed = Vec::with_capacity(groups.len());
             for mut group in groups {
                 let loc = &group.source;
                 if matches!(&target, Target::Folder(f) if f.path == loc.folder_path) {
@@ -94,9 +97,14 @@ impl SessionPool {
                 group.messages.sort_unstable_by_key(|m| m.0);
                 group.messages.dedup_by_key(|m| m.0);
                 let uids: Vec<_> = group.messages.iter().map(|m| m.0).collect();
-                let _leaving = self.leaving.start_in(loc.folder, loc.uid_validity, &uids);
-                // A mail another move or delete already holds is left to that one. Sending a
-                // second command for it could leave two copies on a server without MOVE.
+                let (claim, uids) = self.leaving.claim(loc.folder, loc.uid_validity, &uids);
+                claimed.push((group, claim, uids));
+            }
+            self.wait_for_flags(account).await;
+            for (mut group, _claim, uids) in claimed {
+                // The folder may have been renamed while this waited.
+                group.source.folder_path = self.store.folder(group.source.folder)?.path;
+                let loc = &group.source;
                 let (_hidden, uids) = self.store.hide_for_move(loc.folder, loc.uid_validity, &uids)?;
                 group.messages.retain(|m| uids.binary_search(&m.0).is_ok());
                 if uids.is_empty() {
