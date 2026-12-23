@@ -28,6 +28,10 @@ pub struct RemoteCalendar {
     pub color: Option<String>,
     /// Changes whenever anything in the calendar changes, when the server supports it.
     pub ctag: Option<String>,
+    /// `false` when the server says the user cannot change it. CalDAV is not asked.
+    pub can_edit: bool,
+    /// The server's default calendar for new events. CalDAV is not asked.
+    pub is_default: bool,
 }
 
 /// One event file on the server.
@@ -532,6 +536,8 @@ fn calendar_list(xml: &str, base: &Url) -> Result<Vec<RemoteCalendar>, ProtocolE
             url: r.url,
             color: r.color,
             ctag: r.ctag,
+            can_edit: true,
+            is_default: false,
         })
         .collect())
 }

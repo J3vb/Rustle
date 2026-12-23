@@ -104,6 +104,8 @@ struct State {
     no_modseq: bool,
     /// Like Exchange: a keyword is taken (OK) and not kept. Counts the ones sent anyway.
     no_keywords: bool,
+    /// What the search for colour tags answers instead of the mail it finds.
+    tag_search_fails: Option<fn() -> EngineError>,
     keyword_stores: u32,
     /// One change counter for the whole account, like Gmail: a change in any folder moves it for all.
     account_wide_modseq: bool,
@@ -164,6 +166,8 @@ struct FakeCalendar {
     ctag: u32,
     /// file URL → (etag, ics)
     events: BTreeMap<String, (String, String)>,
+    read_only: bool,
+    is_default: bool,
 }
 
 #[derive(Debug, Default)]

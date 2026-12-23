@@ -209,3 +209,63 @@ async fn wild1_a_tag_kept_here_is_there_after_a_restart() {
     s.sync_with(&a_later_full_look()).await;
     assert_eq!(tags_in(&s, "INBOX"), 1 << 4);
 }
+
+/// A server without a change counter and an Inbox too big to read all flags at once.
+/// The mail with the lowest UID, returned, is tagged Work here.
+async fn big_folder_with_a_tag_here(s: &Setup) -> u32 {
+    s.server.without_modseq(true);
+    for n in 0..501 {
+        s.server.deliver("INBOX", &format!("m{n}"), "a@example.com", 100 + n);
+    }
+    let tagged = s.server.uids("INBOX")[0];
+    s.server.set_flags("INBOX", tagged, Flags::default().with_tag(1, true));
+    s.sync().await;
+    tagged
+}
+
+fn tags_of(s: &Setup, uid: u32) -> u16 {
+    s.store.list_messages(s.inbox().id, 1000, 0).unwrap().iter().find(|m| m.uid == uid).unwrap().flags.tags
+}
+
+fn exchange_bad() -> rustle_engine::EngineError {
+    rustle_engine::EngineError::NotUnderstood("BAD Command Argument Error. 11".into())
+}
+
+fn a_plain_no() -> rustle_engine::EngineError {
+    rustle_engine::EngineError::Server("NO SEARCH failed".into())
+}
+
+/// SERVERS-1: Exchange says BAD to the search for colour tags, and that failed the whole
+/// Inbox at every sync. A refused search means nothing was found, no more than that.
+#[tokio::test]
+async fn servers1_a_refused_tag_search_does_not_fail_the_folder() {
+    for refusal in [exchange_bad as fn() -> rustle_engine::EngineError, a_plain_no] {
+        let s = setup();
+        let tagged = big_folder_with_a_tag_here(&s).await;
+        s.server.fail_tag_search(Some(refusal));
+        let other = s.server.uids("INBOX")[1];
+        s.server.set_flags("INBOX", other, Flags { flagged: true, ..Default::default() });
+        for _ in 0..2 {
+            let report = s.sync().await;
+            assert_eq!(report.folder_errors, Vec::<(String, String)>::new(), "{}", refusal());
+        }
+        assert_eq!(tags_of(&s, tagged), 1 << 1, "the tag on the server is not wiped");
+        let flagged = s.store.list_messages(s.inbox().id, 1000, 0).unwrap().iter().any(|m| m.flags.flagged);
+        assert!(flagged, "the rest of the sync still happens");
+
+        // The mail tagged here is still read: its tag taken off elsewhere goes.
+        s.server.set_flags("INBOX", tagged, Flags::default());
+        s.sync().await;
+        assert_eq!(tags_of(&s, tagged), 0);
+    }
+}
+
+/// SERVERS-1: a connection that drops during that search is still an error.
+#[tokio::test]
+async fn servers1_a_lost_connection_during_the_tag_search_is_still_an_error() {
+    let s = setup();
+    big_folder_with_a_tag_here(&s).await;
+    s.server.fail_tag_search(Some(|| rustle_engine::EngineError::Lost("connection closed by server".into())));
+    let report = s.sync().await;
+    assert!(report.folder_errors.iter().any(|(path, _)| path == "INBOX"), "the lost connection is reported");
+}

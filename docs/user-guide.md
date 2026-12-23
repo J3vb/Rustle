@@ -18,7 +18,7 @@ In the window: click folders and messages, drag the thin lines between panes to 
 |---|---|
 | ↑ / ↓ (or k / j) | previous / next message |
 | N | next unread message (from the top again after the last one) |
-| ? (or F1) | show all keys; Esc closes the list |
+| ? (or F1) | show the keys for the mail screen; Esc closes the list |
 | Home / End | first / last message |
 | Ctrl+click, Shift+click | select several messages: Ctrl adds or removes one, Shift selects a range |
 | Shift+↑ / Shift+↓ | grow or shrink the selection |
@@ -130,11 +130,11 @@ Rustle retries a timeout during sign-in. If the connection breaks during deliver
 
 **Undo send**: after **Send** a bar at the bottom says *Sending in a moment…* with an **Undo** button. For 10 seconds you can take the message back; it opens again in the compose screen. Settings, **Undo send**, sets the time (5 to 30 seconds) or turns it off.
 
-**Send later**: next to **Send**, pick *In 1 hour*, *Tomorrow 08:00* or *Monday 08:00*, or type a time (`2026-12-24 08:30`, `24/12 8:30`, or just `14:00`) and press Enter. A day without a year that has just passed is refused; one long past (`2/1` typed in December) means next year. The message waits in the Outbox, which says when it goes ("Sends Mon 21 Dec 08:00"). **Send now** sends it at once, **Change** takes it back as a draft. Rustle has to be running at that time; if it isn't, the message goes out the next time you start it.
+**Send later**: next to **Send**, pick *In 1 hour*, *Tomorrow 08:00* or *Monday 08:00*, or type a time (`2026-12-24 08:30`, `24/12/26 8:30`, `24/12 8:30`, or just `14:00`) and press Enter. A day without a year that has just passed is refused; one long past (`2/1` typed in December) means next year. The message waits in the Outbox, which says when it goes ("Sends Mon 21 Dec 08:00"). **Send now** sends it at once, **Change** takes it back as a draft. Rustle has to be running at that time; if it isn't, the message goes out the next time you start it.
 
 ## Calendar
 
-**Month** and **Week** at the top (or the keys M and W) switch the view; Rustle remembers your choice. The week view shows Monday to Sunday with the hours down the side, opens on 07:00, and puts all-day events in a row above the hours. Events at the same time stand side by side. A red line marks now. Click a day's name to see its events on the right, click an event to open it, double-click an empty hour to make a new event there. ← → move a day, PageUp / PageDown go back or on (a month in the month view, a week in the week view), T goes to today, N makes a new event. In the month view a click on a grey day of the month before or after selects that day and shows its events; the month stays where it is until you use the arrows. Week numbers stand in front of each week in the month view and in the title of the week view (counted the European way: weeks start on Monday, week 1 holds the first Thursday of the year). Settings has a switch to hide them.
+**Month** and **Week** at the top (or the keys M and W) switch the view; Rustle remembers your choice. The week view shows Monday to Sunday with the hours down the side, opens on 07:00, and puts all-day events in a row above the hours. Events at the same time stand side by side. A red line marks now. Click a day's name to see its events on the right, click an event to open it, double-click an empty hour to make a new event there. ← → move a day, PageUp / PageDown go back or on (a month in the month view, a week in the week view), T goes to today, N makes a new event. A new event starts in your default calendar (Outlook says which one that is), never in one you cannot change, such as holidays or birthdays. In the month view a click on a grey day of the month before or after selects that day and shows its events; the month stays where it is until you use the arrows. Week numbers stand in front of each week in the month view and in the title of the week view (counted the European way: weeks start on Monday, week 1 holds the first Thursday of the year). Settings has a switch to hide them.
 
 **Today's agenda**: under the folder list on the mail screen, **TODAY** lists today's events from the calendars you show (all-day ones first, finished ones dimmed, six at most and then "+N more"). A click opens that day in the calendar. Settings → Calendar → **Today's agenda** hides it.
 
@@ -151,6 +151,8 @@ Under the calendars on the Calendar screen is a short task list. Type a task in 
 ## Reminders
 
 An event that has a reminder (set in Google Calendar, Outlook, your phone or any CalDAV program) shows a Windows notification and a line at the top of the Rustle window, at the moment the event asks for, for example 15 minutes before. **Snooze 10 min** hides it for ten minutes, **Dismiss** takes it away for good, **Show in calendar** opens that day. A click on the notification opens the day too; its buttons snooze or dismiss without opening Rustle. A reminder you did not dismiss leaves by itself when the event is over. Rustle must be running to remind you. Settings has a switch to turn reminders off. When you make or change an event, the **Reminder** row sets it: none, at the start, 5, 15 or 30 minutes, 1 hour or 1 day before. A new event starts with none.
+
+**Dates of an event** are typed as day/month/year (`15/12/2026`, `15-12-26`, or year first with four digits, `2026-12-15`). Without a year, a day more than 60 days past means next year. An end date without a year is read from the start date, so `30/12` to `2/1` works.
 
 ## Invitations
 
@@ -183,7 +185,7 @@ Every folder has an icon in the colour of its kind (Inbox blue, Drafts purple, S
 
 Your own order: drag a folder onto a folder next to it and it takes that place (an orange line shows where it lands). Or right-click a folder and pick **Move up** or **Move down**. Subfolders move along with their folder. A folder can only change places with the folders next to it, not go into another folder. The order is Rustle's own: nothing changes on the mail server or in other mail programs. A folder made later comes after the ones you ordered. Settings, **Folder order**, brings the standard order back.
 
-Accounts work the same way: drag an account's name onto another account, or right-click it and pick **Move up** or **Move down**. Its folders come along and it keeps its colour. Rustle opens on the Inbox of the account on top. An account added later comes last. Settings, **Account order**, brings back the order you added them in.
+Accounts work the same way: drag an account's name onto another account, or right-click it and pick **Move up** or **Move down**. Its folders come along and it keeps its colour. Rustle opens where you left off, or on the Inbox of the account on top when that folder is gone. An account added later comes last. Settings, **Account order**, brings back the order you added them in.
 
 New folders are made on the mail server, so your other mail programs and your phone see them too. Renaming keeps the mail and the folders inside it. Deleting a folder asks first; the mail in it goes to Trash (or is deleted for good when the account has no Trash). Inbox, Sent, Drafts, Trash, Junk and Archive belong to the mail account and cannot be renamed or deleted here. A folder that still has folders inside it cannot be deleted.
 
@@ -301,7 +303,7 @@ A click on the flag, the dot or the Junk mark is for that row only: it does not 
 
 Every row is one line high. A subject or a name that is too long is cut with "…"; make the list or the column wider to read more. The subject above an open mail is one line too: click it to read it whole, click again to fold it.
 
-**Sorting.** Click the name of a column to sort the folder on it; click again to turn the order around. An arrow behind the name (↑ or ↓) shows the column and the direction; a column with a picture for a name lights up instead. The first click shows what matters first: the newest mail for Date, flagged mail for the flag, mail with files for the paperclip, unread mail for the dot, A to Z for the names and the subject, small to big for Size. Junk has nothing to sort on. Rustle remembers the order. Conversations are grouped only when the list is sorted newest first; search results always come newest first. **All inboxes** uses the same order as the folders.
+**Sorting.** Click the name of a column to sort the folder on it; click again to turn the order around. An arrow behind the name (↑ or ↓) shows the column and the direction; a column with a picture for a name lights up instead. The first click shows what matters first: the newest mail for Date, flagged mail for the flag, mail with files for the paperclip, unread mail for the dot, A to Z for the names and the subject, small to big for Size. Junk has nothing to sort on. Rustle remembers the order. Conversations are grouped only when the list is sorted newest first; search results come newest first unless you pick **Best match**. **All inboxes** uses the same order as the folders.
 
 Drag the line behind **From**, **To** or **Correspondents** to make that column wider or narrower. A column stops growing where the list runs out of room; make the list wider first if you want more. When the list is too narrow for everything, the name columns shrink first; after that columns are left out one by one until there is room again: Size, Junk, the read dot, the paperclip, the flag, then To and Correspondents (one name column always stays). While the names are shrunk like that, their edges cannot be dragged. Your choice and the widths are remembered.
 
@@ -321,7 +323,7 @@ The first sync brings in the newest 2000 messages of each folder. The list shows
 
 ## New mail
 
-Rustle keeps a connection open on each Inbox, so new mail shows up within seconds (on servers that support IMAP IDLE; most do). Windows shows a notification with the sender and subject; click it to open the mail. The window title shows how many unread messages your inboxes hold, like `(3) Rustle`. All folders are still checked every 5 minutes, and F5 checks right away.
+Rustle keeps a connection open on each Inbox, so new mail shows up within seconds (on servers that support IMAP IDLE; most do). Windows shows a notification with the sender and subject; click it to open the mail. With an unlock password set it only says to open Rustle, with no sender, subject or **Delete** button; change that in Settings → **Notification details**. The window title shows how many unread messages your inboxes hold, like `(3) Rustle`. All folders are still checked every 5 minutes, and F5 checks right away.
 
 ## Undo a delete
 
@@ -364,7 +366,7 @@ Type in **Search settings** to look through every tab at once: the settings that
 
 Everything Rustle keeps on your PC (mail, pictures, attachments, the search index, drafts and the outbox) is in one encrypted file. Its key is kept in Windows Credential Manager. A stolen laptop or a copied Rustle folder shows nothing readable. An older Rustle's unencrypted file is converted on the first start, then overwritten and deleted.
 
-Without an unlock password, anyone who can sign in to your Windows account can open Rustle. With one (Settings → **Unlock password**), Rustle asks for it every time it starts. Pick at least 8 characters; a short sentence works well. There is no way to get a forgotten password back: **Start fresh** on the unlock screen keeps the old file aside and downloads your mail again, but drafts and unsent mail that were only on this PC are lost.
+Without an unlock password, anyone who can sign in to your Windows account can open Rustle. With one (Settings → **Unlock password**), Rustle asks for it every time it starts. Pick at least 8 characters; a short sentence works well. There is no way to get a forgotten password back: **Start fresh** on the unlock screen keeps the old file aside and downloads your mail again. You add your accounts again, and everything kept only on this PC is lost: drafts, unsent mail, your own contacts and groups, tasks, mail rules, templates, saved searches, snoozes and colour tags the server does not keep.
 
 With an unlock password, Rustle also locks itself when you are away: after 15 minutes without keyboard or mouse, and when Windows locks or the PC goes to sleep (change both in Settings → **Lock when away**). A mail you were writing is kept as a draft. While Rustle is locked no new mail comes in and calendar reminders do not show; type the password to go on. Forgot it? Close Rustle and open it again: the start screen has **Start fresh**.
 

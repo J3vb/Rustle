@@ -195,7 +195,12 @@ impl MailSession for FakeSession {
         let wanted: fn(&Flags) -> bool = match key {
             "UNSEEN" => |f| !f.seen,
             "FLAGGED" => |f| f.flagged,
-            other if other == rustle_domain::any_tag_search() => |f| f.tags != 0,
+            other if other == rustle_domain::any_tag_search() => {
+                if let Some(answer) = self.state.lock().unwrap().tag_search_fails {
+                    return Err(answer());
+                }
+                |f| f.tags != 0
+            }
             other => return Err(EngineError::Server(format!("fake server: unknown search {other}"))),
         };
         self.with_selected(|f| f.messages.iter().filter(|(_, m)| wanted(&m.flags)).map(|(u, _)| *u).collect())

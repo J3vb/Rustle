@@ -364,3 +364,21 @@ async fn an_empty_google_list_and_an_odd_outlook_address_do_not_fail_the_contact
         ("c1", &["a@example.org".to_string()][..])
     );
 }
+
+/// EVERYDAY-1: Graph says which calendars cannot be changed and which is the default.
+#[tokio::test]
+async fn everyday1_calendars_say_which_can_be_changed_and_which_is_default() {
+    let routes = vec![(
+        "/v1.0/me/calendars",
+        r#"{"value":[{"id":"a","name":"Belgium holidays","canEdit":false,"isDefaultCalendar":false},
+            {"id":"b","name":"Calendar","canEdit":true,"isDefaultCalendar":true},
+            {"id":"c","name":"Said nothing"}]}"#
+            .to_string(),
+    )];
+    let (base, seen) = serve(routes).await;
+    let cals = GraphClient::new("tok", &base).unwrap().list_calendars().await.unwrap();
+    let rights: Vec<(bool, bool)> = cals.iter().map(|c| (c.can_edit, c.is_default)).collect();
+    assert_eq!(rights, [(false, false), (true, true), (true, false)]);
+    let asked = seen.lock().unwrap()[0].clone();
+    assert!(asked.contains("canEdit") && asked.contains("isDefaultCalendar"), "{asked}");
+}

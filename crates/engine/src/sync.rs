@@ -613,7 +613,16 @@ async fn sync_folder_locked(
                 let mut changes = store.apply_unseen_and_flagged(folder, &unseen, &flagged, keep_after)?;
                 // Colour tags: one more short search finds mail tagged on the server; with the
                 // mail tagged here, those are the only rows whose tags can have changed.
-                let mut look = session.search_uids(&rustle_domain::any_tag_search()).await?;
+                let mut look = match session.search_uids(&rustle_domain::any_tag_search()).await {
+                    Ok(found) => found,
+                    // A no to this one question (Exchange knows no such search) finds no mail
+                    // and no more than that. A lost connection is still an error.
+                    Err(EngineError::Server(said) | EngineError::NotUnderstood(said)) => {
+                        debug!(%said, "the server refused the search for colour tags");
+                        Vec::new()
+                    }
+                    Err(e) => return Err(e),
+                };
                 look.extend(store.tagged_uids(folder)?);
                 look.sort_unstable();
                 look.dedup();
