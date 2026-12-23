@@ -72,7 +72,11 @@ impl MailState {
             (None, None) => Ok(Vec::new()),
         };
         match found {
-            Ok(messages) => self.show_messages(messages),
+            Ok(messages) => {
+                #[cfg(test)]
+                self.list_reads.push(messages.len());
+                self.show_messages(messages);
+            }
             Err(e) => self.list_failed(e),
         }
     }
@@ -285,7 +289,7 @@ impl MailState {
         } else {
             self.opened.remove(&key);
             // Its rows disappear into one: marks on them go, the selection moves to that one.
-            let gone: Vec<MessageId> =
+            let gone: HashSet<MessageId> =
                 self.messages.iter().filter(|m| thread_key(m) == key && Some(m.id) != lead).map(|m| m.id).collect();
             self.marked.retain(|id| !gone.contains(id));
             if self.anchor.is_some_and(|a| gone.contains(&a)) {
@@ -425,6 +429,13 @@ pub(super) struct ListKey {
     quick: rustle_storage::QuickFilter,
     search: Option<String>,
     place: SearchPlace,
+}
+
+/// The list size that holds the row with `above` rows above it, in whole pages and with a
+/// row to spare: the open mail can take the last row (see `keep_open_mail`).
+pub(super) fn page_holding(above: usize) -> u32 {
+    let rows = u32::try_from(above).unwrap_or(u32::MAX).saturating_add(2);
+    rows.div_ceil(MESSAGE_PAGE).saturating_mul(MESSAGE_PAGE)
 }
 
 /// How many of the new `rows` are above row `cursor` of the old list `before`: in front of

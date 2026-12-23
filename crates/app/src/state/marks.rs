@@ -6,7 +6,7 @@ use rustle_domain::{FolderId, FolderRole, MessageId, MessageSummary};
 use rustle_engine::{Command, FlagChange};
 use tracing::info;
 
-use super::{MailState, SpamAction};
+use super::{MailState, SpamAction, as_set};
 
 impl MailState {
     /// Mark read or unread. With several selected: all read if any is unread, otherwise all unread.
@@ -14,9 +14,7 @@ impl MailState {
         let ids = self.selection();
         if ids.len() > 1 {
             let seen = !self.selection_all(|m| m.flags.seen);
-            for id in &ids {
-                self.set_seen_locally(*id, seen);
-            }
+            self.set_seen_many(&ids, seen);
             self.keep_unread(&ids, seen);
             info!(count = ids.len(), seen, "bulk read change requested");
             return vec![Command::SetFlagsMany {
@@ -36,7 +34,8 @@ impl MailState {
         let ids = self.selection();
         if ids.len() > 1 {
             let flagged = !self.selection_all(|m| m.flags.flagged);
-            for m in self.loaded_mut().filter(|m| ids.contains(&m.id)) {
+            let chosen = as_set(&ids);
+            for m in self.loaded_mut().filter(|m| chosen.contains(&m.id)) {
                 m.flags.flagged = flagged;
             }
             info!(count = ids.len(), flagged, "bulk flag change requested");
@@ -74,8 +73,9 @@ impl MailState {
         if ids.is_empty() {
             return Vec::new();
         }
-        let flagged = !self.loaded().any(|m| ids.contains(&m.id) && m.flags.flagged);
-        for m in self.loaded_mut().filter(|m| ids.contains(&m.id)) {
+        let chosen = as_set(&ids);
+        let flagged = !self.loaded().any(|m| chosen.contains(&m.id) && m.flags.flagged);
+        for m in self.loaded_mut().filter(|m| chosen.contains(&m.id)) {
             m.flags.flagged = flagged;
         }
         info!(count = ids.len(), flagged, "flag changed from the list column");
@@ -89,10 +89,9 @@ impl MailState {
         if ids.is_empty() {
             return Vec::new();
         }
-        let seen = self.loaded().any(|m| ids.contains(&m.id) && !m.flags.seen);
-        for id in &ids {
-            self.set_seen_locally(*id, seen);
-        }
+        let chosen = as_set(&ids);
+        let seen = self.loaded().any(|m| chosen.contains(&m.id) && !m.flags.seen);
+        self.set_seen_many(&ids, seen);
         self.keep_unread(&ids, seen);
         info!(count = ids.len(), seen, "read state changed from the list column");
         Self::flags_command(ids, FlagChange { seen: Some(seen), ..Default::default() })
@@ -102,7 +101,7 @@ impl MailState {
     /// that is shown. Never the user's own mail: a sent answer shown in a conversation,
     /// or a row of Sent or Drafts.
     fn junk_ids(&self, index: usize) -> Vec<MessageId> {
-        let row = self.row_ids(index);
+        let row = as_set(&self.row_ids(index));
         let moves =
             |m: &&MessageSummary| row.contains(&m.id) && !self.lives_elsewhere(m) && !self.holds_own_mail(m.folder_id);
         self.loaded().filter(moves).map(|m| m.id).collect()

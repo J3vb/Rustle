@@ -75,8 +75,12 @@ impl MailState {
     pub fn move_messages(&mut self, ids: &[MessageId], to: FolderId) -> Vec<Command> {
         let Some(target) = self.folder(to) else { return Vec::new() };
         let target_account = target.account_id;
-        let moving: Vec<(MessageId, FolderId)> =
-            self.loaded().filter(|m| ids.contains(&m.id) && m.folder_id != to).map(|m| (m.id, m.folder_id)).collect();
+        let chosen = as_set(ids);
+        let moving: Vec<(MessageId, FolderId)> = self
+            .loaded()
+            .filter(|m| chosen.contains(&m.id) && m.folder_id != to)
+            .map(|m| (m.id, m.folder_id))
+            .collect();
         if moving.is_empty() {
             return Vec::new();
         }
@@ -187,6 +191,7 @@ impl MailState {
     /// Remove messages from the visible list, keeping the selection on the row that
     /// takes the place of the first removed one.
     pub(super) fn take_out(&mut self, ids: &[MessageId]) {
+        let ids = as_set(ids);
         let open = self.selected().map(|m| m.id);
         let first_removed = self.messages.iter().position(|m| ids.contains(&m.id));
         self.messages.retain(|m| !ids.contains(&m.id));
@@ -221,20 +226,27 @@ impl MailState {
 
     /// Update the list and the folder's unread count right away, before the server answers.
     pub(super) fn set_seen_locally(&mut self, id: MessageId, seen: bool) {
+        self.set_seen_many(&[id], seen);
+    }
+
+    /// The same for several mails, going over the list once.
+    pub(super) fn set_seen_many(&mut self, ids: &[MessageId], seen: bool) {
+        let ids = as_set(ids);
         // An explicit read or unread replaces the pending timer. Only an automatic
         // read reinstates the header after setting the local flag.
-        if self.selected().is_some_and(|m| m.id == id) {
+        if self.selected().is_some_and(|m| ids.contains(&m.id)) {
             self.auto_read = None;
             self.read_later = None;
         }
-        let Some(m) = self.loaded_mut().find(|m| m.id == id) else { return };
-        if m.flags.seen == seen {
-            return;
+        let mut changed: HashMap<FolderId, u32> = HashMap::new();
+        for m in self.loaded_mut().filter(|m| m.flags.seen != seen && ids.contains(&m.id)) {
+            m.flags.seen = seen;
+            *changed.entry(m.folder_id).or_default() += 1;
         }
-        m.flags.seen = seen;
-        let folder = m.folder_id;
-        if let Some(f) = self.accounts.iter_mut().flat_map(|t| t.folders.iter_mut()).find(|f| f.id == folder) {
-            f.unread = if seen { f.unread.saturating_sub(1) } else { f.unread + 1 };
+        for f in self.accounts.iter_mut().flat_map(|t| t.folders.iter_mut()) {
+            if let Some(&n) = changed.get(&f.id) {
+                f.unread = if seen { f.unread.saturating_sub(n) } else { f.unread + n };
+            }
         }
     }
 }

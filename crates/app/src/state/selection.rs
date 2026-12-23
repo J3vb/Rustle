@@ -1,5 +1,6 @@
 //! The selected mail: one row, several rows, keys that move the selection, next unread.
 
+use super::list::page_holding;
 use super::*;
 
 impl MailState {
@@ -184,9 +185,6 @@ impl MailState {
     /// is opened at that mail. None when nothing else in the list is unread.
     pub fn select_next_unread(&mut self) -> Option<usize> {
         let page = self.limit;
-        // Reading a whole big folder to find nothing keeps the window waiting.
-        let unread_left = self.search.is_some()
-            || self.active_folder_ids().iter().any(|&f| self.store.unread_messages(f).map_or(true, |u| !u.is_empty()));
         let row = loop {
             let n = self.messages.len();
             let sel = self.selected_message;
@@ -195,8 +193,9 @@ impl MailState {
             if let Some(ix) = inside.or_else(|| (start..n).find(|&i| self.has_unread(i))) {
                 break ix;
             }
-            // Look beyond this page before wrapping back to the first row.
-            if !unread_left || !self.has_more || self.limit == u32::MAX {
+            // Unread mail further down comes before wrapping back to the first row.
+            let more = self.has_more && self.limit != u32::MAX;
+            let Some(above) = more.then(|| self.unread_below()).flatten() else {
                 match (0..start).find(|&i| Some(i) != sel && self.has_unread(i)) {
                     Some(ix) => break ix,
                     None => {
@@ -208,8 +207,9 @@ impl MailState {
                         return None;
                     }
                 }
-            }
-            self.limit = self.limit.saturating_mul(2);
+            };
+            // One read down to it. It always grows, so this ends.
+            self.limit = page_holding(above).max(self.limit.saturating_add(MESSAGE_PAGE));
             self.reload_messages();
         };
         self.clear_marks();
