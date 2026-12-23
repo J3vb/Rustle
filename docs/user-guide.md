@@ -130,7 +130,7 @@ Rustle retries a timeout during sign-in. If the connection breaks during deliver
 
 **Undo send**: after **Send** a bar at the bottom says *Sending in a moment…* with an **Undo** button. For 10 seconds you can take the message back; it opens again in the compose screen. Settings, **Undo send**, sets the time (5 to 30 seconds) or turns it off.
 
-**Send later**: next to **Send**, pick *In 1 hour*, *Tomorrow 08:00* or *Monday 08:00*, or type a time (`2026-12-24 08:30`, `24/12 8:30`, or just `14:00`) and press Enter. The message waits in the Outbox, which says when it goes ("Sends Mon 21 Dec 08:00"). **Send now** sends it at once, **Change** takes it back as a draft. Rustle has to be running at that time; if it isn't, the message goes out the next time you start it.
+**Send later**: next to **Send**, pick *In 1 hour*, *Tomorrow 08:00* or *Monday 08:00*, or type a time (`2026-12-24 08:30`, `24/12 8:30`, or just `14:00`) and press Enter. A day without a year that has just passed is refused; one long past (`2/1` typed in December) means next year. The message waits in the Outbox, which says when it goes ("Sends Mon 21 Dec 08:00"). **Send now** sends it at once, **Change** takes it back as a draft. Rustle has to be running at that time; if it isn't, the message goes out the next time you start it.
 
 ## Calendar
 

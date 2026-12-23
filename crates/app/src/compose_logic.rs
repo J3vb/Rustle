@@ -532,11 +532,11 @@ pub fn parse_send_time<Tz: chrono::TimeZone>(
                 .iter()
                 .find_map(|f| NaiveDate::parse_from_str(date, f).ok())
                 .or_else(|| {
-                    // Try next year too if the date has passed or this year has no leap day.
+                    // Next year if it passed half a year ago or more; a fresher date is a slip.
                     let (d, m) = date.split_once('/').or_else(|| date.split_once('-'))?;
                     let (d, m) = (d.parse().ok()?, m.parse().ok()?);
                     NaiveDate::from_ymd_opt(local_now.year(), m, d)
-                        .filter(|date| date.and_time(time) > local_now)
+                        .filter(|date| local_now - date.and_time(time) < Duration::days(183))
                         .or_else(|| NaiveDate::from_ymd_opt(local_now.year() + 1, m, d))
                 })
                 .ok_or_else(bad)?;
