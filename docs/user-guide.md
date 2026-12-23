@@ -112,7 +112,7 @@ Esc closes the window. It also closes by itself when its mail is deleted or move
 
 ## Writing in its own window
 
-**Own window** at the top of the message you are writing moves it to a window of its own. The main window is free again, so you can read other mail while you write. You can have several of these windows at once. Send, Esc and Discard work there as usual. Closing the window with the X, or closing Rustle, keeps what you wrote as a draft.
+**Own window** at the top of the message you are writing moves it to a window of its own. The main window is free again, so you can read other mail while you write. You can have several of these windows at once. Send, Esc and Discard work there as usual. Closing the window with the X, or closing Rustle, keeps what you wrote as a draft. **Send** is at the top left of a message, so it stays in sight however narrow the window is.
 
 ## Writing with bold and lists
 

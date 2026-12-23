@@ -1,6 +1,6 @@
-//! The buttons of a mail being written, all in its top row: the saved state,
-//! Discard, Own window, Close and Send with its Send later arrow. Also the look
-//! shared by the small buttons, whose key shows on hover.
+//! The top row of a mail being written: Send with its Send later arrow first, then
+//! Discard, Own window and Close, the title and, last, the saved state. Also the
+//! look shared by the small buttons, whose key shows on hover.
 
 use crate::click::once;
 use gpui::prelude::*;
@@ -58,30 +58,16 @@ pub(super) fn divider() -> gpui::Div {
 }
 
 impl ComposeView {
-    /// The right side of the top row: saved state, Discard, Own window, Close, then Send.
+    /// The buttons at the left of the top row: Send first, so no window is too narrow
+    /// for it, then Discard, Own window and Close.
     pub(super) fn render_header_actions(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let saved = self.draft_id.is_some() && self.error.is_none();
         div()
             .flex()
             .flex_none()
             .items_center()
             .gap_1()
-            .when(saved, |d| {
-                d.child(
-                    div()
-                        .debug_selector(|| "compose-draft-saved".into())
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .gap_1()
-                        .mr_1()
-                        .text_xs()
-                        .text_color(Theme::muted())
-                        .child(icon(Icon::Check, 13., Theme::ok()))
-                        .child("Draft saved"),
-                )
-                .child(divider())
-            })
+            .child(self.render_send(cx))
+            .child(div().w(px(6.)))
             .child(
                 tool(
                     "compose-discard",
@@ -109,8 +95,50 @@ impl ComposeView {
                     .aria_label("Close, keep the draft")
                     .on_click(cx.listener(|t, _, w, cx| t.close(&CloseCompose, w, cx))),
             )
-            .child(div().w(px(6.)))
-            .child(self.render_send(cx))
+    }
+
+    /// The rest of the top row: the title and, at the far end, "Draft saved". In a narrow
+    /// window "Draft saved" is what gives way: it moves to a second line that is cut off.
+    pub(super) fn render_title_row(&self) -> impl IntoElement {
+        let saved = self.draft_id.is_some() && self.error.is_none();
+        let line = scaled(30.);
+        div()
+            .debug_selector(|| "compose-title-row".into())
+            .flex()
+            .flex_wrap()
+            .content_start()
+            .flex_1()
+            .min_w_0()
+            .h(line)
+            .overflow_hidden()
+            .ml(scaled(8.))
+            .child(
+                div()
+                    .h(line)
+                    .line_height(line)
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(Theme::bright())
+                    .child(SharedString::from(self.title())),
+            )
+            .when(saved, |d| {
+                d.child(
+                    div()
+                        .debug_selector(|| "compose-draft-saved".into())
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_1()
+                        .h(line)
+                        .ml_auto()
+                        .pl(scaled(8.))
+                        .text_xs()
+                        .text_color(Theme::muted())
+                        .child(icon(Icon::Check, 13., Theme::ok()))
+                        .child("Draft saved"),
+                )
+            })
     }
 
     /// What went wrong, in a line of its own under the top row.

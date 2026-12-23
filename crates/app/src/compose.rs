@@ -4,8 +4,8 @@ use gpui::prelude::*;
 use std::path::PathBuf;
 
 use gpui::{
-    App, Context, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, FontWeight, KeyBinding, SharedString,
-    Subscription, Task, Window, actions, div, px,
+    App, Context, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, KeyBinding, Subscription, Task, Window,
+    actions, div, px,
 };
 use rustle_domain::{AccountId, Address, DraftAttachment, DraftContent, DraftId, SavedDraft};
 use rustle_engine::Command;
@@ -938,19 +938,14 @@ impl Render for ComposeView {
                     .items_center()
                     .gap_1()
                     .h(scaled(44.))
-                    .pl(px(20.))
                     .pr(px(10.))
                     .border_b_1()
                     .border_color(Theme::border())
                     .text_sm()
-                    .child(
-                        div()
-                            .flex_1()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(Theme::bright())
-                            .child(SharedString::from(self.title())),
-                    )
-                    .child(self.render_header_actions(cx)),
+                    // The space before Send, which the narrowest window takes for the buttons.
+                    .child(div().w(px(16.)).min_w_0().flex_shrink(1.))
+                    .child(self.render_header_actions(cx))
+                    .child(self.render_title_row()),
             )
             .children(self.render_error())
             .children(self.render_later(cx))
