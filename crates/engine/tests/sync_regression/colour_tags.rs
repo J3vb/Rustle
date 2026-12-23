@@ -267,5 +267,5 @@ async fn servers1_a_lost_connection_during_the_tag_search_is_still_an_error() {
     big_folder_with_a_tag_here(&s).await;
     s.server.fail_tag_search(Some(|| rustle_engine::EngineError::Lost("connection closed by server".into())));
     let report = s.sync().await;
-    assert!(report.folder_errors.iter().any(|(path, _)| path == "INBOX"), "{:?}", report.folder_errors);
+    assert!(report.folder_errors.iter().any(|(path, _)| path == "INBOX"), "the lost connection is reported");
 }
