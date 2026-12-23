@@ -316,7 +316,7 @@ impl MailView {
                 row = row
                     .child(
                         link(format!("outbox-send-{ix}"), "Send now", false)
-                            .on_click(cx.listener(move |this, _, _, cx| this.outbox_send_now(id, cx))),
+                            .on_click(once(cx.listener(move |this, _, _, cx| this.outbox_send_now(id, cx)))),
                     )
                     // An answer to an invitation is changed on the invitation itself.
                     .when(d.calendar.is_none(), |row| {

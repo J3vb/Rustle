@@ -4,6 +4,7 @@
 //! is for that row alone: the selection stays as it is.
 
 use super::*;
+use crate::click::once;
 
 /// How much further right an older mail of an open conversation starts. Its first
 /// name column is that much narrower (see `Fit::stepped`), so the columns after it
@@ -68,11 +69,11 @@ fn mark_cell(column: Column, ix: usize, width: f32, cx: &mut Context<MailView>) 
         .h(scaled(20.))
         .rounded(px(3.))
         .hover(|s| s.bg(Theme::hover()))
-        .on_click(cx.listener(move |this, _, window, cx| {
+        .on_click(once(cx.listener(move |this, _, window, cx| {
             // Not a click on the row: it does not select or open the mail.
             cx.stop_propagation();
             this.click_mark(column, ix, window, cx);
-        }))
+        })))
 }
 
 impl MailView {

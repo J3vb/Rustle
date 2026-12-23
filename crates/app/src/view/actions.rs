@@ -445,6 +445,10 @@ impl MailView {
                             cx.listener(move |this, hovered: &bool, _, cx| this.hover_action(b.name, *hovered, cx)),
                         )
                         .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
+                            // These take the mail away: the next one moves under the same button.
+                            if ev.click_count() > 1 && matches!(b.act, Act::Archive | Act::Spam | Act::Delete) {
+                                return;
+                            }
                             this.run_act(b.act, ev.position(), window, cx)
                         })),
                 );
