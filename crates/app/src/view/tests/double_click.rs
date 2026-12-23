@@ -1,5 +1,6 @@
 //! A double-click is one decision. Its second click must not answer "click again"
-//! (APPFLOWS-1), and must not act on what moved under the mouse (APPFLOWS-2).
+//! (APPFLOWS-1), and must not act on what moved under the mouse (APPFLOWS-2). Archive,
+//! Spam and Delete above the mail are the exception: fast clicking there is triage.
 
 use rustle_domain::DraftContent;
 
@@ -172,8 +173,9 @@ fn a_double_click_on_a_junk_mark_moves_one_mail(cx: &mut TestAppContext) {
     assert!(matches!(&moves[..], [Command::Move { to, .. }] if *to == junk), "{moves:?}");
 }
 
+/// These buttons are clicked fast on purpose to clear mail after mail: every click counts.
 #[gpui::test]
-fn a_double_click_on_a_button_above_the_mail_takes_one_mail(cx: &mut TestAppContext) {
+fn quick_repeat_clicks_above_the_mail_each_take_a_mail(cx: &mut TestAppContext) {
     for button in ["archive", "spam"] {
         let (store, ..) = store_with_archive_and_junk();
         let (view, rec, cx) = open_with(cx, store);
@@ -182,20 +184,35 @@ fn a_double_click_on_a_button_above_the_mail_takes_one_mail(cx: &mut TestAppCont
         rec.take();
         double_click(cx, button);
         let moves = moves_and_deletes(&rec);
-        assert_eq!(moves.len(), 1, "{button}: {moves:?}");
-        assert_eq!(view.read_with(cx, |v, _| v.state.messages.len()), 29, "{button}");
+        assert_eq!(moves.len(), 2, "{button}: {moves:?}");
+        assert_eq!(view.read_with(cx, |v, _| v.state.messages.len()), 28, "{button}");
     }
 }
 
 #[gpui::test]
-fn a_double_click_on_delete_deletes_one_mail_and_it_can_still_be_undone(cx: &mut TestAppContext) {
+fn quick_repeat_clicks_on_delete_each_delete_a_mail(cx: &mut TestAppContext) {
     let (view, rec, cx) = open_with(cx, store_with_mail_and_trash());
     cx.simulate_resize(gpui::size(px(1400.), px(800.)));
     click(cx, "message-0");
     rec.take();
     double_click(cx, "delete");
-    assert!(moves_and_deletes(&rec).is_empty(), "the first delete was sent: it can no longer be undone");
-    assert_eq!(view.read_with(cx, |v, _| v.state.messages.len()), 29);
+    assert_eq!(view.read_with(cx, |v, _| v.state.messages.len()), 28);
+    let sent = moves_and_deletes(&rec);
+    assert!(matches!(&sent[..], [Command::Delete(ids)] if ids.len() == 1), "the last one can be undone: {sent:?}");
+}
+
+/// Delete for good still needs an answer of its own.
+#[gpui::test]
+fn a_double_click_on_delete_in_the_trash_only_asks(cx: &mut TestAppContext) {
+    let (store, trash) = store_with_full_trash();
+    let (view, rec, cx) = open_with(cx, store);
+    cx.simulate_resize(gpui::size(px(1400.), px(800.)));
+    open_folder(&view, cx, trash);
+    click(cx, "message-0");
+    rec.take();
+    double_click(cx, "delete");
+    assert!(moves_and_deletes(&rec).is_empty());
+    assert!(cx.debug_bounds("delete-question").is_some(), "still asked");
 }
 
 #[gpui::test]
