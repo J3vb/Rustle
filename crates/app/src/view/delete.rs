@@ -2,6 +2,7 @@
 //! (Ctrl+Z or the Undo button in the status bar), and a delete for good asks first
 //! with a real question on screen.
 
+use crate::click::once;
 use std::time::Duration;
 
 use gpui::prelude::*;
@@ -251,9 +252,11 @@ impl MailView {
                     .child(button("delete-question-no", "Cancel", false).on_click(cx.listener(|this, _, _, cx| {
                         this.answer_delete_question(false, cx);
                     })))
-                    .child(button("delete-question-yes", "Delete", true).on_click(cx.listener(|this, _, _, cx| {
-                        this.answer_delete_question(true, cx);
-                    }))),
+                    .child(button("delete-question-yes", "Delete", true).on_click(once(cx.listener(
+                        |this, _, _, cx| {
+                            this.answer_delete_question(true, cx);
+                        },
+                    )))),
             );
         Some(
             div()

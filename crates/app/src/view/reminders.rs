@@ -1,6 +1,7 @@
 //! Calendar reminders in the window: the bar under the title bar and the
 //! system's notice. The rules live in `crate::reminders`.
 
+use crate::click::once;
 use chrono::NaiveDateTime;
 use gpui::prelude::*;
 use gpui::{Context, FontWeight, Window, div, px};
@@ -253,11 +254,11 @@ impl MailView {
                     )
                     .child(
                         link(format!("reminder-snooze-{ix}"), format!("Snooze {SNOOZE_MINUTES} min"))
-                            .on_click(cx.listener(move |this, _, _, cx| this.reminder_snooze(&snooze, cx))),
+                            .on_click(once(cx.listener(move |this, _, _, cx| this.reminder_snooze(&snooze, cx)))),
                     )
                     .child(
                         link(format!("reminder-dismiss-{ix}"), "Dismiss".into())
-                            .on_click(cx.listener(move |this, _, _, cx| this.reminder_dismiss(&dismiss, cx))),
+                            .on_click(once(cx.listener(move |this, _, _, cx| this.reminder_dismiss(&dismiss, cx)))),
                     ),
             );
         }

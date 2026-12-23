@@ -13,6 +13,16 @@ impl FakeBackend {
         self.state.lock().unwrap().no_move = off;
     }
 
+    /// Behave like Exchange: no `\*` in PERMANENTFLAGS, so a keyword is not kept.
+    pub fn without_keywords(&self, off: bool) {
+        self.state.lock().unwrap().no_keywords = off;
+    }
+
+    /// How many keywords were sent to a server that does not keep them.
+    pub fn keyword_stores(&self) -> u32 {
+        self.state.lock().unwrap().keyword_stores
+    }
+
     /// Behave like a server without UIDPLUS.
     pub fn without_uidplus(&self, off: bool) {
         self.state.lock().unwrap().no_uidplus = off;

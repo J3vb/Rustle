@@ -1,6 +1,7 @@
 //! The compose screen's editing tools: the B, I, U and List buttons, the Bcc line
 //! and attached files.
 
+use crate::click::once;
 use std::path::PathBuf;
 
 use gpui::prelude::*;
@@ -264,7 +265,7 @@ impl ComposeView {
                             .debug_selector(move || format!("remove-copy-{ix}"))
                             .cursor_pointer()
                             .hover(|s| s.text_color(Theme::error()))
-                            .on_click(cx.listener(move |t, _, _, cx| t.remove_saved(ix, cx)))
+                            .on_click(once(cx.listener(move |t, _, _, cx| t.remove_saved(ix, cx))))
                             .child("×"),
                     ),
             );
@@ -297,7 +298,7 @@ impl ComposeView {
                             .cursor_pointer()
                             .text_color(Theme::muted())
                             .hover(|s| s.text_color(Theme::error()))
-                            .on_click(cx.listener(move |t, _, _, cx| t.remove_file(ix, cx)))
+                            .on_click(once(cx.listener(move |t, _, _, cx| t.remove_file(ix, cx))))
                             .child("×"),
                     ),
             );

@@ -2,6 +2,7 @@
 //! for one rule. Rules are stored at once; the engine runs them on new Inbox mail
 //! after each sync, and on a folder when "Run on Inbox now" is pressed.
 
+use crate::click::once;
 use std::collections::HashMap;
 
 use gpui::prelude::*;
@@ -436,7 +437,7 @@ impl Render for RulesDialog {
                                 .cursor_pointer()
                                 .text_color(Theme::error())
                                 .child("Delete")
-                                .on_click(cx.listener(move |this, _, _, cx| this.delete(id, cx))),
+                                .on_click(once(cx.listener(move |this, _, _, cx| this.delete(id, cx)))),
                         )
                     }),
             );

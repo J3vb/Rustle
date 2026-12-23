@@ -1,6 +1,7 @@
 //! Reply templates in the compose screen: a list to put a saved text in the
 //! mail at the cursor, and a row to save what you wrote as a new one.
 
+use crate::click::once;
 use gpui::prelude::*;
 use gpui::{Context, Entity, Focusable, FontWeight, SharedString, Window, div, px};
 use rustle_storage::{TEMPLATE_BODY_MAX, TEMPLATE_NAME_MAX, Template};
@@ -235,7 +236,7 @@ impl ComposeView {
                             .cursor_pointer()
                             .text_color(if asking { Theme::error() } else { Theme::muted() })
                             .hover(|s| s.text_color(Theme::error()))
-                            .on_click(cx.listener(move |t, _, _, cx| t.delete_template(ix, cx)))
+                            .on_click(once(cx.listener(move |t, _, _, cx| t.delete_template(ix, cx))))
                             .child(if asking { "Delete? Click again" } else { "×" }),
                     ),
             );

@@ -2,6 +2,7 @@
 //! Discard, Own window, Close and Send with its Send later arrow. Also the look
 //! shared by the small buttons, whose key shows on hover.
 
+use crate::click::once;
 use gpui::prelude::*;
 use gpui::{Context, FontWeight, SharedString, Transformation, Window, div, percentage, px};
 
@@ -92,7 +93,7 @@ impl ComposeView {
                 .role(gpui::Role::Button)
                 .aria_label("Discard")
                 .when(self.confirm_discard, |d| d.text_color(Theme::error()))
-                .on_click(cx.listener(|t, _, w, cx| t.discard(&DiscardMessage, w, cx))),
+                .on_click(once(cx.listener(|t, _, w, cx| t.discard(&DiscardMessage, w, cx)))),
             )
             .when(!self.popped && !self.busy, |d| {
                 d.child(
@@ -162,7 +163,7 @@ impl ComposeView {
                     .child(icon(Icon::Sent, 15., on_accent))
                     .child(if self.busy { "Sending…" } else { "Send" })
                     .tooltip(|_, cx| cx.new(|_| Tip { label: "Send", key: "Ctrl+Enter" }).into())
-                    .on_click(cx.listener(|t, _, w, cx| t.send(&SendMessage, w, cx))),
+                    .on_click(once(cx.listener(|t, _, w, cx| t.send(&SendMessage, w, cx)))),
             )
             .child(div().w(px(1.)).h_full().bg(on_accent).opacity(0.35))
             .child(

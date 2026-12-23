@@ -88,7 +88,7 @@ impl MailView {
             self.contacts.update(cx, |c, cx| c.reload(&store, cx));
         }
         self.screen = screen;
-        self.move_menu = false;
+        self.close_pickers();
         self.search_panel.open = false;
         self.search_panel.suggest_open = false;
         self.pending_focus = Some(self.screen_focus(cx));

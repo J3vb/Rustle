@@ -609,6 +609,8 @@ impl Store {
                 }
             }
         }
+        // Also after a move here or a folder read again: tags the server cannot keep.
+        crate::kept_tags::give_back(&tx, folder)?;
         if let Some(last) = msgs.iter().map(|m| m.uid).max() {
             if expected.is_some_and(|(f, _)| f.role == Some(FolderRole::Inbox)) {
                 returns::exclude(&tx, folder, last, msgs, &mut added)?;

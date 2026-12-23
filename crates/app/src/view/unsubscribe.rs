@@ -4,6 +4,7 @@
 //! page in the browser (through `open_link`, with its link checks). Not offered for mail in Junk:
 //! answering spam tells the sender the address is read.
 
+use crate::click::once;
 use gpui::prelude::*;
 use gpui::{Context, FontWeight, div, px};
 use rustle_domain::{Address, FolderRole, MessageBody, MessageId, OutgoingDraft};
@@ -238,7 +239,7 @@ impl MailView {
                     )
                     .child(
                         button("unsubscribe-go", go_label, true)
-                            .on_click(cx.listener(|this, _, _, cx| this.close_unsubscribe(true, cx))),
+                            .on_click(once(cx.listener(|this, _, _, cx| this.close_unsubscribe(true, cx)))),
                     ),
             );
         Some(

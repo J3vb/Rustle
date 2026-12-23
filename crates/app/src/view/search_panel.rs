@@ -4,6 +4,7 @@
 //! once there is text, the results show instead.
 //! Logs never hold a search text: it can name people.
 
+use crate::click::once;
 use gpui::prelude::*;
 use gpui::{Context, ElementId, Focusable, MouseButton, SharedString, div, px};
 use rustle_domain::TAGS;
@@ -310,10 +311,10 @@ impl MailView {
                             .text_color(Theme::muted())
                             .hover(|s| s.bg(Theme::hover()).text_color(Theme::text()))
                             .child("×")
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(once(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.forget_recent(Some(forget.clone()), cx);
-                            })),
+                            }))),
                     ),
                 );
             }

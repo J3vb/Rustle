@@ -1,6 +1,7 @@
 //! Writing mail from the main window: new, reply, forward, and the drafts list.
 
 use super::*;
+use crate::click::once;
 
 impl MailView {
     /// Open the compose screen for a new message, or a reply/forward of the selected one.
@@ -30,6 +31,7 @@ impl MailView {
     /// The Drafts button: show or hide the list of drafts.
     pub(super) fn toggle_drafts(&mut self, cx: &mut Context<Self>) {
         self.refresh_drafts(cx);
+        self.close_pickers();
         self.show_drafts = !self.show_drafts && !self.drafts.is_empty();
         self.show_outbox = false;
         self.show_snoozed = false;
@@ -113,6 +115,7 @@ impl MailView {
         });
         self.pending_focus = Some(view.read(cx).first_field(cx));
         self.check_forwarded(&view, cx);
+        self.close_pickers();
         self.compose = Some(Open::new(view, events));
         cx.notify();
     }
@@ -366,10 +369,10 @@ impl MailView {
                             .text_xs()
                             .text_color(if asking { Theme::error() } else { Theme::muted() })
                             .hover(|s| s.text_color(Theme::error()))
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(once(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.delete_draft(id, cx);
-                            }))
+                            })))
                             .child(if asking { "Delete? Click again" } else { "Delete" }),
                     ),
             );

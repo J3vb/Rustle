@@ -2,6 +2,7 @@
 //! own checks found (`rustle_protocol::scam`), with Move to Junk and Not a scam.
 //! "Not a scam" hides it for that mail until Rustle restarts, as in Thunderbird.
 
+use crate::click::once;
 use gpui::prelude::*;
 use gpui::{Context, FontWeight, div, px};
 use rustle_domain::{MessageBody, MessageId};
@@ -59,13 +60,13 @@ impl MailView {
             .gap_2()
             .pt_1()
             .when(junk, |d| {
-                d.child(banner_button("scam-junk", "Move to Junk", true).on_click(cx.listener(
+                d.child(banner_button("scam-junk", "Move to Junk", true).on_click(once(cx.listener(
                     move |this, _, _, cx| {
                         let cmds = this.state.scam_to_junk(id);
                         this.send_all(cmds);
                         this.after_selection(this.state.selected_message, cx);
                     },
-                )))
+                ))))
             })
             .child(banner_button("scam-not", "Not a scam", false).on_click(cx.listener(move |this, _, _, cx| {
                 tracing::info!(mail = id.0, "scam warning hidden by the user");

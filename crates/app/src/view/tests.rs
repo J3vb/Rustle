@@ -250,6 +250,16 @@ fn double_click(cx: &mut VisualTestContext, selector: &'static str) {
     cx.run_until_parked();
 }
 
+/// Only the second click of a double-click, on what is under the mouse now: the first
+/// one opened or moved this button there.
+fn second_click(cx: &mut VisualTestContext, selector: &'static str) {
+    let position = center(cx, selector);
+    let (modifiers, button, click_count) = (Modifiers::none(), MouseButton::Left, 2);
+    cx.simulate_event(gpui::MouseDownEvent { position, modifiers, button, click_count, first_mouse: false });
+    cx.simulate_event(gpui::MouseUpEvent { position, modifiers, button, click_count });
+    cx.run_until_parked();
+}
+
 /// The one-mail windows of the main window: each mail's id, its view, and a context to click and type in it.
 fn own_windows(
     view: &Entity<MailView>,
@@ -470,6 +480,7 @@ mod contacts;
 mod conversations;
 mod delete;
 mod dialog_tab;
+mod double_click;
 mod drafts;
 mod event_form;
 mod filing;

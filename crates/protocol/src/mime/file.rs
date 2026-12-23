@@ -87,7 +87,7 @@ pub fn every_file_part(raw: &[u8]) -> Vec<(String, Vec<u8>)> {
     msg.parts()
         .filter(|p| !p.is_multipart() && !p.is_message())
         .map(|p| {
-            let name = match p.attachment_name() {
+            let name = match super::name_of(&p) {
                 Some(name) => name.to_string(),
                 None => match p.content_type() {
                     Some(ct) => format!("{}/{} part", ct.ctype(), ct.subtype().unwrap_or("?")).to_ascii_lowercase(),

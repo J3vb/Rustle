@@ -2,6 +2,7 @@
 //! each with a cross to take it out. In the field itself a long or padded list can push
 //! an address out of sight.
 
+use crate::click::once;
 use gpui::prelude::*;
 use gpui::{Context, Div, SharedString, div, px};
 
@@ -65,7 +66,7 @@ impl ComposeView {
                 .text_xs()
                 .cursor_pointer()
                 .hover(|s| s.border_color(Theme::error()))
-                .on_click(cx.listener(move |this, _, _, cx| this.remove_recipient(f, ix, cx)))
+                .on_click(once(cx.listener(move |this, _, _, cx| this.remove_recipient(f, ix, cx))))
                 .child(div().min_w_0().truncate().child(shown))
                 .child(div().flex_none().text_color(Theme::muted()).child("×"))
         });

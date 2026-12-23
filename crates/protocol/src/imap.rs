@@ -6,7 +6,7 @@ use async_imap::types::NameAttribute;
 use rustle_accounts::Credentials;
 use rustle_accounts::oauth::xoauth2_string;
 use rustle_domain::folder_label;
-use rustle_domain::{Flags, FolderRole, MessageHeaders, Security, ServerConfig};
+use rustle_domain::{ALL_TAGS, Flags, FolderRole, MessageHeaders, Security, ServerConfig};
 use tokio::net::TcpStream;
 use tracing::{debug, info, instrument, warn};
 
@@ -16,6 +16,7 @@ use crate::{ProtocolError, headers, server_words, uidset};
 
 mod moving;
 mod names;
+mod selecting;
 pub(crate) use names::{canonical_mailbox, encode_wire_mailbox, unescape_quoted, validate_search_key};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -131,6 +132,8 @@ struct OpenFolder {
     path: String,
     writable: bool,
     status: RemoteFolderStatus,
+    /// The colour tags (bits of `Flags::tags`) a keyword stays on here. Only `select` is told.
+    keeps_tags: u16,
 }
 
 /// The header lines the message list needs. Asking for these alone instead of the
@@ -298,7 +301,8 @@ impl ImapConnection {
         let mb = self.session.examine(&wire).await?;
         let status = RemoteFolderStatus::of(&mb);
         debug!(?status, "examined");
-        self.open = Some(OpenFolder { path: path.to_string(), writable: false, status });
+        // A read-only folder says it keeps nothing, which says nothing about keywords.
+        self.open = Some(OpenFolder { path: path.to_string(), writable: false, status, keeps_tags: ALL_TAGS });
         Ok(status)
     }
 
@@ -554,20 +558,6 @@ impl ImapConnection {
         }
         debug!(changed = out.len(), "flags changed since the last look");
         Ok(out)
-    }
-
-    /// Open a folder read-write (needed to change flags).
-    #[instrument(skip(self, path), fields(host = %self.host, path = %folder_label(path)))]
-    pub async fn select(&mut self, path: &str) -> Result<RemoteFolderStatus, ProtocolError> {
-        self.open = None;
-        let wire = self.wire_mailbox(path).await.into_owned();
-        self.reset_budget();
-        self.ever_selected = true;
-        self.news = false;
-        let mb = self.session.select(&wire).await?;
-        let status = RemoteFolderStatus::of(&mb);
-        self.open = Some(OpenFolder { path: path.to_string(), writable: true, status });
-        Ok(status)
     }
 
     /// The full source of one message in the selected folder, without marking it read.

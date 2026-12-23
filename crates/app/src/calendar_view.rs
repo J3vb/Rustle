@@ -1,6 +1,7 @@
 //! The calendar screen: calendars on the left, the month or the week in the
 //! middle, the chosen day's events on the right.
 
+use crate::click::once;
 use std::collections::BTreeMap;
 
 use chrono::{Datelike, NaiveDate};
@@ -308,10 +309,10 @@ impl CalendarView {
                                 .text_color(Theme::muted())
                                 .hover(|s| s.text_color(Theme::bright()))
                                 .child("✕")
-                                .on_click(cx.listener(move |_, _, _, cx| {
+                                .on_click(once(cx.listener(move |_, _, _, cx| {
                                     cx.stop_propagation();
                                     cx.emit(WebCalendarRequest::Remove(id));
-                                })),
+                                }))),
                         )
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {

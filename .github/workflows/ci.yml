@@ -144,6 +144,8 @@ jobs:
             revision: fcafb4a5c721c904ef22e773b7258804fe01cfc9
           - version: '0.3.0'
             revision: 3f6785a13fa124e94c1cb9e2703d2320124c806a
+          - version: '0.4.0'
+            revision: 66519627ed13427cabd7e7ee95a38c1c088da525
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

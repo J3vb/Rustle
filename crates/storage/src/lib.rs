@@ -11,6 +11,7 @@ mod drafts;
 pub mod encrypt;
 mod flags;
 mod invites;
+mod kept_tags;
 mod listing;
 mod migrations;
 mod outbox;

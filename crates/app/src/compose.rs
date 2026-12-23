@@ -139,6 +139,8 @@ pub struct ComposeView {
     /// The saved draft of this message, once there is one.
     draft_id: Option<DraftId>,
     recovered: bool,
+    /// A new message that a mail link or a contact filled in.
+    prefilled: bool,
     /// Counts changes, so only the last one in a row saves the draft.
     save_round: u64,
     /// Addresses offered under To or Cc while typing.
@@ -174,8 +176,11 @@ impl ComposeView {
         // A mailto body is message text. Only replies and forwards start with quoted mail.
         let tail = if kind == ComposeKind::New { String::new() } else { std::mem::take(&mut seed.body) };
         let signature = senders.get(sender_ix).map_or("", |s| s.signature.as_str());
+        let filled = [&seed.to, &seed.cc, &seed.bcc, &seed.subject, &seed.body].iter().any(|s| !s.is_empty());
         seed.body.push_str(&with_signature(&tail, signature));
-        Self::build(kind, seed, tail, senders, sender_ix, cx)
+        let mut view = Self::build(kind, seed, tail, senders, sender_ix, cx);
+        view.prefilled = kind == ComposeKind::New && filled;
+        view
     }
 
     /// The mail whose attachments this message sends along (a forward).
@@ -305,6 +310,7 @@ impl ComposeView {
             store: None,
             draft_id: None,
             recovered: false,
+            prefilled: false,
             save_round: 0,
             suggestions: Vec::new(),
             suggest_field: None,
