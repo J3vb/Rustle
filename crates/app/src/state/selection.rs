@@ -183,6 +183,10 @@ impl MailState {
     /// first unread one from the top. A closed conversation with unread mail inside
     /// is opened at that mail. None when nothing else in the list is unread.
     pub fn select_next_unread(&mut self) -> Option<usize> {
+        let page = self.limit;
+        // Reading a whole big folder to find nothing keeps the window waiting.
+        let unread_left = self.search.is_some()
+            || self.active_folder_ids().iter().any(|&f| self.store.unread_messages(f).map_or(true, |u| !u.is_empty()));
         let row = loop {
             let n = self.messages.len();
             let sel = self.selected_message;
@@ -192,8 +196,18 @@ impl MailState {
                 break ix;
             }
             // Look beyond this page before wrapping back to the first row.
-            if !self.has_more || self.limit == u32::MAX {
-                break (0..start).find(|&i| Some(i) != sel && self.has_unread(i))?;
+            if !unread_left || !self.has_more || self.limit == u32::MAX {
+                match (0..start).find(|&i| Some(i) != sel && self.has_unread(i)) {
+                    Some(ix) => break ix,
+                    None => {
+                        // Nothing found: later refreshes read the usual page again.
+                        if self.limit != page {
+                            self.limit = page;
+                            self.reload_messages();
+                        }
+                        return None;
+                    }
+                }
             }
             self.limit = self.limit.saturating_mul(2);
             self.reload_messages();
