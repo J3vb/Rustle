@@ -40,7 +40,7 @@ sudo apt-get install libfontconfig-dev libfreetype-dev libwayland-dev libx11-xcb
 
 ### Windows startup and upgrades
 
-CI builds the original 0.1.0 and 0.2.0 command-line tools from pinned revisions on separate GitHub-hosted Windows runners. Each creates an encrypted demo mailbox. The current CLI opens it twice and checks the account, folders and messages. The old tools share a Windows credential even when `RUSTLE_HOME` differs. Run this check only on a fresh hosted runner.
+CI builds the original 0.1.0, 0.2.0, 0.3.0 and 0.4.0 command-line tools from pinned revisions on separate GitHub-hosted Windows runners. Each creates an encrypted demo mailbox. The current CLI opens it twice and checks the account, folders and messages. 0.1.0 and 0.2.0 share a Windows credential even when `RUSTLE_HOME` differs. Run this check only on a fresh hosted runner.
 
 Separate process tests exercise the updater handoff with the mutex held or released during a send. The desktop check launches the built Windows app in demo mode with a temporary profile. These tests do not require a live account or signed release.
 
