@@ -3,6 +3,7 @@
 use chrono::Utc;
 use rustle_domain::CalendarId;
 use rustle_engine::Event;
+use rustle_engine::webcal::STALE_FAILURES;
 
 use super::problems::queue_later;
 use super::*;
@@ -10,6 +11,8 @@ use super::*;
 const DAY: i64 = 86_400;
 const FEED: &str = "https://holidays.example.org/be.ics";
 const EMPTY: &str = "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n";
+/// Failed tries from which the card shows.
+const TRIES: i64 = STALE_FAILURES as i64;
 
 fn now() -> i64 {
     Utc::now().timestamp()
@@ -21,7 +24,7 @@ fn web_calendar(store: &Store, url: &str, name: &str, tries: i64) -> CalendarId 
     let id = store.add_web_calendar(account, url, name).unwrap();
     store.replace_web_calendar(id, EMPTY, now() - 4 * DAY).unwrap();
     for n in (0..tries).rev() {
-        store.web_calendar_tried(id, now() - n * DAY / 4).unwrap();
+        store.web_calendar_tried(id, now() - n * DAY / 8).unwrap();
     }
     id
 }
@@ -35,7 +38,7 @@ fn calendars_changed(store: &Store, rec: &crate::link::Recorder, cx: &mut Visual
 #[gpui::test]
 fn a_web_calendar_that_stopped_updating_shows_a_card(cx: &mut TestAppContext) {
     let store = store_with_mail();
-    web_calendar(&store, FEED, "Football", 3);
+    web_calendar(&store, FEED, "Football", TRIES);
     let (view, _rec, cx) = open_with(cx, store);
     assert!(cx.debug_bounds("calendar-card").is_some(), "also after a restart");
 
@@ -58,11 +61,11 @@ fn a_week_without_rustle_is_not_a_calendar_that_failed(cx: &mut TestAppContext) 
 #[gpui::test]
 fn later_holds_until_the_calendar_has_updated_and_fails_again(cx: &mut TestAppContext) {
     let store = store_with_mail();
-    let id = web_calendar(&store, FEED, "Football", 2);
+    let id = web_calendar(&store, FEED, "Football", TRIES - 1);
     let (_view, rec, cx) = open_with(cx, store.clone());
     assert!(cx.debug_bounds("calendar-card").is_none(), "not yet");
 
-    // The third failure comes while Rustle runs.
+    // The last failure needed comes while Rustle runs.
     store.web_calendar_tried(id, now()).unwrap();
     calendars_changed(&store, &rec, cx);
     assert!(cx.debug_bounds("calendar-card").is_some());
@@ -73,7 +76,7 @@ fn later_holds_until_the_calendar_has_updated_and_fails_again(cx: &mut TestAppCo
 
     store.replace_web_calendar(id, EMPTY, now() - 5 * DAY).unwrap();
     calendars_changed(&store, &rec, cx);
-    for _ in 0..3 {
+    for _ in 0..TRIES {
         store.web_calendar_tried(id, now()).unwrap();
     }
     calendars_changed(&store, &rec, cx);
@@ -87,7 +90,7 @@ fn later_holds_until_the_calendar_has_updated_and_fails_again(cx: &mut TestAppCo
 #[gpui::test]
 fn the_card_goes_with_the_calendar_and_waits_behind_mail(cx: &mut TestAppContext) {
     let store = store_with_mail();
-    let id = web_calendar(&store, FEED, "Football", 3);
+    let id = web_calendar(&store, FEED, "Football", TRIES);
     let mail = queue_later(&store);
     store.outbox_failed(mail, rustle_domain::OutboxState::Stopped, "refused", 0).unwrap();
     let (_view, rec, cx) = open_with(cx, store.clone());
@@ -107,7 +110,7 @@ fn open_calendar_scrolls_to_it_in_a_long_list(cx: &mut TestAppContext) {
     for n in 0..60 {
         web_calendar(&store, &format!("https://club.example.org/{n}.ics"), &format!("Club {n:02}"), 0);
     }
-    web_calendar(&store, FEED, "Zz Football", 3);
+    web_calendar(&store, FEED, "Zz Football", TRIES);
     let (_view, _rec, cx) = open_with(cx, store);
     click(cx, "calendar-open");
     let row = cx.debug_bounds("calendar-60").expect("drawn");

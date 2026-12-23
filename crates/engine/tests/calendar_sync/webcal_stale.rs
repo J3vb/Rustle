@@ -23,18 +23,19 @@ async fn three_days_of_failed_downloads_make_a_calendar_stale_until_one_works() 
     subscribe(&s.store, &s.server, s.account.id, FEED, START).await.unwrap();
     s.server.serve_web(FEED, "text/html", b"<html>Sign in</html>");
 
-    // Rustle was off for a week: the first try after it says nothing yet, nor does the second.
-    for n in 0..2 {
+    // Rustle was off for a week: the first tries after it say nothing yet.
+    let tries = i64::from(STALE_FAILURES);
+    for n in 0..tries - 1 {
         assert!(tried_at(&s, START + 7 * DAY + n * REFRESH_SECS).await);
         assert!(stale(&s).is_empty(), "try {n}");
     }
-    assert!(!tried_at(&s, START + 7 * DAY + REFRESH_SECS + 60).await, "not due: no try to count");
+    assert!(!tried_at(&s, START + 7 * DAY + (tries - 2) * REFRESH_SECS + 60).await, "not due: no try to count");
     assert!(stale(&s).is_empty());
-    tried_at(&s, START + 7 * DAY + 2 * REFRESH_SECS).await;
+    tried_at(&s, START + 7 * DAY + (tries - 1) * REFRESH_SECS).await;
     assert_eq!(stale(&s), [("Feestdagen".to_string(), START)], "since the last download, not the first failure");
 
     s.server.serve_web(FEED, "text/calendar", &feed("Kerstmis"));
-    tried_at(&s, START + 8 * DAY).await;
+    tried_at(&s, START + 9 * DAY).await;
     assert!(stale(&s).is_empty(), "it updates again");
 }
 
@@ -79,6 +80,21 @@ async fn a_failed_download_is_tried_again_soon() {
     }
     assert!(!tried_at(&s, first + 75 * 60 + REFRESH_SECS - 60).await);
     assert!(tried_at(&s, first + 75 * 60 + REFRESH_SECS).await);
+}
+
+/// Off for a weekend, then no network for the first hour and a quarter: the calendar did not
+/// stop, and the next try is six hours away, so a card would stay that long.
+#[tokio::test]
+async fn an_hour_without_network_after_a_weekend_off_is_not_told() {
+    let s = setup();
+    s.server.serve_web(FEED, "text/calendar", &feed("Kerstmis"));
+    subscribe(&s.store, &s.server, s.account.id, FEED, START).await.unwrap();
+    s.server.serve_web(FEED, "text/html", b"offline");
+    let wake = START + 4 * DAY;
+    for at in [wake, wake + 15 * 60, wake + 75 * 60] {
+        assert!(tried_at(&s, at).await);
+        assert!(stale(&s).is_empty(), "after {} seconds", at - wake);
+    }
 }
 
 /// An account without a calendar server hears about a failed try too.

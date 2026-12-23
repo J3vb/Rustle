@@ -187,12 +187,14 @@ impl MailView {
         menu
     }
 
-    pub(super) fn snoozed_button(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
+    pub(super) fn snoozed_button(&self, words: bool, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
         if self.snoozed.is_empty() {
             return None;
         }
+        let (count, open) = (self.snoozed.len(), self.show_snoozed);
+        let font = self.font_family();
         Some(
-            super::top_bar::bar_pill("snoozed-button", Icon::Clock, "Snoozed", self.snoozed.len(), self.show_snoozed)
+            super::top_bar::bar_pill("snoozed-button", Icon::Clock, "Snoozed", count, open, words, font)
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_snoozed(cx))),
         )
     }
