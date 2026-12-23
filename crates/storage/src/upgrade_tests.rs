@@ -7,8 +7,7 @@ use rustle_domain::AccountId;
 use crate::{MIGRATIONS, Store, apply_migration};
 
 /// Each release and the number of migrations it shipped with.
-const RELEASES: [(&str, usize); 5] =
-    [("0.1.0", 30), ("0.2.0", 31), ("0.3.0", 35), ("0.3.2", 64), ("0.4.0", 65)];
+const RELEASES: [(&str, usize); 5] = [("0.1.0", 30), ("0.2.0", 31), ("0.3.0", 35), ("0.3.2", 64), ("0.4.0", 65)];
 
 /// Only columns that 0.1.0 already had, with the JSON as it wrote it.
 const ROWS: &str = r#"
