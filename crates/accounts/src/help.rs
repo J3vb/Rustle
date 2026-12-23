@@ -93,6 +93,15 @@ const MS_MAIL_REFUSED: Help = Help {
     ],
 };
 
+const MS_SEND_OFF: Help = Help {
+    what: "Microsoft let you sign in, but sending mail (SMTP) is switched off for this mailbox.",
+    fix: &[
+        "Work or school account: your IT admin has to turn on \"Authenticated SMTP\" for your mailbox.",
+        "Personal account (outlook.com, hotmail.com): there is no sure setting for this; ask Microsoft support.",
+        "Then try again. It can take a while before Microsoft applies the change.",
+    ],
+};
+
 const GOOGLE_TEST_USER: Help = Help {
     what: "Your Google address is not on the list of test users of the Google app that Rustle signs in with.",
     fix: &[
@@ -203,7 +212,10 @@ fn explain_microsoft(t: &str) -> Option<Help> {
         Some(65004) => return Some(CANCELLED),
         _ => {}
     }
-    if has(&["does not exist in tenant", "doesn't exist in tenant", "not configured as a multi-tenant"]) {
+    // The mail server's words, when IMAP worked and only sending is off.
+    if has(&["smtpclientauthentication is disabled"]) {
+        Some(MS_SEND_OFF)
+    } else if has(&["does not exist in tenant", "doesn't exist in tenant", "not configured as a multi-tenant"]) {
         Some(MS_AUDIENCE)
     } else if has(&["not enabled for consumers", "was not found in the directory", "unauthorized_client"]) {
         Some(MS_CLIENT)
@@ -319,6 +331,16 @@ pub fn browser_errors(provider: Provider) -> &'static [BrowserError] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// IMAP worked and the SMTP check was refused: the advice must be about sending.
+    #[test]
+    fn smtp_switched_off_is_not_blamed_on_imap() {
+        let raw = "sign-in rejected: login failed: permanent error (535): 5.7.139 Authentication unsuccessful, \
+                   SmtpClientAuthentication is disabled for the Mailbox. Visit https://aka.ms/smtp_auth_disabled";
+        let help = explain(raw, Some(Provider::Microsoft)).expect("known error");
+        assert!(help.what.contains("SMTP"), "{}", help.what);
+        assert!(!help.fix.join(" ").contains("IMAP is probably"), "{:?}", help.fix);
+    }
 
     /// The error Jeroen got: the app registration only allowed work accounts.
     #[test]
