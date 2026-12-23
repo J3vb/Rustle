@@ -289,7 +289,8 @@ pub fn going_to(url: &str) -> Going {
 
 /// Is this key press (a Windows virtual-key code) for reading the mail, so that it stays
 /// in the web view while the keyboard is there? Every other key is the app's: Delete,
-/// Escape, the arrows, Ctrl+R and so on.
+/// Escape, Ctrl+R and so on. The scroll keys stay: passed on, the arrows would open
+/// another mail (and mark it read) under someone who is reading.
 #[cfg(any(windows, test))]
 pub(crate) fn key_stays_in_page(key: u32, ctrl: bool, alt: bool) -> bool {
     match key {
@@ -299,10 +300,12 @@ pub(crate) fn key_stays_in_page(key: u32, ctrl: bool, alt: bool) -> bool {
         // Print Screen, the browser, volume and media keys, and input method keys.
         0x2C | 0xA6..=0xB7 | 0xE5 | 0xE7 => true,
         _ if alt => false,
-        // Ctrl with Insert, End, Home, A or C: copy, select all, to the top or bottom.
-        0x2D | 0x23 | 0x24 | 0x41 | 0x43 => ctrl,
-        // Tab, Enter, Page Up and Page Down: to a link, follow it, and scroll.
-        0x09 | 0x0D | 0x21 | 0x22 => !ctrl,
+        // Ctrl with Insert, A or C: copy and select all.
+        0x2D | 0x41 | 0x43 => ctrl,
+        // End and Home, also with Ctrl: to the bottom or top of the mail.
+        0x23 | 0x24 => true,
+        // Tab, Enter: to a link and follow it. Page Up, Page Down and the arrows: scroll.
+        0x09 | 0x0D | 0x21 | 0x22 | 0x25..=0x28 => !ctrl,
         _ => false,
     }
 }
@@ -552,18 +555,19 @@ mod tests {
         const PLAIN: (bool, bool) = (false, false);
         const CTRL: (bool, bool) = (true, false);
         const ALT: (bool, bool) = (false, true);
-        // Delete, Escape, arrows, Home, End, F1, F5, Ctrl+R, Ctrl+N, Ctrl+D, Ctrl+Z, Alt+Down.
-        let app = [(0x2E, PLAIN), (0x1B, PLAIN), (0x25, PLAIN), (0x26, PLAIN), (0x27, PLAIN), (0x28, PLAIN)];
-        let more = [(0x24, PLAIN), (0x23, PLAIN), (0x70, PLAIN), (0x74, PLAIN), (0x52, CTRL), (0x4E, CTRL)];
-        let rest = [(0x44, CTRL), (0x5A, CTRL), (0x28, ALT), (0x43, ALT), (0x0D, CTRL)];
-        for (key, (ctrl, alt)) in app.into_iter().chain(more).chain(rest) {
+        // Delete, Escape, F1, F5, Ctrl+R, Ctrl+N, Ctrl+D, Ctrl+Z, Ctrl+Down, Alt+Down, Alt+Up.
+        let app = [(0x2E, PLAIN), (0x1B, PLAIN), (0x70, PLAIN), (0x74, PLAIN), (0x52, CTRL), (0x4E, CTRL)];
+        let more = [(0x44, CTRL), (0x5A, CTRL), (0x28, CTRL), (0x28, ALT), (0x26, ALT), (0x43, ALT), (0x0D, CTRL)];
+        for (key, (ctrl, alt)) in app.into_iter().chain(more) {
             assert!(!key_stays_in_page(key, ctrl, alt), "key {key:#x} ctrl {ctrl} alt {alt}");
         }
-        // Copy, select all, scroll, move between links, and the keys that ask for nothing.
-        let page = [(0x43, CTRL), (0x2D, CTRL), (0x41, CTRL), (0x24, CTRL), (0x23, CTRL), (0x21, PLAIN)];
-        let more = [(0x22, PLAIN), (0x09, PLAIN), (0x0D, PLAIN), (0x11, CTRL), (0x10, PLAIN), (0x12, ALT)];
-        let rest = [(0xA2, CTRL), (0xAF, PLAIN), (0x2C, ALT)];
-        for (key, (ctrl, alt)) in page.into_iter().chain(more).chain(rest) {
+        // Scrolling: the arrows, Home, End and Page Up/Down must not open another mail.
+        let scroll = [(0x25, PLAIN), (0x26, PLAIN), (0x27, PLAIN), (0x28, PLAIN), (0x24, PLAIN), (0x23, PLAIN)];
+        let pages = [(0x21, PLAIN), (0x22, PLAIN), (0x24, CTRL), (0x23, CTRL)];
+        // Copy, select all, move between links, and the keys that ask for nothing.
+        let page = [(0x43, CTRL), (0x2D, CTRL), (0x41, CTRL), (0x09, PLAIN), (0x0D, PLAIN), (0x11, CTRL)];
+        let rest = [(0x10, PLAIN), (0x12, ALT), (0xA2, CTRL), (0xAF, PLAIN), (0x2C, ALT)];
+        for (key, (ctrl, alt)) in scroll.into_iter().chain(pages).chain(page).chain(rest) {
             assert!(key_stays_in_page(key, ctrl, alt), "key {key:#x} ctrl {ctrl} alt {alt}");
         }
     }
