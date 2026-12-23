@@ -303,3 +303,16 @@ fn brackets_in_a_style_sheet_stay_quick() {
         assert!(start.elapsed() < QUICK, "{unit}: print took {:?}", start.elapsed());
     }
 }
+
+#[test]
+fn many_references_stay_quick_and_are_bounded() {
+    // Each id was looked up in the list of all earlier ones, on every open and in every sync.
+    let refs: String = (0..40_000).map(|i| format!("<{i:07}@x.example>\r\n ")).collect();
+    let raw = format!("Message-ID: <m@x>\r\nReferences: {refs}<0000000@x.example> <last@x>\r\n\r\nhi");
+    let start = Instant::now();
+    let headers = rustle_protocol::headers::parse(raw.as_bytes());
+    assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
+    assert_eq!(headers.references.len(), 1_000, "a thread needs no more");
+    assert_eq!(headers.references[0], "<0000000@x.example>", "where the thread started");
+    assert_eq!(headers.references[999], "<last@x>", "what is answered");
+}
