@@ -71,13 +71,13 @@ fn further_down_comes_before_the_top_and_then_from_the_top_without_reading() {
 
 #[test]
 fn an_unread_mail_just_past_the_page_is_found() {
-    for uid_from_top in [PAGE - 1, PAGE, PAGE + 1, PAGE * 2 - 1, PAGE * 2] {
+    for row in [PAGE - 1, PAGE, PAGE + 1, PAGE * 2 - 1, PAGE * 2] {
         let count = PAGE * 3;
-        let (store, ..) = inbox_of(count, &[count - uid_from_top]);
+        let (store, ..) = inbox_of(count, &[count - row]);
         let mut s = at_row_five(MailState::new(store));
-        assert_eq!(s.select_next_unread(), Some(uid_from_top as usize));
-        assert_eq!(open_uid(&s), count - uid_from_top);
-        assert!(s.list_reads.len() <= 1, "{uid_from_top}: {:?}", s.list_reads);
+        assert_eq!(s.select_next_unread(), Some(row as usize));
+        assert_eq!(open_uid(&s), count - row);
+        assert!(s.list_reads.len() <= 1, "{row}: {:?}", s.list_reads);
     }
 }
 
