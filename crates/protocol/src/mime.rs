@@ -208,6 +208,20 @@ fn text_of<'a>(part: &MessagePart<'a>) -> Option<Cow<'a, str>> {
     Some(text)
 }
 
+/// The name a part gives its file. One written as 8-bit bytes with no character set
+/// is read like the other headers (see [`crate::charset::readable_head`]).
+fn name_of<'a>(part: &MessagePart<'a>) -> Option<Cow<'a, str>> {
+    let name = part.attachment_name()?;
+    if name.contains(char::REPLACEMENT_CHARACTER) {
+        let head = crate::charset::readable_head(part.raw_headers());
+        let again = MessageParser::default().parse_headers(head.as_ref());
+        if let Some(read) = again.as_ref().and_then(|m| m.attachment_name()) {
+            return Some(Cow::Owned(read.to_string()));
+        }
+    }
+    Some(Cow::Borrowed(name))
+}
+
 fn unreadable(raw: &[u8]) -> MessageBody {
     from_lines(plain_lines(&String::from_utf8_lossy(raw)), false, Vec::new())
 }
@@ -344,7 +358,8 @@ fn attachment_list(msg: &Message<'_>) -> Vec<AttachmentInfo> {
     real_attachments(msg)
         .map(|(index, part)| {
             let mime = mime_of(&part);
-            let filename = match part.attachment_name().map(str::trim).filter(|n| !n.is_empty()) {
+            let name = name_of(&part);
+            let filename = match name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
                 Some(n) => n.to_string(),
                 None => format!("attachment-{}.{}", index + 1, extension_for(&mime)),
             };

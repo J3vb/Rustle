@@ -1,6 +1,6 @@
 //! Mail in character sets other than UTF-8 is shown with the right letters.
 
-use rustle_protocol::mime::{all_attachments, eml_as_text, parse_body, thread_info};
+use rustle_protocol::mime::{all_attachments, eml_as_text, every_file_part, parse_body, thread_info};
 
 /// Review 23 Dec 2026 (PROTOCOL-R3-1): Chinese, Japanese and Korean mail that was not
 /// UTF-8 showed as rows of replacement marks, or as `$B@A5a` for Japanese mail.
@@ -79,4 +79,34 @@ fn broken_utf8_that_names_no_charset_stays_utf8() {
     // A named charset is taken at its word.
     let named: &[u8] = b"Content-Type: text/plain; charset=utf-8\r\n\r\nCaf\xe9";
     assert_eq!(parse_body(named).text, "Caf\u{fffd}");
+}
+
+fn mail_with_file(header: &[u8]) -> Vec<u8> {
+    let start: &[u8] = b"Subject: x\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=X\r\n\r\n\
+                         --X\r\nContent-Type: text/plain\r\n\r\nhi\r\n--X\r\n";
+    [start, header, b"\r\n\r\nfile\r\n--X--\r\n"].concat()
+}
+
+/// Review 23 Dec 2026 (ATTACH-1): a file name written as single bytes with no character
+/// set showed, and was saved, with replacement marks.
+#[test]
+fn an_attachment_name_that_names_no_charset_is_read_as_windows_1252() {
+    let want = "r\u{e9}sum\u{e9}.pdf";
+    let headers: [&[u8]; 4] = [
+        b"Content-Type: application/pdf\r\nContent-Disposition: attachment; filename=\"r\xe9sum\xe9.pdf\"",
+        b"Content-Type: application/pdf; name=\"r\xe9sum\xe9.pdf\"\r\nContent-Disposition: attachment",
+        b"Content-Type: application/pdf\r\nContent-Disposition: attachment;\r\n filename=\"r\xe9sum\xe9.pdf\"",
+        // UTF-8 written the same way stays UTF-8.
+        b"Content-Type: application/pdf\r\nContent-Disposition: attachment; filename=\"r\xc3\xa9sum\xc3\xa9.pdf\"",
+    ];
+    for header in headers {
+        let raw = mail_with_file(header);
+        let shown: Vec<String> = parse_body(&raw).attachments.into_iter().map(|a| a.filename).collect();
+        assert_eq!(shown, [want], "shown, and the name offered when saving");
+        assert_eq!(all_attachments(&raw)[0].filename, want, "forwarded");
+        assert!(eml_as_text(&raw).contains(&format!("Attachments: {want}")));
+        assert!(every_file_part(&raw).iter().any(|(name, _)| name == want), "what the virus check is told");
+    }
+    let broken = mail_with_file(b"Content-Disposition: attachment; filename=\"caf\xc3\xa9 \xff.pdf\"");
+    assert_eq!(parse_body(&broken).attachments[0].filename, "caf\u{e9} \u{fffd}.pdf");
 }
