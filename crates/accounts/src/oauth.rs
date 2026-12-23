@@ -447,9 +447,18 @@ pub async fn refresh_with(p: &OAuthProvider, refresh_token: &str, scopes: &[Stri
     Ok(to_token_set(&token))
 }
 
-fn describe_token_error<E: std::error::Error>(e: &E) -> String {
+fn describe_token_error<RE, T>(e: &oauth2::RequestTokenError<RE, T>) -> String
+where
+    RE: std::error::Error + 'static,
+    T: oauth2::ErrorResponse + 'static,
+    oauth2::RequestTokenError<RE, T>: std::error::Error,
+{
+    // serde's message quotes values out of the answer, and a token answer holds tokens.
+    if matches!(e, oauth2::RequestTokenError::Parse(..)) {
+        return "the sign-in server sent an answer Rustle cannot read".into();
+    }
     let mut s = e.to_string();
-    let mut src = e.source();
+    let mut src = std::error::Error::source(e);
     while let Some(inner) = src {
         s.push_str(": ");
         s.push_str(&inner.to_string());
@@ -773,6 +782,20 @@ mod tests {
 
         let p = test_provider("503 Service Unavailable", "{}").await;
         assert!(matches!(refresh(&p, "rt").await.unwrap_err(), OAuthError::Token(_)));
+    }
+
+    /// SEC-1: serde's message quotes a value of the wrong kind out of the token answer.
+    #[tokio::test]
+    async fn an_unreadable_token_answer_is_not_repeated() {
+        let p = test_provider(
+            "200 OK",
+            r#"{"access_token":"a","token_type":"Bearer","expires_in":"jan.peeters-Sup3rS3cret"}"#,
+        )
+        .await;
+        let err = refresh(&p, "rt").await.unwrap_err();
+        let shown = format!("{err} {err:?}");
+        assert!(!shown.contains("Sup3r"), "{shown}");
+        assert!(shown.contains("cannot read"), "{shown}");
     }
 
     #[tokio::test]
