@@ -20,6 +20,8 @@ Rustle on an Android phone can take your accounts over from this PC, so you do n
 
 Accounts, names, send-as addresses, signatures, colours, passwords and sign-ins go to the phone. Mail, folders and rules do not: the phone fetches your mail from the server itself. Nothing goes over the internet. A QR code works for 2 minutes.
 
+You can also sign in to Gmail or Outlook on the phone itself: **Add account > Gmail** or **Outlook**. This needs your own sign-in ids once (see [oauth-setup.md](oauth-setup.md)). They come along with the QR code, or you type them there. Gmail also takes an app password instead. The browser of the phone opens for the sign-in; come back to Rustle when you are done.
+
 To change an account on the phone, open **Settings > Accounts** there and tap it: your name, its colour, a new password, its servers, or **Remove account**. That only changes the phone. Removing takes the mail off the phone; it stays on the server, but drafts that are only on the phone and mail that was not sent yet are lost.
 
 ## Keyboard

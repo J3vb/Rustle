@@ -435,4 +435,35 @@ class ScreensTest {
         compose.onAllNodesWithText("Mail servers").assertCountEquals(0)
         picture("account-browser")
     }
+
+    @Test
+    fun signingInToGmailStartsWithTheKey() {
+        show()
+        compose.onNodeWithContentDescription("Folders").performClick()
+        compose.onNodeWithText("Add account").performClick()
+        compose.onNodeWithText("Gmail").performClick()
+        compose.onNodeWithText("Google needs a key first").assertIsDisplayed()
+        picture("sign-in-key")
+        compose.onNodeWithText("Type it here").performClick()
+        compose.onNodeWithContentDescription("Client id").performTextInput("made-up.example")
+        compose.onNodeWithContentDescription("Client secret").performTextInput("x")
+        compose.onNodeWithText("Save").assertHeightIsAtLeast(48.dp).performClick()
+        compose.onNodeWithContentDescription("Mail address").performTextInput("sam@example.com")
+        picture("sign-in-address")
+        compose.onNodeWithText("Sign in with Google").performClick()
+        compose.onNodeWithText("Finish in your browser").assertIsDisplayed()
+        picture("sign-in-browser")
+        compose.onNodeWithText("Cancel").performClick()
+        compose.onNodeWithText("Sign in with Google").assertIsDisplayed()
+    }
+
+    @Test
+    fun outlookHasNoAppPassword() {
+        show()
+        compose.onNodeWithContentDescription("Folders").performClick()
+        compose.onNodeWithText("Add account").performClick()
+        compose.onNodeWithText("Outlook").performClick()
+        compose.onNodeWithText("Microsoft needs a key first").assertIsDisplayed()
+        compose.onAllNodesWithText("Use an app password").assertCountEquals(0)
+    }
 }

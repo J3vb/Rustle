@@ -91,7 +91,7 @@ fun ChooseAccountScreen(actions: ChoiceActions) = Column(
 }
 
 @Composable
-private fun Choice(icon: ImageVector, title: String, about: String, onClick: () -> Unit, main: Boolean = false) = Row(
+internal fun Choice(icon: ImageVector, title: String, about: String, onClick: () -> Unit, main: Boolean = false) = Row(
     Modifier
         .fillMaxWidth()
         .clip(PANEL)
@@ -117,7 +117,8 @@ fun AccountFormScreen(form: AccountForm, actions: AddAccount) = Column(
 ) {
     TopBar {
         IconButton(Icons.back, "Back", onClick = actions::back)
-        Words("Other mail", Modifier.weight(1f).semantics { heading() }, 17.sp, weight = FontWeight.SemiBold, lines = 1)
+        val title = if (form.appPassword) "Gmail" else "Other mail"
+        Words(title, Modifier.weight(1f).semantics { heading() }, 17.sp, weight = FontWeight.SemiBold, lines = 1)
     }
     Column(
         Modifier
@@ -132,8 +133,15 @@ fun AccountFormScreen(form: AccountForm, actions: AddAccount) = Column(
             Arrangement.spacedBy(16.dp),
         ) {
             Field("Mail address", form.address, actions::address, KeyboardType.Email, !form.busy)
-            Field("Password", form.password, actions::password, KeyboardType.Password, !form.busy)
-            Field("Name of this account", form.name, actions::name, enabled = !form.busy)
+            val password = if (form.appPassword) "App password" else "Password"
+            Field(password, form.password, actions::password, KeyboardType.Password, !form.busy)
+            if (form.appPassword) {
+                Words(
+                    "Make one at myaccount.google.com/apppasswords. Your normal password does not work here.",
+                    size = 13.sp, color = Night.muted, lineHeight = 19.sp,
+                )
+            }
+            Field("Your name", form.name, actions::name, enabled = !form.busy)
             when {
                 form.editing -> {
                     ServerForm("Incoming server", form.incoming, !form.busy, actions::incoming)

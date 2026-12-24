@@ -7,6 +7,7 @@ import com.j3vb.rustle.core.NewAccount
 import com.j3vb.rustle.core.Security
 import com.j3vb.rustle.core.Server
 import com.j3vb.rustle.core.Servers
+import com.j3vb.rustle.core.SignInProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -40,6 +41,8 @@ data class AccountForm(
     val editing: Boolean = false,
     val busy: Boolean = false,
     val error: String? = null,
+    /** Gmail with a password made for Rustle, in place of the browser. */
+    val appPassword: Boolean = false,
 ) {
     override fun toString() = "AccountForm(busy=$busy, editing=$editing)"
 }
@@ -58,13 +61,31 @@ class AddAccount(
     private var checking: Job? = null
 
     private val moving = MutableStateFlow<FromComputer?>(null)
+    private val signing = MutableStateFlow<BrowserSignIn?>(null)
 
     val form: StateFlow<AccountForm?> = fields.asStateFlow()
 
     /** The screens that get the accounts from the computer, while they are open. */
     val computer: StateFlow<FromComputer?> = moving.asStateFlow()
 
+    /** The screens to sign in to Gmail or Outlook, while they are open. */
+    val signIn: StateFlow<BrowserSignIn?> = signing.asStateFlow()
+
+    fun signIn(with: SignInProvider) {
+        signing.value = BrowserSignIn(core, scope, with, ::stopSigning) { name ->
+            stopSigning()
+            close()
+            say("$name is added.")
+        }
+    }
+
+    private fun stopSigning() {
+        signing.value?.stop()
+        signing.value = null
+    }
+
     fun fromComputer() {
+        stopSigning()
         moving.value = FromComputer(core, scope)
     }
 
@@ -79,9 +100,10 @@ class AddAccount(
         moving.value = null
     }
 
-    fun otherMail() {
+    fun otherMail(appPassword: Boolean = false) {
         stopMoving()
-        fields.value = AccountForm()
+        stopSigning()
+        fields.value = AccountForm(appPassword = appPassword)
     }
 
     /** From the form to the choices, from the choices to the mail. */
@@ -91,6 +113,7 @@ class AddAccount(
         when {
             moving.value?.done == true -> ready()
             moving.value != null -> stopMoving()
+            signing.value != null -> signing.value?.back()
             fields.value != null -> fields.value = null
             !first -> close()
         }
@@ -101,7 +124,7 @@ class AddAccount(
         if (text == old.address) return
         looking?.cancel()
         if (old.editing) return change { it.copy(address = text) } // Servers typed by hand are kept.
-        change { AccountForm(address = text, password = it.password, name = it.name) }
+        change { AccountForm(address = text, password = it.password, name = it.name, appPassword = it.appPassword) }
         if (!isAddress(text)) return
         looking = scope.launch {
             delay(TYPING_PAUSE)

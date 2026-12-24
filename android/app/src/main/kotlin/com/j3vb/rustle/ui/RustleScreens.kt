@@ -44,6 +44,7 @@ import com.j3vb.rustle.AppModel
 import com.j3vb.rustle.core.Answer
 import com.j3vb.rustle.core.MailFile
 import com.j3vb.rustle.core.OpenMail
+import com.j3vb.rustle.core.SignInProvider
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
@@ -156,7 +157,7 @@ fun RustleScreens(
             val page = settingsPage
             val edit = editing
             when {
-                add != null -> AddAccountScreens(model, add, camera, back)
+                add != null -> AddAccountScreens(add, camera, about.openLink, back)
                 edit != null -> key(edit) {
                     val form by edit.form.collectAsState()
                     // Until it is gone, the account as it was last seen.
@@ -245,9 +246,9 @@ fun RustleScreens(
 
 @Composable
 private fun AddAccountScreens(
-    model: AppModel,
     adding: AddAccount,
     camera: Camera,
+    onLink: (String) -> Unit,
     back: @Composable (enabled: Boolean, onBack: () -> Unit) -> Unit,
 ) {
     val form by adding.form.collectAsState()
@@ -255,26 +256,35 @@ private fun AddAccountScreens(
     val choices = remember(adding) {
         ChoiceActions(
             fromComputer = adding::fromComputer,
-            gmail = { model.say(notYet("Gmail")) },
-            outlook = { model.say(notYet("Outlook")) },
-            otherMail = adding::otherMail,
+            gmail = { adding.signIn(SignInProvider.Google) },
+            outlook = { adding.signIn(SignInProvider.Microsoft) },
+            otherMail = { adding.otherMail() },
             back = if (adding.first) null else adding::back,
         )
     }
+    val signIn by adding.signIn.collectAsState()
     val open = form
     val move = computer
+    val browser = signIn
     when {
         move != null -> {
             val step by move.step.collectAsState()
             val actions = remember(move) {
-                MoveActions(move::read, move::scanAgain, adding::otherMail, adding::back, adding::ready)
+                MoveActions(move::read, move::scanAgain, { adding.otherMail() }, adding::back, adding::ready)
             }
             FromComputerScreen(step, actions, camera)
+        }
+        browser != null -> {
+            val now by browser.form.collectAsState()
+            val ways = KeyWays(adding::fromComputer, browser::typeKey, { adding.otherMail(appPassword = true) }) {
+                onLink("$WEBSITE/blob/main/docs/oauth-setup.md")
+            }
+            BrowserSignInScreen(now, browser, ways)
         }
         open != null -> AccountFormScreen(open, adding)
         else -> ChooseAccountScreen(choices)
     }
-    back(form != null || computer != null || !adding.first, adding::back)
+    back(form != null || computer != null || signIn != null || !adding.first, adding::back)
 }
 
 @Composable
