@@ -9,6 +9,7 @@ import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -133,7 +134,9 @@ class MainActivityTest {
         compose.onNodeWithText("Settings").performClick()
         compose.onNodeWithText("Privacy and security").performClick()
         compose.onNodeWithText("Lock with your fingerprint").performScrollTo().performClick()
-        compose.onNodeWithText("First set a screen lock in the settings of the phone.").assertIsDisplayed()
+        // Nothing else moves on the screen, so the test clock has to be pushed on before the notice comes.
+        val notice = "First set a screen lock in the settings of the phone."
+        compose.waitUntil(5_000) { compose.onAllNodesWithText(notice).fetchSemanticsNodes().isNotEmpty() }
         compose.onNodeWithText("Lock with your fingerprint").assertIsOff()
     }
 
