@@ -208,6 +208,8 @@ data class Draft(
     /** The mail it answers or passes on. It goes along under the text. */
     val quote: Quote? = null,
     val files: List<DraftFile> = emptyList(),
+    /** For the core alone: which mail it answers or passes on. The screens hand it back as they got it. */
+    val origin: String? = null,
 )
 
 data class Quote(val from: String, val text: String)

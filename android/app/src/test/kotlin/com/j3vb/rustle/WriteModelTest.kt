@@ -190,6 +190,22 @@ class WriteModelTest {
         assertEquals("Too late: it was sent already.", model.notices.first().text)
     }
 
+    /** Without it the core cannot put the answer under the mail it answers. */
+    @Test
+    fun whatTheMailAnswersComesBackToTheCore() = test { model ->
+        model.open("Saturday plans")
+        model.answer(Answer.Reply)
+        val origin = model.pen.now.draft.origin
+        assertNotNull(origin)
+        model.pen.text("Yes")
+        advanceTimeBy(2_100)
+        model.pen.send()
+        assertEquals(origin, kept.first().origin)
+        assertEquals(origin, sent.single().origin)
+        model.notices.first().onAction()
+        assertEquals(origin, model.pen.now.draft.origin)
+    }
+
     @Test
     fun undoDoesNotLoseTheNextMail() = test { model ->
         model.write()

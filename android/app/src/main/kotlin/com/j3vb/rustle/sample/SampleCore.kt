@@ -162,6 +162,7 @@ class SampleCore(private val now: Long) : MailCore {
             subject = (if (forward) "Fwd: " else "Re: ") + subject,
             quote = Quote(found.row.from, plain(found.html)),
             files = if (forward) found.files.map { DraftFile(it.name, it.mime, it.size) } else emptyList(),
+            origin = "$how $mail",
         )
     }
 
