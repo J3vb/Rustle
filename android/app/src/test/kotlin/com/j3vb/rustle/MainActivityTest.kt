@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -77,7 +78,9 @@ class MainActivityTest {
         compose.onNodeWithContentDescription("Folders").performClick()
         compose.onNodeWithText("Settings").performClick()
         compose.onNodeWithText("Reading").performClick()
-        compose.onNodeWithText("Large").performClick()
+        compose.onNodeWithText("Large").performScrollTo().performClick()
+        // This also waits until the tap has been handled.
+        compose.onNodeWithText("Large").assertIsSelected()
         assertEquals("Large", file.getString("text size", null))
         back()
         back()
