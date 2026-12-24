@@ -9,6 +9,7 @@ import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -57,10 +58,10 @@ class MainActivityTest {
     fun backGoesFromTheFormToTheChoicesToTheInbox() {
         compose.onNodeWithContentDescription("Folders").performClick()
         compose.onNodeWithText("Add account").performClick()
-        compose.onNodeWithText("Other mail").performClick()
+        compose.onNodeWithText("Other mail").performScrollTo().performClick()
         compose.onNodeWithContentDescription("Mail address").assertIsDisplayed()
         back()
-        compose.onNodeWithText("Gmail").assertIsDisplayed()
+        compose.onNodeWithText("Gmail").performScrollTo().assertIsDisplayed()
         back()
         title("Inbox").assertIsDisplayed()
     }
