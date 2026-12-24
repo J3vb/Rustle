@@ -111,3 +111,8 @@ jobs:
           sudo udevadm trigger --name-match=kvm
       - name: The real web view shows a mail, and nothing in the mail gets out
         run: ./gradlew phoneDebugAndroidTest -Prustle.abis=x86_64 -Pandroid.testoptions.manageddevices.emulator.gpu=swiftshader_indirect
+      - name: Why a test failed
+        if: failure()
+        run: |
+          find app/build/outputs/androidTest-results -name '*.xml' -exec cat {} + | head -c 30000
+          find app/build/outputs/androidTest-results -name 'logcat*.txt' -exec grep -hE 'AndroidRuntime|FATAL|DEBUG  |linker' {} + | head -n 100
