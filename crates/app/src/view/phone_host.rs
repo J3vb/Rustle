@@ -101,6 +101,7 @@ impl MailView {
         }
         let events = cx.subscribe(&phone, |this: &mut Self, _, ev: &PhoneWindowEvent, cx| match ev {
             PhoneWindowEvent::NewCode => this.new_phone_code(cx),
+            PhoneWindowEvent::LeftOpen => this.close_phone_window(cx),
             PhoneWindowEvent::Confirm { accounts, secrets } => {
                 let pick = PhonePick { accounts: accounts.clone(), secrets: *secrets, clients: this.own_clients() };
                 let request = this.small.phone.request;

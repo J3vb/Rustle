@@ -71,12 +71,12 @@ Mail older than the first window stays on the server. Each sync stores how many 
 
 Settings › Accounts and folders › Set up your phone opens a small window with a QR code. The phone scans it, both show the same 6 digits, and after Confirm on the computer the picked accounts go over the home network. What moves: servers, name, send-as addresses, signature and colour of each picked account, its password or sign-in (unless left out), and the user's own Gmail or Outlook ids when a picked account needs them. Mail, folders and rules do not move.
 
-The window (`app/src/phone_window.rs`) only sends `Command::ShowPhoneCode`, `ConfirmPhone` and `CancelPhone` and shows what `Event::Phone` says. The engine (`engine/src/runtime/phone.rs`) reads passwords only after Confirm. The exchange itself is in `rustle-transfer`:
+The setting shows in debug builds only, or with `RUSTLE_PHONE=1`, until the phone app is out (`app/src/settings_view/accounts.rs`). The window (`app/src/phone_window.rs`, opened by `app/src/view/phone_host.rs`) only sends `Command::ShowPhoneCode`, `ConfirmPhone` and `CancelPhone` and shows what `Event::Phone` says. The engine (`engine/src/runtime/phone.rs`) reads passwords only after Confirm. The exchange itself is in `rustle-transfer`:
 
 - **The QR code** holds `RUSTLE1:` and, in base32, up to three local addresses with their ports, a one-time public key (X25519) and a one-time 256-bit key. Every QR code gets new keys; they are never stored or logged.
 - **The line** is Noise `NKpsk0_25519_AESGCM_SHA256` from the `snow` crate. Without the QR code nobody gets an answer, and trying does not use the code up. The phone only goes on with the computer whose public key is in the QR code. A recording stays unreadable, also for someone who gets hold of the QR code later.
 - **The 6 digits** come from the hash of that handshake. When someone else scanned the QR code first (from a photo of the screen), the computer shows digits and the user's phone shows an error, so there is nothing to confirm.
-- **One phone, limited time.** The listener closes as soon as one phone proved it has the QR code. A QR code works for 2 minutes, the digits for 1 minute. Closing the window, locking Rustle or quitting ends it.
+- **One phone, limited time.** The listener closes as soon as one phone proved it has the QR code. A QR code works for 2 minutes, the digits for 1 minute. A window that ended without moving anything closes by itself after 3 minutes, so "New QR code" cannot be used later without the unlock password. Closing the window, locking Rustle or quitting ends it.
 - **Local only.** Rustle listens on the computer's own private IPv4 addresses, on a port the system picks, and hangs up on devices outside that network. The phone refuses a QR code with an address on the internet.
 - With an unlock password set, Rustle asks for it before it shows the QR code: otherwise a minute at an unlocked computer would be enough to take every password.
 

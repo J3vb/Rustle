@@ -235,6 +235,24 @@ fn a_window_that_opens_during_a_lock_closes(cx: &mut TestAppContext) {
     assert!(phone_commands(&rec).is_empty(), "no QR code was made");
 }
 
+/// The password was asked before the window opened. "New QR code" in a window that was left
+/// open would hand the passwords to whoever walks by.
+#[gpui::test]
+fn a_window_left_open_closes_by_itself(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    show(&view, cx);
+    let mut phone = phone_window(&view, cx).unwrap();
+    say(&rec, 1, PhoneStep::Ended(TransferError::Expired), cx);
+    click(&mut phone, "phone-new-code");
+    cx.executor().advance_clock(crate::phone_window::LEFT_OPEN);
+    cx.run_until_parked();
+    assert_eq!(phone_windows(cx), 1, "someone is still busy with it");
+    say(&rec, 2, PhoneStep::Ended(TransferError::Expired), cx);
+    cx.executor().advance_clock(crate::phone_window::LEFT_OPEN);
+    cx.run_until_parked();
+    assert_eq!(phone_windows(cx), 0);
+}
+
 /// Tab goes to the accounts and buttons; Confirm only joins in when there is something to confirm.
 #[gpui::test]
 fn the_window_works_with_the_keys(cx: &mut TestAppContext) {

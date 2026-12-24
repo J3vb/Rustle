@@ -22,6 +22,8 @@ use crate::theme::{Theme, scaled};
 
 /// How wide the window is at Normal text size.
 pub const WIDTH: f32 = 520.;
+/// A window that ended without moving anything closes by itself after this.
+pub const LEFT_OPEN: Duration = Duration::from_secs(180);
 const QR_SIDE: f32 = 200.;
 /// The white edge scanners need, in modules (the small squares of a QR code).
 const QUIET: usize = 4;
@@ -42,6 +44,8 @@ pub enum PhoneWindowEvent {
     Confirm { accounts: Vec<(AccountId, String)>, secrets: bool },
     /// Start again with a new QR code.
     NewCode,
+    /// It ended and nobody did anything: close the window.
+    LeftOpen,
 }
 
 enum Stage {
@@ -115,11 +119,13 @@ impl PhoneWindow {
                 Stage::Compare { qr, digits: code.spaced().into(), until: Instant::now() + *works_for }
             }
             PhoneStep::Moved { accounts, sign_in } => Stage::Moved { accounts: *accounts, sign_in: sign_in.clone() },
-            PhoneStep::Ended(why) => Stage::Ended {
-                why: why.to_string().into(),
-                unreached: matches!(self.stage, Stage::Scan { .. } | Stage::Making),
-            },
+            PhoneStep::Ended(why) => {
+                Stage::Ended { why: why.to_string().into(), unreached: matches!(self.stage, Stage::Scan { .. }) }
+            }
         };
+        if matches!(self.stage, Stage::Ended { .. }) {
+            self.close_when_left(cx);
+        }
         cx.notify();
     }
 
@@ -131,6 +137,15 @@ impl PhoneWindow {
                     break;
                 }
             }
+        }));
+    }
+
+    /// The unlock password was asked before this window opened, not before each new code. So a
+    /// window that is left open must not stay a way to the passwords.
+    fn close_when_left(&mut self, cx: &mut Context<Self>) {
+        self._clock = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(LEFT_OPEN).await;
+            let _ = this.update(cx, |_, cx| cx.emit(PhoneWindowEvent::LeftOpen));
         }));
     }
 
@@ -153,6 +168,7 @@ impl PhoneWindow {
     }
 
     fn new_code(&mut self, cx: &mut Context<Self>) {
+        self._clock = None;
         self.stage = Stage::Making;
         cx.emit(PhoneWindowEvent::NewCode);
         cx.notify();
@@ -211,6 +227,7 @@ impl PhoneWindow {
             .justify_center()
             .h(scaled(36.))
             .rounded(px(6.))
+            .text_sm()
             .font_weight(FontWeight::SEMIBOLD)
             .child(if matches!(self.stage, Stage::Sending { .. }) { "Sending…" } else { "Confirm" });
         let confirm = if ready {
@@ -267,7 +284,16 @@ impl PhoneWindow {
                     .min_w_0()
                     .justify_center()
                     .gap_3()
-                    .child(div().text_sm().text_color(Theme::muted()).child(help))
+                    // Always room for two lines, so Confirm stays in its place.
+                    .child(
+                        div()
+                            .flex()
+                            .items_end()
+                            .min_h(scaled(46.))
+                            .text_sm()
+                            .text_color(Theme::muted())
+                            .child(div().min_w_0().child(help)),
+                    )
                     .child(
                         div()
                             .id("phone-digits")
@@ -366,7 +392,7 @@ impl PhoneWindow {
     /// What it came to, once there is nothing left to scan or compare.
     fn render_end(&self) -> Option<gpui::Div> {
         let line = |text: SharedString| div().child(text);
-        let body = div().debug_selector(|| "phone-end".into()).flex().flex_col().gap_2();
+        let body = div().debug_selector(|| "phone-end".into()).flex().flex_col().gap_2().text_sm();
         match &self.stage {
             Stage::Moved { accounts, sign_in } => {
                 let moved =
