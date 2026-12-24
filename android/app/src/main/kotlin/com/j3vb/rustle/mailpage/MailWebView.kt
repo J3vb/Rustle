@@ -39,24 +39,24 @@ fun MailWebView(
         val textZoom = (LocalDensity.current.fontScale * 100).toInt()
         if (crashed) {
             PageNotShown(modifier)
-            return@key
+        } else {
+            AndroidView(
+                modifier = modifier,
+                factory = { context -> mailWebView(context, { linkTapped(it) }, { crashed = true }) },
+                update = { view ->
+                    view.settings.textZoom = textZoom
+                    val client = view.webViewClient as MailClient
+                    if (client.mail != mail) {
+                        client.show(mail, picture)
+                        view.loadUrl(PAGE_URL)
+                    }
+                },
+                onRelease = { view ->
+                    view.stopLoading()
+                    view.destroy()
+                },
+            )
         }
-        AndroidView(
-            modifier = modifier,
-            factory = { context -> mailWebView(context, { linkTapped(it) }, { crashed = true }) },
-            update = { view ->
-                view.settings.textZoom = textZoom
-                val client = view.webViewClient as MailClient
-                if (client.mail != mail) {
-                    client.show(mail, picture)
-                    view.loadUrl(PAGE_URL)
-                }
-            },
-            onRelease = { view ->
-                view.stopLoading()
-                view.destroy()
-            },
-        )
     }
 }
 
