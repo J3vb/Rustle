@@ -64,6 +64,7 @@ pub struct MailRow {
     pub unread: bool,
     pub flagged: bool,
     pub has_files: bool,
+    pub tags: Vec<Tag>,
 }
 
 impl MailRow {
@@ -80,6 +81,7 @@ impl MailRow {
             unread: !m.flags.seen,
             flagged: m.flags.flagged,
             has_files: m.has_attachments,
+            tags: crate::Mailbox::tags(m.flags.tags),
         }
     }
 }
@@ -207,5 +209,57 @@ pub struct NewAccount {
 impl std::fmt::Debug for NewAccount {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("NewAccount(..)")
+    }
+}
+
+/// The colour tags, in the desktop's order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum Tag {
+    Urgent,
+    Work,
+    Personal,
+    ToDo,
+    Later,
+    Waiting,
+    Family,
+    Money,
+    Travel,
+}
+
+const TAG_ORDER: [Tag; rustle_domain::TAGS.len()] =
+    [Tag::Urgent, Tag::Work, Tag::Personal, Tag::ToDo, Tag::Later, Tag::Waiting, Tag::Family, Tag::Money, Tag::Travel];
+
+impl Tag {
+    pub(crate) fn place(self) -> u8 {
+        self as u8
+    }
+
+    pub(crate) fn at(place: usize) -> Option<Self> {
+        TAG_ORDER.get(place).copied()
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Enum)]
+pub enum SearchPlace {
+    Everywhere,
+    Account {
+        id: i64,
+    },
+    /// No folder: every Inbox together.
+    Folder {
+        id: Option<i64>,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tags_are_the_desktops_in_the_same_order() {
+        for (place, tag) in TAG_ORDER.iter().enumerate() {
+            assert_eq!(usize::from(tag.place()), place);
+            assert_eq!(format!("{tag:?}"), rustle_domain::TAGS[place].name);
+        }
     }
 }
