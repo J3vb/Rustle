@@ -64,6 +64,7 @@ mod outbox;
 mod overlays;
 mod pdf_big;
 mod pdf_preview;
+mod phone_host;
 use pdf_preview::PdfView;
 #[cfg(test)]
 use pdf_preview::{PDF_PAGE_W, PDF_THUMB_W, PdfShown};
@@ -474,14 +475,12 @@ pub struct MailView {
     reader: bool,
     /// The one-mail windows that are open. The main window passes engine events on to them.
     readers: Vec<(MessageId, gpui::WindowHandle<MailView>)>,
-    /// Windows that show a mail's source or an opened mail file.
-    text_windows: Vec<gpui::WindowHandle<mail_file::TextWindow>>,
+    /// The other small windows of this one; they close with it and on lock.
+    small: reader::SmallWindows,
     /// Waiting for an approved picture download or scan before taking the print snapshot.
     pending_print: Option<MessageId>,
     before_print: Option<Status>,
     print_timer: Option<gpui::Task<()>>,
-    /// Open print preview windows, closed on quit or lock.
-    print_windows: Vec<gpui::WindowHandle<print::PrintView>>,
     /// In a one-mail window: the main window, to tell it when the mail was deleted or moved here.
     main: Option<gpui::WeakEntity<MailView>>,
     /// This one-mail window has told the main window that its mail is gone.
@@ -703,11 +702,10 @@ impl MailView {
             invite_confirm: Default::default(),
             reader: only.is_some(),
             readers: Vec::new(),
-            text_windows: Vec::new(),
+            small: Default::default(),
             pending_print: None,
             before_print: None,
             print_timer: None,
-            print_windows: Vec::new(),
             main: None,
             told_main: false,
             web_maker: None,
@@ -769,6 +767,7 @@ impl MailView {
                     view.notice_sees(&event, cx);
                     view.reminders_see(&event, cx);
                     view.invite_sees(&event);
+                    view.phone_sees(&event, cx);
                     view.web_calendars_see(&event, cx);
                     view.contacts_see(&event, cx);
                     view.readers_see(&event, cx);

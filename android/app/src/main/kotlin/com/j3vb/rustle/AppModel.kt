@@ -1,0 +1,184 @@
+// What the screens show and what a tap does. No Android in here, so it is tested on the PC.
+package com.j3vb.rustle
+
+import com.j3vb.rustle.core.Account
+import com.j3vb.rustle.core.CoreException
+import com.j3vb.rustle.core.MailCore
+import com.j3vb.rustle.core.MailFilter
+import com.j3vb.rustle.core.MailList
+import com.j3vb.rustle.core.MailRow
+import com.j3vb.rustle.core.OpenMail
+import com.j3vb.rustle.core.Picture
+import com.j3vb.rustle.core.SyncStatus
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+private const val PAGE = 200
+
+/** Which mail is asked for. No folder means every Inbox together. */
+data class Asked(val folder: Long? = null, val filter: MailFilter = MailFilter.All, val limit: Int = PAGE)
+
+/** What came back, with the question it answers. */
+data class Shown(val asked: Asked, val list: MailList)
+
+/** The mail on the reading screen. The top is there at once, [mail] a moment later. */
+data class Reading(val row: MailRow, val mail: OpenMail? = null, val error: String? = null)
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class AppModel(private val core: MailCore, private val scope: CoroutineScope) {
+    private val asked = MutableStateFlow(Asked())
+    private val open = MutableStateFlow<Reading?>(null)
+    private val said = Channel<String>(Channel.CONFLATED)
+    private val add = MutableStateFlow<AddAccount?>(null)
+    private var opening: Job? = null
+
+    /** The screens to add an account, while they are open. */
+    val adding: StateFlow<AddAccount?> = add.asStateFlow()
+
+    /** What the list is about, also before its mail is there. */
+    val place: StateFlow<Asked> = asked.asStateFlow()
+
+    /** Null until the store has answered. */
+    val accounts: StateFlow<List<Account>?> = core.accounts.stateIn(scope, SharingStarted.Eagerly, null)
+    val list: StateFlow<Shown?> =
+        asked.flatMapLatest { now ->
+            core.mails(now.folder, now.filter, now.limit)
+                .map { Shown(now, it) }
+                .catch { if (it is CoreException) say(it.message) else throw it }
+        }.stateIn(scope, SharingStarted.Eagerly, null)
+    val sync: StateFlow<SyncStatus> = core.sync
+    val reading: StateFlow<Reading?> = open.asStateFlow()
+
+    /** Short messages for the bottom of the screen. */
+    val notices: Flow<String> = said.receiveAsFlow()
+
+    init {
+        // Without an account there is only one thing to do.
+        scope.launch {
+            accounts.collect {
+                if (it != null && it.isEmpty() && add.value == null) {
+                    add.value = AddAccount(core, scope, first = true, close = { add.value = null }, say = ::say)
+                }
+            }
+        }
+    }
+
+    fun say(text: String) {
+        said.trySend(text)
+    }
+
+    fun show(filter: MailFilter) {
+        val now = asked.value
+        if (filter != now.filter) asked.value = Asked(now.folder, filter)
+    }
+
+    fun goTo(folder: Long?) {
+        if (folder != asked.value.folder) asked.value = Asked(folder)
+    }
+
+    fun addAccount() {
+        add.value = AddAccount(core, scope, first = false, close = { add.value = null }, say = ::say)
+    }
+
+    /** The end of the list is on the screen. */
+    fun loadMore() {
+        val shown = list.value ?: return
+        // Not while the last question is still waiting for its answer.
+        if (shown.asked != asked.value || !shown.list.hasMore) return
+        asked.value = shown.asked.copy(limit = shown.asked.limit + PAGE)
+    }
+
+    fun open(row: MailRow) {
+        open.value = Reading(row)
+        load(row)
+    }
+
+    fun close() {
+        opening?.cancel()
+        open.value = null
+    }
+
+    /** Called by the web view on a thread of its own. */
+    suspend fun picture(mail: Long, request: String): Picture? =
+        try {
+            core.picture(mail, request)
+        } catch (_: CoreException) {
+            null
+        }
+
+    fun showPictures() {
+        val row = open.value?.row ?: return
+        attempt {
+            core.allowPictures(row.id)
+            open.value?.row?.takeIf { it.id == row.id }?.let(::load)
+        }
+    }
+
+    fun toggleFlag() {
+        val row = open.value?.row ?: return
+        attempt {
+            core.setFlagged(listOf(row.id), !row.flagged)
+            change(row.id) { it.copy(row = it.row.copy(flagged = !row.flagged)) }
+        }
+    }
+
+    fun archive() = leaveWith { core.archive(listOf(it)) }
+
+    fun delete() = leaveWith { core.delete(listOf(it)) }
+
+    private fun leaveWith(action: suspend (Long) -> Unit) {
+        val id = open.value?.row?.id ?: return
+        attempt {
+            action(id)
+            // Another mail can be open by now.
+            if (open.value?.row?.id == id) close()
+        }
+    }
+
+    private fun load(row: MailRow) {
+        opening?.cancel()
+        opening = scope.launch {
+            try {
+                val mail = core.open(row.id)
+                change(row.id) { it.copy(mail = mail, error = null) }
+            } catch (e: CoreException) {
+                change(row.id) { it.copy(error = e.message) }
+                return@launch
+            }
+            if (row.unread) {
+                attempt {
+                    core.setRead(listOf(row.id), true)
+                    change(row.id) { it.copy(row = it.row.copy(unread = false)) }
+                }
+            }
+        }
+    }
+
+    private fun change(id: Long, new: (Reading) -> Reading) {
+        open.update { if (it?.row?.id == id) new(it) else it }
+    }
+
+    private fun attempt(action: suspend () -> Unit) {
+        scope.launch {
+            try {
+                action()
+            } catch (e: CoreException) {
+                say(e.message)
+            }
+        }
+    }
+}

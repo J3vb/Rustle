@@ -88,6 +88,10 @@ impl MailView {
                 this.close_settings(cx);
                 this.ask_password(*ask, cx);
             }
+            SettingsEvent::SetUpPhone => {
+                this.close_settings(cx);
+                this.set_up_phone(cx);
+            }
             SettingsEvent::LockNow => {
                 this.close_settings(cx);
                 this.lock_now(crate::away::Why::Asked, cx);

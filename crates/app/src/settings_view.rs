@@ -17,6 +17,7 @@ use crate::settings::{
 use crate::theme::{Theme, scaled};
 
 mod about;
+mod accounts;
 mod sign_in;
 mod support;
 
@@ -47,6 +48,8 @@ pub enum SettingsEvent {
     ForgetPictureSenders,
     /// Open the unlock password dialog.
     Password(crate::lock::PasswordAsk),
+    /// Open the window with the QR code for the phone.
+    SetUpPhone,
     /// Lock Rustle now (only offered when an unlock password is set).
     LockNow,
     /// Forget the order the user gave the folders.
@@ -273,22 +276,6 @@ impl SettingsView {
         cx.notify();
     }
 
-    fn standard_folder_order(&mut self, cx: &mut Context<Self>) {
-        if self.own_folder_order {
-            self.own_folder_order = false;
-            cx.emit(SettingsEvent::StandardFolderOrder);
-            cx.notify();
-        }
-    }
-
-    fn standard_account_order(&mut self, cx: &mut Context<Self>) {
-        if self.own_account_order {
-            self.own_account_order = false;
-            cx.emit(SettingsEvent::StandardAccountOrder);
-            cx.notify();
-        }
-    }
-
     fn change(&mut self, edit: impl FnOnce(&mut Settings), cx: &mut Context<Self>) {
         let before = self.settings.clone();
         edit(&mut self.settings);
@@ -463,18 +450,6 @@ impl Render for SettingsView {
             chip("agenda-off".into(), "Hide it", !s.show_agenda)
                 .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.show_agenda = false, cx))),
         ];
-        let folder_order = vec![if self.own_folder_order {
-            chip("folder-order-standard".into(), "Back to the standard order", false)
-                .on_click(cx.listener(|t, _, _, cx| t.standard_folder_order(cx)))
-        } else {
-            chip("folder-order-is-standard".into(), "Standard order", true)
-        }];
-        let account_order = vec![if self.own_account_order {
-            chip("account-order-standard".into(), "Back to the standard order", false)
-                .on_click(cx.listener(|t, _, _, cx| t.standard_account_order(cx)))
-        } else {
-            chip("account-order-is-standard".into(), "Standard order", true)
-        }];
         let undo = UNDO_SEND_CHOICES
             .into_iter()
             .map(|secs| {
@@ -743,22 +718,7 @@ impl Render for SettingsView {
         entries.extend(autostart);
         entries.extend(lock);
         entries.extend(away);
-        entries.extend([
-            entry(
-                accounts,
-                "Account order",
-                "Drag an account's name in the folder list onto another account to give it that place, or \
-                 right-click it and pick Move up or Move down. The standard order is the order you added them in.",
-                account_order,
-            ),
-            entry(
-                accounts,
-                "Folder order",
-                "Drag a folder onto a folder next to it to give it that place, or right-click it and pick \
-                 Move up or Move down. Subfolders move along.",
-                folder_order,
-            ),
-        ]);
+        entries.extend(self.account_entries(accounts, cx));
         entries.extend(self.sign_in_entries(accounts, cx));
         entries.extend(self.support_entries(help, cx));
         entries.extend(self.about_entries(about, cx));

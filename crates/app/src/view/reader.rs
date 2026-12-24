@@ -40,6 +40,15 @@ pub fn quit_from_anywhere(cx: &mut gpui::App) {
     }
 }
 
+/// The small windows a window opened, other than mails and messages being written.
+#[derive(Default)]
+pub(super) struct SmallWindows {
+    /// A mail's source or an opened mail file.
+    pub(super) text: Vec<gpui::WindowHandle<super::mail_file::TextWindow>>,
+    pub(super) print: Vec<gpui::WindowHandle<super::print::PrintView>>,
+    pub(super) phone: super::phone_host::PhoneHost,
+}
+
 impl MailView {
     /// A hidden window may not draw again, so cancel its read timer synchronously.
     pub fn tray_visibility_changed(cx: &mut gpui::App) {
@@ -212,10 +221,11 @@ impl MailView {
     pub fn close_readers(&mut self, cx: &mut Context<Self>) {
         // Messages being written in windows of their own are kept as drafts and close too.
         self.close_popped_all(cx);
-        for w in self.text_windows.drain(..) {
+        self.close_phone_window(cx);
+        for w in self.small.text.drain(..) {
             let _ = w.update(cx, |_, window, _| window.remove_window());
         }
-        self.print_windows.retain(|w| {
+        self.small.print.retain(|w| {
             let waits = w.update(cx, |view, window, cx| {
                 let ready = view.ready_to_close(cx);
                 if ready {
@@ -264,7 +274,7 @@ impl MailView {
         // Like closing with X, a veto leaves the delete and its Undo timer intact.
         self.send_held_delete();
         self.close_readers(cx);
-        if self.readers.is_empty() && self.print_windows.is_empty() && self.ready_to_close(cx) {
+        if self.readers.is_empty() && self.small.print.is_empty() && self.ready_to_close(cx) {
             self.save_before_closing();
             super::remove_taskbar_badge();
             self.stop_engine_in_background();
@@ -279,7 +289,7 @@ impl MailView {
     /// A one-mail or print window that waited for its web view has closed now.
     pub(super) fn a_reader_closed(&mut self, cx: &mut Context<Self>) {
         self.readers.retain(|(_, w)| w.update(cx, |_, _, _| ()).is_ok());
-        self.print_windows.retain(|w| w.is_active(cx).is_some());
+        self.small.print.retain(|w| w.is_active(cx).is_some());
         self.quit_if_ready(cx);
     }
 

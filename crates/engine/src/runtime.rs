@@ -24,8 +24,10 @@ use crate::sync::{SyncOptions, sync_account_kept};
 mod calendars;
 mod closing;
 mod messages;
+mod phone;
 
 pub use messages::{Command, Event, Kept, Skipped};
+pub use phone::{PhonePick, PhoneStep};
 
 /// Pictures from the web in mail are kept this long, then downloaded again when needed.
 const WEB_IMAGE_KEEP_DAYS: i64 = 30;
@@ -135,6 +137,8 @@ pub struct Engine {
     pub(super) calendar_locks: Mutex<HashMap<AccountId, Arc<tokio::sync::Mutex<()>>>>,
     /// Serializes `AccountSetup::sign_in` commit against `RemoveAccount` so secrets never orphan.
     setup_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Accounts on their way to a phone, see [`phone`].
+    phone: Mutex<Option<phone::PhoneMove>>,
 }
 
 /// The answer to an update check or download in a build without updates (debug, not Windows).
@@ -191,6 +195,7 @@ impl Engine {
                     reading: Mutex::new(tokio::task::JoinSet::new()),
                     calendar_locks: Mutex::new(HashMap::new()),
                     setup_lock: Arc::new(tokio::sync::Mutex::new(())),
+                    phone: Mutex::new(None),
                 });
                 rt.block_on(engine.run(cmd_rx));
                 rt.shutdown_timeout(Duration::from_secs(5));
@@ -341,6 +346,9 @@ impl Engine {
                 Command::AddAccount { .. } | Command::SignIn { .. } | Command::UseGoogle(_) => {
                     self.spawn_setup(cmd, form);
                 }
+                Command::ShowPhoneCode { request } => self.show_phone_code(request),
+                Command::ConfirmPhone { request, pick } => self.confirm_phone(request, *pick),
+                Command::CancelPhone { request } => self.cancel_phone(request),
                 Command::RemoveAccount(account) => {
                     self.stop_watching(account);
                     let sessions = self.pool.evict(account).await;
