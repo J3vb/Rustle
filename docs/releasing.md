@@ -32,7 +32,7 @@ Updates are signed with [minisign](https://jedisct1.github.io/minisign/). The ke
 
 ## The Android key
 
-The phone app `rustle.apk` is part of a release once `android/release-cert.sha256` is in the repository. Until then a release is Windows only.
+The phone app `rustle.apk` is part of every release, because `android/release-cert.sha256` is in the repository. Without that file a release is Windows only.
 
 Android only installs an update that is signed with the same key as the app on the phone. **If the key is lost, nobody can update any more**: everyone has to remove the app and start again. So keep a copy somewhere that is not your PC.
 
