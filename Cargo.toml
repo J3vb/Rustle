@@ -14,6 +14,7 @@ default-members = [
     "crates/winshell",
     "crates/repo-rules",
     "crates/release-sign",
+    "crates/mobile",
 ]
 
 [workspace.package]
@@ -50,6 +51,7 @@ if-addrs = "0.16"
 html2text = { version = "0.17", features = ["css"] }
 html5ever = "0.40"
 keyring = "4.2"
+jni = { version = "0.22", default-features = false }
 lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "builder", "pool", "tokio1", "tokio1-rustls", "ring", "rustls-platform-verifier"] }
 # full_encoding: without it Chinese, Japanese and Korean mail that is not UTF-8 is unreadable.
 mail-parser = { version = "1", features = ["full_encoding"] }
@@ -87,6 +89,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 unicode-segmentation = "1"
 toml = "1"
 tracing = "0.1"
+uniffi = "0.33"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt", "registry"] }
 url = "2"

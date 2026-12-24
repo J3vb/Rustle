@@ -1,0 +1,46 @@
+[package]
+name = "rustle-mobile"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "rustle_mobile"
+# cdylib is what the phone loads; lib is what the tests use.
+crate-type = ["cdylib", "lib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen"]
+
+[features]
+# Only for generating the Kotlin code from the built library.
+bindgen = ["uniffi/cli"]
+
+[lints]
+workspace = true
+
+[dependencies]
+rustle-accounts.workspace = true
+rustle-domain.workspace = true
+rustle-engine.workspace = true
+rustle-protocol.workspace = true
+rustle-storage.workspace = true
+rustle-telemetry.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uniffi.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni.workspace = true
+# Android has no certificate file that reqwest can read, so HTTPS uses Mozilla's list,
+# built in. IMAP and SMTP use the phone's own verifier.
+reqwest = { workspace = true, features = ["rustls-tls-webpki-roots"] }
+rustls-platform-verifier.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

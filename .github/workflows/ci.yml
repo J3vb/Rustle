@@ -100,7 +100,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       # Added here, not through the action: rust-toolchain.toml picks the compiler, which may
       # not be the one the action calls stable.
-      - run: rustup target add aarch64-linux-android
+      - run: rustup component add clippy && rustup target add aarch64-linux-android
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       # The phone app links the same core. This compiles its C parts (SQLCipher, AWS-LC,
       # ring) with the NDK the runner has. API 29 is Android 10, the oldest we support.
@@ -112,7 +112,13 @@ jobs:
           export AR_aarch64_linux_android="$bin/llvm-ar"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
           export ANDROID_NDK_ROOT="$ANDROID_NDK_LATEST_HOME"
-          cargo build --locked --target aarch64-linux-android -p rustle-engine
+          cargo clippy --locked --target aarch64-linux-android -p rustle-mobile -- -D warnings
+          cargo build --locked --target aarch64-linux-android -p rustle-mobile
+      - name: Generate the Kotlin code from the library
+        run: >
+          cargo run --locked -p rustle-mobile --features bindgen --bin uniffi-bindgen --
+          generate --library target/aarch64-linux-android/debug/librustle_mobile.so
+          --language kotlin --no-format --out-dir "$RUNNER_TEMP/kotlin"
 
   windows:
     name: Build and test (Windows)
