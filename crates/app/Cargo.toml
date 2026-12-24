@@ -32,6 +32,7 @@ directories.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 imagesize.workspace = true
+qrcodegen.workspace = true
 open.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -74,6 +75,7 @@ windows = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+rustle-transfer = { workspace = true, features = ["test-support"] }
 tokio.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 # The same version GPUI draws icons with: the icon test reads every drawing with it.

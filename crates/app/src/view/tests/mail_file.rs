@@ -3,7 +3,7 @@
 use super::*;
 
 fn window_texts(view: &Entity<MailView>, cx: &mut VisualTestContext) -> Vec<String> {
-    let windows = view.read_with(cx, |v, _| v.text_windows.clone());
+    let windows = view.read_with(cx, |v, _| v.small.text.clone());
     windows.iter().map(|w| w.read_with(cx, |t, cx| t.text(cx)).unwrap()).collect()
 }
 
