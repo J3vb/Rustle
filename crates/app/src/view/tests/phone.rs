@@ -48,11 +48,14 @@ fn show(view: &Entity<MailView>, cx: &mut VisualTestContext) {
     cx.run_until_parked();
 }
 
-fn use_password(view: &Entity<MailView>, cx: &mut VisualTestContext, password: &str) {
+/// Sets a made-up unlock password and gives it back.
+fn use_password(view: &Entity<MailView>, cx: &mut VisualTestContext) -> String {
+    let password = format!("{}-made-up", std::process::id()).repeat(2);
     let slot: Arc<dyn KeySlot> = Arc::new(MemorySlot::default());
     let key = Vault::new(&*slot).open_without_password().unwrap().unwrap();
-    Vault::new(&*slot).set_password(&key, password).unwrap();
+    Vault::new(&*slot).set_password(&key, &password).unwrap();
     view.update(cx, |v, cx| v.use_security(Some(crate::lock::Security { slot, key }), cx));
+    password
 }
 
 #[gpui::test]
@@ -182,17 +185,17 @@ fn a_stopped_engine_says_so(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_unlock_password_comes_first(cx: &mut TestAppContext) {
     let (view, rec, cx) = open_with(cx, store_with_mail());
-    use_password(&view, cx, "correct horse");
+    let password = use_password(&view, cx);
     show(&view, cx);
     assert!(cx.debug_bounds("password-dialog").is_some());
-    cx.simulate_input("wrong horse");
+    cx.simulate_input("something else");
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     assert!(cx.debug_bounds("password-dialog-problem").is_some());
     assert_eq!((phone_windows(cx), phone_commands(&rec).len()), (0, 0));
 
     cx.simulate_keystrokes("ctrl-a");
-    cx.simulate_input("correct horse");
+    cx.simulate_input(&password);
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     assert!(cx.debug_bounds("password-dialog").is_none());
@@ -209,7 +212,7 @@ fn a_lock_or_quit_closes_the_window(cx: &mut TestAppContext) {
     assert_eq!(phone_windows(cx), 0);
     assert!(matches!(phone_commands(&rec)[..], [Command::CancelPhone { request: 1 }]));
 
-    use_password(&view, cx, "correct horse");
+    use_password(&view, cx);
     view.update(cx, |v, cx| v.open_phone_window(cx));
     cx.run_until_parked();
     assert_eq!(phone_windows(cx), 1);
@@ -225,7 +228,7 @@ fn a_lock_or_quit_closes_the_window(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_window_that_opens_during_a_lock_closes(cx: &mut TestAppContext) {
     let (view, rec, cx) = open_with(cx, store_with_mail());
-    use_password(&view, cx, "correct horse");
+    use_password(&view, cx);
     view.update(cx, |v, cx| {
         v.open_phone_window(cx);
         v.lock_now(crate::away::Why::Asked, cx);
