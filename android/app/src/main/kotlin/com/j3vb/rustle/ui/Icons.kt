@@ -53,6 +53,13 @@ object Icons {
     val done = icon("done", "M5 12.5l4.5 4.5L19 7")
     val text = icon("text", "M5 6h14M5 11h14M5 16h9")
     val lock = icon("lock", "M6 11h12v9H6zM8.5 11V8a3.5 3.5 0 0 1 7 0v3")
+    val finger = icon(
+        "finger",
+        "M12 11v2.5c0 2.5 -.6 4.6 -1.8 6.5M8.6 12.5V11a3.4 3.4 0 0 1 6.8 0v2c0 2.6 -.4 4.9 -1.3 7" +
+            "M5.6 14.5V11a6.4 6.4 0 0 1 11 -4.5M18.4 10.5c.1 3.3 -.1 5.7 -.7 7.8M6.9 18c.9 -1.5 1.5 -3 1.7 -4.7" +
+            "M6.5 3.9a9.8 9.8 0 0 1 11 0",
+        line = 1.6f,
+    )
     val person = icon("person", circle(12f, 8f, 4f) + "M4.5 20a7.5 7.5 0 0 1 15 0")
     val help = icon(
         "help",
