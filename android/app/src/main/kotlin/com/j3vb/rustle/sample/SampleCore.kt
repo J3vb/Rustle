@@ -28,6 +28,7 @@ import com.j3vb.rustle.core.SyncStatus
 import com.j3vb.rustle.core.Tag
 import com.j3vb.rustle.core.Where
 import java.util.Base64
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
@@ -218,7 +219,10 @@ class SampleCore(private val now: Long) : MailCore {
         return object : ComputerLink {
             override val code = "123 456"
 
-            override suspend fun receive() = Moved(2, emptyList())
+            override suspend fun receive(): Moved {
+                delay(CONFIRMING)
+                return Moved(2, emptyList())
+            }
 
             override fun close() = Unit
         }
@@ -352,3 +356,6 @@ private val SAMPLES = listOf(
 
 /** A plain orange square, stretched by the page. */
 private val PARCEL_PNG: ByteArray = Base64.getDecoder().decode("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGN4MdEfiBggFAA0UgchWJewIwAAAABJRU5ErkJggg==")
+
+/** Somebody has to walk to the computer first. */
+private const val CONFIRMING = 3_000L

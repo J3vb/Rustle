@@ -57,9 +57,30 @@ class AddAccount(
     private var looking: Job? = null
     private var checking: Job? = null
 
+    private val moving = MutableStateFlow<FromComputer?>(null)
+
     val form: StateFlow<AccountForm?> = fields.asStateFlow()
 
+    /** The screens that get the accounts from the computer, while they are open. */
+    val computer: StateFlow<FromComputer?> = moving.asStateFlow()
+
+    fun fromComputer() {
+        moving.value = FromComputer(core, scope)
+    }
+
+    /** The accounts are there. */
+    fun ready() {
+        stopMoving()
+        close()
+    }
+
+    private fun stopMoving() {
+        moving.value?.stop()
+        moving.value = null
+    }
+
     fun otherMail() {
+        stopMoving()
         fields.value = AccountForm()
     }
 
@@ -67,7 +88,12 @@ class AddAccount(
     fun back() {
         looking?.cancel()
         checking?.cancel()
-        if (fields.value != null) fields.value = null else if (!first) close()
+        when {
+            moving.value?.done == true -> ready()
+            moving.value != null -> stopMoving()
+            fields.value != null -> fields.value = null
+            !first -> close()
+        }
     }
 
     fun address(text: String) {

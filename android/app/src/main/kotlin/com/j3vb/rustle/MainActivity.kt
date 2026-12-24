@@ -10,6 +10,7 @@ import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
 import android.os.SystemClock
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -40,7 +41,10 @@ import java.io.IOException
 import java.time.ZoneId
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -102,6 +106,7 @@ class MainActivity : ComponentActivity() {
     private val phoneLock by lazy { PhoneLock(this) }
     private val picker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { main.attach(it) }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val dark = SystemBarStyle.dark(Color.TRANSPARENT)
@@ -111,6 +116,11 @@ class MainActivity : ComponentActivity() {
         phoneLock.hideInOpenApps(main.app.settings.settings.value.lock)
         lifecycleScope.launch {
             main.app.settings.settings.map { it.lock }.distinctUntilChanged().collect(phoneLock::hideInOpenApps)
+        }
+        lifecycleScope.launch {
+            main.app.adding.flatMapLatest { it?.computer ?: flowOf(null) }
+                .flatMapLatest { it?.needsScreen ?: flowOf(false) }
+                .collect(::stayAwake)
         }
         setContent {
             NightTheme(FONTS) {
@@ -128,6 +138,7 @@ class MainActivity : ComponentActivity() {
             clock = { Now(seconds(), ZoneId.systemDefault()) },
             about,
             onAttach = ::pick,
+            camera = { onRead, modifier -> CodeCamera(onRead, modifier) },
             back = { enabled, onBack -> BackHandler(enabled, onBack) },
         ) { mail, modifier ->
             MailWebView(
@@ -168,6 +179,11 @@ class MainActivity : ComponentActivity() {
     private fun confirm(then: () -> Unit) {
         if (!phoneLock.works) return main.app.say("First set a screen lock in the settings of the phone.")
         phoneLock.ask("Lock Rustle", then) { problem, _ -> if (problem != null) main.app.say(problem) }
+    }
+
+    private fun stayAwake(on: Boolean) {
+        val flag = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+        if (on) window.addFlags(flag) else window.clearFlags(flag)
     }
 
     private fun pick() {

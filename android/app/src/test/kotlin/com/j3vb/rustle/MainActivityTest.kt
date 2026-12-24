@@ -1,6 +1,8 @@
 package com.j3vb.rustle
 
+import android.Manifest
 import android.content.Intent
+import android.view.WindowManager
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsOff
@@ -162,5 +164,29 @@ class MainActivityTest {
         // This phone has no fingerprint or PIN to ask for, and then the mail must not stay shut.
         compose.activityRule.scenario.moveToState(Lifecycle.State.RESUMED)
         title("Inbox").assertIsDisplayed()
+    }
+
+    @Test
+    fun scanningAsksForTheCameraAndKeepsTheScreenOn() {
+        fun staysOn(): Boolean {
+            var flags = 0
+            compose.activityRule.scenario.onActivity { flags = it.window.attributes.flags }
+            return flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON != 0
+        }
+        compose.onNodeWithContentDescription("Folders").performClick()
+        compose.onNodeWithText("Add account").performClick()
+        assertEquals(false, staysOn())
+        compose.onNodeWithText("From Rustle on your computer").performScrollTo().performClick()
+        compose.waitForIdle()
+        compose.activityRule.scenario.onActivity {
+            val asked = shadowOf(it).lastRequestedPermission.requestedPermissions.toList()
+            assertEquals(listOf(Manifest.permission.CAMERA), asked)
+        }
+        // Not allowed yet, so instead of the camera there is a button.
+        compose.onNodeWithText("Allow the camera").assertExists()
+        assertEquals(true, staysOn())
+        back()
+        compose.onNodeWithText("Where are your accounts now?").assertExists()
+        assertEquals(false, staysOn())
     }
 }

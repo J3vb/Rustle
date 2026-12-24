@@ -53,6 +53,7 @@ fun RustleScreens(
     about: AboutApp,
     /** Asks the phone for files to put in the mail that is being written. */
     onAttach: () -> Unit,
+    camera: Camera,
     /** Tells the phone what its back gesture does, or that it should do its own thing. */
     back: @Composable (enabled: Boolean, onBack: () -> Unit) -> Unit,
     mailPage: @Composable (OpenMail, Modifier) -> Unit,
@@ -150,7 +151,7 @@ fun RustleScreens(
             val write = pen
             val page = settingsPage
             when {
-                add != null -> AddAccountScreens(model, add, back)
+                add != null -> AddAccountScreens(model, add, camera, back)
                 page != null -> {
                     // A new page starts at its top.
                     key(page) {
@@ -221,23 +222,34 @@ fun RustleScreens(
 private fun AddAccountScreens(
     model: AppModel,
     adding: AddAccount,
+    camera: Camera,
     back: @Composable (enabled: Boolean, onBack: () -> Unit) -> Unit,
 ) {
     val form by adding.form.collectAsState()
+    val computer by adding.computer.collectAsState()
     val choices = remember(adding) {
         ChoiceActions(
-            fromComputer = { model.say(notYet("Scanning the code")) },
+            fromComputer = adding::fromComputer,
             gmail = { model.say(notYet("Gmail")) },
             outlook = { model.say(notYet("Outlook")) },
             otherMail = adding::otherMail,
             back = if (adding.first) null else adding::back,
         )
     }
-    when (val open = form) {
-        null -> ChooseAccountScreen(choices)
-        else -> AccountFormScreen(open, adding)
+    val open = form
+    val move = computer
+    when {
+        move != null -> {
+            val step by move.step.collectAsState()
+            val actions = remember(move) {
+                MoveActions(move::read, move::scanAgain, adding::otherMail, adding::back, adding::ready)
+            }
+            FromComputerScreen(step, actions, camera)
+        }
+        open != null -> AccountFormScreen(open, adding)
+        else -> ChooseAccountScreen(choices)
     }
-    back(form != null || !adding.first, adding::back)
+    back(form != null || computer != null || !adding.first, adding::back)
 }
 
 @Composable
