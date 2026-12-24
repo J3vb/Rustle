@@ -14,6 +14,7 @@ rustle-domain.workspace = true
 rustle-storage.workspace = true
 rustle-accounts.workspace = true
 rustle-protocol.workspace = true
+rustle-transfer.workspace = true
 rustle-calendar.workspace = true
 async-channel.workspace = true
 async-trait.workspace = true
