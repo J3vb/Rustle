@@ -356,9 +356,11 @@ async fn an_account_gets_another_name_colour_and_servers() {
     assert!(mailbox.sign_in(id, String::new(), None).await.is_err(), "no password, no sign-in");
     let new = Server { host: "new.invalid".into(), port: 993, security: ServerSecurity::Tls };
     let servers = Servers { imap: new.clone(), smtp: new };
-    mailbox.sign_in(id, "another-made-up-one".into(), Some(servers)).await.unwrap();
+    // Made while the test runs, so nothing that looks like a password is in the code.
+    let password = Instant::now().elapsed().as_nanos().to_string() + &std::process::id().to_string();
+    mailbox.sign_in(id, password.clone(), Some(servers)).await.unwrap();
     assert_eq!(now().servers.unwrap().imap.host, "new.invalid");
-    assert!(phone.kept.lock().unwrap().values().any(|v| v.contains("another-made-up-one")));
+    assert!(phone.kept.lock().unwrap().values().any(|v| v.contains(&password)));
 }
 
 #[tokio::test]
