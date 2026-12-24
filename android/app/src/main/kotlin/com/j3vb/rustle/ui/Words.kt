@@ -3,12 +3,12 @@ package com.j3vb.rustle.ui
 
 import com.j3vb.rustle.core.Account
 import com.j3vb.rustle.core.FolderRole
-import com.j3vb.rustle.core.MailFile
 import com.j3vb.rustle.core.MailFilter
 import com.j3vb.rustle.core.MailList
 import com.j3vb.rustle.core.Person
 import com.j3vb.rustle.core.Security
 import com.j3vb.rustle.core.SyncStatus
+import com.j3vb.rustle.core.Tag
 import java.time.Instant
 import java.time.ZoneId
 import java.time.ZonedDateTime
@@ -102,16 +102,21 @@ fun fileSize(bytes: Long): String = when {
 }
 
 /** The letters on the badge: what the name ends with, or a short word from the type. */
-fun fileKind(file: MailFile): String {
-    val ending = file.name.substringAfterLast('.', "")
+fun fileKind(name: String, mime: String): String {
+    val ending = name.substringAfterLast('.', "")
     return when {
         ending.length in 1..4 && ending.all(Char::isLetterOrDigit) -> ending.uppercase(Locale.ENGLISH)
-        file.isPicture() -> "IMG"
+        isPicture(mime) -> "IMG"
         else -> "FILE"
     }
 }
 
-fun MailFile.isPicture(): Boolean = mime.startsWith("image/", ignoreCase = true)
+fun isPicture(mime: String): Boolean = mime.startsWith("image/", ignoreCase = true)
+
+fun Tag.label(): String = if (this == Tag.ToDo) "To do" else name
+
+/** When a snoozed mail is back: Thu 24 Dec 08:00. */
+fun comesBack(at: ZonedDateTime): String = "${at.format(DAY_LONG)} ${at.format(CLOCK)}"
 
 fun Security.label(): String = when (this) {
     Security.Tls -> "TLS"

@@ -24,6 +24,7 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
@@ -36,6 +37,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
@@ -75,7 +77,9 @@ fun InboxScreen(
     }
     Filters(filter, actions.filter)
     Box(Modifier.weight(1f).fillMaxWidth()) {
-        if (shown != null) MailRows(shown, now, scroll, actions)
+        if (shown != null) {
+            MailRows(shown.list.rows, shown.asked.filter.nothing(), now, scroll, actions.open, actions.more)
+        }
         WriteButton(Modifier.align(Alignment.BottomEnd), actions.write)
     }
     SyncStrip(sync, now)
@@ -95,12 +99,19 @@ private fun Filters(chosen: MailFilter, onChoose: (MailFilter) -> Unit) = Row(
     for (filter in MailFilter.entries) Chip(filter.label(), filter == chosen) { onChoose(filter) }
 }
 
+/** [onEnd] is called when the last mail comes near: there can be more. */
 @Composable
-private fun MailRows(shown: Shown, now: Now, scroll: LazyListState, actions: InboxActions) {
-    val rows = shown.list.rows
+fun MailRows(
+    rows: List<MailRow>,
+    nothing: String,
+    now: Now,
+    scroll: LazyListState,
+    onOpen: (MailRow) -> Unit,
+    onEnd: () -> Unit,
+) {
     if (rows.isEmpty()) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Words(shown.asked.filter.nothing(), color = Night.muted)
+            Words(nothing, color = Night.muted)
         }
         return
     }
@@ -111,14 +122,14 @@ private fun MailRows(shown: Shown, now: Now, scroll: LazyListState, actions: Inb
             layout.totalItemsCount > 0 && last >= layout.totalItemsCount - 20
         }
     }
-    LaunchedEffect(nearEnd, shown) { if (nearEnd) actions.more() }
+    LaunchedEffect(nearEnd, rows) { if (nearEnd) onEnd() }
     LazyColumn(
         Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)),
         state = scroll,
         // The last mail can be scrolled out from under the Write button.
         contentPadding = PaddingValues(bottom = 80.dp),
     ) {
-        items(rows, key = { it.id }) { row -> MailLine(row, now, actions.open) }
+        items(rows, key = { it.id }) { row -> MailLine(row, now, onOpen) }
     }
 }
 
@@ -147,6 +158,10 @@ private fun MailLine(row: MailRow, now: Now, onOpen: (MailRow) -> Unit) = Row(
         }
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
             Words(subjectOrNone(row.subject), Modifier.weight(1f), 13.sp, Night.muted, lines = 1)
+            for (tag in row.tags.sorted()) {
+                val name = Modifier.semantics { contentDescription = tag.label() }
+                Box(name.size(8.dp).background(tag.tint(), CircleShape))
+            }
             if (row.hasFiles) Icon(Icons.files, "Has files", Modifier.size(14.dp), Night.muted)
             if (row.flagged) Icon(Icons.flag, "Flagged", Modifier.size(14.dp), Night.accent)
         }
