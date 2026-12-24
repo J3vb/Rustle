@@ -23,7 +23,7 @@ import java.net.SocketTimeoutException
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertThrows
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -110,11 +110,39 @@ class MailWebViewTest {
                     "<script>document.title='it ran';location='$out/script'</script>" +
                     "<img src=\"x\" onerror=\"document.title='it ran'\">",
             )
-            server.soTimeout = 3_000
-            assertThrows(SocketTimeoutException::class.java) { server.accept() }
+            assertNull(server.visitor())
             assertEquals("the mail", onScreen { view.title })
             assertEquals(PAGE_URL, onScreen { view.url })
             assertTrue("a page cannot open a link by itself: $links", links.isEmpty())
+        }
+    }
+
+    /** Opening a connection ahead of time already tells the sender that the mail is open, and from where. */
+    @Test
+    fun aMailCannotEvenOpenAConnection() {
+        ServerSocket(0, 5, InetAddress.getByName("127.0.0.1")).use { server ->
+            val out = "http://127.0.0.1:${server.localPort}"
+            show("Hello", head = "<link rel=\"preconnect\" href=\"$out\">")
+            assertNull(server.visitor())
+        }
+    }
+
+    /** What came in within a few seconds: the first line of a request, or that it was only a connection. */
+    private fun ServerSocket.visitor(): String? {
+        soTimeout = 3_000
+        val visitor = try {
+            accept()
+        } catch (_: SocketTimeoutException) {
+            return null
+        }
+        return visitor.use {
+            it.soTimeout = 1_000
+            val line = try {
+                it.getInputStream().bufferedReader().readLine()
+            } catch (_: SocketTimeoutException) {
+                null
+            }
+            line ?: "a connection without a request"
         }
     }
 
