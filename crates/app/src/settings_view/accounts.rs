@@ -5,12 +5,6 @@ use gpui::prelude::*;
 
 use super::{Entry, SettingsEvent, SettingsView, chip, entry};
 
-/// The phone app is not out yet, so a released Rustle does not offer the QR code. For a test
-/// with a released Rustle: start it with `RUSTLE_PHONE=1`.
-fn phone_offered() -> bool {
-    cfg!(debug_assertions) || std::env::var_os("RUSTLE_PHONE").is_some_and(|on| on == "1")
-}
-
 impl SettingsView {
     fn standard_folder_order(&mut self, cx: &mut Context<Self>) {
         if self.own_folder_order {
@@ -41,7 +35,7 @@ impl SettingsView {
         } else {
             chip("folder-order-is-standard".into(), "Standard order", true)
         };
-        let mut entries = vec![
+        vec![
             entry(
                 group,
                 "Account order",
@@ -56,9 +50,7 @@ impl SettingsView {
                  Move up or Move down. Subfolders move along.",
                 vec![folder_order],
             ),
-        ];
-        if phone_offered() {
-            entries.push(entry(
+            entry(
                 group,
                 "Set up your phone",
                 "Shows a QR code. Scan it with Rustle on your phone, and your accounts are there too: servers, \
@@ -67,8 +59,7 @@ impl SettingsView {
                     chip("set-up-phone".into(), "Show the QR code…", false)
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::SetUpPhone))),
                 ],
-            ));
-        }
-        entries
+            ),
+        ]
     }
 }

@@ -10,6 +10,16 @@ Gmail and Outlook use your browser to sign in. Rustle comes without sign-in ids 
 
 When a sign-in fails, the dialog says in plain words what is wrong and what to change where; the provider's own error text is behind **Details**. If the browser itself shows an error page, open **The browser shows an error?** in the dialog and look it up, then press **Open the browser again**.
 
+## Set up your phone
+
+Rustle on an Android phone can take your accounts over from this PC, so you do not type them again. Get `rustle.apk` from the same release page as Rustle for Windows and install it on the phone. Put the phone and the PC on the same Wi-Fi.
+
+1. On the PC: **Settings > Accounts and folders > Set up your phone > Show the QR code…**. If you use an unlock password, Rustle asks for it first. Pick what goes along.
+2. On the phone: in Rustle, choose **From Rustle on your computer** and point the camera at the QR code.
+3. Both show 6 digits. When they are the same, press **Confirm** on the PC.
+
+Accounts, names, send-as addresses, signatures, colours, passwords and sign-ins go to the phone. Mail, folders and rules do not: the phone fetches your mail from the server itself. Nothing goes over the internet. A QR code works for 2 minutes.
+
 ## Keyboard
 
 In the window: click folders and messages, drag the thin lines between panes to resize them (sizes are remembered), and use the keyboard:
