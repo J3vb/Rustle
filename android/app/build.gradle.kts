@@ -132,7 +132,7 @@ dependencies {
     implementation(libs.coroutines.android)
     implementation(libs.webkit)
     implementation(variantOf(libs.jna) { artifactType("aar") })
-    implementation("rustls:rustls-platform-verifier:$rustlsVerifierVersion")
+    implementation("org.rustls:rustls-platform-verifier:$rustlsVerifierVersion")
 
     debugImplementation(libs.compose.ui.tooling)
     debugImplementation(libs.compose.ui.test.manifest)

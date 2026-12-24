@@ -5,12 +5,12 @@
       <verify-signatures>false</verify-signatures>
       <!-- Everything from Google and Maven Central, where a published version never changes. -->
       <trusted-artifacts>
-         <trust group="^(?!rustls$).*$" regex="true"/>
+         <trust group="^(?!org\.rustls$).*$" regex="true"/>
       </trusted-artifacts>
    </configuration>
    <components>
       <!-- Comes from a git branch, which can change, and it decides which mail server to trust. -->
-      <component group="rustls" name="rustls-platform-verifier" version="0.2.0">
+      <component group="org.rustls" name="rustls-platform-verifier" version="0.2.0">
          <artifact name="rustls-platform-verifier-0.2.0.aar">
             <sha256 value="0000000000000000000000000000000000000000000000000000000000000000" origin="First build on GitHub, 24 Dec 2026"/>
          </artifact>
