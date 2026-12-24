@@ -12,13 +12,16 @@ import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.printToString
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
 import com.j3vb.rustle.sample.SampleCore
 import org.junit.Assert.assertEquals
+import org.junit.Assert.fail
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.ExternalResource
@@ -130,13 +133,20 @@ class MainActivityTest {
 
     @Test
     fun withoutAScreenLockOnThePhoneTheLockStaysOff() {
+        val main = ViewModelProvider(compose.activity)[MainModel::class.java]
+        // Settings of another test can still be there.
+        main.app.settings.lock(false)
         compose.onNodeWithContentDescription("Folders").performClick()
         compose.onNodeWithText("Settings").performClick()
         compose.onNodeWithText("Privacy and security").performClick()
-        compose.onNodeWithText("Lock with your fingerprint").performScrollTo().performClick()
-        // Nothing else moves on the screen, so the test clock has to be pushed on before the notice comes.
-        val notice = "First set a screen lock in the settings of the phone."
-        compose.waitUntil(5_000) { compose.onAllNodesWithText(notice).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("Lock with your fingerprint").performScrollTo().assertIsOff().performClick()
+        compose.waitForIdle()
+        val notice = compose.onAllNodesWithText("First set a screen lock in the settings of the phone.")
+        if (notice.fetchSemanticsNodes().isEmpty()) {
+            val secure = PhoneLock(compose.activity).works
+            val on = main.app.settings.settings.value.lock
+            fail("No notice. Screen lock on the phone: $secure, lock on: $on\n${compose.onRoot().printToString()}")
+        }
         compose.onNodeWithText("Lock with your fingerprint").assertIsOff()
     }
 
