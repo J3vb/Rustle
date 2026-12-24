@@ -189,4 +189,28 @@ class MainActivityTest {
         compose.onNodeWithText("Where are your accounts now?").assertExists()
         assertEquals(false, staysOn())
     }
+
+    @Test
+    fun openingAFileHandsItToAnotherApp() {
+        compose.onNodeWithText("Energy supplier").performClick()
+        compose.onNodeWithText("bill-december.pdf").performClick()
+        compose.onNodeWithText("Open").performClick()
+        val phone = shadowOf(compose.activity.application)
+        compose.waitUntil(10_000) { phone.peekNextStartedActivity() != null }
+        val asked = phone.nextStartedActivity
+        assertEquals(Intent.ACTION_VIEW, asked.action)
+        assertEquals("bill-december.pdf", asked.data!!.lastPathSegment)
+        assertEquals(Intent.FLAG_GRANT_READ_URI_PERMISSION, asked.flags)
+    }
+
+    @Test
+    fun savingAFileAsksForAFolder() {
+        compose.onNodeWithText("Energy supplier").performClick()
+        compose.onNodeWithText("bill-december.pdf").performClick()
+        compose.onNodeWithText("Save").performClick()
+        compose.waitForIdle()
+        val asked = shadowOf(compose.activity).nextStartedActivityForResult.intent
+        assertEquals(Intent.ACTION_CREATE_DOCUMENT, asked.action)
+        assertEquals("bill-december.pdf", asked.getStringExtra(Intent.EXTRA_TITLE))
+    }
 }

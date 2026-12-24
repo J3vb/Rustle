@@ -42,6 +42,7 @@ import androidx.compose.ui.unit.dp
 import com.j3vb.rustle.AddAccount
 import com.j3vb.rustle.AppModel
 import com.j3vb.rustle.core.Answer
+import com.j3vb.rustle.core.MailFile
 import com.j3vb.rustle.core.OpenMail
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
@@ -54,6 +55,7 @@ fun RustleScreens(
     /** Asks the phone for files to put in the mail that is being written. */
     onAttach: () -> Unit,
     camera: Camera,
+    files: FileActions,
     /** Tells the phone what its back gesture does, or that it should do its own thing. */
     back: @Composable (enabled: Boolean, onBack: () -> Unit) -> Unit,
     mailPage: @Composable (OpenMail, Modifier) -> Unit,
@@ -85,6 +87,7 @@ fun RustleScreens(
     }
 
     var sheet by remember { mutableStateOf<SheetPage?>(null) }
+    var picked by remember { mutableStateOf<MailFile?>(null) }
     val sheetActions = remember(model) {
         SheetActions(
             go = { sheet = it },
@@ -130,7 +133,7 @@ fun RustleScreens(
             flag = model::toggleFlag,
             more = { sheet = SheetPage.Actions },
             showPictures = model::showPictures,
-            file = { model.say(notYet("Opening files")) },
+            file = { picked = it },
             reply = { model.answer(Answer.Reply) },
             replyAll = { model.answer(Answer.ReplyAll) },
             forward = { model.answer(Answer.Forward) },
@@ -167,8 +170,9 @@ fun RustleScreens(
                 }
                 open != null -> {
                     val page = sheet
+                    val file = picked
                     // The mail behind the sheet is not there for a screen reader.
-                    Box(if (page != null) Modifier.clearAndSetSemantics {} else Modifier) {
+                    Box(if (page != null || file != null) Modifier.clearAndSetSemantics {} else Modifier) {
                         ReadingScreen(open, now, mail, mailPage)
                     }
                     if (page != null) {
@@ -176,7 +180,14 @@ fun RustleScreens(
                         val about = SheetMail(open.clean != null, model.isJunk(row), row.tags, model.otherFolders(row))
                         MailSheet(page, about, now, sheetActions)
                     }
-                    back(true) { if (sheet != null) sheet = null else model.close() }
+                    if (file != null) FileSheet(open.row.id, file, files) { picked = null }
+                    back(true) {
+                        when {
+                            picked != null -> picked = null
+                            sheet != null -> sheet = null
+                            else -> model.close()
+                        }
+                    }
                 }
                 find != null -> {
                     SearchScreen(find, accounts.orEmpty(), now, model::open, model::endSearch)

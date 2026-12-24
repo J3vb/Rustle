@@ -46,6 +46,12 @@ object Icons {
         "code",
         "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h2v2h-2zM18 14h2v2h-2zM14 18h2v2h-2zM18 18h2v2h-2z",
     )
+    val open = icon("open", "M14 4h6v6M20 4l-9 9M18 14v6H4V6h6")
+    val save = icon("save", "M12 4v11M7 11l5 5 5 -5M5 20h14")
+    val share = icon(
+        "share",
+        circle(6f, 12f, 2.5f) + circle(17.5f, 5.5f, 2.5f) + circle(17.5f, 18.5f, 2.5f) + "M8.2 10.8l7 -4M8.2 13.2l7 4",
+    )
     val close = icon("close", "M6 6l12 12M18 6L6 18")
     val tag = icon("tag", "M4 4h8l8 8 -8 8 -8 -8zM8 8h.01")
     val clock = icon("clock", circle(12f, 12f, 8.5f) + "M12 7v5l3.5 2")

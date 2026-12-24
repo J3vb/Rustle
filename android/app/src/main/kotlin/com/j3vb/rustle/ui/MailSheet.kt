@@ -145,8 +145,14 @@ private fun SheetPage.title() = when (this) {
     SheetPage.Snooze -> "Snooze until"
 }
 
+/** [name] is what a screen reader calls it. */
 @Composable
-private fun Sheet(title: String?, onClose: () -> Unit, content: @Composable ColumnScope.() -> Unit) =
+internal fun Sheet(
+    title: String?,
+    onClose: () -> Unit,
+    name: String = title ?: "More",
+    content: @Composable ColumnScope.() -> Unit,
+) =
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
         Box(
             Modifier
@@ -174,7 +180,7 @@ private fun Sheet(title: String?, onClose: () -> Unit, content: @Composable Colu
                     .background(Night.panel)
                     // A tap next to a button is not a tap on the mail behind the sheet.
                     .pointerInput(Unit) { detectTapGestures {} }
-                    .semantics { paneTitle = title ?: "More" }
+                    .semantics { paneTitle = name }
                     .padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 20.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
