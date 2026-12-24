@@ -33,6 +33,7 @@ android {
         versionCode = versionCodeOf(rustleVersion)
         versionName = rustleVersion
         ndk { abiFilters += "arm64-v8a" }
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     buildTypes {
@@ -58,7 +59,15 @@ android {
 
     buildFeatures { compose = true }
 
-    testOptions.unitTests.isIncludeAndroidResources = true
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+        // ./gradlew phoneDebugAndroidTest starts this phone, runs the tests on it and stops it.
+        managedDevices.localDevices.create("phone") {
+            device = "Pixel 6"
+            apiLevel = 34
+            systemImageSource = "aosp"
+        }
+    }
 }
 
 dependencies {
@@ -83,4 +92,7 @@ dependencies {
     testImplementation(libs.compose.ui.test.junit4)
     testImplementation(libs.roborazzi)
     testImplementation(libs.roborazzi.compose)
+
+    androidTestImplementation(libs.test.ext.junit)
+    androidTestImplementation(libs.test.runner)
 }

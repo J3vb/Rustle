@@ -11,6 +11,8 @@ on:
       - "android/**"
       - "scripts/android-*"
       - "Cargo.toml"
+      # A test compares its page policy with the one on the phone.
+      - "crates/protocol/src/original.rs"
       - ".github/workflows/android.yml"
       - ".github/workflows/release.yml"
   pull_request:
@@ -72,3 +74,31 @@ jobs:
           name: rustle-android-debug
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+
+  phone:
+    name: Tests on an Android phone (emulator)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Java 21
+        run: echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('android/gradle/**', 'android/**/*.gradle.kts') }}
+          restore-keys: gradle-${{ runner.os }}-
+      - name: Let the emulator use the processor directly
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: The real web view shows a mail, and nothing in the mail gets out
+        run: ./gradlew phoneDebugAndroidTest -Pandroid.testoptions.manageddevices.emulator.gpu=swiftshader_indirect
