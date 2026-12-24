@@ -1,0 +1,149 @@
+//! Opening one mail: its page for the web view, its files and its pictures. The web
+//! view never goes to the network; the engine fetches pictures and this hands them out.
+
+use std::collections::HashMap;
+use std::sync::PoisonError;
+
+use rustle_domain::{FolderRole, MessageId, MessageSummary, safe_image_mime};
+use rustle_engine::Command;
+use rustle_protocol::mime::{OpenedMail, open_mail};
+use rustle_protocol::original::{picture_asked, safe_page};
+use tracing::{debug, instrument};
+
+use crate::CoreError;
+use crate::mailbox::{Mailbox, closed};
+use crate::types::{FileInfo, MailRow, OpenMail, Person, Picture};
+
+/// Attached pictures up to this size are unpacked with the mail.
+const PREVIEW_LIMIT: usize = 15 * 1_048_576;
+
+/// The pictures that came with the mail that is open: `cid:` address to type and bytes.
+pub(crate) struct Opened {
+    message: MessageId,
+    inline: HashMap<String, (String, Vec<u8>)>,
+}
+
+/// Without this the web view lays a mail out as wide as a computer screen. The safe page
+/// takes a mail's own tag out, so ours goes in next to the character set.
+fn fit_phone(page: &str) -> String {
+    const CHARSET: &str = "<meta charset=\"utf-8\">";
+    const VIEWPORT: &str = "<meta name=\"viewport\" content=\"width=device-width\">";
+    page.replacen(CHARSET, &format!("{CHARSET}{VIEWPORT}"), 1)
+}
+
+/// A mail without HTML, as a page.
+fn text_page(text: &str) -> String {
+    let escaped = text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    safe_page(&format!("<div style=\"white-space:pre-wrap;word-wrap:break-word\">{escaped}</div>")).0
+}
+
+#[uniffi::export]
+impl Mailbox {
+    /// Download the mail if needed and give back what the reading screen shows.
+    #[instrument(skip(self))]
+    pub async fn open_mail(&self, id: i64) -> Result<OpenMail, CoreError> {
+        let message = MessageId(id);
+        let summary = self.summary(message)?;
+        let (opened, page_pictures, html) = self.unpack(message).await?;
+        let web: Vec<String> = self.not_downloaded(&page_pictures)?;
+        let sender = summary.from.as_ref().map(|a| a.email.clone()).unwrap_or_default();
+        let folder = self.store.folder(summary.folder_id)?;
+        let own = self.store.get_account(folder.account_id)?.config.email;
+        let junk = folder.role == Some(FolderRole::Junk);
+        let trusted = !junk && !opened.sender_unconfirmed && self.store.pictures_allowed_from(&sender)?;
+        let pictures_hidden = !web.is_empty() && !trusted;
+        if !web.is_empty() && trusted {
+            self.fetch_pictures(message, web).await?;
+        }
+        *self.opened.lock().unwrap_or_else(PoisonError::into_inner) = Some(Opened {
+            message,
+            inline: opened.inline.into_iter().map(|(src, mime, data)| (src, (mime, data))).collect(),
+        });
+        let body = opened.body;
+        Ok(OpenMail {
+            row: MailRow::new(&summary, folder.role),
+            from_address: sender,
+            to: summary.to.iter().map(|a| Person::new(a, &own)).collect(),
+            cc: body.cc.iter().map(|a| Person::new(a, &own)).collect(),
+            html: fit_phone(&html),
+            pictures_hidden,
+            files: body
+                .attachments
+                .into_iter()
+                .map(|a| FileInfo {
+                    index: u32::try_from(a.index).unwrap_or(u32::MAX),
+                    name: a.filename,
+                    mime: a.mime,
+                    size: a.size as u64,
+                })
+                .collect(),
+        })
+    }
+
+    /// The user asked for the web pictures of this mail. Open it again afterwards.
+    #[instrument(skip(self))]
+    pub async fn show_pictures(&self, id: i64) -> Result<(), CoreError> {
+        let message = MessageId(id);
+        let (_, page_pictures, _) = self.unpack(message).await?;
+        let web = self.not_downloaded(&page_pictures)?;
+        if web.is_empty() {
+            return Ok(());
+        }
+        self.fetch_pictures(message, web).await
+    }
+
+    /// Answer a picture request of the web view. `request` is its path and query
+    /// (`/pic?src=…`). Nothing for anything that is not a stored raster picture.
+    pub fn picture(&self, id: i64, request: String) -> Option<Picture> {
+        let src = picture_asked(&request)?;
+        let (mime, data) = if src.starts_with("cid:") {
+            let opened = self.opened.lock().unwrap_or_else(PoisonError::into_inner);
+            opened.as_ref().filter(|o| o.message == MessageId(id))?.inline.get(&src)?.clone()
+        } else {
+            self.store.web_image(&src).ok().flatten()?
+        };
+        if data.is_empty() {
+            return None;
+        }
+        Some(Picture { mime: safe_image_mime(&mime)?.to_string(), data })
+    }
+}
+
+impl Mailbox {
+    fn summary(&self, message: MessageId) -> Result<MessageSummary, CoreError> {
+        self.store.message_summary(message)?.ok_or_else(|| CoreError::new("This mail is no longer there."))
+    }
+
+    /// The stored mail, unpacked: with the web pictures its page names and the page.
+    async fn unpack(&self, message: MessageId) -> Result<(OpenedMail, Vec<String>, String), CoreError> {
+        if self.store.get_body(message)?.is_none() {
+            let answer = self.events.wait_for_body(message);
+            self.send(Command::FetchBody(message))?;
+            answer.await.map_err(|_| closed())?.map_err(CoreError::new)?;
+        }
+        let raw = self.store.get_body(message)?.ok_or_else(|| CoreError::new("This mail is no longer there."))?;
+        let mut opened = open_mail(&raw, PREVIEW_LIMIT);
+        let (pictures, html) = match opened.original.take().filter(|page| !page.refused) {
+            Some(page) => (page.pictures, page.html),
+            None => (Vec::new(), text_page(&opened.body.text)),
+        };
+        Ok((opened, pictures, html))
+    }
+
+    fn not_downloaded(&self, pictures: &[String]) -> Result<Vec<String>, CoreError> {
+        let mut missing = Vec::new();
+        for src in pictures.iter().filter(|src| !src.starts_with("cid:")) {
+            if self.store.web_image(src)?.is_none() {
+                missing.push(src.clone());
+            }
+        }
+        Ok(missing)
+    }
+
+    async fn fetch_pictures(&self, message: MessageId, urls: Vec<String>) -> Result<(), CoreError> {
+        debug!(count = urls.len(), "asking for web pictures");
+        let answer = self.events.wait_for_pictures(message);
+        self.send(Command::FetchImages { message, urls })?;
+        answer.await.map_err(|_| closed())?.map_err(CoreError::new)
+    }
+}
