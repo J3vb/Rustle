@@ -12,9 +12,9 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.j3vb.rustle.core.OpenMail
 import com.j3vb.rustle.core.Picture
-import com.j3vb.rustle.mailpage.MailClient
 import com.j3vb.rustle.mailpage.PAGE_URL
 import com.j3vb.rustle.mailpage.mailWebView
+import com.j3vb.rustle.mailpage.show
 import com.j3vb.rustle.sample.SampleCore
 import java.io.ByteArrayOutputStream
 import java.net.InetAddress
@@ -44,11 +44,10 @@ class MailWebViewTest {
         activity.scenario.onActivity { window ->
             view = mailWebView(window, { links += it }, { error("the web view crashed") })
             window.setContentView(view)
-            (view.webViewClient as MailClient).show(sample.copy(html = html)) { request ->
+            view.show(sample.copy(html = html)) { request ->
                 asked += request
                 Picture("image/png", orangeSquare())
             }
-            view.loadUrl(PAGE_URL)
         }
         waitFor("the page is there") { onScreen { view.title == "the mail" && view.progress == 100 } }
     }
