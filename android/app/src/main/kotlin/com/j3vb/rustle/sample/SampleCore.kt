@@ -3,7 +3,10 @@ package com.j3vb.rustle.sample
 
 import com.j3vb.rustle.core.Account
 import com.j3vb.rustle.core.AccountColour
+import com.j3vb.rustle.core.Answer
 import com.j3vb.rustle.core.CoreException
+import com.j3vb.rustle.core.Draft
+import com.j3vb.rustle.core.DraftFile
 import com.j3vb.rustle.core.Folder
 import com.j3vb.rustle.core.FolderRole
 import com.j3vb.rustle.core.MailCore
@@ -15,6 +18,7 @@ import com.j3vb.rustle.core.NewAccount
 import com.j3vb.rustle.core.OpenMail
 import com.j3vb.rustle.core.Person
 import com.j3vb.rustle.core.Picture
+import com.j3vb.rustle.core.Quote
 import com.j3vb.rustle.core.Security
 import com.j3vb.rustle.core.Server
 import com.j3vb.rustle.core.Servers
@@ -142,6 +146,63 @@ class SampleCore(private val now: Long) : MailCore {
     override suspend fun cleanPage(mail: Long): String =
         open(mail).html.replace(Regex("<img[^>]*>| style=\"[^\"]*\""), "")
 
+    private val sent = MutableStateFlow(emptyMap<Long, Draft>())
+
+    override suspend fun newDraft(account: Long?) = Draft(null, account ?: known.value.first().id)
+
+    override suspend fun answer(mail: Long, how: Answer): Draft {
+        val found = open(mail)
+        val sender = Person(found.row.from, found.fromAddress)
+        val forward = how == Answer.Forward
+        val subject = found.row.subject.removePrefix("Re: ").removePrefix("Fwd: ")
+        return Draft(
+            null, found.row.folder / 10,
+            to = if (forward) emptyList() else listOf(sender),
+            cc = if (how == Answer.ReplyAll) (found.to + found.cc).filter { !it.isMe } else emptyList(),
+            subject = (if (forward) "Fwd: " else "Re: ") + subject,
+            quote = Quote(found.row.from, plain(found.html)),
+            files = if (forward) found.files.map { DraftFile(it.name, it.mime, it.size) } else emptyList(),
+        )
+    }
+
+    override suspend fun openDraft(mail: Long): Draft {
+        val found = open(mail)
+        val to = PEOPLE.filter { it.name == found.row.from }
+        return Draft(mail, found.row.folder / 10, to, subject = found.row.subject, text = plain(found.html))
+    }
+
+    override suspend fun saveDraft(draft: Draft): Long {
+        val id = draft.id ?: (mails.value.maxOf { it.row.id } + 1)
+        val folder = draft.account * 10 + FolderRole.Drafts.ordinal
+        val who = draft.to.firstOrNull()?.let { it.name ?: it.address } ?: "Nobody yet"
+        val row = MailRow(id, folder, who, draft.subject, now, false, false, draft.files.isNotEmpty())
+        val text = "<p>" + draft.text.replace("&", "&amp;").replace("<", "&lt;").replace("\n", "<br>") + "</p>"
+        val mail = OpenMail(row, "", draft.to, draft.cc, page(text), false, emptyList())
+        mails.update { all -> listOf(mail) + all.filter { it.row.id != id } }
+        return id
+    }
+
+    override suspend fun deleteDraft(id: Long) = mails.update { all -> all.filter { it.row.id != id } }
+
+    override suspend fun send(draft: Draft): Long {
+        val id = saveDraft(draft)
+        move(listOf(id), FolderRole.Sent)
+        val taken = draft.files.map { it.copy(path = null) }
+        sent.update { it + (id to draft.copy(id = id, files = taken)) }
+        return id
+    }
+
+    override suspend fun takeBack(sent: Long): Draft? {
+        val draft = this.sent.value[sent] ?: return null
+        this.sent.update { it - sent }
+        move(listOf(sent), FolderRole.Drafts)
+        return draft
+    }
+
+    override suspend fun people(part: String): List<Person> = PEOPLE.filter { person ->
+        (person.name.orEmpty().split(' ') + person.address).any { it.startsWith(part, ignoreCase = true) }
+    }
+
     override suspend fun findServers(address: String): Servers? {
         val domain = address.substringAfter('@')
         if (domain.startsWith("unknown.")) return null
@@ -162,6 +223,16 @@ class SampleCore(private val now: Long) : MailCore {
     private fun move(ids: List<Long>, role: FolderRole) =
         change(ids) { it.copy(folder = it.folder / 10 * 10 + role.ordinal) }
 }
+
+private val PEOPLE = listOf(
+    Person("Lotte Janssens", "lotte@example.com"),
+    Person("Thomas Peeters", "thomas@example.com"),
+    Person("Sofie Maes", "sofie@example.com"),
+    Person("Marc Willems", "marc@example.com"),
+)
+
+private fun plain(html: String) = html.substringAfter("<body>").substringBefore("</body>")
+    .replace(Regex("</p>|<br>"), "\n").replace(Regex("<[^>]*>"), "").replace("&lt;", "<").replace("&amp;", "&").trim()
 
 private const val HOME = 1L
 private const val WORK = 2L

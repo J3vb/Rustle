@@ -33,6 +33,8 @@ object Icons {
     val folder = icon("folder", "M3.5 6h6l2 2.5h9V19h-17z")
     val mail = icon("mail", "M3.5 6h17v12h-17zM3.5 7l8.5 6 8.5 -6")
     val down = icon("down", "M6 9l6 6 6 -6")
+    val up = icon("up", "M6 15l6 -6 6 6")
+    val italic = icon("italic", "M10 4h8M6 20h8M15 4L9 20")
     val right = icon("right", "M9 5l7 7 -7 7", mirrored = true)
     val add = icon("add", "M12 5v14M5 12h14")
     val settings = icon(

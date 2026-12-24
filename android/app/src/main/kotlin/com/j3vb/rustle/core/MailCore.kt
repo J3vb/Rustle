@@ -64,6 +64,31 @@ interface MailCore {
     /** Only the text of [mail], as a whole page that is as safe as [OpenMail.html]. */
     suspend fun cleanPage(mail: Long): String
 
+    /** An empty mail from [account], or from the first one. Its text can hold the signature. */
+    suspend fun newDraft(account: Long?): Draft
+
+    suspend fun answer(mail: Long, how: Answer): Draft
+
+    /** A mail of the Drafts folder, to go on with it. */
+    suspend fun openDraft(mail: Long): Draft
+
+    /** Keep it in Drafts, in place of the last time. Gives its [Draft.id]. */
+    suspend fun saveDraft(draft: Draft): Long
+
+    suspend fun deleteDraft(id: Long)
+
+    /**
+     * Put it in the outbox, where it waits a moment before it goes out. Gives a number for [takeBack].
+     * From then on it is no draft any more.
+     */
+    suspend fun send(draft: Draft): Long
+
+    /** Null when it is too late. */
+    suspend fun takeBack(sent: Long): Draft?
+
+    /** People from the address book and the mail whose name or address has a word that starts with [part]. */
+    suspend fun people(part: String): List<Person>
+
     /** The servers that go with a mail address, or null when they cannot be guessed. */
     suspend fun findServers(address: String): Servers?
 
@@ -168,5 +193,29 @@ data class OpenMail(
 )
 
 data class MailFile(val index: Int, val name: String, val mime: String, val size: Long)
+
+enum class Answer { Reply, ReplyAll, Forward }
+
+data class Draft(
+    /** Null as long as it was never saved. */
+    val id: Long?,
+    val account: Long,
+    val to: List<Person> = emptyList(),
+    val cc: List<Person> = emptyList(),
+    val bcc: List<Person> = emptyList(),
+    val subject: String = "",
+    val text: String = "",
+    /** The mail it answers or passes on. It goes along under the text. */
+    val quote: Quote? = null,
+    val files: List<DraftFile> = emptyList(),
+)
+
+data class Quote(val from: String, val text: String)
+
+/**
+ * [path]: a copy that this app made of a file on the phone. [MailCore.saveDraft] and [MailCore.send] take in what is
+ * in it, because the app deletes it afterwards. Null when the core has the file already.
+ */
+data class DraftFile(val name: String, val mime: String, val size: Long, val path: String? = null)
 
 class Picture(val mime: String, val bytes: ByteArray)

@@ -1,0 +1,250 @@
+package com.j3vb.rustle
+
+import com.j3vb.rustle.core.Answer
+import com.j3vb.rustle.core.CoreException
+import com.j3vb.rustle.core.Draft
+import com.j3vb.rustle.core.DraftFile
+import com.j3vb.rustle.core.FolderRole
+import com.j3vb.rustle.core.MailCore
+import com.j3vb.rustle.core.Person
+import com.j3vb.rustle.sample.SampleCore
+import java.io.File
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class WriteModelTest {
+    private val kept = mutableListOf<Draft>()
+    private val sent = mutableListOf<Draft>()
+    private val deleted = mutableListOf<Long>()
+    private var broken = false
+    private val sample = SampleCore(1_797_000_000)
+    private val core = object : MailCore by sample {
+        override suspend fun saveDraft(draft: Draft): Long {
+            if (broken) throw CoreException("The disk is full.")
+            kept += draft
+            return sample.saveDraft(draft)
+        }
+
+        override suspend fun send(draft: Draft): Long {
+            if (broken) throw CoreException("The disk is full.")
+            sent += draft
+            return sample.send(draft)
+        }
+
+        override suspend fun deleteDraft(id: Long) {
+            deleted += id
+            sample.deleteDraft(id)
+        }
+    }
+    private val sofie = Person("Sofie Maes", "sofie@example.com")
+
+    private fun test(body: suspend TestScope.(AppModel) -> Unit) = runTest(UnconfinedTestDispatcher()) {
+        body(AppModel(core, backgroundScope))
+    }
+
+    private val AppModel.pen: WriteModel get() = writing.value!!
+    private val WriteModel.now: Writing get() = writing.value
+
+    private suspend fun AppModel.open(subject: String) {
+        val rows = list.first { it != null }!!.list.rows
+        open(rows.first { it.subject == subject })
+    }
+
+    private suspend fun AppModel.showDrafts(): List<String> {
+        val drafts = accounts.first { it != null }!!.first().folders.first { it.role == FolderRole.Drafts }
+        goTo(drafts.id)
+        return list.first { it?.asked?.folder == drafts.id }!!.list.rows.map { it.subject }
+    }
+
+    @Test
+    fun aNewMailStartsWithEveryFieldAndAReplyWithTheText() = test { model ->
+        model.write()
+        assertTrue(model.pen.now.allFields)
+        model.pen.back()
+        assertNull("nothing typed, so nothing to keep", model.writing.value)
+        assertEquals(emptyList<Draft>(), kept)
+        model.open("Saturday plans")
+        model.answer(Answer.Reply)
+        assertFalse(model.pen.now.allFields)
+        assertEquals("Re: Saturday plans", model.pen.now.draft.subject)
+        assertEquals("Lotte Janssens", model.pen.now.draft.to.single().name)
+        assertEquals("Lotte Janssens", model.pen.now.draft.quote!!.from)
+    }
+
+    @Test
+    fun forwardingTakesTheFilesAlong() = test { model ->
+        model.open("Re: printer files")
+        model.answer(Answer.Forward)
+        assertEquals("Fwd: printer files", model.pen.now.draft.subject)
+        assertEquals(emptyList<Person>(), model.pen.now.draft.to)
+        assertEquals(2, model.pen.now.draft.files.size)
+    }
+
+    @Test
+    fun anAddressBecomesAPersonAfterAComma() = test { model ->
+        model.write()
+        model.pen.type(Line.To, "marc@example.com,")
+        assertEquals(listOf(Person(null, "marc@example.com")), model.pen.now.draft.to)
+        assertNull(model.pen.now.typing[Line.To])
+        model.pen.type(Line.To, "Lotte ")
+        assertEquals("a name can go on after a space", "Lotte ", model.pen.now.typing[Line.To])
+        model.pen.add(Line.To, Person("Marc", "MARC@example.com"))
+        assertEquals("nobody gets it twice", 1, model.pen.now.draft.to.size)
+    }
+
+    @Test
+    fun typingANameShowsWhoItCanBe() = test { model ->
+        model.write()
+        model.pen.type(Line.To, "lo")
+        advanceTimeBy(300)
+        val lotte = model.pen.now.suggestions.single()
+        model.pen.add(Line.To, lotte)
+        assertEquals(emptyList<Person>(), model.pen.now.suggestions)
+        assertEquals(listOf(lotte), model.pen.now.draft.to)
+    }
+
+    @Test
+    fun itIsKeptAfterAPauseAndOnlyOnce() = test { model ->
+        model.write()
+        model.pen.text("Hel")
+        advanceTimeBy(1_000)
+        model.pen.text("Hello")
+        assertEquals(false, model.pen.now.saved)
+        advanceTimeBy(2_100)
+        assertEquals(listOf("Hello"), kept.map { it.text })
+        assertEquals(true, model.pen.now.saved)
+        model.pen.text("Hello you")
+        advanceTimeBy(2_100)
+        assertNotNull("the same draft again, not a second one", kept.last().id)
+    }
+
+    @Test
+    fun goingBackKeepsADraftThatOpensAgain() = test { model ->
+        model.write()
+        model.pen.subject("Old bike")
+        model.pen.type(Line.To, "marc@example.com")
+        model.pen.back()
+        assertNull(model.writing.value)
+        assertEquals("Kept in Drafts.", model.notices.first().text)
+        assertEquals("marc@example.com", kept.single().to.single().address)
+        assertTrue("Old bike" in model.showDrafts())
+        model.open("Old bike")
+        assertEquals("Old bike", model.pen.now.draft.subject)
+        assertNull("a draft is written on, not read", model.reading.value)
+    }
+
+    @Test
+    fun whatCanNotBeKeptStaysOnTheScreen() = test { model ->
+        model.write()
+        model.pen.text("A long story")
+        broken = true
+        model.pen.back()
+        assertEquals("A long story", model.pen.now.draft.text)
+        assertEquals("The disk is full.", model.notices.first().text)
+        model.pen.add(Line.To, sofie)
+        model.pen.send()
+        assertEquals("The disk is full.", model.pen.now.error)
+        broken = false
+        model.pen.send()
+        assertEquals("A long story", sent.single().text)
+        assertNull(model.writing.value)
+    }
+
+    @Test
+    fun aMailWithoutAReceiverOrWithHalfAnAddressIsNotSent() = test { model ->
+        model.write()
+        model.pen.send()
+        assertEquals("Who is it for?", model.pen.now.error)
+        model.pen.add(Line.To, sofie)
+        model.pen.type(Line.Cc, "marc@exa")
+        model.pen.send()
+        assertEquals("\"marc@exa\" is not a mail address.", model.pen.now.error)
+        assertEquals(emptyList<Draft>(), sent)
+        model.pen.type(Line.Cc, "marc@example.com")
+        model.pen.send()
+        assertEquals("marc@example.com", sent.single().cc.single().address)
+    }
+
+    @Test
+    fun undoBringsTheMailBack() = test { model ->
+        model.write()
+        model.pen.add(Line.To, sofie)
+        model.pen.text("Too fast")
+        model.pen.send()
+        val notice = model.notices.first()
+        assertEquals("Undo", notice.action)
+        notice.onAction()
+        assertEquals("Too fast", model.pen.now.draft.text)
+        notice.onAction()
+        assertEquals("Too late: it was sent already.", model.notices.first().text)
+    }
+
+    @Test
+    fun undoDoesNotLoseTheNextMail() = test { model ->
+        model.write()
+        model.pen.add(Line.To, sofie)
+        model.pen.send()
+        val notice = model.notices.first()
+        model.write()
+        model.pen.text("The next one")
+        notice.onAction()
+        assertEquals(listOf(sofie), model.pen.now.draft.to)
+        assertEquals("The next one", kept.last().text)
+    }
+
+    @Test
+    fun throwingAwayAsksFirst() = test { model ->
+        model.write()
+        model.pen.throwAway()
+        assertNull("an empty mail just goes", model.writing.value)
+        model.write()
+        model.pen.text("Never mind")
+        advanceTimeBy(2_100)
+        model.pen.throwAway()
+        assertNotNull(model.writing.value)
+        val notice = model.notices.first()
+        assertEquals("Throw this mail away?", notice.text)
+        notice.onAction()
+        assertNull(model.writing.value)
+        assertEquals(1, deleted.size)
+    }
+
+    @Test
+    fun theAppKeepsItWhenItGoesToTheBackground() = test { model ->
+        model.write()
+        model.pen.keepNow()
+        assertEquals(emptyList<Draft>(), kept)
+        model.pen.text("Hello")
+        model.pen.keepNow()
+        assertEquals("Hello", kept.single().text)
+        assertNotNull("and stays open", model.writing.value)
+    }
+
+    @Test
+    fun copiesOfFilesDoNotStayBehind() = test { model ->
+        val copies = List(3) { File.createTempFile("rustle", null).apply { writeText("made up") } }
+        fun file(at: Int, size: Long = 7) = DraftFile("notes.txt", "text/plain", size, copies[at].path)
+        model.write()
+        model.pen.add(Line.To, sofie)
+        model.pen.attach(listOf(file(0), file(1)))
+        model.pen.detach(file(1))
+        assertEquals(listOf(true, false, true), copies.map { it.exists() })
+        model.pen.attach(listOf(file(2, WriteModel.MOST_BYTES)))
+        assertEquals(WriteModel.TOO_BIG, model.notices.first().text)
+        assertEquals(listOf(true, false, false), copies.map { it.exists() })
+        model.pen.send()
+        assertEquals(listOf(copies[0].path), sent.single().files.map { it.path })
+        assertFalse(copies[0].exists())
+    }
+}

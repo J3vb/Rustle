@@ -2,7 +2,9 @@
 package com.j3vb.rustle
 
 import com.j3vb.rustle.core.Account
+import com.j3vb.rustle.core.Answer
 import com.j3vb.rustle.core.CoreException
+import com.j3vb.rustle.core.Draft
 import com.j3vb.rustle.core.Folder
 import com.j3vb.rustle.core.FolderRole
 import com.j3vb.rustle.core.MailCore
@@ -37,6 +39,9 @@ private const val READ_PAUSE = 2_000L
 /** Which mail is asked for. No folder means every Inbox together. */
 data class Asked(val folder: Long? = null, val filter: MailFilter = MailFilter.All, val limit: Int = PAGE)
 
+/** A short message, with a button when [action] has a name. */
+class Notice(val text: String, val action: String? = null, val onAction: () -> Unit = {})
+
 /** What came back, with the question it answers. */
 data class Shown(val asked: Asked, val list: MailList)
 
@@ -59,11 +64,14 @@ class AppModel(
 
     private val asked = MutableStateFlow(Asked())
     private val open = MutableStateFlow<Reading?>(null)
-    private val said = Channel<String>(Channel.CONFLATED)
+    private val said = Channel<Notice>(Channel.CONFLATED)
     private val add = MutableStateFlow<AddAccount?>(null)
+    private val pen = MutableStateFlow<WriteModel?>(null)
     private val finding = MutableStateFlow<SearchModel?>(null)
     private var opening: Job? = null
 
+    /** The mail that is being written. */
+    val writing: StateFlow<WriteModel?> = pen.asStateFlow()
     val search: StateFlow<SearchModel?> = finding.asStateFlow()
 
     /** The screens to add an account, while they are open. */
@@ -84,7 +92,7 @@ class AppModel(
     val reading: StateFlow<Reading?> = open.asStateFlow()
 
     /** Short messages for the bottom of the screen. */
-    val notices: Flow<String> = said.receiveAsFlow()
+    val notices: Flow<Notice> = said.receiveAsFlow()
 
     init {
         // Without an account there is only one thing to do.
@@ -97,8 +105,29 @@ class AppModel(
         }
     }
 
-    fun say(text: String) {
-        said.trySend(text)
+    fun say(text: String) = say(Notice(text))
+
+    private fun say(notice: Notice) {
+        said.trySend(notice)
+    }
+
+    /** A new mail, from the account of the open folder. */
+    fun write() = write {
+        val folder = asked.value.folder
+        core.newDraft(accounts.value.orEmpty().find { all -> all.folders.any { it.id == folder } }?.id)
+    }
+
+    fun answer(how: Answer) {
+        val id = open.value?.row?.id ?: return
+        write { core.answer(id, how) }
+    }
+
+    private fun write(draft: suspend () -> Draft) = attempt { show(draft()) }
+
+    private fun show(draft: Draft) {
+        // Undo can bring back a mail while the next one is being written.
+        pen.value?.keepNow()
+        pen.value = WriteModel(core, scope, draft, close = { pen.value = null }, say = ::say, reopen = ::show)
     }
 
     fun show(filter: MailFilter) {
@@ -131,6 +160,7 @@ class AppModel(
     }
 
     fun open(row: MailRow) {
+        if (roleOf(row) == FolderRole.Drafts) return write { core.openDraft(row.id) }
         open.value = Reading(row)
         load(row)
     }
@@ -203,8 +233,10 @@ class AppModel(
         }
     }
 
-    fun isJunk(row: MailRow): Boolean =
-        accounts.value.orEmpty().any { all -> all.folders.any { it.id == row.folder && it.role == FolderRole.Junk } }
+    fun isJunk(row: MailRow): Boolean = roleOf(row) == FolderRole.Junk
+
+    private fun roleOf(row: MailRow): FolderRole? =
+        accounts.value.orEmpty().firstNotNullOfOrNull { all -> all.folders.find { it.id == row.folder } }?.role
 
     private fun leaveWith(notice: String? = null, action: suspend (Long) -> Unit) {
         val id = open.value?.row?.id ?: return

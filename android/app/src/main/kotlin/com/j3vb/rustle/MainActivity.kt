@@ -14,6 +14,7 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
@@ -27,14 +28,39 @@ import com.j3vb.rustle.ui.Fonts
 import com.j3vb.rustle.ui.NightTheme
 import com.j3vb.rustle.ui.Now
 import com.j3vb.rustle.ui.RustleScreens
+import java.io.File
+import java.io.IOException
 import java.time.ZoneId
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 
 /** Keeps the open mail and the list when the phone is turned. */
 class MainModel(app: Application) : AndroidViewModel(app) {
     private val file = PhoneSettings(app.getSharedPreferences("settings", Context.MODE_PRIVATE))
 
+    private val picked = PickedFiles(app.contentResolver, File(app.cacheDir, "picked"))
+
     val app = AppModel(SampleCore(seconds()), viewModelScope, file)
+
+    init {
+        // Copies that stayed behind when the phone ended the app.
+        picked.clear()
+    }
+
+    fun attach(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            try {
+                val files = withContext(Dispatchers.IO) { picked.copy(uris) }
+                val mail = app.writing.value
+                if (mail != null) mail.attach(files) else withContext(Dispatchers.IO) { picked.clear() }
+            } catch (e: IOException) {
+                app.say(e.message ?: PickedFiles.UNREADABLE)
+            }
+        }
+    }
 }
 
 private class PhoneSettings(private val preferences: SharedPreferences) : SettingsFile {
@@ -45,6 +71,7 @@ private class PhoneSettings(private val preferences: SharedPreferences) : Settin
 
 class MainActivity : ComponentActivity() {
     private val main: MainModel by viewModels()
+    private val picker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { main.attach(it) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -58,6 +85,7 @@ class MainActivity : ComponentActivity() {
                     main.app,
                     clock = { Now(seconds(), ZoneId.systemDefault()) },
                     about,
+                    onAttach = ::pick,
                     back = { enabled, onBack -> BackHandler(enabled, onBack) },
                 ) { mail, modifier ->
                     MailWebView(
@@ -69,6 +97,19 @@ class MainActivity : ComponentActivity() {
                     )
                 }
             }
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        main.app.writing.value?.keepNow()
+    }
+
+    private fun pick() {
+        try {
+            picker.launch(arrayOf("*/*"))
+        } catch (_: ActivityNotFoundException) {
+            main.app.say("No app on this phone can show your files.")
         }
     }
 

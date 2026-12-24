@@ -64,7 +64,8 @@ class ScreensTest {
             CompositionLocalProvider(LocalDensity provides density) {
                 NightTheme(FONTS) {
                     // A web view draws nothing in these tests, so the page is only named.
-                    RustleScreens(model, { now }, AboutApp("0.4.0") {}, back = { _, _ -> }) { mail, modifier ->
+                    val about = AboutApp("0.4.0") {}
+                    RustleScreens(model, { now }, about, onAttach = {}, back = { _, _ -> }) { mail, modifier ->
                         Box(modifier) {
                             Words("Page of ${mail.row.from}", Modifier.padding(20.dp), color = Color.Black)
                         }
@@ -237,5 +238,46 @@ class ScreensTest {
         compose.onNodeWithText("1 mail in all accounts").assertIsDisplayed()
         compose.onNodeWithContentDescription("Clear").performClick()
         compose.onNodeWithText("Look in").assertIsDisplayed()
+    }
+
+    @Test
+    fun answeringAMail() {
+        show()
+        compose.onNodeWithText("Lotte Janssens").performClick()
+        compose.onNodeWithText("Reply").performClick()
+        compose.onNodeWithText("To Lotte Janssens").assertIsDisplayed()
+        compose.onNodeWithText("Send").assertHasClickAction().assertHeightIsAtLeast(48.dp)
+        compose.onNodeWithContentDescription("Your mail").performTextInput("Ten o'clock works for me.")
+        picture("write-reply")
+        compose.onNodeWithContentDescription("Show the mail of Lotte Janssens").performClick()
+        compose.onNodeWithContentDescription("Hide the mail of Lotte Janssens").assertIsDisplayed()
+        compose.onNodeWithText("Send").performClick()
+        compose.onNodeWithText("Sending in a moment…").assertIsDisplayed()
+        compose.onNodeWithText("Undo").performClick()
+        compose.onNodeWithText("Ten o'clock works for me.").assertIsDisplayed()
+    }
+
+    @Test
+    fun aNewMailShowsWhoItCanGoTo() {
+        show()
+        compose.onNodeWithContentDescription("Write mail").performClick()
+        compose.onNodeWithText("Send").performClick()
+        compose.onNodeWithText("Who is it for?").assertIsDisplayed()
+        compose.onNodeWithContentDescription("To").performTextInput("marc@example.com,")
+        compose.onNodeWithContentDescription("Remove marc@example.com").assertIsDisplayed()
+        compose.onNodeWithText("Cc Bcc").performClick()
+        compose.onNodeWithContentDescription("Bcc").assertIsDisplayed()
+        picture("write-new")
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h640dp-xhdpi")
+    fun writingWithLargeLettersOnASmallPhone() {
+        show(letters = 1.6f)
+        compose.onNodeWithText("Lotte Janssens").performClick()
+        compose.onNodeWithText("Reply").performClick()
+        compose.onNodeWithContentDescription("Show every field").performClick()
+        compose.onNodeWithText("Send").assertIsDisplayed()
+        picture("write-large-letters")
     }
 }

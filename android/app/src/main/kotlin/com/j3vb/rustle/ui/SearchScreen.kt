@@ -188,7 +188,8 @@ private fun SearchPanel(search: SearchModel, where: Where, accounts: List<Accoun
         Label("Look in")
         Chips {
             val all = accounts.map { Where.InAccount(it.id) }
-            for (place in listOf(Where.Everywhere) + all + Where.InFolder(search.folder)) Chip(place.label(accounts), place == where) { search.look(place) }
+            val places = listOf(Where.Everywhere) + all + Where.InFolder(search.folder)
+            for (place in places) Chip(place.label(accounts), place == where) { search.look(place) }
         }
         Label("Add a filter")
         Chips {

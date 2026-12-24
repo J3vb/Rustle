@@ -116,7 +116,7 @@ class AppModelTest {
             model.open(model.rows[0])
             model.delete()
             assertNotNull(model.reading.value)
-            assertEquals("There is no Trash folder.", model.notices.first())
+            assertEquals("There is no Trash folder.", model.notices.first().text)
         }
     }
 
@@ -204,7 +204,7 @@ class AppModelTest {
         model.open(row)
         model.move(folders.first { it.name == "Travel" })
         assertNull(model.reading.value)
-        assertEquals("Moved to Travel.", model.notices.first())
+        assertEquals("Moved to Travel.", model.notices.first().text)
         model.goTo(folders.first { it.name == "Travel" }.id)
         assertEquals(listOf(row.id), model.rows.map { it.id })
     }
@@ -236,7 +236,7 @@ class AppModelTest {
         val row = model.rows[0]
         model.open(row)
         model.snooze(1_797_100_000, "Fri 11 Dec 08:00")
-        assertEquals("Back on Fri 11 Dec 08:00.", model.notices.first())
+        assertEquals("Back on Fri 11 Dec 08:00.", model.notices.first().text)
         assertFalse(model.rows.any { it.id == row.id })
     }
 

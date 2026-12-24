@@ -1,6 +1,7 @@
 package com.j3vb.rustle
 
 import android.content.Context
+import android.content.Intent
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasClickAction
@@ -11,11 +12,13 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextInput
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 
 @RunWith(RobolectricTestRunner::class)
 class MainActivityTest {
@@ -79,5 +82,25 @@ class MainActivityTest {
         back()
         back()
         title("Inbox").assertIsDisplayed()
+    }
+
+    @Test
+    fun whatIsTypedSurvivesTurningThePhoneAndGoingBack() {
+        compose.onNodeWithContentDescription("Write mail").performClick()
+        compose.onNodeWithContentDescription("Subject").performTextInput("Old bike")
+        compose.activityRule.scenario.recreate()
+        compose.onNodeWithText("Old bike").assertIsDisplayed()
+        back()
+        compose.onNodeWithText("Kept in Drafts.").assertIsDisplayed()
+        title("Inbox").assertIsDisplayed()
+    }
+
+    @Test
+    fun addingAFileOpensThePickerOfThePhone() {
+        compose.onNodeWithContentDescription("Write mail").performClick()
+        compose.onNodeWithContentDescription("Add a file").performClick()
+        compose.waitForIdle()
+        val asked = shadowOf(compose.activity).nextStartedActivityForResult.intent
+        assertEquals(Intent.ACTION_OPEN_DOCUMENT, asked.action)
     }
 }

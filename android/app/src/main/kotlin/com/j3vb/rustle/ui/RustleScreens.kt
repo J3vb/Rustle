@@ -1,8 +1,11 @@
 // Puts the screens together: the list with the folder menu, an open mail, adding an account, short notices.
 package com.j3vb.rustle.ui
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.width
@@ -11,8 +14,10 @@ import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.Snackbar
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -29,12 +34,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import com.j3vb.rustle.AddAccount
 import com.j3vb.rustle.AppModel
+import com.j3vb.rustle.core.Answer
 import com.j3vb.rustle.core.OpenMail
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
 @Composable
@@ -42,6 +51,8 @@ fun RustleScreens(
     model: AppModel,
     clock: () -> Now,
     about: AboutApp,
+    /** Asks the phone for files to put in the mail that is being written. */
+    onAttach: () -> Unit,
     /** Tells the phone what its back gesture does, or that it should do its own thing. */
     back: @Composable (enabled: Boolean, onBack: () -> Unit) -> Unit,
     mailPage: @Composable (OpenMail, Modifier) -> Unit,
@@ -50,6 +61,7 @@ fun RustleScreens(
     val place by model.place.collectAsState()
     val accounts by model.accounts.collectAsState()
     val adding by model.adding.collectAsState()
+    val pen by model.writing.collectAsState()
     val search by model.search.collectAsState()
     val settings by model.settings.settings.collectAsState()
     val settingsPage by model.settings.page.collectAsState()
@@ -63,9 +75,11 @@ fun RustleScreens(
     val moves = rememberCoroutineScope()
 
     LaunchedEffect(model) {
-        model.notices.collect {
-            notices.currentSnackbarData?.dismiss()
-            notices.showSnackbar(it)
+        // A new notice does not wait for the old one to go.
+        model.notices.collectLatest {
+            val length = if (it.action == null) SnackbarDuration.Short else SnackbarDuration.Long
+            val answer = notices.showSnackbar(it.text, it.action, duration = length)
+            if (answer == SnackbarResult.ActionPerformed) it.onAction()
         }
     }
 
@@ -85,7 +99,7 @@ fun RustleScreens(
         InboxActions(
             folders = { moves.launch { drawer.open() } },
             search = model::startSearch,
-            write = { model.say(notYet("Writing mail")) },
+            write = model::write,
             filter = { model.show(it) },
             open = model::open,
             more = model::loadMore,
@@ -116,9 +130,9 @@ fun RustleScreens(
             more = { sheet = SheetPage.Actions },
             showPictures = model::showPictures,
             file = { model.say(notYet("Opening files")) },
-            reply = { model.say(notYet("Writing mail")) },
-            replyAll = { model.say(notYet("Writing mail")) },
-            forward = { model.say(notYet("Writing mail")) },
+            reply = { model.answer(Answer.Reply) },
+            replyAll = { model.answer(Answer.ReplyAll) },
+            forward = { model.answer(Answer.Forward) },
         )
     }
 
@@ -133,6 +147,7 @@ fun RustleScreens(
             val add = adding
             val open = reading
             val find = search
+            val write = pen
             val page = settingsPage
             when {
                 add != null -> AddAccountScreens(model, add, back)
@@ -142,6 +157,12 @@ fun RustleScreens(
                         SettingsScreen(page, settings, accounts.orEmpty(), about, model.settings, model::addAccount)
                     }
                     back(true, model.settings::back)
+                }
+                write != null -> key(write) {
+                    val writing by write.writing.collectAsState()
+                    val format = { model.say(notYet("Bold, lists and links")) }
+                    WriteScreen(writing, accounts.orEmpty(), write, onAttach, format)
+                    back(true, write::back)
                 }
                 open != null -> {
                     val page = sheet
@@ -184,7 +205,13 @@ fun RustleScreens(
                 }
             }
             SnackbarHost(notices, Modifier.align(Alignment.BottomCenter).safeDrawingPadding().padding(bottom = 72.dp)) {
-                Snackbar(Modifier.padding(12.dp), containerColor = Night.selected) { Words(it.visuals.message) }
+                val button = it.visuals.actionLabel
+                Snackbar(Modifier.padding(12.dp), containerColor = Night.selected) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Words(it.visuals.message, Modifier.weight(1f))
+                        if (button != null) NoticeButton(button, it::performAction)
+                    }
+                }
             }
         }
     }
@@ -212,5 +239,11 @@ private fun AddAccountScreens(
     }
     back(form != null || !adding.first, adding::back)
 }
+
+@Composable
+private fun NoticeButton(text: String, onClick: () -> Unit) = Box(
+    Modifier.clickable(role = Role.Button, onClick = onClick).heightIn(min = 48.dp).padding(horizontal = 14.dp),
+    contentAlignment = Alignment.Center,
+) { Words(text, color = Night.accent, weight = FontWeight.SemiBold, lines = 1) }
 
 private fun notYet(what: String) = "$what comes in a later version."
