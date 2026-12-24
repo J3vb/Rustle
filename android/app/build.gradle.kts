@@ -1,3 +1,5 @@
+import org.gradle.api.tasks.testing.logging.TestExceptionFormat
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
@@ -61,6 +63,8 @@ android {
 
     testOptions {
         unitTests.isIncludeAndroidResources = true
+        // The whole reason of a failed test goes in the log.
+        unitTests.all { it.testLogging.exceptionFormat = TestExceptionFormat.FULL }
         // ./gradlew phoneDebugAndroidTest starts this phone, runs the tests on it and stops it.
         managedDevices.localDevices.create("phone") {
             device = "Pixel 6"
