@@ -83,9 +83,18 @@ class MainActivityTest {
         val again = MainModel(compose.activity.application).app.settings.settings.value
         val phone = compose.activity.application
         val file = phone.getSharedPreferences("settings", 0)
-        val kept = "kept ${file.all}, the same file ${file === phone.getSharedPreferences("settings", 0)}, " +
-            "in ${phone.dataDir}, of the window ${compose.activity.dataDir}, " +
-            "shown ${ViewModelProvider(compose.activity)[MainModel::class.java].app.settings.settings.value}"
+        val main = ViewModelProvider(compose.activity)[MainModel::class.java]
+        fun look(owner: Any, name: String) =
+            owner.javaClass.getDeclaredField(name).apply { isAccessible = true }.get(owner)!!
+        val used = look(look(main, "file"), "preferences") as android.content.SharedPreferences
+        val disk = java.io.File(phone.dataDir, "shared_prefs").listFiles().orEmpty().map { it.name to it.readText() }
+        var kept = "now ${file.all}, used ${used.all}, one ${file === used}, disk $disk"
+        used.edit().putString("a", "b").apply()
+        kept += ", after apply ${used.all}"
+        used.edit().putString("c", "d").commit()
+        kept += ", after commit ${used.all}"
+        main.app.settings.textSize(TextSize.Small)
+        kept += ", after the model ${used.all} ${file.all}, looper ${org.robolectric.shadows.ShadowLooper.looperMode()}"
         assertEquals(kept, TextSize.Large, again.textSize)
         back()
         back()
