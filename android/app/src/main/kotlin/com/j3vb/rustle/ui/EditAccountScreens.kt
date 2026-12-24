@@ -66,8 +66,8 @@ fun AccountScreen(account: Account, form: EditForm, actions: EditAccount) = Box(
             }
         } else {
             Note(
-                "This account signs in with Google or Microsoft. When that stops working, remove it here and " +
-                    "send it again from Rustle on your computer.",
+                "This account signs in with Google or Microsoft. When that stops working, " +
+                    "remove it here and add it again.",
             )
         }
         Card {
@@ -192,7 +192,7 @@ fun AccountServersScreen(form: EditForm, actions: EditAccount) {
 
 /** [end] stays in sight, above the keyboard. */
 @Composable
-private fun Page(
+internal fun Page(
     title: String,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,

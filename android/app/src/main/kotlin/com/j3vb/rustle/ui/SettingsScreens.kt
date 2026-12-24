@@ -57,7 +57,7 @@ class AboutApp(
     val openLink: (String) -> Unit,
 )
 
-private const val WEBSITE = "https://github.com/J3vb/Rustle"
+internal const val WEBSITE = "https://github.com/J3vb/Rustle"
 
 class AccountListActions(val open: (Account) -> Unit, val add: () -> Unit)
 
