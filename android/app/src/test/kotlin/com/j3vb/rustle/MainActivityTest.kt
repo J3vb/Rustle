@@ -1,6 +1,5 @@
 package com.j3vb.rustle
 
-import android.content.Context
 import android.content.Intent
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
@@ -74,14 +73,14 @@ class MainActivityTest {
 
     @Test
     fun aSettingIsKeptOnThePhone() {
-        val file = compose.activity.getSharedPreferences("settings", Context.MODE_PRIVATE)
         compose.onNodeWithContentDescription("Folders").performClick()
         compose.onNodeWithText("Settings").performClick()
         compose.onNodeWithText("Reading").performClick()
         compose.onNodeWithText("Large").performScrollTo().performClick()
-        // This also waits until the tap has been handled.
         compose.onNodeWithText("Large").assertIsSelected()
-        assertEquals("Large", file.getString("text size", null))
+        // A new model reads the settings the way the app does when it starts again.
+        val again = MainModel(compose.activity.application).app.settings.settings.value
+        assertEquals(TextSize.Large, again.textSize)
         back()
         back()
         title("Inbox").assertIsDisplayed()
