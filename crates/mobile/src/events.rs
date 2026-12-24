@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustle_domain::{AccountId, MessageId};
-use rustle_engine::Event;
 use rustle_engine::setup::SetupAttempt;
+use rustle_engine::{Event, Kept};
 use tokio::sync::oneshot;
 use tracing::debug;
 
@@ -32,6 +32,7 @@ type Answer<T> = oneshot::Sender<Result<T, String>>;
 struct State {
     bodies: HashMap<MessageId, Vec<Answer<()>>>,
     pictures: HashMap<MessageId, Vec<Answer<()>>>,
+    send: Option<Answer<i64>>,
     setups: Vec<(SetupAttempt, Answer<AccountId>)>,
     syncing: HashSet<AccountId>,
     /// Accounts whose last sync failed, and whether they need signing in.
@@ -79,6 +80,16 @@ impl Events {
         self.listener.changed();
     }
 
+    pub(crate) fn failed(&self, what: String) {
+        self.listener.failed(what);
+    }
+
+    pub(crate) fn wait_for_send(&self) -> oneshot::Receiver<Result<i64, String>> {
+        let (tx, rx) = oneshot::channel();
+        self.state().send = Some(tx);
+        rx
+    }
+
     pub(crate) fn wait_for_body(&self, message: MessageId) -> oneshot::Receiver<Result<(), String>> {
         let (tx, rx) = oneshot::channel();
         self.state().bodies.entry(message).or_default().push(tx);
@@ -103,6 +114,7 @@ impl Events {
         state.bodies.clear();
         state.pictures.clear();
         state.setups.clear();
+        state.send = None;
     }
 
     fn tell_status(&self) {
@@ -203,7 +215,24 @@ impl Events {
             | Event::OlderLoaded { .. }
             | Event::AccountAdded { .. }
             | Event::SignedIn { .. } => self.changed(),
-            // Calendar, contacts, sending and updates are not part of the phone app.
+            Event::SendQueued { id, .. } => {
+                if let Some(tx) = self.state().send.take() {
+                    let _ = tx.send(Ok(id.0));
+                }
+            }
+            Event::SendFailed { error, kept, .. } => match kept {
+                Kept::No => {
+                    if let Some(tx) = self.state().send.take() {
+                        let _ = tx.send(Err(error));
+                    }
+                }
+                Kept::WillRetry => self.listener.failed(format!("Not sent yet, Rustle tries again: {error}")),
+                // Comes back as a draft, see `Mailbox::bring_back_stopped`.
+                Kept::Stopped => {}
+            },
+            Event::MessageSent { .. } | Event::OutboxChanged | Event::DraftCopyChanged => self.changed(),
+            Event::DraftCopyFailed => self.listener.failed("The draft could not be put on the server.".into()),
+            // Calendar, contacts and updates are not part of the phone app.
             _ => debug!("engine event not used on the phone"),
         }
     }

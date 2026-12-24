@@ -10,7 +10,8 @@ use rustle_accounts::{
 use rustle_domain::{AccountId, AuthKind, FolderId, FolderRole, MessageId, Provider, Secret};
 use rustle_engine::setup::SetupAttempt;
 use rustle_engine::{
-    Command, Engine, EngineConfig, EngineHandle, FlagChange, ImapBackend, MailBackend, SyncOptions, WatchOptions,
+    Command, Engine, EngineConfig, EngineHandle, Event, FlagChange, ImapBackend, Kept, MailBackend, SyncOptions,
+    WatchOptions,
 };
 use rustle_storage::paths::AppPaths;
 use rustle_storage::{ListOrder, QuickFilter, Store, Vault};
@@ -32,6 +33,7 @@ pub struct Mailbox {
     pub(crate) store: Store,
     engine: Mutex<Option<EngineHandle>>,
     pub(crate) events: Arc<Events>,
+    pub(crate) sending: tokio::sync::Mutex<()>,
     /// The pictures of the mail that was opened last.
     pub(crate) opened: Mutex<Option<Opened>>,
 }
@@ -242,19 +244,33 @@ impl Mailbox {
         });
         let events = Arc::new(Events::new(listener));
         let incoming = engine.events.clone();
-        let pump = events.clone();
+        engine.send(Command::SyncAll);
+        let mailbox = Arc::new(Self {
+            store,
+            engine: Mutex::new(Some(engine)),
+            events: events.clone(),
+            sending: Default::default(),
+            opened: Mutex::default(),
+        });
+        let weak = Arc::downgrade(&mailbox);
         std::thread::Builder::new()
             .name("rustle-events".into())
             .spawn(move || {
                 while let Ok(event) = incoming.recv_blocking() {
-                    pump.handle(event);
+                    let unsent = matches!(event, Event::OutboxChanged | Event::SendFailed { kept: Kept::Stopped, .. });
+                    events.handle(event);
+                    if unsent
+                        && let Some(mailbox) = weak.upgrade()
+                        && let Err(e) = mailbox.bring_back_stopped()
+                    {
+                        warn!(error = %e, "could not put unsent mail back in Drafts");
+                    }
                 }
-                pump.close();
+                events.close();
             })
             .map_err(CoreError::new)?;
-        engine.send(Command::SyncAll);
         info!("mailbox open");
-        Ok(Arc::new(Self { store, engine: Mutex::new(Some(engine)), events, opened: Mutex::default() }))
+        Ok(mailbox)
     }
 
     fn with_engine<T>(&self, use_it: impl FnOnce(&EngineHandle) -> T) -> Result<T, CoreError> {
