@@ -24,6 +24,8 @@ pub trait CoreListener: Send + Sync {
     fn new_mail(&self, mail: Vec<NewMailInfo>);
     /// Something the user asked for did not work; `reason` can be shown.
     fn failed(&self, reason: String);
+    /// Show this sign-in page in the phone's browser. False when there is none.
+    fn open_browser(&self, url: String) -> bool;
 }
 
 type Answer<T> = oneshot::Sender<Result<T, String>>;

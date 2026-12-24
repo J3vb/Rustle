@@ -31,18 +31,25 @@ impl PhoneSecrets for Phone {
 }
 
 #[derive(Default)]
-struct Screen;
+struct Screen {
+    /// The sign-in pages the app was asked to show.
+    pages: std::sync::Mutex<Vec<String>>,
+}
 
 impl CoreListener for Screen {
     fn changed(&self) {}
     fn sync(&self, _: SyncStatus) {}
     fn new_mail(&self, _: Vec<NewMailInfo>) {}
     fn failed(&self, _: String) {}
+    fn open_browser(&self, url: String) -> bool {
+        self.pages.lock().unwrap().push(url);
+        true
+    }
 }
 
 fn open(dir: &std::path::Path, phone: Arc<Phone>) -> Arc<Mailbox> {
     let paths = AppPaths::in_dir(dir.to_path_buf());
-    Mailbox::open_with(&paths, phone, Arc::new(Screen), Arc::new(FakeBackend::with_demo_data())).unwrap()
+    Mailbox::open_with(&paths, phone, Arc::<Screen>::default(), Arc::new(FakeBackend::with_demo_data())).unwrap()
 }
 
 fn new_account() -> NewAccount {
@@ -461,4 +468,41 @@ mod from_the_computer {
         assert!(waiting.await.is_err());
         assert!(mailbox.accounts().unwrap().is_empty());
     }
+}
+
+#[tokio::test]
+async fn signing_in_opens_the_phones_browser_and_hears_the_answer() {
+    use std::io::{Read, Write};
+
+    let dir = tempfile::tempdir().unwrap();
+    let screen = Arc::<Screen>::default();
+    let paths = AppPaths::in_dir(dir.path().to_path_buf());
+    let server = Arc::new(FakeBackend::with_demo_data());
+    let mailbox = Mailbox::open_with(&paths, Arc::<Phone>::default(), screen.clone(), server).unwrap();
+    let sign_in = || mailbox.add_signed_in(SignInProvider::Google, "me@gmail.com".into(), "Me".into());
+
+    assert!(!mailbox.has_sign_in_ids(SignInProvider::Google).unwrap());
+    assert!(sign_in().await.unwrap_err().to_string().contains("app registration"));
+    assert!(mailbox.save_sign_in_ids(SignInProvider::Google, "  ".into(), None).is_err());
+    mailbox.save_sign_in_ids(SignInProvider::Google, "made-up-id".into(), Some(String::new())).unwrap();
+    assert!(mailbox.has_sign_in_ids(SignInProvider::Google).unwrap());
+    assert!(!mailbox.has_sign_in_ids(SignInProvider::Microsoft).unwrap());
+
+    // The "browser": refuse on the provider's page, which comes back to the app.
+    let pages = screen.clone();
+    let browser = std::thread::spawn(move || {
+        eventually("the sign-in page", || !pages.pages.lock().unwrap().is_empty());
+        let page = url::Url::parse(&pages.pages.lock().unwrap()[0]).unwrap();
+        let value = |key: &str| page.query_pairs().find(|(k, _)| k == key).unwrap().1.into_owned();
+        assert_eq!(value("client_id"), "made-up-id");
+        let back = url::Url::parse(&value("redirect_uri")).unwrap();
+        let mut line = std::net::TcpStream::connect(("127.0.0.1", back.port().unwrap())).unwrap();
+        write!(line, "GET /?error=access_denied&state={} HTTP/1.1\r\n\r\n", value("state")).unwrap();
+        let mut answer = String::new();
+        let _ = line.read_to_string(&mut answer);
+    });
+    let error = sign_in().await.unwrap_err().to_string();
+    assert!(error.contains("access_denied"), "{error}");
+    browser.join().unwrap();
+    assert!(mailbox.accounts().unwrap().is_empty());
 }

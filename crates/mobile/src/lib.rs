@@ -11,6 +11,7 @@ mod organise;
 mod phone;
 mod reading;
 mod secrets;
+mod sign_in;
 mod types;
 mod writing;
 
@@ -21,6 +22,7 @@ pub use events::CoreListener;
 pub use mailbox::Mailbox;
 pub use phone::{ComputerLink, Moved};
 pub use secrets::PhoneSecrets;
+pub use sign_in::SignInProvider;
 pub use types::{
     AccountInfo, FileInfo, Filter, FolderInfo, MailList, MailRow, NewAccount, NewMailInfo, OpenMail, Person, Picture,
     SearchPlace, Server, ServerSecurity, Servers, SyncStatus, Tag,

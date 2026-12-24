@@ -360,9 +360,23 @@ async fn bind_redirect_listeners(dual_stack: bool) -> std::io::Result<(TcpListen
     Ok((listener_v4, None, port))
 }
 
+/// Shows a web page to the user. The error says why that did not work.
+pub type OpenBrowser = std::sync::Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+
+/// The computer's own browser.
+pub fn system_browser() -> OpenBrowser {
+    // Not `open::that`: on Windows it starts powershell.exe by name, and Windows looks
+    // for that next to rustle.exe first (often Downloads, where attachments land).
+    std::sync::Arc::new(|url| open::that_detached(url).map_err(|e| e.to_string()))
+}
+
 /// Run the full browser sign-in. `login_hint` pre-fills the email on the provider's page.
 #[instrument(skip_all, fields(provider = p.name))]
-pub async fn authorize_interactive(p: &OAuthProvider, login_hint: &str) -> Result<TokenSet, OAuthError> {
+pub async fn authorize_interactive(
+    p: &OAuthProvider,
+    login_hint: &str,
+    browser: &OpenBrowser,
+) -> Result<TokenSet, OAuthError> {
     // When `redirect_host` is `localhost`, some browsers resolve `::1` before `127.0.0.1`.
     let (listener_v4, listener_v6, port) = bind_redirect_listeners(p.redirect_host == "localhost").await?;
     let redirect = format!("http://{}:{}", p.redirect_host, port);
@@ -388,11 +402,9 @@ pub async fn authorize_interactive(p: &OAuthProvider, login_hint: &str) -> Resul
     let (url, csrf) = req.url();
 
     info!("opening browser for sign-in");
-    // Not `open::that`: on Windows it starts powershell.exe by name, and Windows looks
-    // for that next to rustle.exe first (often Downloads, where attachments land).
-    if let Err(e) = open::that_detached(url.as_str()) {
+    if let Err(e) = browser(url.as_str()) {
         warn!(error = %e, provider = p.name, "could not open browser for sign-in");
-        return Err(OAuthError::Browser(e.to_string()));
+        return Err(OAuthError::Browser(e));
     }
 
     let (code, _) = tokio::time::timeout(

@@ -76,7 +76,7 @@ impl Mailbox {
     }
 
     /// Have the engine check a login and wait for what came of it.
-    async fn set_up(&self, command: Command) -> Result<AccountId, CoreError> {
+    pub(crate) async fn set_up(&self, command: Command) -> Result<AccountId, CoreError> {
         let attempt = SetupAttempt::default();
         let answer = self.events.wait_for_setup(attempt.clone());
         self.offer_setup(command, attempt.clone())?;

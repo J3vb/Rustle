@@ -24,6 +24,7 @@ import com.j3vb.rustle.core.Quote
 import com.j3vb.rustle.core.Security
 import com.j3vb.rustle.core.Server
 import com.j3vb.rustle.core.Servers
+import com.j3vb.rustle.core.SignInProvider
 import com.j3vb.rustle.core.SyncStatus
 import com.j3vb.rustle.core.Tag
 import com.j3vb.rustle.core.Where
@@ -242,6 +243,20 @@ class SampleCore(private val now: Long) : MailCore {
     }
 
     /** The password "wrong" shows how a refused login looks. */
+    private val signInIds = mutableSetOf<SignInProvider>()
+
+    override suspend fun hasSignInIds(with: SignInProvider) = with in signInIds
+
+    override suspend fun saveSignInIds(with: SignInProvider, clientId: String, clientSecret: String?) {
+        if (clientId.isBlank()) throw CoreException("Enter the client id.")
+        signInIds += with
+    }
+
+    override suspend fun addSignedIn(with: SignInProvider, address: String, name: String) {
+        if (with !in signInIds) throw CoreException("$with sign-in needs your own app registration first.")
+        addAccount(NewAccount(address, "", name, sampleServers))
+    }
+
     override suspend fun addAccount(account: NewAccount) {
         if (account.password == "wrong") throw CoreException("The server does not accept this address and password.")
         known.update { all ->
@@ -274,6 +289,11 @@ class SampleCore(private val now: Long) : MailCore {
     private fun move(ids: List<Long>, role: FolderRole) =
         change(ids) { it.copy(folder = it.folder / 10 * 10 + role.ordinal) }
 }
+
+private val sampleServers = Servers(
+    Server("imap.example.org", 993, Security.Tls),
+    Server("smtp.example.org", 465, Security.Tls),
+)
 
 private val PEOPLE = listOf(
     Person("Lotte Janssens", "lotte@example.com"),
