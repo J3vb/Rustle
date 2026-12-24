@@ -280,6 +280,25 @@ async fn a_forward_takes_the_files_of_the_original() {
 }
 
 #[tokio::test]
+async fn a_file_of_a_mail_is_written_where_the_app_asks() {
+    let dir = tempfile::tempdir().unwrap();
+    let mailbox = open(dir.path(), Arc::default());
+    with_mail(&mailbox).await;
+    let mail = mailbox.mails(None, Filter::HasFiles, 50).unwrap().rows[0].id;
+    let file = mailbox.open_mail(mail).await.unwrap().files.remove(0);
+
+    let to = dir.path().join("saved");
+    let path = to.to_string_lossy().into_owned();
+    mailbox.save_file(mail, file.index, path.clone()).await.unwrap();
+    assert_eq!(std::fs::metadata(&to).unwrap().len(), file.size);
+
+    assert!(mailbox.save_file(mail, 99, path).await.is_err(), "no such file");
+    let nowhere = dir.path().join("missing").join("saved");
+    assert!(mailbox.save_file(mail, file.index, nowhere.to_string_lossy().into_owned()).await.is_err());
+    assert!(!nowhere.exists());
+}
+
+#[tokio::test]
 async fn a_saved_draft_opens_again_from_the_drafts_folder() {
     let dir = tempfile::tempdir().unwrap();
     let mailbox = open(dir.path(), Arc::default());

@@ -40,6 +40,12 @@ interface MailCore {
      */
     suspend fun picture(mail: Long, request: String): Picture?
 
+    /**
+     * Fetch the file [index] (see [MailFile]) of [mail] and write it to the path [to].
+     * A file that could not be written whole is not left behind.
+     */
+    suspend fun file(mail: Long, index: Int, to: String)
+
     /** Get the web pictures of this one mail. [open] it again to show them. */
     suspend fun allowPictures(mail: Long)
 
