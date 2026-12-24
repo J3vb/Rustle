@@ -58,7 +58,7 @@ class MainModel(app: Application) : AndroidViewModel(app) {
     private val core = makeCore(app)
 
     val app = AppModel(core, viewModelScope, file)
-    val lock = LockModel(app.settings.settings, SystemClock::elapsedRealtime)
+    val lock = LockModel(this.app.settings.settings, SystemClock::elapsedRealtime)
 
     init {
         // Copies that stayed behind when the phone ended the app.
