@@ -64,19 +64,7 @@ jobs:
       - name: Lint and build
         run: ./gradlew lintDebug assembleDebug assembleRelease
       - name: Sign the release APK as the release workflow does, with a throwaway key
-        run: |
-          RUSTLE_KEY_ONLY=1 bash ../scripts/android-key.sh "$RUNNER_TEMP/key"
-          mkdir "$RUNNER_TEMP/sign"
-          cp app/build/outputs/apk/release/app-release-unsigned.apk "$RUNNER_TEMP/sign/rustle-unsigned.apk"
-          yq '.jobs["sign-android"].steps[] | select(.name == "Sign the APK") | .run' \
-            ../.github/workflows/release.yml > "$RUNNER_TEMP/sign.sh"
-          test -s "$RUNNER_TEMP/sign.sh"
-          cd "$RUNNER_TEMP/sign"
-          RUSTLE_ANDROID_KEY="$(openssl base64 -A -in ../key/rustle-android.p12)" \
-          RUSTLE_ANDROID_KEY_PASSWORD="$(cat ../key/password.txt)" \
-          CERT_SHA256="$(cat ../key/fingerprint.txt)" \
-            bash -e "$RUNNER_TEMP/sign.sh"
-          ls -l rustle.apk
+        run: ../scripts/android-sign-rehearsal.sh app/build/outputs/apk/release/app-release-unsigned.apk "$RUNNER_TEMP/rustle.apk"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rustle-android-debug
@@ -111,8 +99,14 @@ jobs:
           sudo udevadm trigger --name-match=kvm
       - name: The real web view shows a mail, and nothing in the mail gets out
         run: ./gradlew phoneDebugAndroidTest -Prustle.abis=x86_64 -Pandroid.testoptions.manageddevices.emulator.gpu=swiftshader_indirect
+      - name: The shrunk release build starts and opens its mail store
+        run: |
+          ./gradlew assembleRelease -Prustle.abis=x86_64
+          ../scripts/android-sign-rehearsal.sh app/build/outputs/apk/release/app-release-unsigned.apk "$RUNNER_TEMP/rustle.apk"
+          ../scripts/android-release-check.sh "$RUNNER_TEMP/rustle.apk"
       - name: Why a test failed
         if: failure()
         run: |
+          [ -d app/build/outputs/androidTest-results ] || exit 0
           find app/build/outputs/androidTest-results -name '*.xml' -exec cat {} + | head -c 30000
           find app/build/outputs/androidTest-results -name 'logcat*.txt' -exec grep -hE 'AndroidRuntime|FATAL|DEBUG  |linker' {} + | head -n 100

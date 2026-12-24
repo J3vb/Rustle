@@ -8,6 +8,8 @@ const GUIDE: &str = include_str!("../../../docs/releasing.md");
 const RELEASE: &str = include_str!("../../../.github/workflows/release.yml");
 #[cfg(target_os = "linux")]
 const ANDROID: &str = include_str!("../../../.github/workflows/android.yml");
+#[cfg(target_os = "linux")]
+const REHEARSAL: &str = include_str!("../../../scripts/android-sign-rehearsal.sh");
 const CI: &str = include_str!("../../../.github/workflows/ci.yml");
 const LICENSES: [&str; 3] = ["Rustle-LICENSE.txt", "AtkinsonHyperlegible-LICENSE.txt", "OpenDyslexic-LICENSE.txt"];
 
@@ -288,7 +290,8 @@ fn the_apk_is_checked_before_its_key_is_there_and_nothing_else_runs_next_to_it()
     // The key is in no other job, and CI signs with a key of its own.
     assert_eq!(RELEASE.matches("secrets.RUSTLE_ANDROID_KEY }}").count(), 1);
     assert!(!ANDROID.contains("secrets."));
-    assert!(ANDROID.contains("select(.name == \"Sign the APK\")"));
+    assert!(ANDROID.contains("android-sign-rehearsal.sh"));
+    assert!(REHEARSAL.contains("select(.name == \"Sign the APK\")"));
 }
 
 /// A new key would lock everyone out of updates, so the script never replaces one.
