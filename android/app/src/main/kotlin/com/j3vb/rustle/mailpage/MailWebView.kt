@@ -21,6 +21,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.webkit.ProxyConfig
+import androidx.webkit.ProxyController
+import androidx.webkit.WebViewFeature
 import com.j3vb.rustle.core.OpenMail
 import com.j3vb.rustle.core.Picture
 import com.j3vb.rustle.ui.PageNotShown
@@ -45,13 +48,10 @@ fun MailWebView(
                 factory = { context -> mailWebView(context, { linkTapped(it) }, { crashed = true }) },
                 update = { view ->
                     view.settings.textZoom = textZoom
-                    val client = view.webViewClient as MailClient
-                    if (client.mail != mail) {
-                        client.show(mail, picture)
-                        view.loadUrl(PAGE_URL)
-                    }
+                    if ((view.webViewClient as MailClient).mail != mail) view.show(mail, picture)
                 },
                 onRelease = { view ->
+                    (view.webViewClient as MailClient).released = true
                     view.stopLoading()
                     view.destroy()
                 },
@@ -83,9 +83,37 @@ internal fun mailWebView(context: Context, onLink: (String) -> Unit, onCrash: ()
         webViewClient = MailClient(onLink, onCrash)
     }
 
+internal fun WebView.show(mail: OpenMail, picture: (String) -> Picture?) {
+    val client = webViewClient as MailClient
+    client.show(mail, picture)
+    NoWayOut.close(context) { if (!client.released) loadUrl(PAGE_URL) }
+}
+
+/**
+ * Sends everything the web views of this app want from the network to a proxy that is not there. The other locks stop
+ * requests. A page can also ask to connect ahead of time, and that is no request: only this stops it.
+ */
+private object NoWayOut {
+    private var closed = false
+
+    /** [then] runs on the screen's thread, once it is closed. */
+    fun close(context: Context, then: () -> Unit) {
+        if (closed || !WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) return then()
+        // Without the implicit rules, addresses on the phone itself go there too. No app may listen on port 9.
+        val nowhere = ProxyConfig.Builder().addProxyRule("127.0.0.1:9").removeImplicitRules().build()
+        ProxyController.getInstance().setProxyOverride(nowhere, context.mainExecutor) {
+            closed = true
+            then()
+        }
+    }
+}
+
 internal class MailClient(private val onLink: (String) -> Unit, private val onCrash: () -> Unit) : WebViewClient() {
     var mail: OpenMail? = null
         private set
+
+    /** The web view is gone, so nothing may be loaded in it any more. */
+    var released = false
 
     // Written on the screen's thread, read on the web view's own.
     @Volatile private var page: MailPage? = null

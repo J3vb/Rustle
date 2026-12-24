@@ -155,11 +155,11 @@ class AddAccount(
 
     private companion object {
         const val TYPING_PAUSE = 600L
-
-        fun isAddress(text: String): Boolean {
-            val (name, domain) = text.trim().split('@').takeIf { it.size == 2 } ?: return false
-            return name.isNotEmpty() && domain.contains('.') && !domain.startsWith('.') && !domain.endsWith('.') &&
-                text.trim().none(Char::isWhitespace)
-        }
     }
+}
+
+fun isAddress(text: String): Boolean {
+    val (name, domain) = text.trim().split('@').takeIf { it.size == 2 } ?: return false
+    return name.isNotEmpty() && domain.contains('.') && !domain.startsWith('.') && !domain.endsWith('.') &&
+        text.trim().none(Char::isWhitespace)
 }

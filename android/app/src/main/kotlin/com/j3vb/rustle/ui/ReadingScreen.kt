@@ -80,7 +80,8 @@ fun ReadingScreen(
         IconButton(Icons.more, "More", onClick = actions.more)
     }
     MailHead(reading, now, actions.file)
-    if (reading.mail?.picturesHidden == true) PicturesHidden(actions.showPictures)
+    val shown = reading.clean ?: reading.mail
+    if (shown?.picturesHidden == true) PicturesHidden(actions.showPictures)
     Box(
         Modifier
             .weight(1f)
@@ -90,8 +91,8 @@ fun ReadingScreen(
         contentAlignment = Alignment.Center,
     ) {
         when {
-            reading.mail != null ->
-                page(reading.mail, Modifier.fillMaxSize().clip(RoundedCornerShape(8.dp)).background(Night.paper))
+            shown != null ->
+                page(shown, Modifier.fillMaxSize().clip(RoundedCornerShape(8.dp)).background(Night.paper))
             reading.error != null -> Words(reading.error, color = Night.muted, align = TextAlign.Center)
             else -> Words("Getting the mail…", color = Night.muted)
         }
@@ -151,18 +152,26 @@ private fun Files(files: List<MailFile>, onOpen: (MailFile) -> Unit) = LazyRow(
     contentPadding = PaddingValues(horizontal = 16.dp),
     horizontalArrangement = Arrangement.spacedBy(8.dp),
 ) {
-    items(files) { file -> FileButton(file) { onOpen(file) } }
+    items(files) { file -> FileButton(file.name, file.mime, file.size, null, { onOpen(file) }) }
 }
 
+/** [spoken] is for a screen reader, when a tap does something else than open the file. */
 @Composable
-private fun FileButton(file: MailFile, onClick: () -> Unit) {
+fun FileButton(
+    name: String,
+    mime: String,
+    size: Long,
+    spoken: String?,
+    onClick: () -> Unit,
+    end: @Composable () -> Unit = {},
+) {
     val shape = RoundedCornerShape(8.dp)
     Row(
         Modifier
             .clip(shape)
             .background(Night.bar)
             .border(1.dp, Night.border, shape)
-            .clickable(role = Role.Button, onClick = onClick)
+            .clickable(onClickLabel = spoken, role = Role.Button, onClick = onClick)
             .heightIn(min = 48.dp)
             .padding(start = 7.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
         Arrangement.spacedBy(8.dp),
@@ -176,13 +185,14 @@ private fun FileButton(file: MailFile, onClick: () -> Unit) {
                 .padding(horizontal = 3.dp),
             contentAlignment = Alignment.Center,
         ) {
-            Mono(fileKind(file), color = if (file.isPicture()) Night.green else Night.blue)
+            Mono(fileKind(name, mime), color = if (isPicture(mime)) Night.green else Night.blue)
         }
         // A very long name must not push the next file out of sight.
         Column(Modifier.widthIn(max = 220.dp), Arrangement.spacedBy(2.dp)) {
-            Words(file.name, size = 13.sp, lines = 1)
-            Mono(fileSize(file.size))
+            Words(name, size = 13.sp, lines = 1)
+            Mono(fileSize(size))
         }
+        end()
     }
 }
 

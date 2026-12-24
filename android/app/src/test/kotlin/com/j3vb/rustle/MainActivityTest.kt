@@ -1,7 +1,9 @@
 package com.j3vb.rustle
 
+import android.content.Intent
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -10,10 +12,13 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextInput
+import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 
 @RunWith(RobolectricTestRunner::class)
 class MainActivityTest {
@@ -64,5 +69,48 @@ class MainActivityTest {
         compose.onNodeWithText("Gmail").performScrollTo().assertIsDisplayed()
         back()
         title("Inbox").assertIsDisplayed()
+    }
+
+    @Test
+    fun choosingASettingAndGoingBack() {
+        compose.onNodeWithContentDescription("Folders").performClick()
+        compose.onNodeWithText("Settings").performClick()
+        compose.onNodeWithText("Reading").performClick()
+        compose.onNodeWithText("Large").performScrollTo().performClick()
+        compose.onNodeWithText("Large").assertIsSelected()
+        back()
+        back()
+        title("Inbox").assertIsDisplayed()
+    }
+
+    /**
+     * Two models made here, not the one of the open window: Robolectric gives that one another settings file than it
+     * gives the test. On a phone there is one.
+     */
+    @Test
+    fun aSettingIsStillThereWhenTheAppStartsAgain() {
+        val phone = compose.activity.application
+        MainModel(phone).app.settings.textSize(TextSize.Large)
+        assertEquals(TextSize.Large, MainModel(phone).app.settings.settings.value.textSize)
+    }
+
+    @Test
+    fun whatIsTypedSurvivesTurningThePhoneAndGoingBack() {
+        compose.onNodeWithContentDescription("Write mail").performClick()
+        compose.onNodeWithContentDescription("Subject").performTextInput("Old bike")
+        compose.activityRule.scenario.recreate()
+        compose.onNodeWithText("Old bike").assertIsDisplayed()
+        back()
+        compose.onNodeWithText("Kept in Drafts.").assertIsDisplayed()
+        title("Inbox").assertIsDisplayed()
+    }
+
+    @Test
+    fun addingAFileOpensThePickerOfThePhone() {
+        compose.onNodeWithContentDescription("Write mail").performClick()
+        compose.onNodeWithContentDescription("Add a file").performClick()
+        compose.waitForIdle()
+        val asked = shadowOf(compose.activity).nextStartedActivityForResult.intent
+        assertEquals(Intent.ACTION_OPEN_DOCUMENT, asked.action)
     }
 }

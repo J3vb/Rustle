@@ -2,7 +2,11 @@
 package com.j3vb.rustle
 
 import com.j3vb.rustle.core.Account
+import com.j3vb.rustle.core.Answer
 import com.j3vb.rustle.core.CoreException
+import com.j3vb.rustle.core.Draft
+import com.j3vb.rustle.core.Folder
+import com.j3vb.rustle.core.FolderRole
 import com.j3vb.rustle.core.MailCore
 import com.j3vb.rustle.core.MailFilter
 import com.j3vb.rustle.core.MailList
@@ -10,10 +14,12 @@ import com.j3vb.rustle.core.MailRow
 import com.j3vb.rustle.core.OpenMail
 import com.j3vb.rustle.core.Picture
 import com.j3vb.rustle.core.SyncStatus
+import com.j3vb.rustle.core.Tag
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -28,23 +34,45 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 private const val PAGE = 200
+private const val READ_PAUSE = 2_000L
 
 /** Which mail is asked for. No folder means every Inbox together. */
 data class Asked(val folder: Long? = null, val filter: MailFilter = MailFilter.All, val limit: Int = PAGE)
+
+/** A short message, with a button when [action] has a name. */
+class Notice(val text: String, val action: String? = null, val onAction: () -> Unit = {})
 
 /** What came back, with the question it answers. */
 data class Shown(val asked: Asked, val list: MailList)
 
 /** The mail on the reading screen. The top is there at once, [mail] a moment later. */
-data class Reading(val row: MailRow, val mail: OpenMail? = null, val error: String? = null)
+data class Reading(
+    val row: MailRow,
+    val mail: OpenMail? = null,
+    val error: String? = null,
+    /** The clean view: the page with only the text. Null for the original look. */
+    val clean: OpenMail? = null,
+)
 
 @OptIn(ExperimentalCoroutinesApi::class)
-class AppModel(private val core: MailCore, private val scope: CoroutineScope) {
+class AppModel(
+    private val core: MailCore,
+    private val scope: CoroutineScope,
+    file: SettingsFile = InMemory(),
+) {
+    val settings = SettingsModel(file)
+
     private val asked = MutableStateFlow(Asked())
     private val open = MutableStateFlow<Reading?>(null)
-    private val said = Channel<String>(Channel.CONFLATED)
+    private val said = Channel<Notice>(Channel.CONFLATED)
     private val add = MutableStateFlow<AddAccount?>(null)
+    private val pen = MutableStateFlow<WriteModel?>(null)
+    private val finding = MutableStateFlow<SearchModel?>(null)
     private var opening: Job? = null
+
+    /** The mail that is being written. */
+    val writing: StateFlow<WriteModel?> = pen.asStateFlow()
+    val search: StateFlow<SearchModel?> = finding.asStateFlow()
 
     /** The screens to add an account, while they are open. */
     val adding: StateFlow<AddAccount?> = add.asStateFlow()
@@ -64,7 +92,7 @@ class AppModel(private val core: MailCore, private val scope: CoroutineScope) {
     val reading: StateFlow<Reading?> = open.asStateFlow()
 
     /** Short messages for the bottom of the screen. */
-    val notices: Flow<String> = said.receiveAsFlow()
+    val notices: Flow<Notice> = said.receiveAsFlow()
 
     init {
         // Without an account there is only one thing to do.
@@ -77,8 +105,29 @@ class AppModel(private val core: MailCore, private val scope: CoroutineScope) {
         }
     }
 
-    fun say(text: String) {
-        said.trySend(text)
+    fun say(text: String) = say(Notice(text))
+
+    private fun say(notice: Notice) {
+        said.trySend(notice)
+    }
+
+    /** A new mail, from the account of the open folder. */
+    fun write() = write {
+        val folder = asked.value.folder
+        core.newDraft(accounts.value.orEmpty().find { all -> all.folders.any { it.id == folder } }?.id)
+    }
+
+    fun answer(how: Answer) {
+        val id = open.value?.row?.id ?: return
+        write { core.answer(id, how) }
+    }
+
+    private fun write(draft: suspend () -> Draft) = attempt { show(draft()) }
+
+    private fun show(draft: Draft) {
+        // Undo can bring back a mail while the next one is being written.
+        pen.value?.keepNow()
+        pen.value = WriteModel(core, scope, draft, close = { pen.value = null }, say = ::say, reopen = ::show)
     }
 
     fun show(filter: MailFilter) {
@@ -94,6 +143,14 @@ class AppModel(private val core: MailCore, private val scope: CoroutineScope) {
         add.value = AddAccount(core, scope, first = false, close = { add.value = null }, say = ::say)
     }
 
+    fun startSearch() {
+        finding.value = SearchModel(core, scope, asked.value.folder, ::say)
+    }
+
+    fun endSearch() {
+        finding.value = null
+    }
+
     /** The end of the list is on the screen. */
     fun loadMore() {
         val shown = list.value ?: return
@@ -103,6 +160,7 @@ class AppModel(private val core: MailCore, private val scope: CoroutineScope) {
     }
 
     fun open(row: MailRow) {
+        if (roleOf(row) == FolderRole.Drafts) return write { core.openDraft(row.id) }
         open.value = Reading(row)
         load(row)
     }
@@ -140,12 +198,53 @@ class AppModel(private val core: MailCore, private val scope: CoroutineScope) {
 
     fun delete() = leaveWith { core.delete(listOf(it)) }
 
-    private fun leaveWith(action: suspend (Long) -> Unit) {
+    fun markUnread() = leaveWith { core.setRead(listOf(it), false) }
+
+    fun move(folder: Folder) = leaveWith("Moved to ${folder.name}.") { core.move(listOf(it), folder.id) }
+
+    fun junk(on: Boolean) = leaveWith(if (on) "Moved to Junk." else "Moved to the Inbox.") {
+        core.setJunk(listOf(it), on)
+    }
+
+    /** [back] is the time in words, for the notice. */
+    fun snooze(until: Long, back: String) = leaveWith("Back on $back.") { core.snooze(listOf(it), until) }
+
+    fun tag(tag: Tag, on: Boolean) {
+        val id = open.value?.row?.id ?: return
+        attempt {
+            core.setTag(listOf(id), tag, on)
+            change(id) { it.copy(row = it.row.copy(tags = if (on) it.row.tags + tag else it.row.tags - tag)) }
+        }
+    }
+
+    fun cleanView(on: Boolean) {
+        val mail = open.value?.mail ?: return
+        attempt {
+            val clean = if (on) mail.copy(html = core.cleanPage(mail.row.id), picturesHidden = false) else null
+            change(mail.row.id) { it.copy(clean = clean) }
+        }
+    }
+
+    /** Where the open mail can go: its own account, but not where it is, and not between what you wrote. */
+    fun otherFolders(row: MailRow): List<Folder> {
+        val account = accounts.value.orEmpty().find { all -> all.folders.any { it.id == row.folder } }
+        return account?.folders.orEmpty().filter {
+            it.holdsMail && it.id != row.folder && it.role != FolderRole.Drafts && it.role != FolderRole.Sent
+        }
+    }
+
+    fun isJunk(row: MailRow): Boolean = roleOf(row) == FolderRole.Junk
+
+    private fun roleOf(row: MailRow): FolderRole? =
+        accounts.value.orEmpty().firstNotNullOfOrNull { all -> all.folders.find { it.id == row.folder } }?.role
+
+    private fun leaveWith(notice: String? = null, action: suspend (Long) -> Unit) {
         val id = open.value?.row?.id ?: return
         attempt {
             action(id)
             // Another mail can be open by now.
             if (open.value?.row?.id == id) close()
+            if (notice != null) say(notice)
         }
     }
 
@@ -153,13 +252,19 @@ class AppModel(private val core: MailCore, private val scope: CoroutineScope) {
         opening?.cancel()
         opening = scope.launch {
             try {
-                val mail = core.open(row.id)
+                var mail = core.open(row.id)
+                if (mail.picturesHidden && picturesAlwaysShown(row)) {
+                    core.allowPictures(row.id)
+                    mail = core.open(row.id)
+                }
                 change(row.id) { it.copy(mail = mail, error = null) }
             } catch (e: CoreException) {
                 change(row.id) { it.copy(error = e.message) }
                 return@launch
             }
             if (row.unread) {
+                // Closing the mail before then cancels this, and it stays unread.
+                if (settings.settings.value.markRead == MarkRead.AfterAMoment) delay(READ_PAUSE)
                 attempt {
                     core.setRead(listOf(row.id), true)
                     change(row.id) { it.copy(row = it.row.copy(unread = false)) }
@@ -167,6 +272,9 @@ class AppModel(private val core: MailCore, private val scope: CoroutineScope) {
             }
         }
     }
+
+    /** A sender of junk must not learn that this address is read. */
+    private fun picturesAlwaysShown(row: MailRow) = settings.settings.value.alwaysShowPictures && !isJunk(row)
 
     private fun change(id: Long, new: (Reading) -> Reading) {
         open.update { if (it?.row?.id == id) new(it) else it }

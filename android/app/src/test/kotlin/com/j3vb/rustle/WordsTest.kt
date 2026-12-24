@@ -4,7 +4,6 @@ import com.j3vb.rustle.core.Account
 import com.j3vb.rustle.core.AccountColour
 import com.j3vb.rustle.core.Folder
 import com.j3vb.rustle.core.FolderRole
-import com.j3vb.rustle.core.MailFile
 import com.j3vb.rustle.core.MailList
 import com.j3vb.rustle.core.Person
 import com.j3vb.rustle.core.SyncStatus
@@ -84,7 +83,7 @@ class WordsTest {
 
     @Test
     fun filesSayWhatTheyAreAndHowBig() {
-        fun kind(name: String, mime: String = "application/octet-stream") = fileKind(MailFile(0, name, mime, 1))
+        fun kind(name: String, mime: String = "application/octet-stream") = fileKind(name, mime)
         assertEquals("STL", kind("bracket.stl"))
         assertEquals("GZ", kind("backup.tar.gz"))
         assertEquals("FILE", kind("README"))
