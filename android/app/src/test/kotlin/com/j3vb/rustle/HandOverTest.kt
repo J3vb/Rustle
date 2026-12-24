@@ -2,19 +2,30 @@ package com.j3vb.rustle
 
 import android.content.Intent
 import android.net.Uri
+import androidx.core.content.FileProvider
 import java.io.ByteArrayOutputStream
 import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
+import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 
+/** Each test has a cache folder of its own, but the provider remembers the one of the first test. */
+internal fun forgetFolders() {
+    val known = FileProvider::class.java.getDeclaredField("sCache").apply { isAccessible = true }
+    (known.get(null) as MutableMap<*, *>).clear()
+}
+
 @RunWith(RobolectricTestRunner::class)
 class HandOverTest {
     private val app = RuntimeEnvironment.getApplication()
+
+    @Before
+    fun otherFolders() = forgetFolders()
 
     private fun file(place: File) = place.apply {
         parentFile!!.mkdirs()
@@ -49,5 +60,5 @@ class HandOverTest {
     }
 
     @Test
-    fun anUnknownKindHasNoApp() = assertEquals("application/octet-stream", kindOf("part.stl"))
+    fun anUnknownKindHasNoApp() = assertEquals("application/octet-stream", kindOf("part.nobodyknows"))
 }

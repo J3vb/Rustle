@@ -7,7 +7,9 @@ import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
@@ -17,6 +19,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.printToString
 import androidx.lifecycle.Lifecycle
@@ -37,6 +40,7 @@ class MainActivityTest {
     @get:Rule(order = 0)
     val madeUpMail = object : ExternalResource() {
         override fun before() {
+            forgetFolders()
             makeCore = { SampleCore(System.currentTimeMillis() / 1000) }
         }
     }
@@ -190,11 +194,17 @@ class MainActivityTest {
         assertEquals(false, staysOn())
     }
 
-    @Test
-    fun openingAFileHandsItToAnotherApp() {
+    private fun openBill() {
+        val mails = hasScrollToNodeAction() and hasAnyDescendant(hasText("Kade & Co"))
+        compose.onNode(mails).performScrollToNode(hasText("Energy supplier"))
         compose.onNodeWithText("Energy supplier").performClick()
         compose.onNodeWithText("bill-december.pdf").performClick()
-        compose.onNodeWithText("Open").performClick()
+    }
+
+    @Test
+    fun openingAFileHandsItToAnotherApp() {
+        openBill()
+        compose.onNodeWithText("Open").performScrollTo().performClick()
         val phone = shadowOf(compose.activity.application)
         compose.waitUntil(10_000) { phone.peekNextStartedActivity() != null }
         val asked = phone.nextStartedActivity
@@ -205,9 +215,8 @@ class MainActivityTest {
 
     @Test
     fun savingAFileAsksForAFolder() {
-        compose.onNodeWithText("Energy supplier").performClick()
-        compose.onNodeWithText("bill-december.pdf").performClick()
-        compose.onNodeWithText("Save").performClick()
+        openBill()
+        compose.onNodeWithText("Save").performScrollTo().performClick()
         compose.waitForIdle()
         val asked = shadowOf(compose.activity).nextStartedActivityForResult.intent
         assertEquals(Intent.ACTION_CREATE_DOCUMENT, asked.action)
