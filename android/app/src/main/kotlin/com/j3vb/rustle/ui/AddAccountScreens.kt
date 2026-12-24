@@ -143,18 +143,18 @@ fun AccountFormScreen(form: AccountForm, actions: AddAccount) = Column(
             }
         }
         if (form.error != null) {
-            Words(
-                form.error,
-                Modifier.padding(16.dp, 8.dp).semantics { liveRegion = LiveRegionMode.Polite },
-                color = Night.error,
-            )
+            Problem(form.error, Modifier.padding(16.dp, 8.dp))
         }
-        CheckButton(form.busy, actions::check)
+        CheckButton(form.busy, "Check and add", actions::check)
     }
 }
 
 @Composable
-private fun CheckButton(busy: Boolean, onClick: () -> Unit) = Box(
+internal fun Problem(text: String, modifier: Modifier = Modifier) =
+    Words(text, modifier.semantics { liveRegion = LiveRegionMode.Polite }, color = Night.error)
+
+@Composable
+internal fun CheckButton(busy: Boolean, text: String, onClick: () -> Unit) = Box(
     Modifier
         .padding(16.dp, 8.dp, 16.dp, 16.dp)
         .fillMaxWidth()
@@ -165,7 +165,7 @@ private fun CheckButton(busy: Boolean, onClick: () -> Unit) = Box(
     contentAlignment = Alignment.Center,
 ) {
     Words(
-        if (busy) "Checking…" else "Check and add",
+        if (busy) "Checking…" else text,
         size = 15.sp, color = if (busy) Night.muted else Night.ground, weight = FontWeight.SemiBold,
     )
 }
@@ -214,7 +214,7 @@ private fun ServerFound(label: String, server: ServerFields) = Row(
 }
 
 @Composable
-private fun ServerForm(title: String, server: ServerFields, enabled: Boolean, onChange: (ServerFields) -> Unit) =
+internal fun ServerForm(title: String, server: ServerFields, enabled: Boolean, onChange: (ServerFields) -> Unit) =
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Field(title, server.host, { onChange(server.copy(host = it)) }, KeyboardType.Uri, enabled)
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.Bottom) {
@@ -237,7 +237,7 @@ private fun ServerForm(title: String, server: ServerFields, enabled: Boolean, on
  * loses letters. The model never changes a field that is on the screen.
  */
 @Composable
-private fun Field(
+internal fun Field(
     label: String,
     value: String,
     onChange: (String) -> Unit,
@@ -245,6 +245,8 @@ private fun Field(
     enabled: Boolean = true,
     modifier: Modifier = Modifier,
     spoken: String = label,
+    /** Stands in the field while it is empty. */
+    hint: String = "",
 ) = Column(modifier, Arrangement.spacedBy(6.dp)) {
     var text by remember { mutableStateOf(value) }
     Words(label, Modifier.clearAndSetSemantics {}, 13.sp, Night.muted)
@@ -271,7 +273,10 @@ private fun Field(
                     .heightIn(min = 48.dp)
                     .padding(horizontal = 12.dp, vertical = 8.dp),
                 contentAlignment = Alignment.CenterStart,
-            ) { field() }
+            ) {
+                if (text.isEmpty()) Words(hint, Modifier.clearAndSetSemantics {}, 15.sp, Night.muted, lines = 1)
+                field()
+            }
         },
     )
 }

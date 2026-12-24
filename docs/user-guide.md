@@ -20,6 +20,8 @@ Rustle on an Android phone can take your accounts over from this PC, so you do n
 
 Accounts, names, send-as addresses, signatures, colours, passwords and sign-ins go to the phone. Mail, folders and rules do not: the phone fetches your mail from the server itself. Nothing goes over the internet. A QR code works for 2 minutes.
 
+To change an account on the phone, open **Settings > Accounts** there and tap it: your name, its colour, a new password, its servers, or **Remove account**. That only changes the phone. Removing takes the mail off the phone; it stays on the server, but drafts that are only on the phone and mail that was not sent yet are lost.
+
 ## Keyboard
 
 In the window: click folders and messages, drag the thin lines between panes to resize them (sizes are remembered), and use the keyboard:

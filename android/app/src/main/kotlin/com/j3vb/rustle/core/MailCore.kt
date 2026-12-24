@@ -102,6 +102,20 @@ interface MailCore {
     /** Sign in, and only when that works keep the account and get its mail. */
     suspend fun addAccount(account: NewAccount)
 
+    /** The name that people see on the mail from this account. */
+    suspend fun setName(account: Long, name: String)
+
+    suspend fun setColour(account: Long, colour: AccountColour)
+
+    /**
+     * Sign in with a new [password], and with other [servers] for an account that has its own ([Account.servers]).
+     * Nothing changes when that does not work. Another incoming server means that all mail is fetched again.
+     */
+    suspend fun signIn(account: Long, password: String, servers: Servers?)
+
+    /** Off this phone, with its mail, its drafts and what was not sent yet. The mail on the server stays. */
+    suspend fun removeAccount(account: Long)
+
     /** Connect to the computer that shows the QR code [qr]. It holds a key: never log it. */
     suspend fun scanComputer(qr: String): ComputerLink
 
@@ -143,6 +157,10 @@ data class Account(
     val address: String,
     val colour: AccountColour,
     val folders: List<Folder>,
+    /** False for an account that signs in in the browser. */
+    val password: Boolean = true,
+    /** Null when they cannot be changed, because they go with the address. */
+    val servers: Servers? = null,
 )
 
 enum class FolderRole { Inbox, Drafts, Sent, Archive, Junk, Trash, Other }

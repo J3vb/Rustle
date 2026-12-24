@@ -109,8 +109,7 @@ impl Mailbox {
                 }
             }
         }
-        let text = serde_json::to_string(&colours).map_err(CoreError::new)?;
-        self.store.set_ui_state(COLOURS, &text)?;
+        self.keep_colours(&colours)?;
         Ok((moved, failed))
     }
 
@@ -142,6 +141,12 @@ impl Mailbox {
         ids.google = bundle.google.clone().map(client).or(ids.google);
         ids.microsoft = bundle.microsoft.clone().map(client).or(ids.microsoft);
         ids.save(&self.oauth_file).map_err(CoreError::new)
+    }
+
+    pub(crate) fn keep_colours(&self, colours: &BTreeMap<String, String>) -> Result<(), CoreError> {
+        let text = serde_json::to_string(colours).map_err(CoreError::new)?;
+        self.store.set_ui_state(COLOURS, &text)?;
+        Ok(())
     }
 
     pub(crate) fn colours(&self) -> Result<BTreeMap<String, String>, CoreError> {

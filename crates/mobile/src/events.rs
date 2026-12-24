@@ -122,6 +122,16 @@ impl Events {
         self.listener.sync(status);
     }
 
+    /// The account is gone: nothing about it is left in the status.
+    fn forget(&self, account: AccountId) {
+        {
+            let mut state = self.state();
+            state.syncing.remove(&account);
+            state.errors.remove(&account);
+        }
+        self.tell_status();
+    }
+
     fn answer(waiting: Option<Vec<Answer<()>>>, result: &Result<(), String>) {
         for tx in waiting.into_iter().flatten() {
             // Nobody left waiting is fine: the screen was closed.
@@ -173,8 +183,13 @@ impl Events {
                     let at = state.setups.iter().position(|(a, _)| *a == attempt);
                     at.map(|i| state.setups.swap_remove(i).1)
                 };
+                if let Event::AccountRemoved { account } = result.as_ref() {
+                    self.forget(*account);
+                }
                 let answer = match result.as_ref() {
-                    Event::AccountAdded { account } => Some(Ok(*account)),
+                    Event::AccountAdded { account }
+                    | Event::SignedIn { account }
+                    | Event::AccountRemoved { account } => Some(Ok(*account)),
                     Event::AccountSetupFailed { error, .. } => Some(Err(error.clone())),
                     _ => None,
                 };
@@ -184,12 +199,7 @@ impl Events {
                 self.changed();
             }
             Event::AccountRemoved { account } => {
-                {
-                    let mut state = self.state();
-                    state.syncing.remove(&account);
-                    state.errors.remove(&account);
-                }
-                self.tell_status();
+                self.forget(account);
                 self.changed();
             }
             Event::NewMail { mail, .. } => {

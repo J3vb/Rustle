@@ -44,7 +44,7 @@ class SampleCore(private val now: Long) : MailCore {
         listOf(
             account(HOME, "Home", "alex@example.com", AccountColour.Pink, listOf("Receipts", "Travel")),
             account(WORK, "Work", "alex@work.example", AccountColour.Teal),
-            account(CLUB, "Club", "board@club.example", AccountColour.Amber),
+            account(CLUB, "Club", "board@club.example", AccountColour.Amber).copy(password = false, servers = null),
         ),
     )
     private val allowed = MutableStateFlow(emptySet<Long>())
@@ -223,7 +223,7 @@ class SampleCore(private val now: Long) : MailCore {
     override suspend fun findServers(address: String): Servers? {
         val domain = address.substringAfter('@')
         if (domain.startsWith("unknown.")) return null
-        return Servers(Server("imap.$domain", 993, Security.Tls), Server("smtp.$domain", 465, Security.Tls))
+        return serversOf(domain)
     }
 
     /** The text "wrong" shows how a code that is not Rustle's looks. */
@@ -249,6 +249,25 @@ class SampleCore(private val now: Long) : MailCore {
         }
     }
 
+    override suspend fun setName(account: Long, name: String) = change(account) { it.copy(name = name) }
+
+    override suspend fun setColour(account: Long, colour: AccountColour) =
+        change(account) { it.copy(colour = colour) }
+
+    /** Here too, the password "wrong" is refused. */
+    override suspend fun signIn(account: Long, password: String, servers: Servers?) {
+        if (password == "wrong") throw CoreException("The server does not accept this address and password.")
+        if (servers != null) change(account) { it.copy(servers = servers) }
+    }
+
+    override suspend fun removeAccount(account: Long) {
+        mails.update { all -> all.filter { it.row.folder / 10 != account } }
+        known.update { all -> all.filter { it.id != account } }
+    }
+
+    private fun change(account: Long, new: (Account) -> Account) =
+        known.update { all -> all.map { if (it.id == account) new(it) else it } }
+
     private fun change(ids: List<Long>, new: (MailRow) -> MailRow) =
         mails.update { all -> all.map { if (it.row.id in ids) it.copy(row = new(it.row)) else it } }
 
@@ -270,6 +289,9 @@ private const val HOME = 1L
 private const val WORK = 2L
 private const val CLUB = 3L
 
+private fun serversOf(domain: String) =
+    Servers(Server("imap.$domain", 993, Security.Tls), Server("smtp.$domain", 465, Security.Tls))
+
 /** Folder 23 is the fourth folder of account 2, in the order of [FolderRole]. */
 private fun account(id: Long, name: String, address: String, colour: AccountColour, own: List<String> = emptyList()) =
     Account(
@@ -277,6 +299,7 @@ private fun account(id: Long, name: String, address: String, colour: AccountColo
         folders = FolderRole.entries.filter { it != FolderRole.Other }
             .map { Folder(id * 10 + it.ordinal, it.name, it, 0, 0) } +
             own.mapIndexed { i, text -> Folder(id * 10 + FolderRole.Other.ordinal + i, text, FolderRole.Other, 0, 0) },
+        servers = serversOf(address.substringAfter('@')),
     )
 
 private const val PARCEL_PICTURE = "/pic?src=https%3A%2F%2Fkade.example%2Fparcel.png"

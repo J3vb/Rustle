@@ -68,6 +68,7 @@ class AppModel(
     private val add = MutableStateFlow<AddAccount?>(null)
     private val pen = MutableStateFlow<WriteModel?>(null)
     private val finding = MutableStateFlow<SearchModel?>(null)
+    private val edit = MutableStateFlow<EditAccount?>(null)
     private var opening: Job? = null
 
     /** The mail that is being written. */
@@ -76,6 +77,9 @@ class AppModel(
 
     /** The screens to add an account, while they are open. */
     val adding: StateFlow<AddAccount?> = add.asStateFlow()
+
+    /** The page of one account, while it is open. */
+    val editing: StateFlow<EditAccount?> = edit.asStateFlow()
 
     /** What the list is about, also before its mail is there. */
     val place: StateFlow<Asked> = asked.asStateFlow()
@@ -141,6 +145,18 @@ class AppModel(
 
     fun addAccount() {
         add.value = AddAccount(core, scope, first = false, close = { add.value = null }, say = ::say)
+    }
+
+    fun editAccount(account: Account) {
+        edit.value = EditAccount(core, scope, account, close = { edit.value = null }, gone = ::left, say = ::say)
+    }
+
+    /** [account] is off the phone: nothing on the screen may still be about it. */
+    private fun left(account: Account) {
+        edit.value = null
+        if (account.folders.any { it.id == asked.value.folder }) asked.value = Asked()
+        if (accounts.value.orEmpty().none { it.id != account.id }) settings.close()
+        say("${account.name} is removed from this phone.")
     }
 
     fun startSearch() {

@@ -62,6 +62,10 @@ class SettingsModel(private val file: SettingsFile) {
         at.value = if (at.value == SettingsPage.Groups) null else SettingsPage.Groups
     }
 
+    fun close() {
+        at.value = null
+    }
+
     fun textSize(size: TextSize) = keep(now.value.copy(textSize = size))
 
     fun markRead(moment: MarkRead) = keep(now.value.copy(markRead = moment))

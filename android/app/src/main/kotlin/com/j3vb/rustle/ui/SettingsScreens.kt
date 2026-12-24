@@ -59,6 +59,8 @@ class AboutApp(
 
 private const val WEBSITE = "https://github.com/J3vb/Rustle"
 
+class AccountListActions(val open: (Account) -> Unit, val add: () -> Unit)
+
 @Composable
 fun SettingsScreen(
     page: SettingsPage,
@@ -66,7 +68,7 @@ fun SettingsScreen(
     accounts: List<Account>,
     about: AboutApp,
     model: SettingsModel,
-    onAddAccount: () -> Unit,
+    list: AccountListActions,
 ) = Column(Modifier.fillMaxSize().background(Night.ground)) {
     TopBar {
         IconButton(Icons.back, "Back", onClick = model::back)
@@ -114,8 +116,10 @@ fun SettingsScreen(
                 )
             }
             SettingsPage.Accounts -> {
-                if (accounts.isNotEmpty()) Card { accounts.forEachIndexed { i, it -> AccountLine(it, i > 0) } }
-                Card { Tap("Add account", Icons.add, onAddAccount) }
+                if (accounts.isNotEmpty()) {
+                    Card { accounts.forEachIndexed { i, it -> AccountLine(it, i > 0, list.open) } }
+                }
+                Card { Tap("Add account", Icons.add, list.add) }
             }
             SettingsPage.Help -> Card {
                 Line {
@@ -190,7 +194,7 @@ private fun Group(icon: ImageVector, tint: Color, page: SettingsPage, about: Str
 private val CARD = RoundedCornerShape(10.dp)
 
 @Composable
-private fun Card(content: @Composable ColumnScope.() -> Unit) = Column(
+internal fun Card(content: @Composable ColumnScope.() -> Unit) = Column(
     Modifier
         .padding(start = 12.dp, end = 12.dp, top = 18.dp)
         .fillMaxWidth()
@@ -201,10 +205,11 @@ private fun Card(content: @Composable ColumnScope.() -> Unit) = Column(
 )
 
 @Composable
-private fun Note(text: String) = Words(text, Modifier.padding(horizontal = 28.dp, vertical = 10.dp), 13.sp, Night.muted)
+internal fun Note(text: String) =
+    Words(text, Modifier.padding(horizontal = 28.dp, vertical = 10.dp), 13.sp, Night.muted)
 
 @Composable
-private fun Line(modifier: Modifier = Modifier, content: @Composable RowScope.() -> Unit) = Row(
+internal fun Line(modifier: Modifier = Modifier, content: @Composable RowScope.() -> Unit) = Row(
     modifier.fillMaxWidth().heightIn(min = 52.dp).padding(horizontal = 16.dp, vertical = 6.dp),
     Arrangement.spacedBy(12.dp),
     Alignment.CenterVertically,
@@ -212,20 +217,24 @@ private fun Line(modifier: Modifier = Modifier, content: @Composable RowScope.()
 )
 
 @Composable
-private fun Tap(text: String, icon: ImageVector, onClick: () -> Unit) =
+internal fun Tap(text: String, icon: ImageVector, onClick: () -> Unit) =
     Line(Modifier.clickable(role = Role.Button, onClick = onClick)) {
         Words(text, Modifier.weight(1f), 15.sp)
         Icon(icon, null, Modifier.size(16.dp), Night.muted)
     }
 
 @Composable
-private fun AccountLine(account: Account, line: Boolean) =
-    Line(if (line) Modifier.lineAbove(Night.rowBorder) else Modifier) {
+private fun AccountLine(account: Account, line: Boolean, onOpen: (Account) -> Unit) =
+    Line(
+        (if (line) Modifier.lineAbove(Night.rowBorder) else Modifier)
+            .clickable(role = Role.Button) { onOpen(account) },
+    ) {
         Box(Modifier.size(10.dp).background(account.colour.tint(), CircleShape))
         Column(Modifier.weight(1f), Arrangement.spacedBy(2.dp)) {
             Words(account.name, size = 15.sp, lines = 1)
             Mono(account.address)
         }
+        Icon(Icons.right, null, Modifier.size(16.dp), Night.muted)
     }
 
 @OptIn(ExperimentalLayoutApi::class)
