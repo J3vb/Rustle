@@ -13,16 +13,26 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
+import com.j3vb.rustle.sample.SampleCore
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.ExternalResource
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 
 @RunWith(RobolectricTestRunner::class)
 class MainActivityTest {
-    @get:Rule val compose = createAndroidComposeRule<MainActivity>()
+    /** The Rust library is for phones, so the window gets made-up mail here. Set before the window opens. */
+    @get:Rule(order = 0)
+    val madeUpMail = object : ExternalResource() {
+        override fun before() {
+            makeCore = { SampleCore(System.currentTimeMillis() / 1000) }
+        }
+    }
+
+    @get:Rule(order = 1) val compose = createAndroidComposeRule<MainActivity>()
 
     /** Above the list. The same word stands in the folder menu, but there it can be tapped. */
     private fun title(text: String) = compose.onNode(hasText(text) and !hasClickAction())

@@ -4,6 +4,7 @@ package com.j3vb.rustle.core
 
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.emptyFlow
 
 /** Ids are the numbers of the Rust store. Suspend calls throw [CoreException]. */
 interface MailCore {
@@ -94,6 +95,16 @@ interface MailCore {
 
     /** Sign in, and only when that works keep the account and get its mail. */
     suspend fun addAccount(account: NewAccount)
+
+    /** What went wrong on its own, like a mail that could not be sent. Texts that can be shown. */
+    val problems: Flow<String>
+        get() = emptyFlow()
+
+    /** Look for new mail now. */
+    suspend fun refresh() {}
+
+    /** The app is gone: stop talking to the servers. */
+    suspend fun shutdown() {}
 }
 
 /** Something did not work. [message] can be shown as it is. */
