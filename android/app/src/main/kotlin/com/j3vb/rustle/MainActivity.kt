@@ -21,8 +21,9 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.j3vb.rustle.core.MailCore
+import com.j3vb.rustle.core.phoneCore
 import com.j3vb.rustle.mailpage.MailWebView
-import com.j3vb.rustle.sample.SampleCore
 import com.j3vb.rustle.ui.AboutApp
 import com.j3vb.rustle.ui.Fonts
 import com.j3vb.rustle.ui.NightTheme
@@ -31,10 +32,14 @@ import com.j3vb.rustle.ui.RustleScreens
 import java.io.File
 import java.io.IOException
 import java.time.ZoneId
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+
+/** Where the mail comes from. The tests of the window put made-up mail here. */
+internal var makeCore: (Context) -> MailCore = ::phoneCore
 
 /** Keeps the open mail and the list when the phone is turned. */
 class MainModel(app: Application) : AndroidViewModel(app) {
@@ -42,11 +47,25 @@ class MainModel(app: Application) : AndroidViewModel(app) {
 
     private val picked = PickedFiles(app.contentResolver, File(app.cacheDir, "picked"))
 
-    val app = AppModel(SampleCore(seconds()), viewModelScope, file)
+    private val core = makeCore(app)
+
+    val app = AppModel(core, viewModelScope, file)
 
     init {
         // Copies that stayed behind when the phone ended the app.
         picked.clear()
+        val screens = this.app
+        viewModelScope.launch { core.problems.collect(screens::say) }
+    }
+
+    /** Back on the screen: look for new mail at once. */
+    fun refresh() {
+        viewModelScope.launch { core.refresh() }
+    }
+
+    override fun onCleared() {
+        // The model's own scope is gone by now.
+        CoroutineScope(Dispatchers.IO).launch { core.shutdown() }
     }
 
     fun attach(uris: List<Uri>) {
@@ -98,6 +117,11 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        main.refresh()
     }
 
     override fun onStop() {

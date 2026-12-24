@@ -155,3 +155,169 @@ fn sent_mail_shows_who_it_goes_to() {
     assert_eq!(MailRow::new(&summary, Some(rustle_domain::FolderRole::Sent)).from, "friend@example.org");
     assert_eq!(MailRow::new(&summary, None).from, "Me");
 }
+
+#[tokio::test]
+async fn tags_snooze_search_and_junk() {
+    let dir = tempfile::tempdir().unwrap();
+    let mailbox = open(dir.path(), Arc::default());
+    let list = with_mail(&mailbox).await;
+    let row = list.rows[0].clone();
+    let rows = || mailbox.mails(None, Filter::All, 50).unwrap().rows;
+
+    mailbox.set_tag(vec![row.id], Tag::Money, true).unwrap();
+    eventually("tagged", || rows().iter().any(|r| r.id == row.id && r.tags == vec![Tag::Money]));
+
+    let found = mailbox.search(row.subject.clone(), SearchPlace::Everywhere, 20).unwrap();
+    assert!(found.rows.iter().any(|r| r.id == row.id));
+    mailbox.keep_search("invoice".into()).unwrap();
+    assert_eq!(mailbox.recent_searches().unwrap(), ["invoice"]);
+    mailbox.forget_search("invoice".into()).unwrap();
+    assert!(mailbox.recent_searches().unwrap().is_empty());
+
+    assert!(mailbox.clean_page(row.id).await.unwrap().contains("Content-Security-Policy"));
+
+    mailbox.snooze(vec![row.id], i64::MAX / 2).unwrap();
+    assert!(!rows().iter().any(|r| r.id == row.id), "snoozed mail is out of the list");
+    mailbox.snooze(vec![row.id], 1).unwrap();
+    assert!(rows().iter().any(|r| r.id == row.id), "and back when its time has come");
+
+    let junk = mailbox.set_junk(vec![row.id], true);
+    let accounts = mailbox.accounts().unwrap();
+    let has_junk = mailbox.folders(accounts[0].id).unwrap().iter().any(|f| f.role.as_deref() == Some("junk"));
+    assert_eq!(junk.is_ok(), has_junk);
+    if has_junk {
+        eventually("moved to Junk", || !rows().iter().any(|r| r.id == row.id));
+    }
+}
+
+fn anna() -> Person {
+    Person { name: Some("Anna".into()), address: "anna@example.org".into(), is_me: false }
+}
+
+#[tokio::test]
+async fn a_draft_keeps_its_text_and_takes_in_its_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let mailbox = open(dir.path(), Arc::default());
+    with_mail(&mailbox).await;
+
+    let picked = dir.path().join("picked.txt");
+    std::fs::write(&picked, "hello").unwrap();
+    let mut draft = mailbox.new_draft(None).unwrap();
+    draft.to = vec![anna()];
+    draft.subject = "Plans".into();
+    draft.text = "See you.\n".into();
+    let path = Some(picked.to_string_lossy().into_owned());
+    draft.files = vec![DraftFile { name: "picked.txt".into(), mime: String::new(), size: 5, path }];
+    let id = mailbox.save_draft(draft.clone()).unwrap();
+    std::fs::remove_file(&picked).unwrap();
+
+    // Saved again the way the screen holds it after that: the file is with the core now.
+    draft.id = Some(id);
+    draft.files[0].path = None;
+    assert_eq!(mailbox.save_draft(draft).unwrap(), id);
+    let stored = mailbox.store.get_draft(rustle_domain::DraftId(id)).unwrap().unwrap().content;
+    assert_eq!(stored.to, "Anna <anna@example.org>");
+    assert_eq!(stored.body, "See you.\n");
+    let parts = mailbox.store.draft_attachments(&stored.saved_attachments).unwrap();
+    assert_eq!(parts[0].data, b"hello");
+
+    mailbox.delete_draft(id).unwrap();
+    assert!(mailbox.store.list_drafts().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_sent_reply_waits_and_can_be_taken_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let mailbox = open(dir.path(), Arc::default());
+    let list = with_mail(&mailbox).await;
+
+    let mut draft = mailbox.answer(list.rows[0].id, Answer::Reply).await.unwrap();
+    assert!(draft.subject.starts_with("Re:"), "{}", draft.subject);
+    assert!(!draft.to.is_empty());
+    assert!(draft.quote.as_ref().is_some_and(|q| q.text.contains("wrote:")));
+    draft.text = "Fine by me.".into();
+    let quote = draft.quote.as_ref().map(|q| q.text.clone()).unwrap();
+
+    let sent = mailbox.send_draft(draft).await.unwrap();
+    assert!(mailbox.store.list_drafts().unwrap().is_empty(), "no draft any more");
+    assert_eq!(mailbox.store.outbox_list().unwrap().len(), 1);
+
+    let back = mailbox.take_back(sent).unwrap().expect("still waiting");
+    assert_eq!(back.text, "Fine by me.");
+    assert_eq!(back.quote.map(|q| q.text), Some(quote));
+    assert!(mailbox.store.outbox_list().unwrap().is_empty());
+    assert!(mailbox.take_back(sent).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_mail_without_a_good_address_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mailbox = open(dir.path(), Arc::default());
+    with_mail(&mailbox).await;
+
+    let mut draft = mailbox.new_draft(None).unwrap();
+    assert!(mailbox.send_draft(draft.clone()).await.unwrap_err().to_string().contains("recipient"));
+    draft.to = vec![Person { name: None, address: "anna".into(), is_me: false }];
+    assert!(mailbox.send_draft(draft).await.unwrap_err().to_string().contains("anna"));
+    assert!(mailbox.store.list_drafts().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_forward_takes_the_files_of_the_original() {
+    let dir = tempfile::tempdir().unwrap();
+    let mailbox = open(dir.path(), Arc::default());
+    with_mail(&mailbox).await;
+    let with_files = mailbox.mails(None, Filter::HasFiles, 50).unwrap().rows[0].id;
+
+    let mut draft = mailbox.answer(with_files, Answer::Forward).await.unwrap();
+    assert!(!draft.files.is_empty() && draft.files.iter().all(|f| f.path.is_none()));
+    draft.to = vec![anna()];
+    let names: Vec<_> = draft.files.iter().map(|f| f.name.clone()).collect();
+    let id = mailbox.save_draft(draft).unwrap();
+    let stored = mailbox.store.get_draft(rustle_domain::DraftId(id)).unwrap().unwrap().content;
+    let kept: Vec<_> = stored.saved_attachments.iter().map(|a| a.filename.clone()).collect();
+    assert_eq!(kept, names);
+}
+
+#[tokio::test]
+async fn a_saved_draft_opens_again_from_the_drafts_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let mailbox = open(dir.path(), Arc::default());
+    with_mail(&mailbox).await;
+    let mut draft = mailbox.new_draft(None).unwrap();
+    draft.to = vec![anna()];
+    draft.subject = "Kept for later".into();
+    let id = mailbox.save_draft(draft).unwrap();
+
+    let account = mailbox.accounts().unwrap()[0].id;
+    let drafts = mailbox.folders(account).unwrap().into_iter().find(|f| f.role.as_deref() == Some("drafts"));
+    let drafts = drafts.unwrap().id;
+    let copy = || {
+        let rows = mailbox.mails(Some(drafts), Filter::All, 50).unwrap().rows;
+        rows.into_iter().find(|m| m.subject == "Kept for later")
+    };
+    eventually("the copy on the server", || copy().is_some());
+
+    let opened = mailbox.open_draft(copy().unwrap().id).await.unwrap();
+    assert_eq!(opened.id, Some(id));
+    assert_eq!(opened.to[0].address, "anna@example.org");
+}
+
+#[tokio::test]
+async fn mail_that_cannot_go_out_is_a_draft_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let mailbox = open(dir.path(), Arc::default());
+    with_mail(&mailbox).await;
+    let mut draft = mailbox.new_draft(None).unwrap();
+    draft.to = vec![anna()];
+    draft.subject = "Stuck".into();
+    let sent = rustle_domain::OutboxId(mailbox.send_draft(draft).await.unwrap());
+    assert!(mailbox.store.outbox_claim(sent).unwrap());
+    mailbox.store.outbox_failed(sent, rustle_domain::OutboxState::Stopped, "refused", 0).unwrap();
+
+    mailbox.bring_back_stopped().unwrap();
+    assert!(mailbox.store.outbox_list().unwrap().is_empty());
+    let drafts = mailbox.store.list_drafts().unwrap();
+    assert_eq!(drafts[0].content.subject, "Stuck");
+    assert!(drafts[0].content.server_token.is_some(), "its copy goes to the Drafts folder");
+}

@@ -10,7 +10,8 @@ use rustle_accounts::{
 use rustle_domain::{AccountId, AuthKind, FolderId, FolderRole, MessageId, Provider, Secret};
 use rustle_engine::setup::SetupAttempt;
 use rustle_engine::{
-    Command, Engine, EngineConfig, EngineHandle, FlagChange, ImapBackend, MailBackend, SyncOptions, WatchOptions,
+    Command, Engine, EngineConfig, EngineHandle, Event, FlagChange, ImapBackend, Kept, MailBackend, SyncOptions,
+    WatchOptions,
 };
 use rustle_storage::paths::AppPaths;
 use rustle_storage::{ListOrder, QuickFilter, Store, Vault};
@@ -32,6 +33,7 @@ pub struct Mailbox {
     pub(crate) store: Store,
     engine: Mutex<Option<EngineHandle>>,
     pub(crate) events: Arc<Events>,
+    pub(crate) sending: tokio::sync::Mutex<()>,
     /// The pictures of the mail that was opened last.
     pub(crate) opened: Mutex<Option<Opened>>,
 }
@@ -101,6 +103,7 @@ impl Mailbox {
             attachments: filter == Filter::HasFiles,
             ..Default::default()
         };
+        self.wake_snoozed();
         let ids: Vec<FolderId> = folders.iter().map(|f| f.id).collect();
         let found = self.store.list_messages_in(&ids, &quick, ListOrder::default(), limit.saturating_add(1))?;
         let more_here = found.len() > limit as usize;
@@ -136,33 +139,6 @@ impl Mailbox {
     /// Move to Trash.
     pub fn delete(&self, ids: Vec<i64>) -> Result<(), CoreError> {
         self.send(Command::Delete(ids.into_iter().map(MessageId).collect()))
-    }
-
-    /// Move each mail to its account's Archive (Gmail: All Mail). Nothing moves when
-    /// one of the accounts has no such folder.
-    pub fn archive(&self, ids: Vec<i64>) -> Result<(), CoreError> {
-        let mut moves: Vec<(FolderId, Vec<MessageId>)> = Vec::new();
-        for id in ids.into_iter().map(MessageId) {
-            let Some(mail) = self.store.message_summary(id)? else { continue };
-            let from = self.store.folder(mail.folder_id)?;
-            if matches!(from.role, Some(FolderRole::Archive | FolderRole::All)) {
-                continue;
-            }
-            let folders = self.store.list_folders(from.account_id)?;
-            let to = [FolderRole::Archive, FolderRole::All]
-                .iter()
-                .find_map(|role| folders.iter().find(|f| f.role == Some(*role)))
-                .ok_or_else(|| CoreError::new("This account has no Archive folder."))?
-                .id;
-            match moves.iter_mut().find(|(folder, _)| *folder == to) {
-                Some((_, messages)) => messages.push(id),
-                None => moves.push((to, vec![id])),
-            }
-        }
-        for (to, messages) in moves {
-            self.send(Command::Move { messages, to })?;
-        }
-        Ok(())
     }
 
     /// The servers that go with an address, when Rustle knows the provider.
@@ -268,19 +244,33 @@ impl Mailbox {
         });
         let events = Arc::new(Events::new(listener));
         let incoming = engine.events.clone();
-        let pump = events.clone();
+        engine.send(Command::SyncAll);
+        let mailbox = Arc::new(Self {
+            store,
+            engine: Mutex::new(Some(engine)),
+            events: events.clone(),
+            sending: Default::default(),
+            opened: Mutex::default(),
+        });
+        let weak = Arc::downgrade(&mailbox);
         std::thread::Builder::new()
             .name("rustle-events".into())
             .spawn(move || {
                 while let Ok(event) = incoming.recv_blocking() {
-                    pump.handle(event);
+                    let unsent = matches!(event, Event::OutboxChanged | Event::SendFailed { kept: Kept::Stopped, .. });
+                    events.handle(event);
+                    if unsent
+                        && let Some(mailbox) = weak.upgrade()
+                        && let Err(e) = mailbox.bring_back_stopped()
+                    {
+                        warn!(error = %e, "could not put unsent mail back in Drafts");
+                    }
                 }
-                pump.close();
+                events.close();
             })
             .map_err(CoreError::new)?;
-        engine.send(Command::SyncAll);
         info!("mailbox open");
-        Ok(Arc::new(Self { store, engine: Mutex::new(Some(engine)), events, opened: Mutex::default() }))
+        Ok(mailbox)
     }
 
     fn with_engine<T>(&self, use_it: impl FnOnce(&EngineHandle) -> T) -> Result<T, CoreError> {
@@ -297,12 +287,12 @@ impl Mailbox {
         }
     }
 
-    fn set_flags(&self, ids: Vec<i64>, change: FlagChange) -> Result<(), CoreError> {
+    pub(crate) fn set_flags(&self, ids: Vec<i64>, change: FlagChange) -> Result<(), CoreError> {
         let messages = ids.into_iter().map(MessageId).collect();
         self.send(Command::SetFlagsMany { messages, change })
     }
 
-    fn inboxes(&self) -> Result<Vec<rustle_domain::Folder>, CoreError> {
+    pub(crate) fn inboxes(&self) -> Result<Vec<rustle_domain::Folder>, CoreError> {
         let mut inboxes = Vec::new();
         for account in self.store.list_accounts()? {
             let folders = self.store.list_folders(account.id)?;

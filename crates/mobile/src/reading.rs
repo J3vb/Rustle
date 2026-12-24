@@ -80,6 +80,13 @@ impl Mailbox {
         })
     }
 
+    /// Only the text of the mail, as a page that is just as safe.
+    #[instrument(skip(self))]
+    pub async fn clean_page(&self, id: i64) -> Result<String, CoreError> {
+        let (opened, _, _) = self.unpack(MessageId(id)).await?;
+        Ok(fit_phone(&text_page(&opened.body.text)))
+    }
+
     /// The user asked for the web pictures of this mail. Open it again afterwards.
     #[instrument(skip(self))]
     pub async fn show_pictures(&self, id: i64) -> Result<(), CoreError> {
