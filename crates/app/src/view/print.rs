@@ -161,8 +161,8 @@ impl MailView {
                         if view.store_if_unlocked(cx).is_none() {
                             return false;
                         }
-                        view.print_windows.retain(|w| w.is_active(cx).is_some());
-                        view.print_windows.push(window);
+                        view.small.print.retain(|w| w.is_active(cx).is_some());
+                        view.small.print.push(window);
                         true
                     });
                     if !kept.unwrap_or(false) {

@@ -73,6 +73,19 @@ pub enum Command {
     /// Switch an existing Gmail app-password account to browser sign-in.
     UseGoogle(AccountId),
     RemoveAccount(AccountId),
+    /// Make a QR code that a phone can scan to get accounts. Answered with [`Event::Phone`];
+    /// a QR code from an earlier request stops working.
+    ShowPhoneCode {
+        request: u64,
+    },
+    /// The user saw the same digits on the phone: send these accounts.
+    ConfirmPhone {
+        request: u64,
+        pick: Box<super::PhonePick>,
+    },
+    CancelPhone {
+        request: u64,
+    },
     /// Check a written message and put it in the outbox; it is sent from there.
     /// `source`: the compose screen as it was, to change the message again later.
     Send {
@@ -168,6 +181,11 @@ impl Command {
             Command::SignIn { account, servers, .. } => format!("SignIn {account} new_servers={}", servers.is_some()),
             Command::UseGoogle(a) => format!("UseGoogle {a}"),
             Command::RemoveAccount(a) => format!("RemoveAccount {a}"),
+            Command::ShowPhoneCode { request } => format!("ShowPhoneCode request={request}"),
+            Command::ConfirmPhone { request, pick } => {
+                format!("ConfirmPhone request={request} accounts={} secrets={}", pick.accounts.len(), pick.secrets)
+            }
+            Command::CancelPhone { request } => format!("CancelPhone request={request}"),
             Command::SendOutbox => "SendOutbox".into(),
             Command::SaveDraftOnServer { account, draft, .. } => {
                 format!("SaveDraftOnServer {account} files={}", draft.files.len())
@@ -308,6 +326,11 @@ pub enum Event {
     },
     AccountRemoved {
         account: AccountId,
+    },
+    /// How moving accounts to a phone goes.
+    Phone {
+        request: u64,
+        step: super::PhoneStep,
     },
     /// Adding an account or signing in did not work. `error` is meant for the user.
     AccountSetupFailed {

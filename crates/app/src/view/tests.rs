@@ -502,6 +502,7 @@ mod office;
 mod own_contacts;
 mod own_window;
 mod pdf;
+mod phone;
 mod picture_check;
 mod problems;
 mod quick_filter;

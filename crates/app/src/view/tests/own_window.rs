@@ -95,10 +95,10 @@ fn source_and_zoom_keys_act_on_the_mail_in_its_own_window(cx: &mut TestAppContex
 
     own.simulate_keystrokes("ctrl-u");
     own.run_until_parked();
-    let source = reader.read_with(own, |r, _| r.text_windows[0]);
+    let source = reader.read_with(own, |r, _| r.small.text[0]);
     let text = source.read_with(own, |t, cx| t.text(cx)).unwrap();
     assert_eq!(text, crate::view::mail_file::source_text(RAW_WITH_ATTACHMENT));
-    assert!(view.read_with(cx, |v, _| v.text_windows.is_empty()));
+    assert!(view.read_with(cx, |v, _| v.small.text.is_empty()));
 }
 
 #[gpui::test]

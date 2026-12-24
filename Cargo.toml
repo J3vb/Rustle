@@ -8,6 +8,7 @@ default-members = [
     "crates/storage",
     "crates/accounts",
     "crates/protocol",
+    "crates/transfer",
     "crates/engine",
     "crates/cli",
     "crates/winshell",
@@ -28,6 +29,7 @@ rustle-telemetry = { path = "crates/telemetry" }
 rustle-storage = { path = "crates/storage" }
 rustle-accounts = { path = "crates/accounts" }
 rustle-protocol = { path = "crates/protocol" }
+rustle-transfer = { path = "crates/transfer" }
 rustle-engine = { path = "crates/engine" }
 rustle-webpane = { path = "crates/webpane" }
 rustle-winshell = { path = "crates/winshell" }
@@ -43,6 +45,8 @@ directories = "6"
 futures = "0.3"
 gpui = "0.3"
 gpui_platform = "0.3"
+qrcodegen = "1.8"
+if-addrs = "0.16"
 html2text = { version = "0.17", features = ["css"] }
 html5ever = "0.40"
 keyring = "4.2"
@@ -72,6 +76,8 @@ rustls-platform-verifier = "0.7"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 semver = "1"
+# The Noise protocol for moving accounts to a phone; only the parts of the one pattern Rustle uses.
+snow = { version = "0.10.3", default-features = false, features = ["std", "use-aes-gcm", "use-curve25519", "use-getrandom", "use-sha2"] }
 self-replace = "1.5"
 minisign-verify = "0.3"
 tempfile = "3"

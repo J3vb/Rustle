@@ -273,6 +273,8 @@ impl MailView {
                 }
             } else if let Some(handle) = window.downcast::<super::mail_file::TextWindow>() {
                 let _ = handle.update(cx, |_, window, _| window.remove_window());
+            } else if let Some(handle) = window.downcast::<crate::phone_window::PhoneWindow>() {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
             } else if let Some(handle) = window.downcast::<super::compose_window::ComposeWindow>() {
                 let _ = handle.update(cx, |w, window, cx| {
                     w.save_draft(cx);
@@ -290,7 +292,7 @@ impl MailView {
         }
         let key = self.security.as_ref().map(|s| &s.key);
         let (contact, lost_contact) = self.contacts.update(cx, |c, cx| c.take_contact_edits(key, cx));
-        let mut not_kept = self.not_kept(saved, lost_contact);
+        let mut not_kept = self.not_kept(saved, lost_contact, cx);
         if contact.is_some() {
             let note = "Contact changes are held in memory. Unlock before quitting to recover them.";
             not_kept = Some(not_kept.map_or(note.to_string(), |n| format!("{n} {note}")));
@@ -425,7 +427,7 @@ impl MailView {
 
     /// Open forms whose content a lock throws away. Security comes first, so they do not
     /// hold the lock back, but the user is told. (A mail being written is kept as a draft.)
-    fn not_kept(&self, password_saved: bool, lost_contact: bool) -> Option<String> {
+    fn not_kept(&self, password_saved: bool, lost_contact: bool, cx: &gpui::App) -> Option<String> {
         let mut lost = Vec::new();
         if self.event_form.is_some() {
             lost.push("the calendar event you were making or changing");
@@ -439,7 +441,7 @@ impl MailView {
         if lost_contact {
             lost.push("unsaved contact changes");
         }
-        if self.password_dialog.is_some() && !password_saved {
+        if self.password_dialog.as_deref().is_some_and(|d| d.read(cx).changes_password()) && !password_saved {
             lost.push("the unlock password change (the old password still works)");
         }
         (!lost.is_empty()).then(|| format!("Not kept: {}.", lost.join(", ")))

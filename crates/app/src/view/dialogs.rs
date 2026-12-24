@@ -14,10 +14,14 @@ impl MailView {
             return;
         }
         let dialog = cx.new(|cx| PasswordDialog::new(ask, security, cx));
-        let events = cx.subscribe(&dialog, |this: &mut Self, _, ev: &PasswordDialogEvent, cx| {
-            if let PasswordDialogEvent::Done(line) = ev {
-                this.state.status = Status::Ok((*line).into());
-                this.password_changed();
+        let events = cx.subscribe(&dialog, move |this: &mut Self, _, ev: &PasswordDialogEvent, cx| {
+            match ev {
+                PasswordDialogEvent::Done(_) if ask == PasswordAsk::Phone => this.open_phone_window(cx),
+                PasswordDialogEvent::Done(line) => {
+                    this.state.status = Status::Ok((*line).into());
+                    this.password_changed();
+                }
+                PasswordDialogEvent::Close => {}
             }
             this.password_dialog = None;
             this.pending_focus = Some(this.focus.clone());
