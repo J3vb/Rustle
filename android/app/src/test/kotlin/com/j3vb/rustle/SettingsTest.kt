@@ -26,7 +26,10 @@ class SettingsTest {
         first.textSize(TextSize.Large)
         first.markRead(MarkRead.AfterAMoment)
         first.alwaysShowPictures(true)
-        assertEquals(Settings(TextSize.Large, MarkRead.AfterAMoment, true), SettingsModel(file).settings.value)
+        first.lock(true)
+        first.lockAfter(LockAfter.FiveMinutes)
+        val chosen = Settings(TextSize.Large, MarkRead.AfterAMoment, true, true, LockAfter.FiveMinutes)
+        assertEquals(chosen, SettingsModel(file).settings.value)
     }
 
     @Test

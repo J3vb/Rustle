@@ -3,6 +3,7 @@ package com.j3vb.rustle
 import android.content.Intent
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
@@ -13,6 +14,8 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.ViewModelProvider
 import com.j3vb.rustle.sample.SampleCore
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -122,5 +125,29 @@ class MainActivityTest {
         compose.waitForIdle()
         val asked = shadowOf(compose.activity).nextStartedActivityForResult.intent
         assertEquals(Intent.ACTION_OPEN_DOCUMENT, asked.action)
+    }
+
+    @Test
+    fun withoutAScreenLockOnThePhoneTheLockStaysOff() {
+        compose.onNodeWithContentDescription("Folders").performClick()
+        compose.onNodeWithText("Settings").performClick()
+        compose.onNodeWithText("Privacy and security").performClick()
+        compose.onNodeWithText("Lock with your fingerprint").performScrollTo().performClick()
+        compose.onNodeWithText("First set a screen lock in the settings of the phone.").assertIsDisplayed()
+        compose.onNodeWithText("Lock with your fingerprint").assertIsOff()
+    }
+
+    @Test
+    fun leavingLocksAndTurningThePhoneDoesNot() {
+        val main = ViewModelProvider(compose.activity)[MainModel::class.java]
+        main.app.settings.lock(true)
+        main.app.settings.lockAfter(LockAfter.AtOnce)
+        compose.activityRule.scenario.recreate()
+        assertEquals(false, main.lock.locked.value)
+        compose.activityRule.scenario.moveToState(Lifecycle.State.CREATED)
+        assertEquals(true, main.lock.locked.value)
+        // This phone has no fingerprint or PIN to ask for, and then the mail must not stay shut.
+        compose.activityRule.scenario.moveToState(Lifecycle.State.RESUMED)
+        title("Inbox").assertIsDisplayed()
     }
 }

@@ -10,11 +10,19 @@ enum class TextSize(val scale: Float) { Small(.875f), Normal(1f), Large(1.125f),
 
 enum class MarkRead { AtOnce, AfterAMoment }
 
+/** Counted from leaving Rustle. */
+enum class LockAfter(val millis: Long) {
+    AtOnce(0), OneMinute(60_000), FiveMinutes(300_000), FifteenMinutes(900_000)
+}
+
 data class Settings(
     val textSize: TextSize = TextSize.Normal,
     val markRead: MarkRead = MarkRead.AtOnce,
     /** Off, because the sender can see that and when the mail was opened. */
     val alwaysShowPictures: Boolean = false,
+    /** Ask for a fingerprint, a face or the PIN of the phone before the mail shows. */
+    val lock: Boolean = false,
+    val lockAfter: LockAfter = LockAfter.OneMinute,
 )
 
 /** Where the choices are kept. */
@@ -60,11 +68,17 @@ class SettingsModel(private val file: SettingsFile) {
 
     fun alwaysShowPictures(on: Boolean) = keep(now.value.copy(alwaysShowPictures = on))
 
+    fun lock(on: Boolean) = keep(now.value.copy(lock = on))
+
+    fun lockAfter(time: LockAfter) = keep(now.value.copy(lockAfter = time))
+
     private fun keep(new: Settings) {
         now.value = new
         file.write("text size", new.textSize.name)
         file.write("mark read", new.markRead.name)
         file.write("always show pictures", new.alwaysShowPictures.toString())
+        file.write("lock", new.lock.toString())
+        file.write("lock after", new.lockAfter.name)
     }
 
     /** What another version wrote and this one does not know stays standard. The rest is kept. */
@@ -74,6 +88,8 @@ class SettingsModel(private val file: SettingsFile) {
             TextSize.entries.find { it.name == file.read("text size") } ?: standard.textSize,
             MarkRead.entries.find { it.name == file.read("mark read") } ?: standard.markRead,
             file.read("always show pictures")?.toBooleanStrictOrNull() ?: standard.alwaysShowPictures,
+            file.read("lock")?.toBooleanStrictOrNull() ?: standard.lock,
+            LockAfter.entries.find { it.name == file.read("lock after") } ?: standard.lockAfter,
         )
     }
 }

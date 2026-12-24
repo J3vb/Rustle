@@ -41,6 +41,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.j3vb.rustle.LockAfter
 import com.j3vb.rustle.MarkRead
 import com.j3vb.rustle.Settings
 import com.j3vb.rustle.SettingsModel
@@ -49,7 +50,12 @@ import com.j3vb.rustle.TextSize
 import com.j3vb.rustle.core.Account
 
 /** What the phone knows and the screens do not. */
-class AboutApp(val version: String, val openLink: (String) -> Unit)
+class AboutApp(
+    val version: String,
+    /** The phone asks who this is, and only then goes on. */
+    val confirm: (then: () -> Unit) -> Unit = { it() },
+    val openLink: (String) -> Unit,
+)
 
 private const val WEBSITE = "https://github.com/J3vb/Rustle"
 
@@ -84,6 +90,23 @@ fun SettingsScreen(
                 Choices("Mark as read", MarkRead.entries, settings.markRead, MarkRead::label, model::markRead)
             }
             SettingsPage.Privacy -> {
+                Card {
+                    Switch("Lock with your fingerprint", settings.lock) { on ->
+                        // First see that it works, or the mail would be behind a door that does not open.
+                        if (on) about.confirm { model.lock(true) } else model.lock(false)
+                    }
+                    if (settings.lock) {
+                        Choices("Lock again", LockAfter.entries, settings.lockAfter, LockAfter::label, model::lockAfter)
+                    }
+                }
+                Note(
+                    if (settings.lock) {
+                        "Counts from when you leave Rustle. Your face or the PIN of the phone works too. " +
+                            "While this is on, the list of open apps does not show your mail."
+                    } else {
+                        "Your face or the PIN of the phone works too."
+                    },
+                )
                 Card { Switch("Always show web pictures", settings.alwaysShowPictures, model::alwaysShowPictures) }
                 Note(
                     "The sender can see that you opened the mail when its pictures load. " +
@@ -122,6 +145,13 @@ private fun TextSize.label() = when (this) {
     TextSize.ExtraLarge -> "Extra large"
 }
 
+private fun LockAfter.label() = when (this) {
+    LockAfter.AtOnce -> "At once"
+    LockAfter.OneMinute -> "After 1 minute"
+    LockAfter.FiveMinutes -> "After 5 minutes"
+    LockAfter.FifteenMinutes -> "After 15 minutes"
+}
+
 private fun MarkRead.label() = when (this) {
     MarkRead.AtOnce -> "At once"
     MarkRead.AfterAMoment -> "After 2 seconds"
@@ -132,7 +162,7 @@ private fun Groups(accounts: List<Account>, onOpen: (SettingsPage) -> Unit) {
     val names = accounts.joinToString { it.name }.ifEmpty { "Add your mail" }
     Group(Icons.text, Night.blue, SettingsPage.Reading, "Text size", onOpen)
     Group(Icons.mail, Night.green, SettingsPage.Mail, "When a mail counts as read", onOpen)
-    Group(Icons.lock, Night.accent, SettingsPage.Privacy, "Pictures from the web", onOpen)
+    Group(Icons.lock, Night.accent, SettingsPage.Privacy, "Fingerprint lock, web pictures", onOpen)
     Group(Icons.person, Night.purple, SettingsPage.Accounts, names, onOpen)
     Group(Icons.help, Night.muted, SettingsPage.Help, "Version, report a problem", onOpen)
 }

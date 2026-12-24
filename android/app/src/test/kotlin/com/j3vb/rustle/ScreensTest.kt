@@ -32,6 +32,7 @@ import androidx.compose.ui.unit.dp
 import com.github.takahirom.roborazzi.captureRoboImage
 import com.j3vb.rustle.sample.SampleCore
 import com.j3vb.rustle.ui.AboutApp
+import com.j3vb.rustle.ui.LockScreen
 import com.j3vb.rustle.ui.NightTheme
 import com.j3vb.rustle.ui.Now
 import com.j3vb.rustle.ui.RustleScreens
@@ -40,6 +41,7 @@ import java.time.ZoneId
 import java.time.ZonedDateTime
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -279,5 +281,29 @@ class ScreensTest {
         compose.onNodeWithContentDescription("Show every field").performClick()
         compose.onNodeWithText("Send").assertIsDisplayed()
         picture("write-large-letters")
+    }
+
+    @Test
+    fun theLockScreenHasAButtonAndNoMail() {
+        var tapped = 0
+        compose.setContent { NightTheme(FONTS) { LockScreen("Too many attempts.") { tapped++ } } }
+        compose.onNodeWithText("Rustle is locked").assertIsDisplayed()
+        compose.onNodeWithText("Too many attempts.").assertIsDisplayed()
+        compose.onNodeWithText("Unlock").assertHeightIsAtLeast(48.dp).performClick()
+        compose.runOnIdle { assertEquals(1, tapped) }
+        picture("locked")
+    }
+
+    @Test
+    fun turningTheLockOnShowsWhenItLocksAgain() {
+        show()
+        compose.onNodeWithContentDescription("Folders").performClick()
+        compose.onNodeWithText("Settings").performClick()
+        compose.onNodeWithText("Privacy and security").performClick()
+        compose.onAllNodesWithText("Lock again").assertCountEquals(0)
+        compose.onNodeWithText("Lock with your fingerprint").assertIsOff().performClick()
+        compose.onNodeWithText("Lock with your fingerprint").assertIsOn()
+        compose.onNodeWithText("After 1 minute").assertIsSelected()
+        picture("settings-lock")
     }
 }
