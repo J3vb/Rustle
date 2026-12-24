@@ -1,0 +1,79 @@
+// The choices under Settings that belong to this phone, and which settings screen is open.
+package com.j3vb.rustle
+
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+/** The same steps as on the desktop. They come on top of the text size of the phone itself. */
+enum class TextSize(val scale: Float) { Small(.875f), Normal(1f), Large(1.125f), ExtraLarge(1.25f) }
+
+enum class MarkRead { AtOnce, AfterAMoment }
+
+data class Settings(
+    val textSize: TextSize = TextSize.Normal,
+    val markRead: MarkRead = MarkRead.AtOnce,
+    /** Off, because the sender can see that and when the mail was opened. */
+    val alwaysShowPictures: Boolean = false,
+)
+
+/** Where the choices are kept. */
+interface SettingsFile {
+    fun read(name: String): String?
+
+    fun write(name: String, value: String)
+}
+
+class InMemory : SettingsFile {
+    private val values = mutableMapOf<String, String>()
+
+    override fun read(name: String) = values[name]
+
+    override fun write(name: String, value: String) {
+        values[name] = value
+    }
+}
+
+enum class SettingsPage { Groups, Reading, Mail, Privacy, Accounts, Help }
+
+class SettingsModel(private val file: SettingsFile) {
+    private val now = MutableStateFlow(load())
+    private val at = MutableStateFlow<SettingsPage?>(null)
+
+    val settings: StateFlow<Settings> = now.asStateFlow()
+
+    /** Null while the settings are closed. */
+    val page: StateFlow<SettingsPage?> = at.asStateFlow()
+
+    fun open(page: SettingsPage = SettingsPage.Groups) {
+        at.value = page
+    }
+
+    /** From a group to the groups, from the groups to the mail. */
+    fun back() {
+        at.value = if (at.value == SettingsPage.Groups) null else SettingsPage.Groups
+    }
+
+    fun textSize(size: TextSize) = keep(now.value.copy(textSize = size))
+
+    fun markRead(moment: MarkRead) = keep(now.value.copy(markRead = moment))
+
+    fun alwaysShowPictures(on: Boolean) = keep(now.value.copy(alwaysShowPictures = on))
+
+    private fun keep(new: Settings) {
+        now.value = new
+        file.write("text size", new.textSize.name)
+        file.write("mark read", new.markRead.name)
+        file.write("always show pictures", new.alwaysShowPictures.toString())
+    }
+
+    /** What another version wrote and this one does not know stays standard. The rest is kept. */
+    private fun load(): Settings {
+        val standard = Settings()
+        return Settings(
+            TextSize.entries.find { it.name == file.read("text size") } ?: standard.textSize,
+            MarkRead.entries.find { it.name == file.read("mark read") } ?: standard.markRead,
+            file.read("always show pictures")?.toBooleanStrictOrNull() ?: standard.alwaysShowPictures,
+        )
+    }
+}

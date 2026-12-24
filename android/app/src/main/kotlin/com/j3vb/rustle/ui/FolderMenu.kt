@@ -153,7 +153,7 @@ private fun FolderLine(folder: Folder, chosen: Boolean, onClick: () -> Unit) = R
     }
 }
 
-private fun FolderRole.icon(): Pair<ImageVector, Color> = when (this) {
+internal fun FolderRole.icon(): Pair<ImageVector, Color> = when (this) {
     FolderRole.Inbox -> Icons.inbox to Night.blue
     FolderRole.Drafts -> Icons.write to Night.purple
     FolderRole.Sent -> Icons.sent to Night.green

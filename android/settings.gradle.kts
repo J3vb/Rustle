@@ -23,6 +23,14 @@ dependencyResolutionManagement {
             }
         }
         mavenCentral()
+        // The Kotlin half of rustls-platform-verifier is only published here. Its checksum is
+        // pinned in gradle/verification-metadata.xml.
+        exclusiveContent {
+            forRepository {
+                maven("https://github.com/rustls/rustls-platform-verifier/raw/maven-archive/android-release-support/maven/")
+            }
+            filter { includeGroup("org.rustls") }
+        }
     }
 }
 

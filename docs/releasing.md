@@ -36,9 +36,9 @@ The phone app `rustle.apk` is part of a release once `android/release-cert.sha25
 
 Android only installs an update that is signed with the same key as the app on the phone. **If the key is lost, nobody can update any more**: everyone has to remove the app and start again. So keep a copy somewhere that is not your PC.
 
-Set it up once, in Git Bash, in the repository folder:
+Set it up once, in the repository folder:
 
-1. Run `bash scripts/android-key.sh`. It makes the folder `rustle-android-key` in your user folder, with the key (`rustle-android.p12`) and its password (`password.txt`).
+1. Run `bash scripts/android-key.sh` in Git Bash, or `& "C:\Program Files\Git\bin\bash.exe" scripts/android-key.sh` in PowerShell (plain `bash` there starts WSL). It makes the folder `rustle-android-key` in your user folder, with the key (`rustle-android.p12`) and its password (`password.txt`).
 2. With the `gh` tool signed in, the script also stores both on GitHub, as the secrets `RUSTLE_ANDROID_KEY` and `RUSTLE_ANDROID_KEY_PASSWORD` of the `release` environment. Without it, the script says which text goes where: **Settings → Environments → release → Add environment secret**.
 3. Copy the folder to a safe place, for example a USB stick. Never commit it.
 4. The script ends with a fingerprint of 64 letters and numbers. It is not a secret. Put it in `android/release-cert.sha256` and merge that to `main`.

@@ -11,21 +11,27 @@ import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasStateDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import com.github.takahirom.roborazzi.captureRoboImage
 import com.j3vb.rustle.sample.SampleCore
+import com.j3vb.rustle.ui.AboutApp
 import com.j3vb.rustle.ui.NightTheme
 import com.j3vb.rustle.ui.Now
 import com.j3vb.rustle.ui.RustleScreens
@@ -58,7 +64,8 @@ class ScreensTest {
             CompositionLocalProvider(LocalDensity provides density) {
                 NightTheme(FONTS) {
                     // A web view draws nothing in these tests, so the page is only named.
-                    RustleScreens(model, { now }, back = { _, _ -> }) { mail, modifier ->
+                    val about = AboutApp("0.4.0") {}
+                    RustleScreens(model, { now }, about, onAttach = {}, back = { _, _ -> }) { mail, modifier ->
                         Box(modifier) {
                             Words("Page of ${mail.row.from}", Modifier.padding(20.dp), color = Color.Black)
                         }
@@ -173,5 +180,104 @@ class ScreensTest {
         compose.onNodeWithText("Change").performClick()
         compose.onNodeWithContentDescription("Incoming server, port").assertIsDisplayed()
         picture("add-account-servers")
+    }
+
+    @Test
+    fun theSettings() {
+        show()
+        compose.onNodeWithContentDescription("Folders").performClick()
+        compose.onNodeWithText("Settings").performClick()
+        compose.onNodeWithText("Home, Work, Club").assertIsDisplayed()
+        picture("settings")
+        compose.onNodeWithText("Reading").performClick()
+        compose.onNodeWithText("Normal").assertIsSelected()
+        compose.onNodeWithText("Extra large").performClick()
+        compose.onNodeWithText("Extra large").assertIsSelected()
+        picture("settings-reading")
+        compose.onNodeWithContentDescription("Back").performClick()
+        compose.onNodeWithText("Privacy and security").performClick()
+        compose.onNodeWithText("Always show web pictures").assertIsOff().performClick()
+        compose.onNodeWithText("Always show web pictures").assertIsOn()
+        picture("settings-privacy")
+    }
+
+    @Test
+    fun theSheetBehindTheThreeDots() {
+        show()
+        compose.onNodeWithText("Thomas Peeters").performClick()
+        compose.onNodeWithContentDescription("More").performClick()
+        compose.onNodeWithText("Clean view").assertIsDisplayed()
+        compose.onAllNodesWithContentDescription("Archive").assertCountEquals(0)
+        picture("sheet")
+        compose.onNodeWithText("Colour tag").performClick()
+        compose.onNodeWithText("Family").assertIsOff().performClick()
+        compose.onNodeWithText("Family").assertIsOn()
+        picture("sheet-tags")
+        compose.onNodeWithContentDescription("Close menu").performTouchInput { click(topCenter) }
+        compose.onNodeWithContentDescription("More").performClick()
+        compose.onNodeWithText("Move to a folder").performClick()
+        compose.onNodeWithText("Trash").performClick()
+        compose.onNodeWithText("Kade & Co").assertIsDisplayed()
+        compose.onAllNodesWithText("Thomas Peeters").assertCountEquals(0)
+    }
+
+    @Test
+    fun searching() {
+        show()
+        compose.onNodeWithContentDescription("Search").performClick()
+        compose.onNodeWithText("from:Lotte market").assertIsDisplayed()
+        picture("search")
+        compose.onNodeWithContentDescription("Search mail").performTextInput("printer")
+        compose.waitUntil(5_000) {
+            compose.onAllNodesWithText("1 mail in all accounts").fetchSemanticsNodes().isNotEmpty()
+        }
+        picture("search-found")
+        compose.onNodeWithText("Re: printer files").performClick()
+        compose.onNodeWithText("bracket.stl").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Back").performClick()
+        compose.onNodeWithText("1 mail in all accounts").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Clear").performClick()
+        compose.onNodeWithText("Look in").assertIsDisplayed()
+    }
+
+    @Test
+    fun answeringAMail() {
+        show()
+        compose.onNodeWithText("Lotte Janssens").performClick()
+        compose.onNodeWithText("Reply").performClick()
+        compose.onNodeWithText("To Lotte Janssens").assertIsDisplayed()
+        compose.onNodeWithText("Send").assertHasClickAction().assertHeightIsAtLeast(48.dp)
+        compose.onNodeWithContentDescription("Your mail").performTextInput("Ten o'clock works for me.")
+        picture("write-reply")
+        compose.onNodeWithContentDescription("Show the mail of Lotte Janssens").performClick()
+        compose.onNodeWithContentDescription("Hide the mail of Lotte Janssens").assertIsDisplayed()
+        compose.onNodeWithText("Send").performClick()
+        compose.onNodeWithText("Sending in a moment…").assertIsDisplayed()
+        compose.onNodeWithText("Undo").performClick()
+        compose.onNodeWithText("Ten o'clock works for me.").assertIsDisplayed()
+    }
+
+    @Test
+    fun aNewMailShowsWhoItCanGoTo() {
+        show()
+        compose.onNodeWithContentDescription("Write mail").performClick()
+        compose.onNodeWithText("Send").performClick()
+        compose.onNodeWithText("Who is it for?").assertIsDisplayed()
+        compose.onNodeWithContentDescription("To").performTextInput("marc@example.com,")
+        compose.onNodeWithContentDescription("Remove marc@example.com").assertIsDisplayed()
+        compose.onNodeWithText("Cc Bcc").performClick()
+        compose.onNodeWithContentDescription("Bcc").assertIsDisplayed()
+        picture("write-new")
+    }
+
+    @Test
+    @Config(qualifiers = "w360dp-h640dp-xhdpi")
+    fun writingWithLargeLettersOnASmallPhone() {
+        show(letters = 1.6f)
+        compose.onNodeWithText("Lotte Janssens").performClick()
+        compose.onNodeWithText("Reply").performClick()
+        compose.onNodeWithContentDescription("Show every field").performClick()
+        compose.onNodeWithText("Send").assertIsDisplayed()
+        picture("write-large-letters")
     }
 }

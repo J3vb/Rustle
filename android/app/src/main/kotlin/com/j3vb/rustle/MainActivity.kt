@@ -1,8 +1,11 @@
 // The one window of the app. It ties the screens to the phone: fonts, web view, back, links.
 package com.j3vb.rustle
 
+import android.app.Application
 import android.content.ActivityNotFoundException
+import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
@@ -11,38 +14,78 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.lifecycle.ViewModel
+import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.j3vb.rustle.mailpage.MailWebView
 import com.j3vb.rustle.sample.SampleCore
+import com.j3vb.rustle.ui.AboutApp
 import com.j3vb.rustle.ui.Fonts
 import com.j3vb.rustle.ui.NightTheme
 import com.j3vb.rustle.ui.Now
 import com.j3vb.rustle.ui.RustleScreens
+import java.io.File
+import java.io.IOException
 import java.time.ZoneId
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 
 /** Keeps the open mail and the list when the phone is turned. */
-class MainModel : ViewModel() {
-    val app = AppModel(SampleCore(seconds()), viewModelScope)
+class MainModel(app: Application) : AndroidViewModel(app) {
+    private val file = PhoneSettings(app.getSharedPreferences("settings", Context.MODE_PRIVATE))
+
+    private val picked = PickedFiles(app.contentResolver, File(app.cacheDir, "picked"))
+
+    val app = AppModel(SampleCore(seconds()), viewModelScope, file)
+
+    init {
+        // Copies that stayed behind when the phone ended the app.
+        picked.clear()
+    }
+
+    fun attach(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            try {
+                val files = withContext(Dispatchers.IO) { picked.copy(uris) }
+                val mail = app.writing.value
+                if (mail != null) mail.attach(files) else withContext(Dispatchers.IO) { picked.clear() }
+            } catch (e: IOException) {
+                app.say(e.message ?: PickedFiles.UNREADABLE)
+            }
+        }
+    }
+}
+
+private class PhoneSettings(private val preferences: SharedPreferences) : SettingsFile {
+    override fun read(name: String): String? = preferences.getString(name, null)
+
+    override fun write(name: String, value: String) = preferences.edit().putString(name, value).apply()
 }
 
 class MainActivity : ComponentActivity() {
     private val main: MainModel by viewModels()
+    private val picker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { main.attach(it) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val dark = SystemBarStyle.dark(Color.TRANSPARENT)
         enableEdgeToEdge(dark, dark)
+        val version = packageManager.getPackageInfo(packageName, 0).versionName.orEmpty()
+        val about = AboutApp(version, ::openLink)
         setContent {
             NightTheme(FONTS) {
                 RustleScreens(
                     main.app,
                     clock = { Now(seconds(), ZoneId.systemDefault()) },
+                    about,
+                    onAttach = ::pick,
                     back = { enabled, onBack -> BackHandler(enabled, onBack) },
                 ) { mail, modifier ->
                     MailWebView(
@@ -54,6 +97,19 @@ class MainActivity : ComponentActivity() {
                     )
                 }
             }
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        main.app.writing.value?.keepNow()
+    }
+
+    private fun pick() {
+        try {
+            picker.launch(arrayOf("*/*"))
+        } catch (_: ActivityNotFoundException) {
+            main.app.say("No app on this phone can show your files.")
         }
     }
 

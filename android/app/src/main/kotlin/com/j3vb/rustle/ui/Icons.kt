@@ -33,6 +33,8 @@ object Icons {
     val folder = icon("folder", "M3.5 6h6l2 2.5h9V19h-17z")
     val mail = icon("mail", "M3.5 6h17v12h-17zM3.5 7l8.5 6 8.5 -6")
     val down = icon("down", "M6 9l6 6 6 -6")
+    val up = icon("up", "M6 15l6 -6 6 6")
+    val italic = icon("italic", "M10 4h8M6 20h8M15 4L9 20")
     val right = icon("right", "M9 5l7 7 -7 7", mirrored = true)
     val add = icon("add", "M12 5v14M5 12h14")
     val settings = icon(
@@ -43,6 +45,18 @@ object Icons {
     val code = icon(
         "code",
         "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h2v2h-2zM18 14h2v2h-2zM14 18h2v2h-2zM18 18h2v2h-2z",
+    )
+    val close = icon("close", "M6 6l12 12M18 6L6 18")
+    val tag = icon("tag", "M4 4h8l8 8 -8 8 -8 -8zM8 8h.01")
+    val clock = icon("clock", circle(12f, 12f, 8.5f) + "M12 7v5l3.5 2")
+    val junk = icon("junk", circle(12f, 12f, 8.5f) + "M6 6l12 12")
+    val done = icon("done", "M5 12.5l4.5 4.5L19 7")
+    val text = icon("text", "M5 6h14M5 11h14M5 16h9")
+    val lock = icon("lock", "M6 11h12v9H6zM8.5 11V8a3.5 3.5 0 0 1 7 0v3")
+    val person = icon("person", circle(12f, 8f, 4f) + "M4.5 20a7.5 7.5 0 0 1 15 0")
+    val help = icon(
+        "help",
+        circle(12f, 12f, 8.5f) + "M9.5 9.5a2.5 2.5 0 1 1 3.4 2.3c-.6 .3 -.9 .7 -.9 1.4M12 16.5h.01",
     )
     val server = icon("server", "M4 5h16v6H4zM4 13h16v6H4zM8 8h.01M8 16h.01")
     val forward = icon("forward", "M14 7l6 5 -6 5M20 12H10a6 6 0 0 0 -6 6", mirrored = true)

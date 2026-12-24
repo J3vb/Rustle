@@ -46,7 +46,7 @@ Separate process tests exercise the updater handoff with the mutex held or relea
 
 ### Android app
 
-The phone app is a Gradle project in `android/`. It needs Java 21 and the Android SDK (Android Studio brings both). From that folder:
+The phone app is a Gradle project in `android/`. It needs Java 21, the Android SDK (Android Studio brings both), the Android NDK and Rust. The build runs `scripts/android-native.sh`, which compiles `crates/mobile` and generates the Kotlin code for it. That script needs Linux; on Windows use WSL. The first build takes a while, later ones only compile what changed. From that folder:
 
 ```bash
 ./gradlew testDebugUnitTest   # tests on the PC, no phone needed; pictures of the screens go to app/build/outputs/roborazzi
@@ -54,7 +54,7 @@ The phone app is a Gradle project in `android/`. It needs Java 21 and the Androi
 ./gradlew phoneDebugAndroidTest   # tests of the web view on an emulator that Gradle starts itself
 ```
 
-The screens (`ui/`) know the mail engine only as the Kotlin interface `core/MailCore.kt`. `sample/SampleCore.kt` answers it with made-up mail, in the tests and until the Rust engine is connected. `AppModel.kt` holds what the screens show and has no Android in it. A mail's page is drawn by the web view in `mailpage/`: every request of the page is answered by `MailPage`, so the web view never goes online.
+The screens (`ui/`) know the mail engine only as the Kotlin interface `core/MailCore.kt`. `sample/SampleCore.kt` answers it with made-up mail, in the tests and until the Rust engine is connected. `AppModel.kt` holds what the screens show and has no Android in it. Searching, writing, settings and adding an account each have a model of their own next to it. A file that is picked to send along is copied into the cache folder of the app, because the pick can not be read later; the copy goes once the engine has taken it in. A mail's page is drawn by the web view in `mailpage/`: every request of the page is answered by `MailPage`, so the web view never goes online. Opening a connection ahead of time is no request, so the web view also has a proxy that is not there.
 
 The workflow `.github/workflows/android.yml` does the same for a PR that touches the app. Its run page has two downloads: `android-screens` (the pictures) and `rustle-android-debug` (an APK to try). Each run signs the debug APK with another key, so remove the old "Rustle debug" from the phone before installing a newer one.
 

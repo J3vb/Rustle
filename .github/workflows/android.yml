@@ -11,8 +11,15 @@ on:
       - "android/**"
       - "scripts/android-*"
       - "Cargo.toml"
-      # A test compares its page policy with the one on the phone.
-      - "crates/protocol/src/original.rs"
+      # The Rust core is in the app; these crates are not.
+      - "crates/**"
+      - "!crates/app/**"
+      - "!crates/cli/**"
+      - "!crates/release-sign/**"
+      - "!crates/repo-rules/**"
+      - "!crates/webpane/**"
+      - "!crates/winshell/**"
+      - "Cargo.lock"
       - ".github/workflows/android.yml"
       - ".github/workflows/release.yml"
   pull_request:
@@ -38,6 +45,7 @@ jobs:
           persist-credentials: false
       - name: Java 21
         run: echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -78,7 +86,7 @@ jobs:
   phone:
     name: Tests on an Android phone (emulator)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         working-directory: android
@@ -88,6 +96,7 @@ jobs:
           persist-credentials: false
       - name: Java 21
         run: echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -101,4 +110,9 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
       - name: The real web view shows a mail, and nothing in the mail gets out
-        run: ./gradlew phoneDebugAndroidTest -Pandroid.testoptions.manageddevices.emulator.gpu=swiftshader_indirect
+        run: ./gradlew phoneDebugAndroidTest -Prustle.abis=x86_64 -Pandroid.testoptions.manageddevices.emulator.gpu=swiftshader_indirect
+      - name: Why a test failed
+        if: failure()
+        run: |
+          find app/build/outputs/androidTest-results -name '*.xml' -exec cat {} + | head -c 30000
+          find app/build/outputs/androidTest-results -name 'logcat*.txt' -exec grep -hE 'AndroidRuntime|FATAL|DEBUG  |linker' {} + | head -n 100

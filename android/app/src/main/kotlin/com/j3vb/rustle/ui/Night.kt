@@ -10,6 +10,7 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import com.j3vb.rustle.core.AccountColour
+import com.j3vb.rustle.core.Tag
 
 object Night {
     val ground = Color(0xFF1B1D22)
@@ -47,6 +48,19 @@ fun AccountColour.tint(): Color = when (this) {
     AccountColour.Teal -> Color(0xFF5CC6B4)
     AccountColour.Green -> Night.green
     AccountColour.Grey -> Color(0xFFA9B0BB)
+}
+
+/** The colours of the desktop's tags. */
+fun Tag.tint(): Color = when (this) {
+    Tag.Urgent -> Color(0xFFE5484D)
+    Tag.Work -> Color(0xFFF76B15)
+    Tag.Personal -> Color(0xFFFFC53D)
+    Tag.ToDo -> Color(0xFF30A46C)
+    Tag.Later -> Color(0xFF0090FF)
+    Tag.Waiting -> Color(0xFF8E4EC6)
+    Tag.Family -> Color(0xFFD6409F)
+    Tag.Money -> Color(0xFF12A594)
+    Tag.Travel -> Color(0xFFAD7F58)
 }
 
 /** [text] for everything to read, [mono] for times and counts. */
