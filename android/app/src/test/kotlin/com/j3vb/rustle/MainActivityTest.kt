@@ -2,6 +2,7 @@ package com.j3vb.rustle
 
 import android.Manifest
 import android.content.Intent
+import android.os.Looper
 import android.view.WindowManager
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
@@ -204,7 +205,11 @@ class MainActivityTest {
         openBill()
         compose.onNodeWithText("Open").performScrollTo().performClick()
         val phone = shadowOf(compose.activity.application)
-        compose.waitUntil(10_000) { phone.peekNextStartedActivity() != null }
+        compose.waitUntil(10_000) {
+            // The file comes from another thread, and the main one of these tests stands still by itself.
+            shadowOf(Looper.getMainLooper()).idle()
+            phone.peekNextStartedActivity() != null
+        }
         val asked = phone.nextStartedActivity
         assertEquals(Intent.ACTION_VIEW, asked.action)
         assertEquals("bill-december.pdf", asked.data!!.lastPathSegment)
