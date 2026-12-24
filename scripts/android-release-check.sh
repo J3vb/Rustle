@@ -11,6 +11,10 @@ app=com.j3vb.rustle
 tools="$ANDROID_HOME/cmdline-tools/latest/bin"
 image="system-images;android-34;default;x86_64"
 adb="$ANDROID_HOME/platform-tools/adb"
+# adb may still see the emulator of the tests before this one, so every adb call
+# goes to this one.
+port=5584
+export ANDROID_SERIAL="emulator-$port"
 work="$(mktemp -d)"
 emulator=
 
@@ -49,7 +53,7 @@ first_screen_is_there() {
 (yes || true) | "$tools/sdkmanager" --install emulator platform-tools "$image" > "$work/sdk.log" 2>&1 || { tail -n 30 "$work/sdk.log"; exit 1; }
 export ANDROID_AVD_HOME="$work"
 echo no | "$tools/avdmanager" create avd --name release --package "$image" > /dev/null
-"$ANDROID_HOME/emulator/emulator" -avd release -no-window -no-audio -no-boot-anim -no-snapshot \
+"$ANDROID_HOME/emulator/emulator" -avd release -port "$port" -no-window -no-audio -no-boot-anim -no-snapshot \
   -gpu swiftshader_indirect > "$work/emulator.log" 2>&1 &
 emulator=$!
 within 240 booted || { echo "The emulator did not start"; tail -n 30 "$work/emulator.log"; exit 1; }
