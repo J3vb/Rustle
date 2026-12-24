@@ -3,6 +3,7 @@ package com.j3vb.rustle
 
 import android.app.Application
 import android.content.ActivityNotFoundException
+import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
@@ -25,12 +26,17 @@ import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewModelScope
+import com.j3vb.rustle.core.CoreException
 import com.j3vb.rustle.core.MailCore
+import com.j3vb.rustle.core.MailFile
 import com.j3vb.rustle.core.phoneCore
 import com.j3vb.rustle.mailpage.MailWebView
 import com.j3vb.rustle.ui.AboutApp
+import com.j3vb.rustle.ui.FileActions
 import com.j3vb.rustle.ui.Fonts
 import com.j3vb.rustle.ui.LockScreen
 import com.j3vb.rustle.ui.NightTheme
@@ -42,10 +48,15 @@ import java.time.ZoneId
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -61,12 +72,23 @@ class MainModel(app: Application) : AndroidViewModel(app) {
 
     private val core = makeCore(app)
 
+    private val files = MailFiles(core, File(app.cacheDir, "opened"))
+    private val fetched = Channel<Intent>(Channel.CONFLATED)
+    private var fetching: Job? = null
+
+    /** The file that waits until the person has chosen a folder for it. */
+    private var toSave: Pair<Long, MailFile>? = null
+
+    /** Files that are ready for another app. */
+    val handOvers: Flow<Intent> = fetched.receiveAsFlow()
+
     val app = AppModel(core, viewModelScope, file)
     val lock = LockModel(this.app.settings.settings, SystemClock::elapsedRealtime)
 
     init {
         // Copies that stayed behind when the phone ended the app.
         picked.clear()
+        files.clear()
         val screens = this.app
         viewModelScope.launch { core.problems.collect(screens::say) }
     }
@@ -79,6 +101,66 @@ class MainModel(app: Application) : AndroidViewModel(app) {
     override fun onCleared() {
         // The model's own scope is gone by now.
         CoroutineScope(Dispatchers.IO).launch { core.shutdown() }
+    }
+
+    fun open(mail: Long, file: MailFile) = fetch(mail, file) { viewIntent(getApplication<Application>(), it) }
+
+    fun share(mail: Long, file: MailFile) = fetch(mail, file) { shareIntent(getApplication<Application>(), it) }
+
+    /** Only the last one asked for is handed over. */
+    private fun fetch(mail: Long, file: MailFile, intent: (File) -> Intent) {
+        fetching?.cancel()
+        fetching = viewModelScope.launch {
+            val slow = sayWhenSlow()
+            try {
+                fetched.send(intent(files.fetch(mail, file)))
+            } catch (e: CoreException) {
+                app.say(e.message)
+            } finally {
+                slow.cancel()
+            }
+        }
+    }
+
+    fun willSave(mail: Long, file: MailFile) {
+        toSave = mail to file
+    }
+
+    /** [place] is null when the person chose no folder. */
+    fun save(place: Uri?) {
+        val waiting = toSave
+        toSave = null
+        if (place == null) return
+        val phone = getApplication<Application>().contentResolver
+        viewModelScope.launch {
+            val slow = sayWhenSlow()
+            try {
+                // The phone ended the app while the person was choosing.
+                val (mail, file) = waiting ?: throw IOException("The file was not saved. Try again.")
+                val copy = files.fetch(mail, file)
+                withContext(Dispatchers.IO) {
+                    saveTo(phone, copy, place)
+                    copy.parentFile?.deleteRecursively()
+                }
+                app.say("The file is saved.")
+            } catch (e: CoreException) {
+                notSaved(phone, place, e.message)
+            } catch (e: IOException) {
+                notSaved(phone, place, e.message.orEmpty())
+            } finally {
+                slow.cancel()
+            }
+        }
+    }
+
+    private suspend fun notSaved(phone: ContentResolver, place: Uri, why: String) {
+        withContext(Dispatchers.IO) { takeAway(phone, place) }
+        app.say(why)
+    }
+
+    private fun sayWhenSlow() = viewModelScope.launch {
+        delay(500)
+        app.say("Getting the file…")
     }
 
     fun attach(uris: List<Uri>) {
@@ -105,6 +187,10 @@ class MainActivity : ComponentActivity() {
     private val main: MainModel by viewModels()
     private val phoneLock by lazy { PhoneLock(this) }
     private val picker = registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { main.attach(it) }
+    private val saver = registerForActivityResult(
+        // No kind here, or the phone could change the end of the name.
+        ActivityResultContracts.CreateDocument("application/octet-stream"),
+    ) { main.save(it) }
 
     @OptIn(ExperimentalCoroutinesApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -121,6 +207,9 @@ class MainActivity : ComponentActivity() {
             main.app.adding.flatMapLatest { it?.computer ?: flowOf(null) }
                 .flatMapLatest { it?.needsScreen ?: flowOf(false) }
                 .collect(::stayAwake)
+        }
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.RESUMED) { main.handOvers.collect(::handOver) }
         }
         setContent {
             NightTheme(FONTS) {
@@ -139,6 +228,7 @@ class MainActivity : ComponentActivity() {
             about,
             onAttach = ::pick,
             camera = { onRead, modifier -> CodeCamera(onRead, modifier) },
+            files = FileActions(main::open, ::save, main::share),
             back = { enabled, onBack -> BackHandler(enabled, onBack) },
         ) { mail, modifier ->
             MailWebView(
@@ -179,6 +269,25 @@ class MainActivity : ComponentActivity() {
     private fun confirm(then: () -> Unit) {
         if (!phoneLock.works) return main.app.say("First set a screen lock in the settings of the phone.")
         phoneLock.ask("Lock Rustle", then) { problem, _ -> if (problem != null) main.app.say(problem) }
+    }
+
+    private fun handOver(intent: Intent) {
+        // It took so long that Rustle was locked meanwhile. Then no file of a mail may show up.
+        if (main.lock.locked.value) return
+        try {
+            startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            main.app.say("No app on this phone opens this file. You can save it.")
+        }
+    }
+
+    private fun save(mail: Long, file: MailFile) {
+        main.willSave(mail, file)
+        try {
+            saver.launch(safeName(file.name))
+        } catch (_: ActivityNotFoundException) {
+            main.app.say("No app on this phone can choose a folder.")
+        }
     }
 
     private fun stayAwake(on: Boolean) {

@@ -36,6 +36,7 @@ import com.j3vb.rustle.ui.AboutApp
 import com.j3vb.rustle.ui.Camera
 import com.j3vb.rustle.ui.CameraOff
 import com.j3vb.rustle.ui.CodeFrame
+import com.j3vb.rustle.ui.FileActions
 import com.j3vb.rustle.ui.LockScreen
 import com.j3vb.rustle.ui.NightTheme
 import com.j3vb.rustle.ui.Now
@@ -63,6 +64,8 @@ class ScreensTest {
     private val zone = ZoneId.of("Europe/Brussels")
     private val now = Now(ZonedDateTime.of(2026, 12, 18, 21, 42, 0, 0, zone).toEpochSecond(), zone)
 
+    private val asked = mutableListOf<String>()
+
     /** What the camera calls with the text of a code. */
     private var seen: (String) -> Unit = {}
 
@@ -74,11 +77,16 @@ class ScreensTest {
                 NightTheme(FONTS) {
                     // A web view draws nothing in these tests, so the page is only named.
                     val about = AboutApp("0.4.0") {}
+                    val files = FileActions(
+                        open = { mail, file -> asked += "open $mail ${file.name}" },
+                        save = { mail, file -> asked += "save $mail ${file.name}" },
+                        share = { mail, file -> asked += "share $mail ${file.name}" },
+                    )
                     val camera: Camera = { onRead, modifier ->
                         seen = onRead
                         Box(modifier, contentAlignment = Alignment.Center) { CodeFrame() }
                     }
-                    RustleScreens(model, { now }, about, onAttach = {}, camera, back = { _, _ -> }) { mail, modifier ->
+                    RustleScreens(model, { now }, about, onAttach = {}, camera, files, { _, _ -> }) { mail, modifier ->
                         Box(modifier) {
                             Words("Page of ${mail.row.from}", Modifier.padding(20.dp), color = Color.Black)
                         }
@@ -360,5 +368,23 @@ class ScreensTest {
         }
         compose.onNodeWithText("Allow the camera").assertHeightIsAtLeast(48.dp).performClick()
         assertEquals(1, pressed)
+    }
+
+    @Test
+    fun aPhotoOpensAndAnUnknownKindIsOnlySaved() {
+        show()
+        compose.onNodeWithText("Thomas Peeters").performClick()
+        compose.onNodeWithText("bracket.stl").performClick()
+        compose.onAllNodesWithText("Open").assertCountEquals(0)
+        picture("file-unknown")
+        compose.onNodeWithText("Save").assertHeightIsAtLeast(48.dp).performClick()
+        compose.onNodeWithContentDescription("Back").performClick()
+        compose.onNodeWithText("Sofie Maes").performClick()
+        compose.onNodeWithText("lake.jpg").performClick()
+        picture("file")
+        compose.onNodeWithText("Open").performClick()
+        compose.onAllNodesWithText("Share").assertCountEquals(0)
+        assertEquals(listOf("save", "open"), asked.map { it.substringBefore(' ') })
+        assertEquals(listOf("bracket.stl", "lake.jpg"), asked.map { it.substringAfterLast(' ') })
     }
 }

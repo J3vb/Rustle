@@ -58,6 +58,8 @@ The screens (`ui/`) know the mail engine only as the Kotlin interface `core/Mail
 
 The fingerprint lock (off by default) hides the screens; it does not encrypt anything itself. `LockModel.kt` decides when Rustle is locked, `PhoneLock.kt` lets the phone ask for the fingerprint, face or PIN.
 
+A file of a mail goes to another app through `HandOver.kt`: a copy in the cache folder, which only that app may read, gone the next time Rustle starts. `MailFiles.kt` makes the name safe and knows which kinds may open, the same ones as on the desktop.
+
 Getting the accounts from the computer: `FromComputer.kt` holds the steps, `CodeCamera.kt` asks for the camera and shows it, and `QrReader.kt` finds the code in its pictures on the phone itself. The text of the code holds a key, so it is never logged or shown.
 
 The workflow `.github/workflows/android.yml` does the same for a PR that touches the app. Its run page has two downloads: `android-screens` (the pictures) and `rustle-android-debug` (an APK to try). Each run signs the debug APK with another key, so remove the old "Rustle debug" from the phone before installing a newer one.

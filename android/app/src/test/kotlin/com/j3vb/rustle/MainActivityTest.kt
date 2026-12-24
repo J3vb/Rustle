@@ -2,6 +2,7 @@ package com.j3vb.rustle
 
 import android.Manifest
 import android.content.Intent
+import android.os.Looper
 import android.view.WindowManager
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
@@ -30,6 +31,7 @@ import org.junit.rules.ExternalResource
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
 class MainActivityTest {
@@ -37,6 +39,7 @@ class MainActivityTest {
     @get:Rule(order = 0)
     val madeUpMail = object : ExternalResource() {
         override fun before() {
+            forgetFolders()
             makeCore = { SampleCore(System.currentTimeMillis() / 1000) }
         }
     }
@@ -189,4 +192,40 @@ class MainActivityTest {
         compose.onNodeWithText("Where are your accounts now?").assertExists()
         assertEquals(false, staysOn())
     }
+
+    /** Fits on the screen of a real phone. The one of the other tests is much smaller. */
+    private fun openBill() {
+        compose.onNodeWithText("Energy supplier").performClick()
+        compose.onNodeWithText("bill-december.pdf").performClick()
+    }
+
+    @Test
+    @Config(qualifiers = PHONE)
+    fun openingAFileHandsItToAnotherApp() {
+        openBill()
+        compose.onNodeWithText("Open").performScrollTo().performClick()
+        val phone = shadowOf(compose.activity.application)
+        compose.waitUntil(10_000) {
+            // The file comes from another thread, and the main one of these tests stands still by itself.
+            shadowOf(Looper.getMainLooper()).idle()
+            phone.peekNextStartedActivity() != null
+        }
+        val asked = phone.nextStartedActivity
+        assertEquals(Intent.ACTION_VIEW, asked.action)
+        assertEquals("bill-december.pdf", asked.data!!.lastPathSegment)
+        assertEquals(Intent.FLAG_GRANT_READ_URI_PERMISSION, asked.flags)
+    }
+
+    @Test
+    @Config(qualifiers = PHONE)
+    fun savingAFileAsksForAFolder() {
+        openBill()
+        compose.onNodeWithText("Save").performScrollTo().performClick()
+        compose.waitForIdle()
+        val asked = shadowOf(compose.activity).nextStartedActivityForResult.intent
+        assertEquals(Intent.ACTION_CREATE_DOCUMENT, asked.action)
+        assertEquals("bill-december.pdf", asked.getStringExtra(Intent.EXTRA_TITLE))
+    }
 }
+
+private const val PHONE = "w390dp-h844dp"
