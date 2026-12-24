@@ -18,6 +18,19 @@ interface MailCore {
      */
     fun mails(folder: Long?, filter: MailFilter, limit: Int): Flow<MailList>
 
+    /**
+     * The newest [limit] mails that fit [words], and again each time the store changes. The words are those of the
+     * desktop (`SearchQuery` in rustle-storage): text, `from:`, `has:file`, `is:unread`, `tag:`, `after:` and so on.
+     */
+    fun search(words: String, where: Where, limit: Int): Flow<MailList>
+
+    /** The last searches, the newest first. Kept in the encrypted store. */
+    val recentSearches: Flow<List<String>>
+
+    suspend fun keepSearch(words: String)
+
+    suspend fun forgetSearch(words: String)
+
     suspend fun open(mail: Long): OpenMail
 
     /**
@@ -37,6 +50,19 @@ interface MailCore {
 
     /** Move to Trash. */
     suspend fun delete(mails: List<Long>)
+
+    suspend fun move(mails: List<Long>, folder: Long)
+
+    /** To Junk, or back from there to the Inbox. */
+    suspend fun setJunk(mails: List<Long>, junk: Boolean)
+
+    suspend fun setTag(mails: List<Long>, tag: Tag, on: Boolean)
+
+    /** Out of the list until then. It comes back in its folder as unread. */
+    suspend fun snooze(mails: List<Long>, until: Long)
+
+    /** Only the text of [mail], as a whole page that is as safe as [OpenMail.html]. */
+    suspend fun cleanPage(mail: Long): String
 
     /** The servers that go with a mail address, or null when they cannot be guessed. */
     suspend fun findServers(address: String): Servers?
@@ -82,7 +108,19 @@ data class Servers(val incoming: Server, val outgoing: Server)
 /** Not a data class, so the password cannot end up in a log by printing it. */
 class NewAccount(val address: String, val password: String, val name: String, val servers: Servers)
 
+sealed interface Where {
+    data object Everywhere : Where
+
+    data class InAccount(val id: Long) : Where
+
+    /** No [id] means every Inbox together. */
+    data class InFolder(val id: Long?) : Where
+}
+
 enum class MailFilter { All, Unread, Flagged, HasFiles }
+
+/** The nine colour tags of the desktop, in the same order. */
+enum class Tag { Urgent, Work, Personal, ToDo, Later, Waiting, Family, Money, Travel }
 
 /** Times are Unix seconds. */
 data class SyncStatus(
@@ -103,6 +141,7 @@ data class MailList(
 
 data class MailRow(
     val id: Long,
+    val folder: Long,
     /** The sender's name, or the address when there is no name. In Sent and Drafts: who it goes to. */
     val from: String,
     val subject: String,
@@ -111,6 +150,7 @@ data class MailRow(
     val unread: Boolean,
     val flagged: Boolean,
     val hasFiles: Boolean,
+    val tags: Set<Tag> = emptySet(),
 )
 
 data class Person(val name: String?, val address: String, val isMe: Boolean = false)

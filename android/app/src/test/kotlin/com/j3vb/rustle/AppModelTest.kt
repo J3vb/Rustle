@@ -8,6 +8,7 @@ import com.j3vb.rustle.core.MailFilter
 import com.j3vb.rustle.core.MailList
 import com.j3vb.rustle.core.MailRow
 import com.j3vb.rustle.core.OpenMail
+import com.j3vb.rustle.core.Tag
 import com.j3vb.rustle.sample.SampleCore
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -134,7 +135,7 @@ class AppModelTest {
     @Test
     fun theEndOfTheListAsksForMoreOnlyWhileThereIsMore() {
         val limits = mutableListOf<Int>()
-        val all = List(450) { MailRow(it.toLong(), "x", "y", 0, unread = false, flagged = false, hasFiles = false) }
+        val all = List(450) { MailRow(it.toLong(), 10, "x", "y", 0, unread = false, flagged = false, hasFiles = false) }
         val core = object : MailCore by SampleCore(1_797_000_000) {
             override fun mails(folder: Long?, filter: MailFilter, limit: Int): Flow<MailList> {
                 limits += limit
@@ -192,5 +193,70 @@ class AppModelTest {
         assertFalse(model.adding.value!!.first)
         model.adding.value!!.back()
         assertNull(model.adding.value)
+    }
+
+    @Test
+    fun movingGoesToAFolderOfTheSameAccount() = test { model ->
+        val row = model.rows[0]
+        val folders = model.otherFolders(row)
+        assertFalse("not where it already is", folders.any { it.id == row.folder })
+        assertTrue(folders.all { it in model.accounts.value!!.first().folders })
+        model.open(row)
+        model.move(folders.first { it.name == "Travel" })
+        assertNull(model.reading.value)
+        assertEquals("Moved to Travel.", model.notices.first())
+        model.goTo(folders.first { it.name == "Travel" }.id)
+        assertEquals(listOf(row.id), model.rows.map { it.id })
+    }
+
+    @Test
+    fun junkGoesToJunkAndBack() = test { model ->
+        val row = model.rows[0]
+        model.open(row)
+        model.junk(true)
+        assertEquals(8, model.rows.size)
+        model.goTo(model.accounts.value!!.first().folders.first { it.role == FolderRole.Junk }.id)
+        assertTrue(model.isJunk(model.rows.single()))
+        model.open(model.rows.single())
+        model.junk(false)
+        model.goTo(null)
+        assertEquals(9, model.rows.size)
+    }
+
+    @Test
+    fun markedAsUnreadItStaysUnread() = test { model ->
+        model.open(model.rows[2])
+        model.markUnread()
+        assertNull(model.reading.value)
+        assertTrue(model.rows[2].unread)
+    }
+
+    @Test
+    fun aSnoozedMailLeavesTheList() = test { model ->
+        val row = model.rows[0]
+        model.open(row)
+        model.snooze(1_797_100_000, "Fri 11 Dec 08:00")
+        assertEquals("Back on Fri 11 Dec 08:00.", model.notices.first())
+        assertFalse(model.rows.any { it.id == row.id })
+    }
+
+    @Test
+    fun aMailCanHaveMoreTags() = test { model ->
+        model.open(model.rows[0])
+        model.tag(Tag.Work, true)
+        model.tag(Tag.Urgent, true)
+        assertEquals(setOf(Tag.Work, Tag.Urgent), model.reading.value!!.row.tags)
+        model.tag(Tag.Work, false)
+        assertEquals(setOf(Tag.Urgent), model.rows[0].tags)
+    }
+
+    @Test
+    fun theCleanViewIsOnlyTheText() = test { model ->
+        model.open(model.rows[0])
+        model.cleanView(true)
+        assertFalse(model.reading.value!!.clean!!.html.contains("<img"))
+        model.cleanView(false)
+        assertNull(model.reading.value!!.clean)
+        assertTrue(model.reading.value!!.mail!!.html.contains("<img"))
     }
 }

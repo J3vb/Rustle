@@ -1,12 +1,8 @@
 package com.j3vb.rustle
 
 import com.j3vb.rustle.core.FolderRole
-import com.j3vb.rustle.core.MailCore
-import com.j3vb.rustle.core.MailFilter
-import com.j3vb.rustle.core.MailList
 import com.j3vb.rustle.sample.SampleCore
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
@@ -19,8 +15,8 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class SettingsTest {
-    private fun test(core: MailCore = SampleCore(1_797_000_000), body: suspend TestScope.(AppModel) -> Unit) =
-        runTest(UnconfinedTestDispatcher()) { body(AppModel(core, backgroundScope)) }
+    private fun test(body: suspend TestScope.(AppModel) -> Unit) =
+        runTest(UnconfinedTestDispatcher()) { body(AppModel(SampleCore(1_797_000_000), backgroundScope)) }
 
     @Test
     fun theChoicesAreThereAgainAfterAFreshStart() {
@@ -63,19 +59,13 @@ class SettingsTest {
     }
 
     @Test
-    fun picturesInJunkAlwaysAskFirst() {
-        val sample = SampleCore(1_797_000_000)
-        val core = object : MailCore by sample {
-            // The sample has no junk, so the mail of the Inbox stands in every folder.
-            override fun mails(folder: Long?, filter: MailFilter, limit: Int): Flow<MailList> =
-                sample.mails(null, filter, limit)
-        }
-        test(core) { model ->
-            model.settings.alwaysShowPictures(true)
-            model.goTo(model.accounts.value!!.first().folders.first { it.role == FolderRole.Junk }.id)
-            model.open(model.list.value!!.list.rows[0])
-            assertTrue(model.reading.value!!.mail!!.picturesHidden)
-        }
+    fun picturesInJunkAlwaysAskFirst() = test { model ->
+        model.open(model.list.value!!.list.rows[0])
+        model.junk(true)
+        model.settings.alwaysShowPictures(true)
+        model.goTo(model.accounts.value!!.first().folders.first { it.role == FolderRole.Junk }.id)
+        model.open(model.list.value!!.list.rows.single())
+        assertTrue(model.reading.value!!.mail!!.picturesHidden)
     }
 
     @Test

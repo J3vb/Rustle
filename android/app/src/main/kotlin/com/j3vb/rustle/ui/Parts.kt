@@ -90,8 +90,8 @@ fun IconButton(icon: ImageVector, label: String, tint: Color = Night.text, onCli
 
 /** One of a few choices. It is 32 high as drawn; the finger gets 48. */
 @Composable
-fun Chip(text: String, on: Boolean, onClick: () -> Unit) = Box(
-    Modifier.heightIn(min = 48.dp).selectable(on, role = Role.Tab, onClick = onClick),
+fun Chip(text: String, on: Boolean, role: Role = Role.Tab, onClick: () -> Unit) = Box(
+    Modifier.heightIn(min = 48.dp).selectable(on, role = role, onClick = onClick),
     contentAlignment = Alignment.Center,
 ) {
     Box(

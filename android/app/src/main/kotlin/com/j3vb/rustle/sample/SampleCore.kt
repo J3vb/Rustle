@@ -19,6 +19,8 @@ import com.j3vb.rustle.core.Security
 import com.j3vb.rustle.core.Server
 import com.j3vb.rustle.core.Servers
 import com.j3vb.rustle.core.SyncStatus
+import com.j3vb.rustle.core.Tag
+import com.j3vb.rustle.core.Where
 import java.util.Base64
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -26,9 +28,9 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.update
 
 /** [now] is the time all mail is counted back from, in Unix seconds. */
-class SampleCore(now: Long) : MailCore {
+class SampleCore(private val now: Long) : MailCore {
     private val mails = MutableStateFlow(SAMPLES.mapIndexed { i, sample -> sample.at(i + 1L, now) })
-    private val places = MutableStateFlow(SAMPLES.mapIndexed { i, sample -> i + 1L to sample.folder }.toMap())
+    private val snoozed = MutableStateFlow(emptySet<Long>())
     private val known = MutableStateFlow(
         listOf(
             account(HOME, "Home", "alex@example.com", AccountColour.Pink, listOf("Receipts", "Travel")),
@@ -40,11 +42,11 @@ class SampleCore(now: Long) : MailCore {
 
     override val sync = MutableStateFlow(SyncStatus(lastCheck = now - 60, nextCheck = now + 14 * 60))
 
-    override val accounts: Flow<List<Account>> = combine(known, mails, places) { accounts, mails, places ->
+    override val accounts: Flow<List<Account>> = combine(known, mails, snoozed) { accounts, mails, snoozed ->
         accounts.map { account ->
             account.copy(
                 folders = account.folders.map { folder ->
-                    val inside = mails.filter { places[it.row.id] == folder.id }
+                    val inside = mails.filter { it.row.folder == folder.id && it.row.id !in snoozed }
                     folder.copy(unread = inside.count { it.row.unread }, total = inside.size)
                 },
             )
@@ -52,13 +54,13 @@ class SampleCore(now: Long) : MailCore {
     }
 
     override fun mails(folder: Long?, filter: MailFilter, limit: Int): Flow<MailList> =
-        combine(known, mails, places) { accounts, mails, places ->
+        combine(known, mails, snoozed) { accounts, mails, snoozed ->
             val wanted = if (folder != null) {
                 setOf(folder)
             } else {
                 accounts.flatMap { it.folders }.filter { it.role == FolderRole.Inbox }.map { it.id }.toSet()
             }
-            val rows = mails.map { it.row }.filter { places[it.id] in wanted }
+            val rows = mails.map { it.row }.filter { it.folder in wanted && it.id !in snoozed }
             val found = rows.filter {
                 when (filter) {
                     MailFilter.All -> true
@@ -69,6 +71,44 @@ class SampleCore(now: Long) : MailCore {
             }
             MailList(found.take(limit), unread = rows.count { it.unread }, hasMore = found.size > limit)
         }
+
+    override fun search(words: String, where: Where, limit: Int): Flow<MailList> =
+        combine(known, mails) { accounts, mails ->
+            val folders = accounts.filter { where !is Where.InAccount || it.id == where.id }.flatMap { it.folders }
+            val wanted = folders.filter {
+                when {
+                    where !is Where.InFolder -> true
+                    where.id == null -> it.role == FolderRole.Inbox
+                    else -> it.id == where.id
+                }
+            }.map { it.id }
+            val found = mails.filter { mail -> mail.row.folder in wanted && words.split(' ').all { fits(mail, it) } }
+            MailList(found.take(limit).map { it.row }, found.count { it.row.unread }, found.size > limit)
+        }
+
+    /** A small part of what the real search knows. */
+    private fun fits(mail: OpenMail, word: String): Boolean {
+        val row = mail.row
+        val value = word.substringAfter(':')
+        fun has(text: String) = text.contains(value, ignoreCase = true)
+        return when (word.substringBefore(':', "").lowercase()) {
+            "from" -> has(row.from) || has(mail.fromAddress)
+            "to" -> mail.to.any { has(it.name.orEmpty()) || has(it.address) }
+            "subject" -> has(row.subject)
+            "has" -> row.hasFiles
+            "is" -> if (value == "unread") row.unread else row.flagged
+            "tag" -> row.tags.any { it.name.equals(value, ignoreCase = true) }
+            "after" -> row.date > now - 60 * DAY * (value.removeSuffix("d").toLongOrNull() ?: 1)
+            else -> has(row.from) || has(row.subject) || has(mail.html.substringAfter("<body>"))
+        }
+    }
+
+    override val recentSearches = MutableStateFlow(listOf("printer files", "from:Lotte market"))
+
+    override suspend fun keepSearch(words: String) =
+        recentSearches.update { (listOf(words) + (it - words)).take(8) }
+
+    override suspend fun forgetSearch(words: String) = recentSearches.update { it - words }
 
     override suspend fun open(mail: Long): OpenMail {
         val found = mails.value.find { it.row.id == mail } ?: throw CoreException("This mail is not here any more.")
@@ -88,6 +128,20 @@ class SampleCore(now: Long) : MailCore {
 
     override suspend fun delete(mails: List<Long>) = move(mails, FolderRole.Trash)
 
+    override suspend fun move(mails: List<Long>, folder: Long) = change(mails) { it.copy(folder = folder) }
+
+    override suspend fun setJunk(mails: List<Long>, junk: Boolean) =
+        move(mails, if (junk) FolderRole.Junk else FolderRole.Inbox)
+
+    override suspend fun setTag(mails: List<Long>, tag: Tag, on: Boolean) =
+        change(mails) { it.copy(tags = if (on) it.tags + tag else it.tags - tag) }
+
+    /** Made-up mail does not come back by itself: a fresh start brings it back. */
+    override suspend fun snooze(mails: List<Long>, until: Long) = snoozed.update { it + mails }
+
+    override suspend fun cleanPage(mail: Long): String =
+        open(mail).html.replace(Regex("<img[^>]*>| style=\"[^\"]*\""), "")
+
     override suspend fun findServers(address: String): Servers? {
         val domain = address.substringAfter('@')
         if (domain.startsWith("unknown.")) return null
@@ -105,9 +159,8 @@ class SampleCore(now: Long) : MailCore {
     private fun change(ids: List<Long>, new: (MailRow) -> MailRow) =
         mails.update { all -> all.map { if (it.row.id in ids) it.copy(row = new(it.row)) else it } }
 
-    private fun move(ids: List<Long>, role: FolderRole) = places.update { places ->
-        places.mapValues { (mail, folder) -> if (mail in ids) folder / 10 * 10 + role.ordinal else folder }
-    }
+    private fun move(ids: List<Long>, role: FolderRole) =
+        change(ids) { it.copy(folder = it.folder / 10 * 10 + role.ordinal) }
 }
 
 private const val HOME = 1L
@@ -135,14 +188,15 @@ private class Sample(
     val flagged: Boolean = false,
     val files: List<MailFile> = emptyList(),
     val picturesHidden: Boolean = false,
+    val tags: Set<Tag> = emptySet(),
     account: Long = HOME,
     role: FolderRole = FolderRole.Inbox,
     val body: String,
 ) {
-    val folder = account * 10 + role.ordinal
+    private val folder = account * 10 + role.ordinal
 
     fun at(id: Long, now: Long) = OpenMail(
-        row = MailRow(id, from, subject, now - minutesAgo * 60, unread, flagged, files.isNotEmpty()),
+        row = MailRow(id, folder, from, subject, now - minutesAgo * 60, unread, flagged, files.isNotEmpty(), tags),
         fromAddress = address,
         to = listOf(Person("Alex", "alex@example.com", isMe = true)),
         cc = emptyList(),
@@ -182,7 +236,7 @@ private val SAMPLES = listOf(
         body = "<p>Here are the STL files, the second one needs supports.</p><p>Thomas</p>",
     ),
     Sample(
-        "Energy supplier", "billing@energy.example", "Your December bill", 450,
+        "Energy supplier", "billing@energy.example", "Your December bill", 450, tags = setOf(Tag.Money),
         files = listOf(MailFile(0, "bill-december.pdf", "application/pdf", 212_992)),
         body = "<p>Your bill is ready. Payment is collected on 2 January.</p>",
     ),

@@ -9,6 +9,7 @@ import com.j3vb.rustle.core.MailList
 import com.j3vb.rustle.core.Person
 import com.j3vb.rustle.core.Security
 import com.j3vb.rustle.core.SyncStatus
+import com.j3vb.rustle.core.Tag
 import java.time.Instant
 import java.time.ZoneId
 import java.time.ZonedDateTime
@@ -112,6 +113,11 @@ fun fileKind(file: MailFile): String {
 }
 
 fun MailFile.isPicture(): Boolean = mime.startsWith("image/", ignoreCase = true)
+
+fun Tag.label(): String = if (this == Tag.ToDo) "To do" else name
+
+/** When a snoozed mail is back: Thu 24 Dec 08:00. */
+fun comesBack(at: ZonedDateTime): String = "${at.format(DAY_LONG)} ${at.format(CLOCK)}"
 
 fun Security.label(): String = when (this) {
     Security.Tls -> "TLS"

@@ -80,7 +80,8 @@ fun ReadingScreen(
         IconButton(Icons.more, "More", onClick = actions.more)
     }
     MailHead(reading, now, actions.file)
-    if (reading.mail?.picturesHidden == true) PicturesHidden(actions.showPictures)
+    val shown = reading.clean ?: reading.mail
+    if (shown?.picturesHidden == true) PicturesHidden(actions.showPictures)
     Box(
         Modifier
             .weight(1f)
@@ -90,8 +91,8 @@ fun ReadingScreen(
         contentAlignment = Alignment.Center,
     ) {
         when {
-            reading.mail != null ->
-                page(reading.mail, Modifier.fillMaxSize().clip(RoundedCornerShape(8.dp)).background(Night.paper))
+            shown != null ->
+                page(shown, Modifier.fillMaxSize().clip(RoundedCornerShape(8.dp)).background(Night.paper))
             reading.error != null -> Words(reading.error, color = Night.muted, align = TextAlign.Center)
             else -> Words("Getting the mail…", color = Night.muted)
         }

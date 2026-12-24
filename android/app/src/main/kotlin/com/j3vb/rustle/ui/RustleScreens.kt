@@ -20,13 +20,16 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import com.j3vb.rustle.AddAccount
@@ -47,6 +50,7 @@ fun RustleScreens(
     val place by model.place.collectAsState()
     val accounts by model.accounts.collectAsState()
     val adding by model.adding.collectAsState()
+    val search by model.search.collectAsState()
     val settings by model.settings.settings.collectAsState()
     val settingsPage by model.settings.page.collectAsState()
     val sync by model.sync.collectAsState()
@@ -65,10 +69,22 @@ fun RustleScreens(
         }
     }
 
+    var sheet by remember { mutableStateOf<SheetPage?>(null) }
+    val sheetActions = remember(model) {
+        SheetActions(
+            go = { sheet = it },
+            markUnread = model::markUnread,
+            clean = model::cleanView,
+            junk = model::junk,
+            move = model::move,
+            tag = model::tag,
+            snooze = { model.snooze(it.at.toEpochSecond(), comesBack(it.at)) },
+        )
+    }
     val inbox = remember(model) {
         InboxActions(
             folders = { moves.launch { drawer.open() } },
-            search = { model.say(notYet("Search")) },
+            search = model::startSearch,
             write = { model.say(notYet("Writing mail")) },
             filter = { model.show(it) },
             open = model::open,
@@ -97,7 +113,7 @@ fun RustleScreens(
             archive = model::archive,
             delete = model::delete,
             flag = model::toggleFlag,
-            more = { model.say(notYet("This menu")) },
+            more = { sheet = SheetPage.Actions },
             showPictures = model::showPictures,
             file = { model.say(notYet("Opening files")) },
             reply = { model.say(notYet("Writing mail")) },
@@ -116,6 +132,7 @@ fun RustleScreens(
         Box(Modifier.fillMaxSize()) {
             val add = adding
             val open = reading
+            val find = search
             val page = settingsPage
             when {
                 add != null -> AddAccountScreens(model, add, back)
@@ -127,8 +144,21 @@ fun RustleScreens(
                     back(true, model.settings::back)
                 }
                 open != null -> {
-                    ReadingScreen(open, now, mail, mailPage)
-                    back(true, model::close)
+                    val page = sheet
+                    // The mail behind the sheet is not there for a screen reader.
+                    Box(if (page != null) Modifier.clearAndSetSemantics {} else Modifier) {
+                        ReadingScreen(open, now, mail, mailPage)
+                    }
+                    if (page != null) {
+                        val row = open.row
+                        val about = SheetMail(open.clean != null, model.isJunk(row), row.tags, model.otherFolders(row))
+                        MailSheet(page, about, now, sheetActions)
+                    }
+                    back(true) { if (sheet != null) sheet = null else model.close() }
+                }
+                find != null -> {
+                    SearchScreen(find, accounts.orEmpty(), now, model::open, model::endSearch)
+                    back(true, model::endSearch)
                 }
                 else -> {
                     // Until the new folder has answered, not the mail of the last one under its name.
