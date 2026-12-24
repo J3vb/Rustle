@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Starts the release build on an emulator and looks if the Inbox comes up.
+# Starts the release build on an emulator and looks if it asks for the first account.
 # The release build is shrunk: code that is only looked up by name can be gone,
 # and that shows when the app runs, not when it is built. The other emulator
 # tests use the debug build, which is not shrunk. For CI (Linux with KVM):
@@ -18,7 +18,7 @@ finish() {
   code=$?
   if [ "$code" != 0 ]; then
     echo "== The log of the phone"
-    timeout 20 "$adb" logcat -d 2> /dev/null | grep -E "AndroidRuntime|FATAL|$app|linker|rustle" | tail -n 80 || true
+    timeout 20 "$adb" logcat -d 2> /dev/null | grep -E "E AndroidRuntime|FATAL|$app|linker|rustle" | tail -n 80 || true
   fi
   if [ -n "$emulator" ]; then
     kill "$emulator" 2> /dev/null || true
@@ -39,11 +39,11 @@ within() {
   done
 }
 booted() { [ "$(timeout 10 "$adb" shell getprop sys.boot_completed 2> /dev/null | tr -d '\r')" = 1 ]; }
-# The number of unread mails comes from the Rust core, out of the store it just made.
-inbox_is_there() {
+# The app only asks for an account after the Rust core opened its store and found none.
+first_screen_is_there() {
   "$adb" shell uiautomator dump /data/local/tmp/screen.xml > /dev/null 2>&1 || true
   timeout 10 "$adb" exec-out cat /data/local/tmp/screen.xml > "$work/screen.xml" 2> /dev/null || true
-  grep -q "All inboxes · 0 unread" "$work/screen.xml"
+  grep -q "Add your mail" "$work/screen.xml"
 }
 
 (yes || true) | "$tools/sdkmanager" --install emulator platform-tools "$image" > "$work/sdk.log" 2>&1 || { tail -n 30 "$work/sdk.log"; exit 1; }
@@ -56,9 +56,9 @@ within 240 booted || { echo "The emulator did not start"; tail -n 30 "$work/emul
 "$adb" install "$apk"
 "$adb" logcat -c
 "$adb" shell am start -W -n "$app/.MainActivity"
-within 60 inbox_is_there || { echo "No Inbox on the screen, only this:"; cat "$work/screen.xml"; exit 1; }
+within 60 first_screen_is_there || { echo "No \"Add your mail\" on the screen, only this:"; cat "$work/screen.xml"; exit 1; }
 "$adb" shell pidof "$app" > /dev/null || { echo "The app stopped"; exit 1; }
 if "$adb" logcat -d | grep -q "FATAL EXCEPTION"; then
   echo "Something in the app crashed"; exit 1
 fi
-echo "The release build opens its mail store and shows the empty Inbox."
+echo "The release build opens its mail store and asks for the first account."
