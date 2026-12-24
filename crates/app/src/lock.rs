@@ -67,6 +67,8 @@ pub enum PasswordAsk {
     Set,
     Change,
     Remove,
+    /// Before the QR code that moves the accounts, with their passwords, to a phone.
+    Phone,
 }
 
 /// What the user typed in the password dialog.
@@ -80,7 +82,7 @@ pub struct Typed {
 /// Do what the dialog asks. `Ok` has the line to show; `Err` the problem to fix.
 pub fn apply(ask: PasswordAsk, security: &Security, typed: &Typed) -> Result<&'static str, String> {
     let vault = Vault::new(&*security.slot);
-    if matches!(ask, PasswordAsk::Change | PasswordAsk::Remove) {
+    if ask != PasswordAsk::Set {
         match vault.unlock(&typed.current) {
             Ok(_) => {}
             Err(VaultError::WrongPassword) => return Err("The current password is not right.".into()),
@@ -107,6 +109,7 @@ pub fn apply(ask: PasswordAsk, security: &Security, typed: &Typed) -> Result<&'s
             vault.remove_password(&security.key).map_err(|e| e.to_string())?;
             Ok("Unlock password removed. Your mail stays encrypted; Rustle opens without asking.")
         }
+        PasswordAsk::Phone => Ok("The unlock password is right."),
     }
 }
 
@@ -589,6 +592,11 @@ impl PasswordDialog {
         .detach();
     }
 
+    /// False when it only asks for the password, before something else.
+    pub fn changes_password(&self) -> bool {
+        self.ask != PasswordAsk::Phone
+    }
+
     /// Stop a pending change. If the write already finished, the new password is active.
     pub fn saved_before_lock(&self) -> bool {
         self.pending.as_ref().is_some_and(|p| p.cancel_or_saved())
@@ -618,10 +626,19 @@ impl Render for PasswordDialog {
                 "Your mail stays encrypted, but Rustle opens without asking. Anyone who can sign in to your Windows account can then read it.",
                 "Remove password",
             ),
+            PasswordAsk::Phone => (
+                "Set up your phone",
+                "Type your unlock password first: the QR code can move your passwords and sign-ins to a phone.",
+                "Continue",
+            ),
         };
         let asks_current = self.ask != PasswordAsk::Set;
-        let asks_new = self.ask != PasswordAsk::Remove;
-        let ok_label = if self.busy { "Saving…" } else { action };
+        let asks_new = matches!(self.ask, PasswordAsk::Set | PasswordAsk::Change);
+        let ok_label = match (self.busy, self.ask) {
+            (false, _) => action,
+            (true, PasswordAsk::Phone) => "Checking…",
+            (true, _) => "Saving…",
+        };
         div()
             .id("password-dialog")
             .role(gpui::Role::Dialog)
