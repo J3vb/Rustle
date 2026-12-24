@@ -13,6 +13,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
+import androidx.lifecycle.ViewModelProvider
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
@@ -80,7 +81,12 @@ class MainActivityTest {
         compose.onNodeWithText("Large").assertIsSelected()
         // A new model reads the settings the way the app does when it starts again.
         val again = MainModel(compose.activity.application).app.settings.settings.value
-        assertEquals(TextSize.Large, again.textSize)
+        val phone = compose.activity.application
+        val file = phone.getSharedPreferences("settings", 0)
+        val kept = "kept ${file.all}, the same file ${file === phone.getSharedPreferences("settings", 0)}, " +
+            "in ${phone.dataDir}, of the window ${compose.activity.dataDir}, " +
+            "shown ${ViewModelProvider(compose.activity)[MainModel::class.java].app.settings.settings.value}"
+        assertEquals(kept, TextSize.Large, again.textSize)
         back()
         back()
         title("Inbox").assertIsDisplayed()
