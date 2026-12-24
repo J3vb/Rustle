@@ -200,6 +200,9 @@ class SampleCore(private val now: Long) : MailCore {
         return id
     }
 
+    override suspend fun forgetsFile(draft: Draft) =
+        draft.files.isEmpty() && listOf("attach", "bijlage").any { draft.text.contains(it, ignoreCase = true) }
+
     override suspend fun deleteDraft(id: Long) = mails.update { all -> all.filter { it.row.id != id } }
 
     override suspend fun send(draft: Draft): Long {

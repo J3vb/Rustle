@@ -257,6 +257,50 @@ async fn a_sent_reply_waits_and_can_be_taken_back() {
 }
 
 #[tokio::test]
+async fn bold_words_and_links_are_kept_and_go_out_as_html() {
+    let dir = tempfile::tempdir().unwrap();
+    let mailbox = open(dir.path(), Arc::default());
+    let list = with_mail(&mailbox).await;
+
+    let mut draft = mailbox.answer(list.rows[0].id, Answer::Reply).await.unwrap();
+    draft.text = "Here is the route.".into();
+    let part = |start, end, bold, link| StyledPart { start, end, bold, italic: false, underline: false, link };
+    draft.styled = vec![part(0, 4, true, None), part(8, 17, false, Some("https://example.org/r".into()))];
+    let styled = draft.styled.clone();
+
+    // Saved without going to the server, and read again from the store.
+    let id = mailbox.save_draft(draft.clone()).unwrap();
+    draft.id = Some(id);
+    let sent = mailbox.send_draft(draft).await.unwrap();
+    let mail = mailbox.store.outbox_list().unwrap().remove(0).draft;
+    assert!(mail.body.starts_with("Here is the route <https://example.org/r>."), "{}", mail.body);
+    let html = mail.html.expect("has an HTML version");
+    assert!(html.contains("<b>Here</b> is <a href=\"https://example.org/r\">the route</a>."), "{html}");
+    assert!(html.contains("<blockquote"), "the quoted mail goes along: {html}");
+
+    let back = mailbox.take_back(sent).unwrap().expect("still waiting");
+    assert_eq!((back.text.as_str(), back.styled), ("Here is the route.", styled));
+}
+
+#[tokio::test]
+async fn a_forgotten_file_is_noticed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mailbox = open(dir.path(), Arc::default());
+    let list = with_mail(&mailbox).await;
+    mailbox.store.set_signature(rustle_domain::AccountId(1), "Attached Ltd.").unwrap();
+
+    let mut draft = mailbox.answer(list.rows[0].id, Answer::Reply).await.unwrap();
+    draft.quote = Some(crate::Quote { from: String::new(), text: "> see the attachment".into() });
+    draft.text = format!("Fine by me.{}", draft.text);
+    assert!(draft.text.contains("Attached Ltd."));
+    assert!(!mailbox.forgets_file(draft.clone()).unwrap(), "only the signature and the quote name one");
+    draft.text = format!("Zie bijlage.\n{}", draft.text);
+    assert!(mailbox.forgets_file(draft.clone()).unwrap());
+    draft.files = vec![DraftFile { name: "a.txt".into(), mime: String::new(), size: 1, path: None }];
+    assert!(!mailbox.forgets_file(draft).unwrap());
+}
+
+#[tokio::test]
 async fn a_mail_without_a_good_address_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let mailbox = open(dir.path(), Arc::default());

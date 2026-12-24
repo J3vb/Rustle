@@ -7,6 +7,7 @@ import com.j3vb.rustle.core.DraftFile
 import com.j3vb.rustle.core.FolderRole
 import com.j3vb.rustle.core.MailCore
 import com.j3vb.rustle.core.Person
+import com.j3vb.rustle.core.StyledPart
 import com.j3vb.rustle.sample.SampleCore
 import java.io.File
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -188,6 +189,41 @@ class WriteModelTest {
         assertEquals("Too fast", model.pen.now.draft.text)
         notice.onAction()
         assertEquals("Too late: it was sent already.", model.notices.first().text)
+    }
+
+    @Test
+    fun aForgottenFileIsAskedForOnce() = test { model ->
+        model.write()
+        model.pen.add(Line.To, sofie)
+        model.pen.text("See the attachment.")
+        model.pen.send()
+        assertTrue(model.pen.now.forgotFile)
+        assertFalse(model.pen.now.busy)
+        assertEquals(emptyList<Draft>(), sent)
+        model.pen.back()
+        assertFalse("back closes the question, not the mail", model.pen.now.forgotFile)
+        model.pen.send()
+        model.pen.send(sure = true)
+        assertEquals("See the attachment.", sent.single().text)
+        assertNull(model.writing.value)
+    }
+
+    @Test
+    fun boldAndLinksAreKeptWithTheText() = test { model ->
+        val parts = listOf(StyledPart(0, 4, bold = true), StyledPart(9, 14, link = "https://example.com"))
+        model.write()
+        model.pen.add(Line.To, sofie)
+        model.pen.text("Here the route", parts)
+        advanceTimeBy(2_100)
+        assertEquals(parts, kept.last().styled)
+        model.pen.text("Here the route")
+        assertEquals("only the look changed", false, model.pen.now.saved)
+        model.pen.link()
+        model.pen.back()
+        assertFalse(model.pen.now.linking)
+        model.pen.text("Here the route", parts)
+        model.pen.send()
+        assertEquals(parts, sent.single().styled)
     }
 
     /** Without it the core cannot put the answer under the mail it answers. */

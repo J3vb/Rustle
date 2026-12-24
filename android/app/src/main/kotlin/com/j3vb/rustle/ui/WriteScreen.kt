@@ -54,13 +54,16 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.j3vb.rustle.Editor
 import com.j3vb.rustle.Line
 import com.j3vb.rustle.WriteModel
 import com.j3vb.rustle.Writing
@@ -75,8 +78,54 @@ fun WriteScreen(
     accounts: List<Account>,
     model: WriteModel,
     onAttach: () -> Unit,
-    onFormat: () -> Unit,
+) = Box(Modifier.fillMaxSize()) {
+    var editor by remember { mutableStateOf(Editor(writing.draft.text, writing.draft.styled)) }
+    val body = remember { FocusRequester() }
+    // Always from the newest text: the keyboard can send two changes before the screen is drawn again.
+    val change = { step: (Editor) -> Editor ->
+        editor = step(editor)
+        model.text(editor.text, editor.parts)
+    }
+    // The mail behind a sheet is not there for a screen reader.
+    Box(if (writing.linking || writing.forgotFile) Modifier.clearAndSetSemantics {} else Modifier) {
+        Mail(writing, accounts, model, editor, change, body, onAttach)
+    }
+    if (writing.linking) {
+        val place = remember { editor.linkPlace() }
+        val now = remember { editor.select(place.first, place.last + 1).now.link.orEmpty() }
+        val close = {
+            model.closeSheet()
+            body.requestFocus()
+        }
+        LinkSheet(
+            remember { editor.text.substring(place) }, now.removePrefix("mailto:"),
+            { words, address ->
+                change { it.link(place, words, address) }
+                close()
+            },
+            close,
+        )
+    }
+    if (writing.forgotFile) {
+        val attach = {
+            model.closeSheet()
+            onAttach()
+        }
+        ForgotFileSheet(attach, { model.send(sure = true) }, model::closeSheet)
+    }
+}
+
+@Composable
+private fun Mail(
+    writing: Writing,
+    accounts: List<Account>,
+    model: WriteModel,
+    editor: Editor,
+    onChange: ((Editor) -> Editor) -> Unit,
+    body: FocusRequester,
+    onAttach: () -> Unit,
 ) = Column(Modifier.fillMaxSize().background(Night.ground)) {
+    var format by remember { mutableStateOf(false) }
     val draft = writing.draft
     val account = accounts.find { it.id == draft.account }
     TopBar {
@@ -107,7 +156,7 @@ fun WriteScreen(
     ) {
         Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
             if (writing.allFields) Fields(writing, accounts, model)
-            Body(draft.text, start = draft.to.isNotEmpty(), model::text)
+            Body(editor, body, start = draft.to.isNotEmpty(), onChange)
             draft.quote?.let { Quoted(it.from, it.text) }
         }
         if (draft.files.isNotEmpty()) Attached(draft.files, model::detach)
@@ -118,6 +167,7 @@ fun WriteScreen(
                 color = Night.error,
             )
         }
+        if (format) FormatRow(editor, onChange, model::link)
         Row(
             Modifier
                 .fillMaxWidth()
@@ -127,7 +177,7 @@ fun WriteScreen(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             IconButton(Icons.files, "Add a file", onClick = onAttach)
-            IconButton(Icons.italic, "Bold, lists and links", onClick = onFormat)
+            FormatButton(format) { format = !format }
             Mono(
                 when (writing.saved) {
                     true -> "Draft saved"
@@ -136,7 +186,7 @@ fun WriteScreen(
                 },
                 Modifier.weight(1f).padding(start = 4.dp),
             )
-            SendButton(writing.busy, model::send)
+            SendButton(writing.busy) { model.send() }
         }
     }
 }
@@ -304,20 +354,27 @@ private fun Suggestion(person: Person, onClick: () -> Unit) = Column(
 
 /** [start]: the cursor goes here at once, because it is clear who the mail is for. */
 @Composable
-private fun Body(value: String, start: Boolean, onChange: (String) -> Unit) {
-    var text by remember { mutableStateOf(value) }
-    val here = remember { FocusRequester() }
+private fun Body(editor: Editor, here: FocusRequester, start: Boolean, onChange: ((Editor) -> Editor) -> Unit) {
+    // The word that the keyboard still works on. It is no longer that once something else changed the text.
+    var composing by remember { mutableStateOf<TextFieldValue?>(null) }
+    val same = composing?.run { text == editor.text && selection.min == editor.start && selection.max == editor.end }
+    val value = composing?.takeIf { same == true } ?: TextFieldValue(editor.text, TextRange(editor.start, editor.end))
     if (start) LaunchedEffect(Unit) { here.requestFocus() }
     BasicTextField(
-        text,
-        {
-            text = it
-            onChange(it)
+        value,
+        { new ->
+            composing = new
+            onChange { old ->
+                val typed = if (new.text == old.text) old else old.type(new.text, new.selection.max)
+                // In a list the text can be another one than the keyboard made, with its own cursor.
+                if (typed.text == new.text) typed.select(new.selection.start, new.selection.end) else typed
+            }
         },
         Modifier.fillMaxWidth().focusRequester(here).semantics { contentDescription = "Your mail" },
         textStyle = typed(),
         cursorBrush = SolidColor(Night.accent),
         keyboardOptions = KeyboardOptions(KeyboardCapitalization.Sentences),
+        visualTransformation = Drawn(editor.parts),
         decorationBox = { field ->
             // The room under the text is part of the field, so a tap there starts typing.
             Box(Modifier.fillMaxWidth().heightIn(min = 160.dp).padding(16.dp, 18.dp)) { field() }

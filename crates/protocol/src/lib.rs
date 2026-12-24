@@ -17,6 +17,7 @@ pub mod net;
 pub mod original;
 pub mod people;
 pub mod raster;
+pub mod rich;
 mod rows;
 pub mod safelink;
 pub mod scam;

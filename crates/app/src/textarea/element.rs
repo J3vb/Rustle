@@ -10,8 +10,8 @@ use gpui::{
 };
 
 use super::{TextArea, line_ranges, metrics, spell};
-use crate::rich::Marks;
 use crate::theme::Theme;
+use rustle_protocol::rich::Marks;
 
 pub(super) struct AreaElement {
     pub(super) input: Entity<TextArea>,
