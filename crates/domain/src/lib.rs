@@ -3,8 +3,10 @@
 mod rules;
 pub use rules::{Rule, RuleAction, RuleField, RuleId, actions_for};
 mod folder_label;
+mod image;
 mod scam;
 pub use folder_label::folder_label;
+pub use image::safe_image_mime;
 pub use scam::ScamSign;
 
 use serde::{Deserialize, Serialize};

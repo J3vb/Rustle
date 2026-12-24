@@ -7,6 +7,7 @@
 //! but sent to the app through a channel. So is the link the mouse rests on: the app
 //! answers with the words of a small box that the web view shows under the mouse.
 
+use rustle_domain::safe_image_mime;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -63,28 +64,6 @@ impl Page {
 /// Content-Security-Policy attached to every non-HTML subresource (pictures and placeholders)
 /// so even a direct load of a subresource runs in a sandboxed, script-free context.
 pub const SUBRESOURCE_POLICY: &str = "default-src 'none'; sandbox";
-
-/// Only plain raster image MIME types are ever served by the custom protocol; SVG, HTML,
-/// scripts, and unknown types fall back to the 1x1 transparent placeholder GIF.
-/// Returns a canonical static MIME token so arbitrary header parameters never reach `Content-Type`.
-pub(crate) fn safe_image_mime(mime: &str) -> Option<&'static str> {
-    let essence = mime.split(';').next().unwrap_or("").trim();
-    if essence.eq_ignore_ascii_case("image/png") {
-        Some("image/png")
-    } else if essence.eq_ignore_ascii_case("image/jpeg") {
-        Some("image/jpeg")
-    } else if essence.eq_ignore_ascii_case("image/gif") {
-        Some("image/gif")
-    } else if essence.eq_ignore_ascii_case("image/webp") {
-        Some("image/webp")
-    } else if essence.eq_ignore_ascii_case("image/bmp") {
-        Some("image/bmp")
-    } else if essence.eq_ignore_ascii_case("image/tiff") {
-        Some("image/tiff")
-    } else {
-        None
-    }
-}
 
 /// Extract numeric `v=<load_id>` query parameter from a path-and-query or full URL.
 #[cfg(any(windows, test))]
