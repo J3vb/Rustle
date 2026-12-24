@@ -10,6 +10,7 @@ const RELEASE: &str = include_str!("../../../.github/workflows/release.yml");
 const ANDROID: &str = include_str!("../../../.github/workflows/android.yml");
 #[cfg(target_os = "linux")]
 const REHEARSAL: &str = include_str!("../../../scripts/android-sign-rehearsal.sh");
+const RELEASE_CHECK: &str = include_str!("../../../scripts/android-release-check.sh");
 const CI: &str = include_str!("../../../.github/workflows/ci.yml");
 const LICENSES: [&str; 3] = ["Rustle-LICENSE.txt", "AtkinsonHyperlegible-LICENSE.txt", "OpenDyslexic-LICENSE.txt"];
 
@@ -26,6 +27,13 @@ fn cargo(dir: &Path, args: &str, success: bool) {
     if !success {
         assert!(stderr.contains("--locked"), "{stderr}");
     }
+}
+
+/// A second emulator that adb still saw once stopped the check halfway.
+#[test]
+fn the_release_check_talks_to_its_own_emulator() {
+    assert!(RELEASE_CHECK.contains("export ANDROID_SERIAL=\"emulator-$port\""));
+    assert!(RELEASE_CHECK.contains("-port \"$port\""));
 }
 
 #[test]
