@@ -7,8 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use rustle_accounts::{
     BrowserAuthorizer, OAuthSource, SecretStore, StoredCredentials, preset, presets::guess_provider,
 };
-use rustle_domain::{AccountId, AuthKind, FolderId, FolderRole, MessageId, Provider, Secret};
-use rustle_engine::setup::SetupAttempt;
+use rustle_domain::{AccountId, FolderId, FolderRole, MessageId, Provider};
 use rustle_engine::{
     Command, Engine, EngineConfig, EngineHandle, Event, FlagChange, ImapBackend, Kept, MailBackend, SyncOptions,
     WatchOptions,
@@ -16,13 +15,13 @@ use rustle_engine::{
 use rustle_storage::paths::AppPaths;
 use rustle_storage::{ListOrder, QuickFilter, Store, Vault};
 use rustle_telemetry::{Telemetry, TelemetryOptions};
-use tracing::{info, instrument, warn};
+use tracing::{info, warn};
 
 use crate::CoreError;
 use crate::events::{CoreListener, Events, SYNC_EVERY};
 use crate::reading::Opened;
 use crate::secrets::{Keystore, PhoneSecrets};
-use crate::types::{AccountInfo, Filter, FolderInfo, MailList, MailRow, NewAccount, Servers, SyncStatus};
+use crate::types::{AccountInfo, Filter, FolderInfo, MailList, MailRow, Servers, SyncStatus};
 
 /// How many of the newest messages of a folder the first sync fetches.
 const FIRST_SYNC_WINDOW: usize = 500;
@@ -156,61 +155,6 @@ impl Mailbox {
         let config = preset(provider, address, "");
         Some(Servers { imap: config.imap.into(), smtp: config.smtp.into() })
     }
-
-    /// Check the login, save the account and start its first sync. Returns its id.
-    #[instrument(skip_all)]
-    pub async fn add_account(&self, account: NewAccount) -> Result<i64, CoreError> {
-        let email = account.email.trim().to_string();
-        let provider = guess_provider(&email);
-        if provider == Provider::Custom && (account.imap.is_none() || account.smtp.is_none()) {
-            return Err(CoreError::new("Enter the incoming and outgoing server for this address."));
-        }
-        let mut config = preset(provider, &email, account.name.trim());
-        // A password was typed: for Gmail that is an app password.
-        config.auth = AuthKind::Password;
-        if let Some(imap) = account.imap {
-            config.imap = imap.into();
-        }
-        if let Some(smtp) = account.smtp {
-            config.smtp = smtp.into();
-        }
-        let attempt = SetupAttempt::default();
-        let watched = attempt.clone();
-        let answer = self.events.wait_for_setup(attempt.clone());
-        let command = Command::AddAccount { config, password: Some(Secret::new(account.password)) };
-        let taken = self.with_engine(|engine| engine.offer_with_attempt(command, Some(attempt)))?;
-        if !taken {
-            return Err(closed());
-        }
-        // Kotlin gives up on the call (the back button): the sign-in stops too.
-        let cancel = CancelOnDrop(Some(watched));
-        let id = answer.await.map_err(|_| closed())?.map_err(CoreError::new)?;
-        cancel.done();
-        info!(account = %id, "account added");
-        Ok(id.0)
-    }
-
-    pub fn remove_account(&self, account: i64) -> Result<(), CoreError> {
-        self.send(Command::RemoveAccount(AccountId(account)))
-    }
-}
-
-struct CancelOnDrop(Option<SetupAttempt>);
-
-impl CancelOnDrop {
-    fn done(mut self) {
-        self.0 = None;
-    }
-}
-
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        if let Some(attempt) = self.0.take() {
-            // Too late when the account is being saved already; it then stays.
-            let stopped = attempt.cancel();
-            info!(stopped, "sign-in given up");
-        }
-    }
 }
 
 pub(crate) fn closed() -> CoreError {
@@ -281,7 +225,7 @@ impl Mailbox {
         Ok(mailbox)
     }
 
-    fn with_engine<T>(&self, use_it: impl FnOnce(&EngineHandle) -> T) -> Result<T, CoreError> {
+    pub(crate) fn with_engine<T>(&self, use_it: impl FnOnce(&EngineHandle) -> T) -> Result<T, CoreError> {
         self.engine.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(use_it).ok_or_else(closed)
     }
 

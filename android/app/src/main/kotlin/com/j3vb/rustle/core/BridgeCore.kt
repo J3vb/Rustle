@@ -33,6 +33,7 @@ import uniffi.rustle_mobile.OpenMail as RustOpenMail
 import uniffi.rustle_mobile.Person as RustPerson
 import uniffi.rustle_mobile.Quote as RustQuote
 import uniffi.rustle_mobile.Server as RustServer
+import uniffi.rustle_mobile.Servers as RustServers
 import uniffi.rustle_mobile.SyncStatus as RustStatus
 import uniffi.rustle_mobile.Tag as RustTag
 
@@ -107,14 +108,14 @@ class BridgeCore(
     }
 
     override val accounts: Flow<List<Account>> = watch {
-        accounts().mapIndexed { position, account ->
+        accounts().map { account ->
             Account(
                 account.id,
                 account.name,
                 account.email,
-                // The colour of the computer, or one by place for an account that was typed here.
+                // The chosen colour, or one by number, so it stays the same when another account goes.
                 AccountColour.entries.find { it.name == account.colour }
-                    ?: AccountColour.entries[position % AccountColour.entries.size],
+                    ?: AccountColour.entries[(account.id - 1).mod(AccountColour.entries.size)],
                 folders(account.id).map {
                     Folder(
                         it.id,
@@ -126,6 +127,8 @@ class BridgeCore(
                         it.selectable,
                     )
                 },
+                account.password,
+                account.servers?.toScreen(),
             )
         }
     }.catch { if (it !is CoreException) throw it }
@@ -215,11 +218,7 @@ class BridgeCore(
     override suspend fun people(part: String): List<Person> = ask { people(part).map { it.toScreen() } }
 
     override suspend fun findServers(address: String): Servers? = ask {
-        findServers(address)?.let {
-            val incoming = it.imap
-            val outgoing = it.smtp
-            Servers(incoming.toScreen(), outgoing.toScreen())
-        }
+        findServers(address)?.toScreen()
     }
 
     override suspend fun addAccount(account: NewAccount) {
@@ -234,6 +233,26 @@ class BridgeCore(
                 ),
             )
         }
+        changed()
+    }
+
+    override suspend fun setName(account: Long, name: String) {
+        ask { setAccountName(account, name) }
+        changed()
+    }
+
+    override suspend fun setColour(account: Long, colour: AccountColour) {
+        ask { setAccountColour(account, colour.name) }
+        changed()
+    }
+
+    override suspend fun signIn(account: Long, password: String, servers: Servers?) {
+        ask { signIn(account, password, servers?.let { RustServers(it.incoming.toRust(), it.outgoing.toRust()) }) }
+        changed()
+    }
+
+    override suspend fun removeAccount(account: Long) {
+        ask { removeAccount(account) }
         changed()
     }
 
@@ -321,6 +340,8 @@ private fun Draft.toRust() = RustDraft(
     files = files.map { RustDraftFile(it.name, it.mime, it.size.toULong(), it.path) },
     origin = origin,
 )
+
+private fun RustServers.toScreen() = Servers(imap.toScreen(), smtp.toScreen())
 
 private fun RustServer.toScreen() =
     Server(host, port.toInt(), if (security == ServerSecurity.TLS) Security.Tls else Security.StartTls)

@@ -340,6 +340,57 @@ async fn mail_that_cannot_go_out_is_a_draft_again() {
     assert!(drafts[0].content.server_token.is_some(), "its copy goes to the Drafts folder");
 }
 
+#[tokio::test]
+async fn an_account_gets_another_name_colour_and_servers() {
+    let dir = tempfile::tempdir().unwrap();
+    let phone = Arc::new(Phone::default());
+    let mailbox = open(dir.path(), phone.clone());
+    let id = mailbox.add_account(new_account()).await.unwrap();
+    let now = || mailbox.accounts().unwrap().remove(0);
+    assert!(now().password && now().servers.is_some_and(|s| s.imap.host == "demo.invalid"));
+
+    mailbox.set_account_name(id, "Alex".into()).unwrap();
+    mailbox.set_account_colour(id, "Teal".into()).unwrap();
+    assert_eq!((now().name.as_str(), now().colour.as_deref()), ("Alex", Some("Teal")));
+
+    assert!(mailbox.sign_in(id, String::new(), None).await.is_err(), "no password, no sign-in");
+    let new = Server { host: "new.invalid".into(), port: 993, security: ServerSecurity::Tls };
+    let servers = Servers { imap: new.clone(), smtp: new };
+    // Made while the test runs, so nothing that looks like a password is in the code.
+    let password = Instant::now().elapsed().as_nanos().to_string() + &std::process::id().to_string();
+    mailbox.sign_in(id, password.clone(), Some(servers)).await.unwrap();
+    assert_eq!(now().servers.unwrap().imap.host, "new.invalid");
+    assert!(phone.kept.lock().unwrap().values().any(|v| v.contains(&password)));
+}
+
+#[tokio::test]
+async fn the_servers_of_a_known_provider_stay() {
+    let dir = tempfile::tempdir().unwrap();
+    let mailbox = open(dir.path(), Arc::default());
+    let account = NewAccount { email: "demo@telenet.be".into(), imap: None, smtp: None, ..new_account() };
+    mailbox.add_account(account).await.unwrap();
+    let account = mailbox.accounts().unwrap().remove(0);
+    assert!(account.password && account.servers.is_none());
+}
+
+#[tokio::test]
+async fn a_removed_account_leaves_nothing_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let phone = Arc::new(Phone::default());
+    let mailbox = open(dir.path(), phone.clone());
+    with_mail(&mailbox).await;
+    let id = mailbox.accounts().unwrap()[0].id;
+    let secrets = || phone.kept.lock().unwrap().keys().filter(|k| k.starts_with("account-")).count();
+    assert_eq!(secrets(), 1);
+
+    mailbox.remove_account(id).await.unwrap();
+    assert!(mailbox.accounts().unwrap().is_empty());
+    assert!(mailbox.mails(None, Filter::All, 50).unwrap().rows.is_empty());
+    assert!(!mailbox.status().running);
+    assert_eq!(secrets(), 0);
+    assert!(mailbox.remove_account(id).await.is_err(), "it is gone already");
+}
+
 mod from_the_computer {
     use std::net::Ipv4Addr;
 

@@ -68,6 +68,7 @@ fun RustleScreens(
     val search by model.search.collectAsState()
     val settings by model.settings.settings.collectAsState()
     val settingsPage by model.settings.page.collectAsState()
+    val editing by model.editing.collectAsState()
     val sync by model.sync.collectAsState()
     val reading by model.reading.collectAsState()
     // Looked at again with each check for mail, so "today" is right after midnight too.
@@ -153,12 +154,25 @@ fun RustleScreens(
             val find = search
             val write = pen
             val page = settingsPage
+            val edit = editing
             when {
                 add != null -> AddAccountScreens(model, add, camera, back)
+                edit != null -> key(edit) {
+                    val form by edit.form.collectAsState()
+                    // Until it is gone, the account as it was last seen.
+                    val account = accounts.orEmpty().find { it.id == edit.account.id } ?: edit.account
+                    if (form.servers == null) {
+                        AccountScreen(account, form, edit)
+                    } else {
+                        AccountServersScreen(form, edit)
+                    }
+                    back(true, edit::back)
+                }
                 page != null -> {
                     // A new page starts at its top.
                     key(page) {
-                        SettingsScreen(page, settings, accounts.orEmpty(), about, model.settings, model::addAccount)
+                        val list = AccountListActions(model::editAccount, model::addAccount)
+                        SettingsScreen(page, settings, accounts.orEmpty(), about, model.settings, list)
                     }
                     back(true, model.settings::back)
                 }

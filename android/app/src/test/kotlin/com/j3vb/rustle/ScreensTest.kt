@@ -387,4 +387,52 @@ class ScreensTest {
         assertEquals(listOf("save", "open"), asked.map { it.substringBefore(' ') })
         assertEquals(listOf("bracket.stl", "lake.jpg"), asked.map { it.substringAfterLast(' ') })
     }
+
+    private fun openAccount(name: String) {
+        show()
+        compose.onNodeWithContentDescription("Folders").performClick()
+        compose.onNodeWithText("Settings").performClick()
+        compose.onNodeWithText("Accounts").performClick()
+        compose.onNodeWithText(name).assertHeightIsAtLeast(48.dp).performClick()
+    }
+
+    @Test
+    fun changingAnAccount() {
+        openAccount("Work")
+        compose.onNodeWithContentDescription("Teal").assertIsSelected().assertHeightIsAtLeast(48.dp)
+        picture("account")
+        compose.onNodeWithContentDescription("Sky").performClick()
+        compose.onNodeWithContentDescription("Sky").assertIsSelected()
+        compose.onNodeWithContentDescription("New password").performTextInput("wrong")
+        compose.onNodeWithText("Sign in").performClick()
+        compose.onNodeWithText("The server does not accept this address and password.").assertIsDisplayed()
+        picture("account-refused")
+        compose.onNodeWithText("Mail servers").performClick()
+        compose.onNodeWithText("imap.work.example").assertIsDisplayed()
+        compose.onNodeWithText("Check and save").assertHeightIsAtLeast(48.dp)
+        picture("account-servers")
+    }
+
+    @Test
+    fun removingAnAccountAsksFirst() {
+        openAccount("Work")
+        compose.onNodeWithText("Remove account").performClick()
+        compose.onNodeWithText("Remove Work?").assertIsDisplayed()
+        compose.onAllNodesWithContentDescription("New password").assertCountEquals(0)
+        picture("account-remove")
+        compose.onNodeWithText("Keep account").performClick()
+        compose.onNodeWithText("Remove account").performClick()
+        compose.onNodeWithText("Remove from this phone").performClick()
+        compose.onNodeWithText("Work is removed from this phone.").assertIsDisplayed()
+        compose.onNodeWithText("Home").assertIsDisplayed()
+        compose.onAllNodesWithText("alex@work.example").assertCountEquals(0)
+    }
+
+    @Test
+    fun anAccountFromTheBrowserHasNoPassword() {
+        openAccount("Club")
+        compose.onAllNodesWithContentDescription("New password").assertCountEquals(0)
+        compose.onAllNodesWithText("Mail servers").assertCountEquals(0)
+        picture("account-browser")
+    }
 }

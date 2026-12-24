@@ -2,6 +2,7 @@
 //! [`Mailbox`]; it reads the store, sends commands to the engine and tells the app when
 //! something changed. UniFFI writes the Kotlin side from what is exported here.
 
+mod accounts;
 #[cfg(target_os = "android")]
 mod android;
 mod events;

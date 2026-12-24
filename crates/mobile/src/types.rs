@@ -1,6 +1,6 @@
 //! The plain records that cross to Kotlin.
 
-use rustle_domain::{Account, Address, Folder, FolderRole, MessageSummary, Security, ServerConfig};
+use rustle_domain::{Account, Address, AuthKind, Folder, FolderRole, MessageSummary, Provider, Security, ServerConfig};
 
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct AccountInfo {
@@ -9,11 +9,26 @@ pub struct AccountInfo {
     pub email: String,
     /// The name of its colour on the computer, when it came from there.
     pub colour: Option<String>,
+    /// Signs in with a password, not in the browser.
+    pub password: bool,
+    /// Only for an account whose servers can be changed.
+    pub servers: Option<Servers>,
 }
 
 impl From<&Account> for AccountInfo {
     fn from(a: &Account) -> Self {
-        Self { id: a.id.0, name: a.config.display_name.clone(), email: a.config.email.clone(), colour: None }
+        let config = &a.config;
+        let password = config.auth == AuthKind::Password;
+        let own_servers = password && config.provider == Provider::Custom;
+        Self {
+            id: a.id.0,
+            name: config.display_name.clone(),
+            email: config.email.clone(),
+            colour: None,
+            password,
+            servers: own_servers
+                .then(|| Servers { imap: config.imap.clone().into(), smtp: config.smtp.clone().into() }),
+        }
     }
 }
 
