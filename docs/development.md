@@ -58,6 +58,8 @@ The screens (`ui/`) know the mail engine only as the Kotlin interface `core/Mail
 
 The workflow `.github/workflows/android.yml` does the same for a PR that touches the app. Its run page has two downloads: `android-screens` (the pictures) and `rustle-android-debug` (an APK to try). Each run signs the debug APK with another key, so remove the old "Rustle debug" from the phone before installing a newer one.
 
+The release build is shrunk, which can remove code that is only looked up by name. So the workflow also starts the signed release build on an emulator and waits for the empty Inbox (`scripts/android-release-check.sh`). If that fails, a rule is missing in `android/app/proguard-rules.pro`.
+
 Library versions live once, in `android/gradle/libs.versions.toml`. To raise Gradle itself, run `./gradlew wrapper --gradle-version <version> --gradle-distribution-sha256-sum <checksum>` twice, with the checksum from [gradle.org](https://gradle.org/release-checksums/), and put the new wrapper checksum in `crates/repo-rules/tests/release.rs`.
 
 ### Dependencies
