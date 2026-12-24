@@ -177,6 +177,6 @@ mod tests {
     fn debug_shows_no_secret() {
         let client = MovedClient { client_id: "id".into(), client_secret: Some(Secret::new("client-hush")) };
         let text = format!("{client:?} {:?}", MovedSecret::Password(Secret::new("mail-hush")));
-        assert!(!text.contains("hush"), "{text}");
+        assert!(!text.contains("hush"), "the debug text shows a secret");
     }
 }

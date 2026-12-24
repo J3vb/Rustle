@@ -87,7 +87,7 @@ fn from_settings_to_confirm(cx: &mut TestAppContext) {
         [Command::ConfirmPhone { request: 1, pick }] => {
             assert_eq!(**pick, PhonePick { accounts: vec![(accounts[1], colour)], secrets: true, clients });
         }
-        other => panic!("{other:?}"),
+        other => panic!("{} commands", other.len()),
     }
     click(&mut phone, "phone-confirm");
     assert!(phone_commands(&rec).is_empty(), "one Confirm is enough");
@@ -114,7 +114,7 @@ fn passwords_and_accounts_can_stay_here(cx: &mut TestAppContext) {
     click(&mut phone, "phone-confirm");
     match &phone_commands(&rec)[..] {
         [Command::ConfirmPhone { pick, .. }] => assert!(!pick.secrets && pick.accounts.len() == 1),
-        other => panic!("{other:?}"),
+        other => panic!("{} commands", other.len()),
     }
 }
 
@@ -125,7 +125,7 @@ fn closing_the_window_stops_the_code(cx: &mut TestAppContext) {
         show(&view, cx);
         let request = match phone_commands(&rec)[..] {
             [Command::ShowPhoneCode { request }] => request,
-            ref other => panic!("{other:?}"),
+            ref other => panic!("{} commands", other.len()),
         };
         let mut phone = phone_window(&view, cx).unwrap();
         say(&rec, request, scan(), cx);

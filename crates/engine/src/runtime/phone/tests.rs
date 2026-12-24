@@ -165,6 +165,6 @@ fn logs_and_debug_text_hold_no_secret() {
     let pick = w.pick(&[w.own], true);
     let command = crate::Command::ConfirmPhone { request: 7, pick: Box::new(pick) };
     for text in [command.summary(), format!("{command:?}")] {
-        assert!(!text.contains("hush"), "{text}");
+        assert!(!text.contains("hush"), "the log or debug text shows a secret");
     }
 }
