@@ -93,7 +93,7 @@ fun WriteScreen(
     if (writing.linking) {
         val place = remember { editor.linkPlace() }
         val now = remember { editor.select(place.first, place.last + 1).now.link.orEmpty() }
-        val close = {
+        val close: () -> Unit = {
             model.closeSheet()
             body.requestFocus()
         }
