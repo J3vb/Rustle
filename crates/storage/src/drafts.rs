@@ -6,6 +6,7 @@ use tracing::debug;
 
 use crate::{Result, Store, StoreError};
 
+mod parts;
 mod recovery;
 
 fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, i64, i64, String)> {

@@ -10,6 +10,7 @@ mod organise;
 mod reading;
 mod secrets;
 mod types;
+mod writing;
 
 #[cfg(test)]
 mod tests;
@@ -21,6 +22,8 @@ pub use types::{
     AccountInfo, FileInfo, Filter, FolderInfo, MailList, MailRow, NewAccount, NewMailInfo, OpenMail, Person, Picture,
     SearchPlace, Server, ServerSecurity, Servers, SyncStatus, Tag,
 };
+
+pub use writing::{Answer, Draft, DraftFile, Quote};
 
 uniffi::setup_scaffolding!();
 
