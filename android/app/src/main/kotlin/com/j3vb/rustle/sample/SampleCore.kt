@@ -254,6 +254,7 @@ class SampleCore(private val now: Long) : MailCore {
 
     override suspend fun addSignedIn(with: SignInProvider, address: String, name: String) {
         if (with !in signInIds) throw CoreException("$with sign-in needs your own app registration first.")
+        if (address == "wrong@example.com") throw CoreException("$with did not let this address sign in.")
         addAccount(NewAccount(address, "", name, sampleServers))
     }
 

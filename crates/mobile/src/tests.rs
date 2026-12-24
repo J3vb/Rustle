@@ -516,3 +516,32 @@ async fn mail_is_there_before_it_is_opened() {
     let newest = mailbox.mails(None, Filter::All, 1).unwrap().rows[0].id;
     assert!(mailbox.store.has_body(rustle_domain::MessageId(newest)).unwrap());
 }
+
+#[tokio::test]
+async fn giving_up_the_browser_sign_in_lets_the_next_one_start_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let screen = Arc::<Screen>::default();
+    let paths = AppPaths::in_dir(dir.path().to_path_buf());
+    let server = Arc::new(FakeBackend::with_demo_data());
+    let mailbox = Mailbox::open_with(&paths, Arc::<Phone>::default(), screen.clone(), server).unwrap();
+    mailbox.save_sign_in_ids(SignInProvider::Microsoft, "made-up-id".into(), None).unwrap();
+    let port = |nth: usize| {
+        let page = url::Url::parse(&screen.pages.lock().unwrap()[nth]).unwrap();
+        let back = page.query_pairs().find(|(k, _)| k == "redirect_uri").unwrap().1.into_owned();
+        url::Url::parse(&back).unwrap().port().unwrap()
+    };
+
+    for nth in 0..2 {
+        let attempt = mailbox.add_signed_in(SignInProvider::Microsoft, "me@outlook.com".into(), String::new());
+        let mut attempt = std::pin::pin!(attempt);
+        while screen.pages.lock().unwrap().len() <= nth {
+            let waited = tokio::time::timeout(std::time::Duration::from_millis(20), attempt.as_mut()).await;
+            assert!(waited.is_err(), "still waiting for the browser");
+        }
+        // Leaving the block drops the call, as a cancelled coroutine does.
+    }
+    for nth in 0..2 {
+        let gone = port(nth);
+        eventually("the old listener closed", || std::net::TcpStream::connect(("127.0.0.1", gone)).is_err());
+    }
+}
