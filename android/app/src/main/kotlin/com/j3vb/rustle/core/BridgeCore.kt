@@ -87,14 +87,34 @@ class BridgeCore(
     private fun <T> watch(question: MailboxInterface.() -> T): Flow<T> =
         version.map { ask { question() } }.flowOn(io)
 
+    override suspend fun scanComputer(qr: String): ComputerLink {
+        val link = ask { scanComputer(qr) }
+        return object : ComputerLink {
+            override val code = link.code()
+
+            override suspend fun receive(): Moved {
+                val moved = try {
+                    withContext(io) { link.receive() }
+                } catch (e: RustException) {
+                    throw CoreException(reason(e))
+                }
+                changed()
+                return Moved(moved.added.toInt(), moved.missed)
+            }
+
+            override fun close() = link.cancel()
+        }
+    }
+
     override val accounts: Flow<List<Account>> = watch {
         accounts().mapIndexed { position, account ->
             Account(
                 account.id,
                 account.name,
                 account.email,
-                // Until the desktop's colours come over with the QR code.
-                AccountColour.entries[position % AccountColour.entries.size],
+                // The colour of the computer, or one by place for an account that was typed here.
+                AccountColour.entries.find { it.name == account.colour }
+                    ?: AccountColour.entries[position % AccountColour.entries.size],
                 folders(account.id).map {
                     Folder(
                         it.id,

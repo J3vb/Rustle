@@ -58,6 +58,8 @@ The screens (`ui/`) know the mail engine only as the Kotlin interface `core/Mail
 
 The fingerprint lock (off by default) hides the screens; it does not encrypt anything itself. `LockModel.kt` decides when Rustle is locked, `PhoneLock.kt` lets the phone ask for the fingerprint, face or PIN.
 
+Getting the accounts from the computer: `FromComputer.kt` holds the steps, `CodeCamera.kt` asks for the camera and shows it, and `QrReader.kt` finds the code in its pictures on the phone itself. The text of the code holds a key, so it is never logged or shown.
+
 The workflow `.github/workflows/android.yml` does the same for a PR that touches the app. Its run page has two downloads: `android-screens` (the pictures) and `rustle-android-debug` (an APK to try). Each run signs the debug APK with another key, so remove the old "Rustle debug" from the phone before installing a newer one.
 
 The release build is shrunk, which can remove code that is only looked up by name. So the workflow also starts the signed release build on an emulator and waits until it asks for the first account, which it only does after the Rust core opened its store (`scripts/android-release-check.sh`). If that fails, a rule is missing in `android/app/proguard-rules.pro`.

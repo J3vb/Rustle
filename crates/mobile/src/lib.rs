@@ -7,6 +7,7 @@ mod android;
 mod events;
 mod mailbox;
 mod organise;
+mod phone;
 mod reading;
 mod secrets;
 mod types;
@@ -17,6 +18,7 @@ mod tests;
 
 pub use events::CoreListener;
 pub use mailbox::Mailbox;
+pub use phone::{ComputerLink, Moved};
 pub use secrets::PhoneSecrets;
 pub use types::{
     AccountInfo, FileInfo, Filter, FolderInfo, MailList, MailRow, NewAccount, NewMailInfo, OpenMail, Person, Picture,

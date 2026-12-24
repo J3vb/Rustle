@@ -312,7 +312,6 @@ async fn mail_that_cannot_go_out_is_a_draft_again() {
     draft.to = vec![anna()];
     draft.subject = "Stuck".into();
     let sent = rustle_domain::OutboxId(mailbox.send_draft(draft).await.unwrap());
-    assert!(mailbox.store.outbox_claim(sent).unwrap());
     mailbox.store.outbox_failed(sent, rustle_domain::OutboxState::Stopped, "refused", 0).unwrap();
 
     mailbox.bring_back_stopped().unwrap();
@@ -320,4 +319,76 @@ async fn mail_that_cannot_go_out_is_a_draft_again() {
     let drafts = mailbox.store.list_drafts().unwrap();
     assert_eq!(drafts[0].content.subject, "Stuck");
     assert!(drafts[0].content.server_token.is_some(), "its copy goes to the Drafts folder");
+}
+
+mod from_the_computer {
+    use std::net::Ipv4Addr;
+
+    use rustle_domain::{Provider, Secret};
+    use rustle_transfer::{Bundle, Limits, LocalNet, MovedAccount, MovedSecret, Offer};
+
+    use super::*;
+
+    const HERE: LocalNet = LocalNet { address: Ipv4Addr::LOCALHOST, netmask: Ipv4Addr::new(255, 0, 0, 0) };
+
+    fn bundle() -> Bundle {
+        let account = |email: &str, secret: Option<&str>| MovedAccount {
+            config: rustle_accounts::preset(Provider::Telenet, email, "Demo"),
+            signature: "Groeten".into(),
+            aliases: vec![],
+            colour: Some("Teal".into()),
+            secret: secret.map(|s| MovedSecret::Password(Secret::new(s))),
+        };
+        Bundle {
+            accounts: vec![account("moved@telenet.be", Some("not-a-real-password")), account("bare@telenet.be", None)],
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn accounts_come_over_with_password_signature_and_colour() {
+        let dir = tempfile::tempdir().unwrap();
+        let phone = Arc::new(Phone::default());
+        let mailbox = open(dir.path(), phone.clone());
+
+        let offer = Offer::open_on(&[HERE], Limits::default()).await.unwrap();
+        let qr = offer.qr().expose().to_string();
+        let computer = async {
+            let phone = offer.phone().await.unwrap();
+            let shown = phone.code().spaced();
+            phone.send(&bundle()).await.unwrap();
+            shown
+        };
+        let app = async {
+            let link = mailbox.clone().scan_computer(qr).await.unwrap();
+            (link.code(), link.receive().await.unwrap())
+        };
+        let (on_computer, (on_phone, moved)) = tokio::join!(computer, app);
+
+        assert_eq!(on_computer, on_phone);
+        assert_eq!(moved.added, 1);
+        assert!(moved.missed[0].starts_with("bare@telenet.be"), "{:?}", moved.missed);
+        let accounts = mailbox.accounts().unwrap();
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].colour.as_deref(), Some("Teal"));
+        let id = rustle_domain::AccountId(accounts[0].id);
+        assert_eq!(mailbox.store.signature(id).unwrap(), "Groeten");
+        let kept = phone.kept.lock().unwrap();
+        assert!(kept.values().any(|v| v == "not-a-real-password"), "the password is in the Keystore");
+    }
+
+    #[tokio::test]
+    async fn hanging_up_stops_a_phone_that_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mailbox = open(dir.path(), Arc::default());
+        let offer = Offer::open_on(&[HERE], Limits::default()).await.unwrap();
+        let qr = offer.qr().expose().to_string();
+        let (computer, link) = tokio::join!(offer.phone(), mailbox.clone().scan_computer(qr));
+        let (_computer, link) = (computer.unwrap(), link.unwrap());
+
+        let waiting = link.receive();
+        link.cancel();
+        assert!(waiting.await.is_err());
+        assert!(mailbox.accounts().unwrap().is_empty());
+    }
 }

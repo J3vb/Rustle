@@ -3,6 +3,7 @@ package com.j3vb.rustle
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
@@ -32,6 +33,9 @@ import androidx.compose.ui.unit.dp
 import com.github.takahirom.roborazzi.captureRoboImage
 import com.j3vb.rustle.sample.SampleCore
 import com.j3vb.rustle.ui.AboutApp
+import com.j3vb.rustle.ui.Camera
+import com.j3vb.rustle.ui.CameraOff
+import com.j3vb.rustle.ui.CodeFrame
 import com.j3vb.rustle.ui.LockScreen
 import com.j3vb.rustle.ui.NightTheme
 import com.j3vb.rustle.ui.Now
@@ -59,6 +63,9 @@ class ScreensTest {
     private val zone = ZoneId.of("Europe/Brussels")
     private val now = Now(ZonedDateTime.of(2026, 12, 18, 21, 42, 0, 0, zone).toEpochSecond(), zone)
 
+    /** What the camera calls with the text of a code. */
+    private var seen: (String) -> Unit = {}
+
     private fun show(letters: Float = 1f) {
         val model = AppModel(SampleCore(now.seconds), CoroutineScope(Dispatchers.Unconfined))
         compose.setContent {
@@ -67,7 +74,11 @@ class ScreensTest {
                 NightTheme(FONTS) {
                     // A web view draws nothing in these tests, so the page is only named.
                     val about = AboutApp("0.4.0") {}
-                    RustleScreens(model, { now }, about, onAttach = {}, back = { _, _ -> }) { mail, modifier ->
+                    val camera: Camera = { onRead, modifier ->
+                        seen = onRead
+                        Box(modifier, contentAlignment = Alignment.Center) { CodeFrame() }
+                    }
+                    RustleScreens(model, { now }, about, onAttach = {}, camera, back = { _, _ -> }) { mail, modifier ->
                         Box(modifier) {
                             Words("Page of ${mail.row.from}", Modifier.padding(20.dp), color = Color.Black)
                         }
@@ -305,5 +316,49 @@ class ScreensTest {
         compose.onNodeWithText("Lock with your fingerprint").assertIsOn()
         compose.onNodeWithText("After 1 minute").assertIsSelected()
         picture("settings-lock")
+    }
+
+    private fun scan() {
+        show()
+        compose.onNodeWithContentDescription("Folders").performClick()
+        compose.onNodeWithText("Add account").performClick()
+        compose.onNodeWithText("From Rustle on your computer").performClick()
+    }
+
+    @Test
+    fun scanningTheCodeOfTheComputer() {
+        scan()
+        compose.onNodeWithText("The phone and computer must be on the same Wi-Fi.").assertIsDisplayed()
+        picture("scan")
+        compose.runOnIdle { seen("a code") }
+        compose.onNodeWithText("123 456").assertIsDisplayed()
+        compose.onNodeWithContentDescription("1 2 3 4 5 6").assertIsDisplayed()
+        picture("scan-digits")
+        compose.waitUntil(10_000) { compose.onAllNodesWithText("Go to your mail").fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithText("2 accounts came over").assertIsDisplayed()
+        picture("scan-done")
+        compose.onNodeWithText("Go to your mail").performClick()
+        compose.onNodeWithText("All inboxes · 2 unread").assertIsDisplayed()
+    }
+
+    @Test
+    fun aCodeThatIsNotFromRustleSaysSo() {
+        scan()
+        compose.runOnIdle { seen("wrong") }
+        compose.onNodeWithText("That is not the code Rustle shows.").assertIsDisplayed()
+        picture("scan-failed")
+        compose.onNodeWithText("Scan again").performClick()
+        compose.onNodeWithText("Add an account by hand instead").performClick()
+        compose.onNodeWithText("Other mail").assertIsDisplayed()
+    }
+
+    @Test
+    fun withoutTheCameraThereIsAButtonToAllowIt() {
+        var pressed = 0
+        compose.setContent {
+            NightTheme(FONTS) { CameraOff("Rustle needs the camera.", "Allow the camera", Modifier) { pressed++ } }
+        }
+        compose.onNodeWithText("Allow the camera").assertHeightIsAtLeast(48.dp).performClick()
+        assertEquals(1, pressed)
     }
 }

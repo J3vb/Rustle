@@ -3,6 +3,7 @@ package com.j3vb.rustle.sample
 
 import com.j3vb.rustle.core.Account
 import com.j3vb.rustle.core.AccountColour
+import com.j3vb.rustle.core.ComputerLink
 import com.j3vb.rustle.core.Answer
 import com.j3vb.rustle.core.CoreException
 import com.j3vb.rustle.core.Draft
@@ -14,6 +15,7 @@ import com.j3vb.rustle.core.MailFile
 import com.j3vb.rustle.core.MailFilter
 import com.j3vb.rustle.core.MailList
 import com.j3vb.rustle.core.MailRow
+import com.j3vb.rustle.core.Moved
 import com.j3vb.rustle.core.NewAccount
 import com.j3vb.rustle.core.OpenMail
 import com.j3vb.rustle.core.Person
@@ -26,6 +28,7 @@ import com.j3vb.rustle.core.SyncStatus
 import com.j3vb.rustle.core.Tag
 import com.j3vb.rustle.core.Where
 import java.util.Base64
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
@@ -210,6 +213,21 @@ class SampleCore(private val now: Long) : MailCore {
         return Servers(Server("imap.$domain", 993, Security.Tls), Server("smtp.$domain", 465, Security.Tls))
     }
 
+    /** The text "wrong" shows how a code that is not Rustle's looks. */
+    override suspend fun scanComputer(qr: String): ComputerLink {
+        if (qr == "wrong") throw CoreException("That is not the code Rustle shows.")
+        return object : ComputerLink {
+            override val code = "123 456"
+
+            override suspend fun receive(): Moved {
+                delay(CONFIRMING)
+                return Moved(2, emptyList())
+            }
+
+            override fun close() = Unit
+        }
+    }
+
     /** The password "wrong" shows how a refused login looks. */
     override suspend fun addAccount(account: NewAccount) {
         if (account.password == "wrong") throw CoreException("The server does not accept this address and password.")
@@ -338,3 +356,6 @@ private val SAMPLES = listOf(
 
 /** A plain orange square, stretched by the page. */
 private val PARCEL_PNG: ByteArray = Base64.getDecoder().decode("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGN4MdEfiBggFAA0UgchWJewIwAAAABJRU5ErkJggg==")
+
+/** Somebody has to walk to the computer first. */
+private const val CONFIRMING = 3_000L
