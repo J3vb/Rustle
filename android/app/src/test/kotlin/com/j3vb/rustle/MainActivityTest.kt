@@ -3,18 +3,25 @@ package com.j3vb.rustle
 import android.content.Intent
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.printToString
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.ViewModelProvider
 import com.j3vb.rustle.sample.SampleCore
 import org.junit.Assert.assertEquals
+import org.junit.Assert.fail
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.ExternalResource
@@ -122,5 +129,38 @@ class MainActivityTest {
         compose.waitForIdle()
         val asked = shadowOf(compose.activity).nextStartedActivityForResult.intent
         assertEquals(Intent.ACTION_OPEN_DOCUMENT, asked.action)
+    }
+
+    @Test
+    fun withoutAScreenLockOnThePhoneTheLockStaysOff() {
+        val main = ViewModelProvider(compose.activity)[MainModel::class.java]
+        // Settings of another test can still be there.
+        main.app.settings.lock(false)
+        compose.onNodeWithContentDescription("Folders").performClick()
+        compose.onNodeWithText("Settings").performClick()
+        compose.onNodeWithText("Privacy and security").performClick()
+        compose.onNodeWithText("Lock with your fingerprint").performScrollTo().assertIsOff().performClick()
+        compose.waitForIdle()
+        val notice = compose.onAllNodesWithText("First set a screen lock in the settings of the phone.")
+        if (notice.fetchSemanticsNodes().isEmpty()) {
+            val secure = PhoneLock(compose.activity).works
+            val on = main.app.settings.settings.value.lock
+            fail("No notice. Screen lock on the phone: $secure, lock on: $on\n${compose.onRoot().printToString()}")
+        }
+        compose.onNodeWithText("Lock with your fingerprint").assertIsOff()
+    }
+
+    @Test
+    fun leavingLocksAndTurningThePhoneDoesNot() {
+        val main = ViewModelProvider(compose.activity)[MainModel::class.java]
+        main.app.settings.lock(true)
+        main.app.settings.lockAfter(LockAfter.AtOnce)
+        compose.activityRule.scenario.recreate()
+        assertEquals(false, main.lock.locked.value)
+        compose.activityRule.scenario.moveToState(Lifecycle.State.CREATED)
+        assertEquals(true, main.lock.locked.value)
+        // This phone has no fingerprint or PIN to ask for, and then the mail must not stay shut.
+        compose.activityRule.scenario.moveToState(Lifecycle.State.RESUMED)
+        title("Inbox").assertIsDisplayed()
     }
 }
