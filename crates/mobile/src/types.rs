@@ -7,11 +7,13 @@ pub struct AccountInfo {
     pub id: i64,
     pub name: String,
     pub email: String,
+    /// The name of its colour on the computer, when it came from there.
+    pub colour: Option<String>,
 }
 
 impl From<&Account> for AccountInfo {
     fn from(a: &Account) -> Self {
-        Self { id: a.id.0, name: a.config.display_name.clone(), email: a.config.email.clone() }
+        Self { id: a.id.0, name: a.config.display_name.clone(), email: a.config.email.clone(), colour: None }
     }
 }
 

@@ -12,8 +12,10 @@ use crate::EngineError;
 use crate::backend::MailBackend;
 
 mod attempt;
+mod moved;
 mod password;
 pub use attempt::SetupAttempt;
+pub use moved::keep_moved_account;
 
 pub const ACCOUNT_REMOVAL_WARNING: &str =
     "Removal permanently deletes local drafts and all Outbox mail, including scheduled messages.";

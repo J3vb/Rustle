@@ -30,12 +30,13 @@ rustle-engine.workspace = true
 rustle-protocol.workspace = true
 rustle-storage.workspace = true
 rustle-telemetry.workspace = true
+rustle-transfer.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-uniffi.workspace = true
+uniffi = { workspace = true, features = ["tokio"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni.workspace = true

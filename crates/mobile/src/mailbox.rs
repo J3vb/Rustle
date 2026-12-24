@@ -34,6 +34,8 @@ pub struct Mailbox {
     engine: Mutex<Option<EngineHandle>>,
     pub(crate) events: Arc<Events>,
     pub(crate) sending: tokio::sync::Mutex<()>,
+    pub(crate) secrets: Arc<dyn SecretStore>,
+    pub(crate) oauth_file: PathBuf,
     /// The pictures of the mail that was opened last.
     pub(crate) opened: Mutex<Option<Opened>>,
 }
@@ -84,7 +86,10 @@ impl Mailbox {
     }
 
     pub fn accounts(&self) -> Result<Vec<AccountInfo>, CoreError> {
-        Ok(self.store.list_accounts()?.iter().map(AccountInfo::from).collect())
+        let colours = self.colours()?;
+        let mut accounts: Vec<AccountInfo> = self.store.list_accounts()?.iter().map(AccountInfo::from).collect();
+        accounts.iter_mut().for_each(|a| a.colour = colours.get(&a.email).cloned());
+        Ok(accounts)
     }
 
     pub fn folders(&self, account: i64) -> Result<Vec<FolderInfo>, CoreError> {
@@ -228,6 +233,7 @@ impl Mailbox {
         let store = Store::open(&db, &key)?;
         let engine_store = Store::open(&db, &key)?;
         let secrets: Arc<dyn SecretStore> = keystore;
+        let own_secrets = secrets.clone();
         let oauth = OAuthSource::File(paths.oauth_clients());
         let engine = Engine::start(EngineConfig {
             store: engine_store,
@@ -250,6 +256,8 @@ impl Mailbox {
             engine: Mutex::new(Some(engine)),
             events: events.clone(),
             sending: Default::default(),
+            secrets: own_secrets,
+            oauth_file: paths.oauth_clients(),
             opened: Mutex::default(),
         });
         let weak = Arc::downgrade(&mailbox);

@@ -96,6 +96,9 @@ interface MailCore {
     /** Sign in, and only when that works keep the account and get its mail. */
     suspend fun addAccount(account: NewAccount)
 
+    /** Connect to the computer that shows the QR code [qr]. It holds a key: never log it. */
+    suspend fun scanComputer(qr: String): ComputerLink
+
     /** What went wrong on its own, like a mail that could not be sent. Texts that can be shown. */
     val problems: Flow<String>
         get() = emptyFlow()
@@ -106,6 +109,21 @@ interface MailCore {
     /** The app is gone: stop talking to the servers. */
     suspend fun shutdown() {}
 }
+
+/** The line to the computer, while it shows its QR code. */
+interface ComputerLink {
+    /** The 6 digits, as the computer shows them. */
+    val code: String
+
+    /** Wait for Confirm on the computer and save what comes over. */
+    suspend fun receive(): Moved
+
+    /** Hang up, also while [receive] waits. */
+    fun close()
+}
+
+/** [missed] has a line that can be shown for every account that was not added. */
+data class Moved(val added: Int, val missed: List<String>)
 
 /** Something did not work. [message] can be shown as it is. */
 class CoreException(override val message: String) : Exception(message)
