@@ -6,6 +6,7 @@
 mod android;
 mod events;
 mod mailbox;
+mod organise;
 mod reading;
 mod secrets;
 mod types;
@@ -18,7 +19,7 @@ pub use mailbox::Mailbox;
 pub use secrets::PhoneSecrets;
 pub use types::{
     AccountInfo, FileInfo, Filter, FolderInfo, MailList, MailRow, NewAccount, NewMailInfo, OpenMail, Person, Picture,
-    Server, ServerSecurity, Servers, SyncStatus,
+    SearchPlace, Server, ServerSecurity, Servers, SyncStatus, Tag,
 };
 
 uniffi::setup_scaffolding!();

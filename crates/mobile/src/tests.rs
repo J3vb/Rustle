@@ -155,3 +155,37 @@ fn sent_mail_shows_who_it_goes_to() {
     assert_eq!(MailRow::new(&summary, Some(rustle_domain::FolderRole::Sent)).from, "friend@example.org");
     assert_eq!(MailRow::new(&summary, None).from, "Me");
 }
+
+#[tokio::test]
+async fn tags_snooze_search_and_junk() {
+    let dir = tempfile::tempdir().unwrap();
+    let mailbox = open(dir.path(), Arc::default());
+    let list = with_mail(&mailbox).await;
+    let row = list.rows[0].clone();
+    let rows = || mailbox.mails(None, Filter::All, 50).unwrap().rows;
+
+    mailbox.set_tag(vec![row.id], Tag::Money, true).unwrap();
+    eventually("tagged", || rows().iter().any(|r| r.id == row.id && r.tags == vec![Tag::Money]));
+
+    let found = mailbox.search(row.subject.clone(), SearchPlace::Everywhere, 20).unwrap();
+    assert!(found.rows.iter().any(|r| r.id == row.id));
+    mailbox.keep_search("invoice".into()).unwrap();
+    assert_eq!(mailbox.recent_searches().unwrap(), ["invoice"]);
+    mailbox.forget_search("invoice".into()).unwrap();
+    assert!(mailbox.recent_searches().unwrap().is_empty());
+
+    assert!(mailbox.clean_page(row.id).await.unwrap().contains("Content-Security-Policy"));
+
+    mailbox.snooze(vec![row.id], i64::MAX / 2).unwrap();
+    assert!(!rows().iter().any(|r| r.id == row.id), "snoozed mail is out of the list");
+    mailbox.snooze(vec![row.id], 1).unwrap();
+    assert!(rows().iter().any(|r| r.id == row.id), "and back when its time has come");
+
+    let junk = mailbox.set_junk(vec![row.id], true);
+    let accounts = mailbox.accounts().unwrap();
+    let has_junk = mailbox.folders(accounts[0].id).unwrap().iter().any(|f| f.role.as_deref() == Some("junk"));
+    assert_eq!(junk.is_ok(), has_junk);
+    if has_junk {
+        eventually("moved to Junk", || !rows().iter().any(|r| r.id == row.id));
+    }
+}

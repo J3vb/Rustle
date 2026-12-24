@@ -101,6 +101,7 @@ impl Mailbox {
             attachments: filter == Filter::HasFiles,
             ..Default::default()
         };
+        self.wake_snoozed();
         let ids: Vec<FolderId> = folders.iter().map(|f| f.id).collect();
         let found = self.store.list_messages_in(&ids, &quick, ListOrder::default(), limit.saturating_add(1))?;
         let more_here = found.len() > limit as usize;
@@ -136,33 +137,6 @@ impl Mailbox {
     /// Move to Trash.
     pub fn delete(&self, ids: Vec<i64>) -> Result<(), CoreError> {
         self.send(Command::Delete(ids.into_iter().map(MessageId).collect()))
-    }
-
-    /// Move each mail to its account's Archive (Gmail: All Mail). Nothing moves when
-    /// one of the accounts has no such folder.
-    pub fn archive(&self, ids: Vec<i64>) -> Result<(), CoreError> {
-        let mut moves: Vec<(FolderId, Vec<MessageId>)> = Vec::new();
-        for id in ids.into_iter().map(MessageId) {
-            let Some(mail) = self.store.message_summary(id)? else { continue };
-            let from = self.store.folder(mail.folder_id)?;
-            if matches!(from.role, Some(FolderRole::Archive | FolderRole::All)) {
-                continue;
-            }
-            let folders = self.store.list_folders(from.account_id)?;
-            let to = [FolderRole::Archive, FolderRole::All]
-                .iter()
-                .find_map(|role| folders.iter().find(|f| f.role == Some(*role)))
-                .ok_or_else(|| CoreError::new("This account has no Archive folder."))?
-                .id;
-            match moves.iter_mut().find(|(folder, _)| *folder == to) {
-                Some((_, messages)) => messages.push(id),
-                None => moves.push((to, vec![id])),
-            }
-        }
-        for (to, messages) in moves {
-            self.send(Command::Move { messages, to })?;
-        }
-        Ok(())
     }
 
     /// The servers that go with an address, when Rustle knows the provider.
@@ -297,12 +271,12 @@ impl Mailbox {
         }
     }
 
-    fn set_flags(&self, ids: Vec<i64>, change: FlagChange) -> Result<(), CoreError> {
+    pub(crate) fn set_flags(&self, ids: Vec<i64>, change: FlagChange) -> Result<(), CoreError> {
         let messages = ids.into_iter().map(MessageId).collect();
         self.send(Command::SetFlagsMany { messages, change })
     }
 
-    fn inboxes(&self) -> Result<Vec<rustle_domain::Folder>, CoreError> {
+    pub(crate) fn inboxes(&self) -> Result<Vec<rustle_domain::Folder>, CoreError> {
         let mut inboxes = Vec::new();
         for account in self.store.list_accounts()? {
             let folders = self.store.list_folders(account.id)?;
