@@ -168,6 +168,8 @@ class BridgeCore(
     override suspend fun picture(mail: Long, request: String): Picture? =
         ask { picture(mail, request)?.let { Picture(it.mime, it.data) } }
 
+    override suspend fun file(mail: Long, index: Int, to: String) = ask { saveFile(mail, index.toUInt(), to) }
+
     override suspend fun allowPictures(mail: Long) = ask { showPictures(mail) }
 
     override suspend fun setRead(mails: List<Long>, read: Boolean) = ask { setRead(mails, read) }

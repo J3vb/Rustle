@@ -2,11 +2,12 @@
 //! view never goes to the network; the engine fetches pictures and this hands them out.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::PoisonError;
 
 use rustle_domain::{FolderRole, MessageId, MessageSummary, safe_image_mime};
 use rustle_engine::Command;
-use rustle_protocol::mime::{OpenedMail, open_mail};
+use rustle_protocol::mime::{OpenedMail, attachment_bytes, open_mail};
 use rustle_protocol::original::{picture_asked, safe_page};
 use tracing::{debug, instrument};
 
@@ -99,6 +100,20 @@ impl Mailbox {
         self.fetch_pictures(message, web).await
     }
 
+    /// Write one file of the mail to `to`, a path the app picked. `index` is the one of
+    /// [`FileInfo`]. A file that could not be written whole is not left behind.
+    #[instrument(skip(self, to))]
+    pub async fn save_file(&self, id: i64, index: u32, to: String) -> Result<(), CoreError> {
+        let raw = self.raw(MessageId(id)).await?;
+        let data = usize::try_from(index)
+            .ok()
+            .and_then(|i| attachment_bytes(&raw, i))
+            .ok_or_else(|| CoreError::new("That file is no longer in this mail."))?;
+        write_whole(Path::new(&to), &data).map_err(|e| CoreError::new(format!("The file could not be saved: {e}")))?;
+        debug!(bytes = data.len(), "file saved");
+        Ok(())
+    }
+
     /// Answer a picture request of the web view. `request` is its path and query
     /// (`/pic?src=…`). Nothing for anything that is not a stored raster picture.
     pub fn picture(&self, id: i64, request: String) -> Option<Picture> {
@@ -121,14 +136,19 @@ impl Mailbox {
         self.store.message_summary(message)?.ok_or_else(|| CoreError::new("This mail is no longer there."))
     }
 
-    /// The stored mail, unpacked: with the web pictures its page names and the page.
-    async fn unpack(&self, message: MessageId) -> Result<(OpenedMail, Vec<String>, String), CoreError> {
+    /// The whole mail, downloaded first when it is not here yet.
+    async fn raw(&self, message: MessageId) -> Result<Vec<u8>, CoreError> {
         if self.store.get_body(message)?.is_none() {
             let answer = self.events.wait_for_body(message);
             self.send(Command::FetchBody(message))?;
             answer.await.map_err(|_| closed())?.map_err(CoreError::new)?;
         }
-        let raw = self.store.get_body(message)?.ok_or_else(|| CoreError::new("This mail is no longer there."))?;
+        self.store.get_body(message)?.ok_or_else(|| CoreError::new("This mail is no longer there."))
+    }
+
+    /// The stored mail, unpacked: with the web pictures its page names and the page.
+    async fn unpack(&self, message: MessageId) -> Result<(OpenedMail, Vec<String>, String), CoreError> {
+        let raw = self.raw(message).await?;
         let mut opened = open_mail(&raw, PREVIEW_LIMIT);
         let (pictures, html) = match opened.original.take().filter(|page| !page.refused) {
             Some(page) => (page.pictures, page.html),
@@ -153,4 +173,16 @@ impl Mailbox {
         self.send(Command::FetchImages { message, urls })?;
         answer.await.map_err(|_| closed())?.map_err(CoreError::new)
     }
+}
+
+fn write_whole(to: &Path, data: &[u8]) -> std::io::Result<()> {
+    let mut part = to.as_os_str().to_owned();
+    part.push(".part");
+    let part = Path::new(&part);
+    let written = std::fs::write(part, data).and_then(|()| std::fs::rename(part, to));
+    if written.is_err() {
+        // Best effort: the error that matters is the one above.
+        let _ = std::fs::remove_file(part);
+    }
+    written
 }

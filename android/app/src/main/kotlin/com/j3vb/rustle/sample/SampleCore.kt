@@ -27,6 +27,8 @@ import com.j3vb.rustle.core.Servers
 import com.j3vb.rustle.core.SyncStatus
 import com.j3vb.rustle.core.Tag
 import com.j3vb.rustle.core.Where
+import java.io.File
+import java.io.IOException
 import java.util.Base64
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -124,6 +126,17 @@ class SampleCore(private val now: Long) : MailCore {
 
     override suspend fun picture(mail: Long, request: String): Picture? =
         if (mail in allowed.value && request == PARCEL_PICTURE) Picture("image/png", PARCEL_PNG) else null
+
+    /** Made-up bytes: the sample mails have names and sizes, no real files. */
+    override suspend fun file(mail: Long, index: Int, to: String) {
+        val file = open(mail).files.find { it.index == index }
+            ?: throw CoreException("That file is no longer in this mail.")
+        try {
+            File(to).writeBytes(ByteArray(file.size.toInt()))
+        } catch (e: IOException) {
+            throw CoreException("The file could not be saved: ${e.message}")
+        }
+    }
 
     override suspend fun allowPictures(mail: Long) = allowed.update { it + mail }
 
