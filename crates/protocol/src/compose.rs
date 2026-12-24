@@ -357,3 +357,49 @@ pub fn bcc_of(raw: &[u8]) -> Vec<Address> {
         })
         .collect()
 }
+
+/// Words that say a file comes with the mail, in English, Dutch, French and German.
+const ATTACHMENT_WORDS: &[&str] = &[
+    "attach",
+    "bijlage",
+    "bijgevoegd",
+    "bijgevoegde",
+    "pièce jointe",
+    "pièces jointes",
+    "ci-joint",
+    "ci-jointe",
+    "en annexe",
+    "anhang",
+    "angehängt",
+    "beigefügt",
+];
+
+/// Whether the text the user wrote speaks of an attachment. The quoted or
+/// forwarded mail (`tail`), quote lines and the signature don't count.
+pub fn mentions_attachment(subject: &str, body: &str, tail: &str) -> bool {
+    let own = match body.find(tail).filter(|_| !tail.trim().is_empty()) {
+        Some(at) => &body[..at],
+        None => body,
+    };
+    let own = own.split_once(FORWARD_LINE).map_or(own, |(before, _)| before);
+    // A manually typed signature can contain several paragraphs. Only an
+    // explicit postscript marks a return to the message, even on the next line.
+    let (before, signed) = match own.strip_prefix("-- \n") {
+        Some(signed) => ("", signed),
+        None => own.split_once("\n-- \n").unwrap_or((own, "")),
+    };
+    let postscript = signed.lines().skip_while(|line| {
+        let line = line.trim_start().to_ascii_lowercase();
+        !["p.s.", "p.s", "ps.", "ps"].iter().any(|prefix| {
+            line.strip_prefix(*prefix)
+                .is_some_and(|s| s.is_empty() || s.starts_with(':') || s.starts_with(char::is_whitespace))
+        })
+    });
+    let lines = before.lines().chain(postscript);
+    let text: String = std::iter::once(subject)
+        .chain(lines.filter(|l| !l.trim_start().starts_with('>')))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .to_lowercase();
+    ATTACHMENT_WORDS.iter().any(|w| text.contains(w))
+}

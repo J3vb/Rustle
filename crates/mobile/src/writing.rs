@@ -9,12 +9,14 @@ use rustle_domain::{
 use rustle_engine::Command;
 use rustle_protocol::compose::{self, ComposeKind};
 use rustle_protocol::mime::{all_attachments, mime_for_name, parse_body, thread_info};
+use rustle_protocol::rich::{Spans, to_html, wants_html, with_addresses};
 use rustle_protocol::smtp::{draft_token, parse_recipient};
 use serde::{Deserialize, Serialize};
 use tracing::{info, instrument, warn};
 
 use crate::CoreError;
 use crate::mailbox::{Mailbox, closed};
+use crate::styled::{self, StyledPart};
 use crate::types::Person;
 
 /// How long a sent mail waits, so it can still be taken back.
@@ -53,6 +55,8 @@ pub struct Draft {
     pub bcc: Vec<Person>,
     pub subject: String,
     pub text: String,
+    /// The bold, italic, underlined and linked parts of `text`.
+    pub styled: Vec<StyledPart>,
     pub quote: Option<Quote>,
     pub files: Vec<DraftFile>,
     /// For the core alone: what the screens get here they hand back unchanged.
@@ -83,6 +87,8 @@ impl Origin {
             subject: String::new(),
             body: String::new(),
             tail: String::new(),
+            marks: Vec::new(),
+            links: Vec::new(),
             saved_attachments: Vec::new(),
             ..content.clone()
         };
@@ -116,12 +122,15 @@ fn now_ms() -> i64 {
 }
 
 fn outgoing(content: &DraftContent, to: Vec<String>, cc: Vec<String>, bcc: Vec<String>) -> OutgoingDraft {
+    let spans = Spans::from_saved(&content.marks, &content.body);
+    let links = styled::links(content);
     OutgoingDraft {
         to,
         cc,
         bcc,
         subject: content.subject.trim().to_string(),
-        body: content.body.clone(),
+        body: with_addresses(&content.body, &links),
+        html: wants_html(&content.body, &spans, &links).then(|| to_html(&content.body, &spans, &links)),
         in_reply_to: content.in_reply_to.clone(),
         references: content.references.clone(),
         replying_to: content.replying_to,
@@ -198,6 +207,7 @@ impl Mailbox {
             cc: people(&content.cc, &own),
             bcc: people(&content.bcc, &own),
             subject: content.subject.clone(),
+            styled: styled::parts(&content, text.len()),
             text,
             quote,
             files: parts
@@ -270,6 +280,7 @@ impl Mailbox {
         content.bcc = line(&draft.bcc);
         content.subject = draft.subject.clone();
         content.body = format!("{}{tail}", draft.text);
+        styled::keep(&draft.text, &draft.styled, &mut content);
         content.tail = tail;
         let revision = upload.then(draft_token);
         if upload {
@@ -342,6 +353,7 @@ impl Mailbox {
             bcc: people(&content.bcc, &own),
             subject: content.subject.clone(),
             text: content.body.clone(),
+            styled: styled::parts(&content, content.body.len()),
             quote,
             files: Vec::new(),
             origin: Origin::pack(&content, replaces),
@@ -463,6 +475,18 @@ impl Mailbox {
         let (id, content, revision) = self.keep(&draft, true)?;
         self.upload(id, &content, revision)?;
         Ok(id.0)
+    }
+
+    /// The mail speaks of an attachment and has none. Its signature and the quoted mail do not count.
+    pub fn forgets_file(&self, draft: Draft) -> Result<bool, CoreError> {
+        if !draft.files.is_empty() {
+            return Ok(false);
+        }
+        let signature = self.store.signature(AccountId(draft.account))?;
+        let own = compose::swap_signature(&draft.text, "", &signature, "");
+        let forgets = compose::mentions_attachment(&draft.subject, &own, "");
+        info!(forgets, "looked for a forgotten attachment");
+        Ok(forgets)
     }
 
     pub fn delete_draft(&self, id: i64) -> Result<(), CoreError> {

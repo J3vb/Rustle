@@ -17,10 +17,10 @@ use crate::compose_logic::{
     worth_suggesting,
 };
 use crate::input::{Changed, TextInput};
-use crate::rich::Spans;
 use crate::tab_inside::tab_inside;
 use crate::textarea::TextArea;
 use crate::theme::{Theme, scaled};
+use rustle_protocol::rich::Spans;
 
 mod bars;
 mod chips;
@@ -360,6 +360,7 @@ impl ComposeView {
             file_tokens: self.file_tokens.clone(),
             file_placements: self.file_placements.clone(),
             marks: t.marks.to_saved(),
+            links: Vec::new(),
             from: match &self.missing_sender {
                 Some((_, address)) => address.clone(),
                 None => self.sender().and_then(Sender::alias_address),

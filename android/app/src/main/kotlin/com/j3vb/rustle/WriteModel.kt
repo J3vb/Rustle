@@ -6,6 +6,7 @@ import com.j3vb.rustle.core.Draft
 import com.j3vb.rustle.core.DraftFile
 import com.j3vb.rustle.core.MailCore
 import com.j3vb.rustle.core.Person
+import com.j3vb.rustle.core.StyledPart
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -33,6 +34,10 @@ data class Writing(
     /** It is being kept or sent, so it can not change now. */
     val busy: Boolean = false,
     val error: String? = null,
+    /** The sheet for a link is open. */
+    val linking: Boolean = false,
+    /** The sheet that asks whether a file was forgotten is open. */
+    val forgotFile: Boolean = false,
 )
 
 class WriteModel(
@@ -62,7 +67,11 @@ class WriteModel(
 
     fun subject(text: String) = edit { it.copy(subject = text) }
 
-    fun text(text: String) = edit { it.copy(text = text) }
+    fun text(text: String, styled: List<StyledPart> = emptyList()) = edit { it.copy(text = text, styled = styled) }
+
+    fun link() = now.update { it.copy(linking = !it.busy) }
+
+    fun closeSheet() = now.update { it.copy(linking = false, forgotFile = false) }
 
     /** A comma, space or Enter behind an address makes it a person. A name can have spaces in it. */
     fun type(line: Line, text: String) {
@@ -113,9 +122,10 @@ class WriteModel(
         drop(file)
     }
 
-    /** Close the screen. What was typed is kept. */
+    /** Close the sheet, or else the screen. What was typed is kept. */
     fun back() {
         if (now.value.busy) return
+        if (now.value.linking || now.value.forgotFile) return closeSheet()
         saving?.cancel()
         looking?.cancel()
         Line.entries.forEach(::leave)
@@ -164,8 +174,10 @@ class WriteModel(
         }
     }
 
-    fun send() {
+    /** [sure]: the user saw that no file is attached. */
+    fun send(sure: Boolean = false) {
         if (now.value.busy) return
+        closeSheet()
         Line.entries.forEach(::leave)
         val writing = now.value
         val half = typing().firstOrNull()
@@ -179,6 +191,9 @@ class WriteModel(
         now.update { it.copy(busy = true, error = null) }
         scope.launch {
             try {
+                if (!sure && core.forgetsFile(now.value.draft)) {
+                    return@launch now.update { it.copy(busy = false, forgotFile = true) }
+                }
                 val sent = oneAtATime.withLock { core.send(now.value.draft) }
                 now.value.draft.files.forEach(::drop)
                 close()

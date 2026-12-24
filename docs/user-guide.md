@@ -22,6 +22,8 @@ Accounts, names, send-as addresses, signatures, colours, passwords and sign-ins 
 
 You can also sign in to Gmail or Outlook on the phone itself: **Add account > Gmail** or **Outlook**. This needs your own sign-in ids once (see [oauth-setup.md](oauth-setup.md)). They come along with the QR code, or you type them there. Gmail also takes an app password instead. The browser of the phone opens for the sign-in; come back to Rustle when you are done.
 
+Writing on the phone: the **Aa** button next to the paperclip shows a row with bold, italic, underline, list and link. If your mail speaks of an attachment and nothing is attached, Rustle asks before it sends.
+
 To change an account on the phone, open **Settings > Accounts** there and tap it: your name, its colour, a new password, its servers, or **Remove account**. That only changes the phone. Removing takes the mail off the phone; it stays on the server, but drafts that are only on the phone and mail that was not sent yet are lost.
 
 ## Keyboard

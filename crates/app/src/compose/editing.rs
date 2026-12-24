@@ -12,8 +12,8 @@ use tracing::{debug, warn};
 use super::ComposeView;
 use super::bars::{divider, tool};
 use crate::icons::Icon;
-use crate::rich::Mark;
 use crate::theme::{Theme, scaled};
+use rustle_protocol::rich::Mark;
 
 impl ComposeView {
     /// The B, I and U buttons: mark the selected text, or what is typed next.

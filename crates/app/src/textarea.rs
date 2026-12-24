@@ -19,8 +19,8 @@ use crate::input::{
     SelectAll, SelectEnd, SelectHome, SelectLeft, SelectRight, SelectWordLeft, SelectWordRight, Undo, WordLeft,
     WordRight,
 };
-use crate::rich::{BULLET, Mark, Marks, Spans, list_start};
 use crate::theme::{Theme, scaled};
+use rustle_protocol::rich::{BULLET, Mark, Marks, Spans, line_ranges, list_start};
 
 mod element;
 mod ime;
@@ -103,20 +103,6 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-u", ToggleUnderline, ctx),
         KeyBinding::new("ctrl-shift-l", ToggleList, ctx),
     ]
-}
-
-/// Byte ranges of each hard line (split on `\n`), newline excluded.
-pub fn line_ranges(text: &str) -> Vec<Range<usize>> {
-    let mut out = Vec::new();
-    let mut start = 0;
-    for (i, c) in text.char_indices() {
-        if c == '\n' {
-            out.push(start..i);
-            start = i + 1;
-        }
-    }
-    out.push(start..text.len());
-    out
 }
 
 pub struct TextArea {

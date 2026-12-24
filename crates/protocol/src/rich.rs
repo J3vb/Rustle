@@ -1,4 +1,4 @@
-//! Bold, italic, underline and lists while writing a mail.
+//! Bold, italic, underline, lists and links while writing a mail.
 //!
 //! The text itself stays plain. [`Spans`] says which byte ranges of it are
 //! bold, italic or underlined, and [`to_html`] turns both into the HTML version
@@ -190,6 +190,51 @@ impl Spans {
     }
 }
 
+/// Byte ranges of each hard line (split on `\n`), newline excluded.
+pub fn line_ranges(text: &str) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    for (i, c) in text.char_indices() {
+        if c == '\n' {
+            out.push(start..i);
+            start = i + 1;
+        }
+    }
+    out.push(start..text.len());
+    out
+}
+
+/// Words of a mail that are a link: where they stand, in bytes, and the address.
+pub type Link = (Range<usize>, String);
+
+/// What links of a written mail may open. The words are checked again here, because an
+/// address like `javascript:` must never go out.
+pub fn is_link_address(address: &str) -> bool {
+    let lower = address.to_ascii_lowercase();
+    let known = ["https://", "http://", "mailto:"].iter().find_map(|s| lower.strip_prefix(s));
+    known.is_some_and(|rest| !rest.is_empty()) && !address.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// The plain version of a mail with links: the address stands behind the words,
+/// unless the words are the address already.
+pub fn with_addresses(text: &str, links: &[Link]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for (range, address) in links {
+        out.push_str(&text[at..range.end]);
+        at = range.end;
+        let bare = |s: &str| {
+            let s = s.trim().trim_end_matches('/');
+            ["https://", "http://", "mailto:"].iter().find_map(|p| s.strip_prefix(p)).unwrap_or(s).to_string()
+        };
+        if bare(&text[range.clone()]) != bare(address) {
+            out.push_str(&format!(" <{}>", address.strip_prefix("mailto:").unwrap_or(address)));
+        }
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
 /// What a line is in front: a list item or a quoted line, and how long that start is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Start {
@@ -226,9 +271,9 @@ pub fn list_start(line: &str) -> Option<(usize, Option<u32>)> {
     }
 }
 
-/// A mail goes out with an HTML version when it has marks or a list made with the List button.
-pub fn wants_html(text: &str, spans: &Spans) -> bool {
-    !spans.is_empty() || text.split('\n').any(|line| line.starts_with(BULLET))
+/// A mail goes out with an HTML version when it has marks, links or a list made with the List button.
+pub fn wants_html(text: &str, spans: &Spans, links: &[Link]) -> bool {
+    !spans.is_empty() || !links.is_empty() || text.split('\n').any(|line| line.starts_with(BULLET))
 }
 
 const QUOTE_STYLE: &str = "margin:0 0 0 .8ex;border-left:2px solid #ccc;padding-left:1ex";
@@ -236,17 +281,17 @@ const QUOTE_STYLE: &str = "margin:0 0 0 .8ex;border-left:2px solid #ccc;padding-
 /// so a crafted reply with thousands of leading `>` cannot overflow the stack.
 const MAX_QUOTE_DEPTH: usize = 32;
 
-/// The HTML version of a written mail.
-pub fn to_html(text: &str, spans: &Spans) -> String {
-    let lines = crate::textarea::line_ranges(text);
+/// The HTML version of a written mail. The links stand in order and do not overlap.
+pub fn to_html(text: &str, spans: &Spans, links: &[Link]) -> String {
+    let lines = line_ranges(text);
     let mut out = String::with_capacity(text.len() * 2 + 200);
     out.push_str("<html><body><div style=\"font-family:Calibri,'Segoe UI',Arial,sans-serif;font-size:11pt\">");
-    blocks(text, spans, &lines, 0, &mut out);
+    blocks(text, spans, links, &lines, 0, &mut out);
     out.push_str("</div></body></html>");
     out
 }
 
-fn blocks(text: &str, spans: &Spans, lines: &[Range<usize>], depth: usize, out: &mut String) {
+fn blocks(text: &str, spans: &Spans, links: &[Link], lines: &[Range<usize>], depth: usize, out: &mut String) {
     let start = |ix: usize| match start_of(&text[lines[ix].clone()]) {
         Start::Quote(_) if depth >= MAX_QUOTE_DEPTH => Start::Plain,
         other => other,
@@ -267,7 +312,7 @@ fn blocks(text: &str, spans: &Spans, lines: &[Range<usize>], depth: usize, out: 
                     })
                     .collect();
                 out.push_str(&format!("<blockquote style=\"{QUOTE_STYLE}\">"));
-                blocks(text, spans, &inner, depth + 1, out);
+                blocks(text, spans, links, &inner, depth + 1, out);
                 out.push_str("</blockquote>");
             }
             Start::Bullet(_) => {
@@ -275,7 +320,7 @@ fn blocks(text: &str, spans: &Spans, lines: &[Range<usize>], depth: usize, out: 
                     end += 1;
                 }
                 out.push_str("<ul>");
-                items(text, spans, &lines[ix..end], out);
+                items(text, spans, links, &lines[ix..end], out);
                 out.push_str("</ul>");
             }
             Start::Number(_, first) => {
@@ -287,13 +332,13 @@ fn blocks(text: &str, spans: &Spans, lines: &[Range<usize>], depth: usize, out: 
                 } else {
                     out.push_str(&format!("<ol start=\"{first}\">"));
                 }
-                items(text, spans, &lines[ix..end], out);
+                items(text, spans, links, &lines[ix..end], out);
                 out.push_str("</ol>");
             }
             Start::Plain if lines[ix].is_empty() => out.push_str("<div><br></div>"),
             Start::Plain => {
                 out.push_str("<div>");
-                inline(text, spans, lines[ix].clone(), out);
+                inline(text, spans, links, lines[ix].clone(), out);
                 out.push_str("</div>");
             }
         }
@@ -301,7 +346,7 @@ fn blocks(text: &str, spans: &Spans, lines: &[Range<usize>], depth: usize, out: 
     }
 }
 
-fn items(text: &str, spans: &Spans, lines: &[Range<usize>], out: &mut String) {
+fn items(text: &str, spans: &Spans, links: &[Link], lines: &[Range<usize>], out: &mut String) {
     let mut next = None;
     for r in lines {
         let skip = match start_of(&text[r.clone()]) {
@@ -320,13 +365,13 @@ fn items(text: &str, spans: &Spans, lines: &[Range<usize>], out: &mut String) {
             }
             _ => continue,
         };
-        inline(text, spans, r.start + skip..r.end, out);
+        inline(text, spans, links, r.start + skip..r.end, out);
         out.push_str("</li>");
     }
 }
 
 /// Web addresses in a line, as byte ranges of the line.
-fn links(line: &str) -> Vec<Range<usize>> {
+fn typed_addresses(line: &str) -> Vec<Range<usize>> {
     let mut out = Vec::new();
     let mut from = 0;
     while let Some(found) = line[from..].find("http") {
@@ -364,13 +409,24 @@ fn escape(piece: &str, after_space: &mut bool, out: &mut String) {
     }
 }
 
-fn inline(text: &str, spans: &Spans, range: Range<usize>, out: &mut String) {
+fn inline(text: &str, spans: &Spans, links: &[Link], range: Range<usize>, out: &mut String) {
     let line = &text[range.clone()];
-    let links: Vec<Range<usize>> =
-        links(line).into_iter().map(|l| range.start + l.start..range.start + l.end).collect();
+    // The part of each link that stands on this line, then the addresses that were just typed.
+    let mut here: Vec<(Range<usize>, &str)> = links
+        .iter()
+        .map(|(r, address)| (r.start.max(range.start)..r.end.min(range.end), address.as_str()))
+        .filter(|(r, _)| !r.is_empty())
+        .collect();
+    let chosen = here.len();
+    for l in typed_addresses(line) {
+        let l = range.start + l.start..range.start + l.end;
+        if !here[..chosen].iter().any(|(r, _)| r.start < l.end && l.start < r.end) {
+            here.push((l.clone(), &text[l]));
+        }
+    }
     let pieces = spans.pieces(range.clone());
     let mut cuts: BTreeSet<usize> = pieces.iter().flat_map(|(r, _)| [r.start, r.end]).collect();
-    cuts.extend(links.iter().flat_map(|l| [l.start, l.end]));
+    cuts.extend(here.iter().flat_map(|(l, _)| [l.start, l.end]));
     cuts.insert(range.start);
     cuts.insert(range.end);
     let cuts: Vec<usize> = cuts.into_iter().collect();
@@ -378,9 +434,9 @@ fn inline(text: &str, spans: &Spans, range: Range<usize>, out: &mut String) {
     let mut after_space = true;
     for pair in cuts.windows(2) {
         let (a, b) = (pair[0], pair[1]);
-        if let Some(link) = links.iter().find(|l| l.start == a) {
+        if let Some((_, address)) = here.iter().find(|(l, _)| l.start == a) {
             out.push_str("<a href=\"");
-            escape(&text[link.clone()], &mut false, out);
+            escape(address, &mut false, out);
             out.push_str("\">");
         }
         let marks = spans.at(a);
@@ -395,7 +451,7 @@ fn inline(text: &str, spans: &Spans, range: Range<usize>, out: &mut String) {
                 out.push_str(tag);
             }
         }
-        if links.iter().any(|l| l.end == b) {
+        if here.iter().any(|(l, _)| l.end == b) {
             out.push_str("</a>");
         }
     }
@@ -469,9 +525,10 @@ mod tests {
 
     #[test]
     fn plain_text_needs_no_html() {
-        assert!(!wants_html("Hello\n- typed dash\n1. one", &Spans::default()));
-        assert!(wants_html("• milk", &Spans::default()));
-        assert!(wants_html("Hello", &spans(&[(0, 2, Mark::Italic)])));
+        assert!(!wants_html("Hello\n- typed dash\n1. one", &Spans::default(), &[]));
+        assert!(wants_html("• milk", &Spans::default(), &[]));
+        assert!(wants_html("Hello", &spans(&[(0, 2, Mark::Italic)]), &[]));
+        assert!(wants_html("Hello", &Spans::default(), &[(0..5, "https://example.org".into())]));
     }
 
     fn body(html: &str) -> &str {
@@ -484,7 +541,7 @@ mod tests {
         let text = "Hi Anna,\n\nthis is important & <urgent>.";
         let s = spans(&[(3, 7, Mark::Bold), (18, 27, Mark::Italic), (18, 27, Mark::Underline)]);
         assert_eq!(
-            body(&to_html(text, &s)),
+            body(&to_html(text, &s, &[])),
             "<div>Hi <b>Anna</b>,</div><div><br></div>\
              <div>this is <i><u>important</u></i> &amp; &lt;urgent&gt;.</div>"
         );
@@ -493,7 +550,7 @@ mod tests {
     #[test]
     fn html_lists_quotes_and_links() {
         let text = "Buy:\n• milk\n• bread\n1. first\n2. second\nSee https://example.org/a?b=1&c=2.\n> old\n> > older";
-        let html = to_html(text, &Spans::default());
+        let html = to_html(text, &Spans::default(), &[]);
         assert_eq!(
             body(&html),
             "<div>Buy:</div><ul><li>milk</li><li>bread</li></ul><ol><li>first</li><li>second</li></ol>\
@@ -507,7 +564,7 @@ mod tests {
     #[test]
     fn html_keeps_the_numbers_the_writer_chose() {
         let text = "1. first\n5. fifth\n6. sixth\n2. second";
-        let html = to_html(text, &spans(&[(3, 8, Mark::Bold)]));
+        let html = to_html(text, &spans(&[(3, 8, Mark::Bold)]), &[]);
         assert_eq!(
             body(&html),
             "<ol><li><b>first</b></li><li value=\"5\">fifth</li><li>sixth</li><li value=\"2\">second</li></ol>"
@@ -519,10 +576,45 @@ mod tests {
         let text = "a  b   c\n  in\nhttps://x.example/long";
         let s = spans(&[(22, 25, Mark::Bold)]);
         assert_eq!(
-            body(&to_html(text, &s)),
+            body(&to_html(text, &s, &[])),
             "<div>a &nbsp;b &nbsp; c</div><div>&nbsp; in</div>\
              <div><a href=\"https://x.example/long\">https://<b>x.e</b>xample/long</a></div>"
         );
+    }
+
+    #[test]
+    fn words_can_be_a_link() {
+        let text = "• see the route\nor https://x.example/a";
+        let links = vec![(10..15 + 2, "https://example.org/r?a=1&b=\"2".to_string())];
+        assert_eq!(&text[10..17], "e route");
+        assert_eq!(
+            body(&to_html(text, &spans(&[(12, 17, Mark::Bold)]), &links)),
+            "<ul><li>see th<a href=\"https://example.org/r?a=1&amp;b=&quot;2\">e <b>route</b></a></li></ul>\
+             <div>or <a href=\"https://x.example/a\">https://x.example/a</a></div>"
+        );
+        // An address that was typed inside a chosen link stays part of that link.
+        let html = to_html("https://a.example", &Spans::default(), &[(0..17, "https://b.example".into())]);
+        assert_eq!(body(&html), "<div><a href=\"https://b.example\">https://a.example</a></div>");
+    }
+
+    #[test]
+    fn the_plain_version_says_where_a_link_goes() {
+        let links = [(4..9, "https://example.org/r".to_string()), (13..24, "https://example.org/".to_string())];
+        assert_eq!(
+            with_addresses("the route or example.org.", &links),
+            "the route <https://example.org/r> or example.org."
+        );
+        assert_eq!(with_addresses("Anna", &[(0..4, "mailto:anna@example.org".into())]), "Anna <anna@example.org>");
+    }
+
+    #[test]
+    fn only_web_and_mail_addresses_can_be_a_link() {
+        for good in ["https://example.org", "HTTP://example.org/a", "mailto:anna@example.org"] {
+            assert!(is_link_address(good), "{good}");
+        }
+        for bad in ["javascript:alert(1)", "file:///etc/passwd", "https://", "https://a b", "example.org", ""] {
+            assert!(!is_link_address(bad), "{bad}");
+        }
     }
 
     #[test]
@@ -545,11 +637,11 @@ mod tests {
             to: vec!["anna@example.be".into()],
             subject: "Plans".into(),
             body: text.into(),
-            html: Some(to_html(text, &s)),
+            html: Some(to_html(text, &s, &[])),
             ..Default::default()
         };
-        let raw = rustle_protocol::smtp::compose("Me", "me@example.com", &draft, &[]).unwrap().message.formatted();
-        let back = rustle_protocol::mime::parse_body(&raw);
+        let raw = crate::smtp::compose("Me", "me@example.com", &draft, &[]).unwrap().message.formatted();
+        let back = crate::mime::parse_body(&raw);
         assert!(back.from_html);
         let lines: Vec<(String, u8)> =
             back.lines.iter().filter(|l| !l.is_blank()).map(|l| (l.text(), l.quote)).collect();
@@ -570,7 +662,7 @@ mod tests {
     #[test]
     fn deeply_nested_quotes_do_not_overflow_stack() {
         let deep = format!("{} hello", ">".repeat(10_000));
-        let html = to_html(&deep, &Spans::default());
+        let html = to_html(&deep, &Spans::default(), &[]);
         assert!(html.contains("hello"));
         assert_eq!(html.matches("<blockquote").count(), MAX_QUOTE_DEPTH);
     }

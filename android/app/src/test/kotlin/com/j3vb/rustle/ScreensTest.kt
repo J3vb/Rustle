@@ -279,6 +279,45 @@ class ScreensTest {
     }
 
     @Test
+    fun writingWithBoldAListAndALink() {
+        show()
+        compose.onNodeWithText("Lotte Janssens").performClick()
+        compose.onNodeWithText("Reply").performClick()
+        val mail = compose.onNodeWithContentDescription("Your mail")
+        compose.onNodeWithContentDescription("Bold, lists and links").performClick()
+        compose.onNodeWithContentDescription("Bold").assertHeightIsAtLeast(48.dp).performClick()
+        compose.onNodeWithContentDescription("Bold").assertIsOn()
+        mail.performTextInput("I bring:\n")
+        compose.onNodeWithContentDescription("Bold").performClick()
+        compose.onNodeWithContentDescription("List").performClick()
+        mail.performTextInput("coffee")
+        mail.performTextInput("\n")
+        compose.onNodeWithContentDescription("Link").performClick()
+        compose.onNodeWithText("Put it in").performClick()
+        compose.onNodeWithText("This is not a web address.").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Words in the mail").performTextInput("the route")
+        compose.onNodeWithContentDescription("Web address").performTextInput("example.com/route")
+        picture("write-link")
+        compose.onNodeWithText("Put it in").performClick()
+        compose.onNodeWithText("I bring:\n• coffee\n• the route").assertIsDisplayed()
+        picture("write-format")
+    }
+
+    @Test
+    fun aForgottenFileIsAskedFor() {
+        show()
+        compose.onNodeWithText("Lotte Janssens").performClick()
+        compose.onNodeWithText("Reply").performClick()
+        compose.onNodeWithContentDescription("Your mail").performTextInput("The list is in the attachment.")
+        compose.onNodeWithText("Send").performClick()
+        compose.onNodeWithText("Did you forget a file?").assertIsDisplayed()
+        compose.onNodeWithText("Add a file").assertHasClickAction()
+        picture("write-forgot-file")
+        compose.onNodeWithText("Send without a file").performClick()
+        compose.onNodeWithText("Sending in a moment…").assertIsDisplayed()
+    }
+
+    @Test
     fun aNewMailShowsWhoItCanGoTo() {
         show()
         compose.onNodeWithContentDescription("Write mail").performClick()

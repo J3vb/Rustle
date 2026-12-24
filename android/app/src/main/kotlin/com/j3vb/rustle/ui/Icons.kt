@@ -34,6 +34,13 @@ object Icons {
     val mail = icon("mail", "M3.5 6h17v12h-17zM3.5 7l8.5 6 8.5 -6")
     val down = icon("down", "M6 9l6 6 6 -6")
     val up = icon("up", "M6 15l6 -6 6 6")
+    val bold = icon("bold", "M7 4h6a4 4 0 0 1 0 8H7zM7 12h7a4 4 0 0 1 0 8H7z")
+    val underline = icon("underline", "M7 4v7a5 5 0 0 0 10 0V4M6 20h12")
+    val list = icon("list", "M9 6h11M9 12h11M9 18h11M4.5 6h.01M4.5 12h.01M4.5 18h.01")
+    val link = icon(
+        "link",
+        "M10 14a4 4 0 0 0 5.7 0l3 -3a4 4 0 0 0 -5.7 -5.7l-1 1M14 10a4 4 0 0 0 -5.7 0l-3 3A4 4 0 0 0 11 18.7l1 -1",
+    )
     val italic = icon("italic", "M10 4h8M6 20h8M15 4L9 20")
     val right = icon("right", "M9 5l7 7 -7 7", mirrored = true)
     val add = icon("add", "M12 5v14M5 12h14")

@@ -3,7 +3,7 @@
 use rustle_domain::{Address, OutgoingDraft};
 pub use rustle_protocol::compose::*;
 
-use crate::rich::{Spans, to_html, wants_html};
+use rustle_protocol::rich::{Spans, to_html, wants_html};
 
 /// The part of `old` that differs from `new`, and what stands there in `new`.
 pub fn changed_part<'a>(old: &str, new: &'a str) -> (std::ops::Range<usize>, &'a str) {
@@ -52,7 +52,7 @@ fn draft_with(seed: &Seed, typed: &Typed, to: Vec<String>, cc: Vec<String>, bcc:
         bcc,
         subject: typed.subject.trim().to_string(),
         body: typed.body.clone(),
-        html: wants_html(&typed.body, &typed.marks).then(|| to_html(&typed.body, &typed.marks)),
+        html: wants_html(&typed.body, &typed.marks, &[]).then(|| to_html(&typed.body, &typed.marks, &[])),
         in_reply_to: seed.in_reply_to.clone(),
         references: seed.references.clone(),
         replying_to: seed.replying_to,
@@ -102,51 +102,6 @@ pub fn to_server_draft(seed: &Seed, typed: &Typed) -> OutgoingDraft {
     draft_with(seed, typed, usable(&typed.to), usable(&typed.cc), usable(&typed.bcc))
 }
 
-/// Words that say a file comes with the mail, in English, Dutch, French and German.
-const ATTACHMENT_WORDS: &[&str] = &[
-    "attach",
-    "bijlage",
-    "bijgevoegd",
-    "bijgevoegde",
-    "pièce jointe",
-    "pièces jointes",
-    "ci-joint",
-    "ci-jointe",
-    "en annexe",
-    "anhang",
-    "angehängt",
-    "beigefügt",
-];
-
-/// Whether the text the user wrote speaks of an attachment. The quoted or
-/// forwarded mail (`tail`), quote lines and the signature don't count.
-pub fn mentions_attachment(subject: &str, body: &str, tail: &str) -> bool {
-    let own = match body.find(tail).filter(|_| !tail.trim().is_empty()) {
-        Some(at) => &body[..at],
-        None => body,
-    };
-    let own = own.split_once(FORWARD_LINE).map_or(own, |(before, _)| before);
-    // A manually typed signature can contain several paragraphs. Only an
-    // explicit postscript marks a return to the message, even on the next line.
-    let (before, signed) = match own.strip_prefix("-- \n") {
-        Some(signed) => ("", signed),
-        None => own.split_once("\n-- \n").unwrap_or((own, "")),
-    };
-    let postscript = signed.lines().skip_while(|line| {
-        let line = line.trim_start().to_ascii_lowercase();
-        !["p.s.", "p.s", "ps.", "ps"].iter().any(|prefix| {
-            line.strip_prefix(*prefix)
-                .is_some_and(|s| s.is_empty() || s.starts_with(':') || s.starts_with(char::is_whitespace))
-        })
-    });
-    let lines = before.lines().chain(postscript);
-    let text: String = std::iter::once(subject)
-        .chain(lines.filter(|l| !l.trim_start().starts_with('>')))
-        .collect::<Vec<_>>()
-        .join("\n")
-        .to_lowercase();
-    ATTACHMENT_WORDS.iter().any(|w| text.contains(w))
-}
 /// A moment in Unix milliseconds as the user reads it: "Mon 21 Dec 08:00".
 pub fn local_time(ms: i64) -> String {
     chrono::DateTime::from_timestamp_millis(ms)

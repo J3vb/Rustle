@@ -84,6 +84,9 @@ interface MailCore {
 
     suspend fun deleteDraft(id: Long)
 
+    /** The mail speaks of an attachment, and nothing is attached. */
+    suspend fun forgetsFile(draft: Draft): Boolean
+
     /**
      * Put it in the outbox, where it waits a moment before it goes out. Gives a number for [takeBack].
      * From then on it is no draft any more.
@@ -272,11 +275,23 @@ data class Draft(
     val bcc: List<Person> = emptyList(),
     val subject: String = "",
     val text: String = "",
+    /** The parts of [text] that do not look plain, in order and not overlapping. */
+    val styled: List<StyledPart> = emptyList(),
     /** The mail it answers or passes on. It goes along under the text. */
     val quote: Quote? = null,
     val files: List<DraftFile> = emptyList(),
     /** For the core alone: which mail it answers or passes on. The screens hand it back as they got it. */
     val origin: String? = null,
+)
+
+/** From the letter [start] up to [end]. [link] is a whole `https:`, `http:` or `mailto:` address. */
+data class StyledPart(
+    val start: Int,
+    val end: Int,
+    val bold: Boolean = false,
+    val italic: Boolean = false,
+    val underline: Boolean = false,
+    val link: String? = null,
 )
 
 data class Quote(val from: String, val text: String)

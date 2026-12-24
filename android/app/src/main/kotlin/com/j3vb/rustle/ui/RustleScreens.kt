@@ -179,8 +179,7 @@ fun RustleScreens(
                 }
                 write != null -> key(write) {
                     val writing by write.writing.collectAsState()
-                    val format = { model.say(notYet("Bold, lists and links")) }
-                    WriteScreen(writing, accounts.orEmpty(), write, onAttach, format)
+                    WriteScreen(writing, accounts.orEmpty(), write, onAttach)
                     back(true, write::back)
                 }
                 open != null -> {
@@ -292,5 +291,3 @@ private fun NoticeButton(text: String, onClick: () -> Unit) = Box(
     Modifier.clickable(role = Role.Button, onClick = onClick).heightIn(min = 48.dp).padding(horizontal = 14.dp),
     contentAlignment = Alignment.Center,
 ) { Words(text, color = Night.accent, weight = FontWeight.SemiBold, lines = 1) }
-
-private fun notYet(what: String) = "$what comes in a later version."

@@ -114,6 +114,9 @@ pub struct DraftContent {
     /// Bold, italic and underlined parts of the body: (start, end, marks) in
     /// bytes, marks 1 bold + 2 italic + 4 underline.
     pub marks: Vec<(usize, usize, u8)>,
+    /// Words of the body that are a link: (start, end, address) in bytes. Only the phone makes these.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<(usize, usize, String)>,
     /// The address it is sent from when that is not the account's own (an alias).
     pub from: Option<Address>,
     /// When it was set to go out (Unix milliseconds), for a message taken back from the outbox.

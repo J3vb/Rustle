@@ -41,7 +41,6 @@ mod pdf;
 mod phone_window;
 mod problems;
 mod reminders;
-mod rich;
 mod rules_dialog;
 mod scan;
 mod selection;

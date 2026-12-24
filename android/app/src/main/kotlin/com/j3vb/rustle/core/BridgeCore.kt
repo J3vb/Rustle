@@ -26,6 +26,7 @@ import uniffi.rustle_mobile.CoreException as RustException
 import uniffi.rustle_mobile.Answer as RustAnswer
 import uniffi.rustle_mobile.Draft as RustDraft
 import uniffi.rustle_mobile.DraftFile as RustDraftFile
+import uniffi.rustle_mobile.StyledPart as RustStyledPart
 import uniffi.rustle_mobile.Filter as RustFilter
 import uniffi.rustle_mobile.MailList as RustMailList
 import uniffi.rustle_mobile.MailRow as RustMailRow
@@ -216,6 +217,8 @@ class BridgeCore(
 
     override suspend fun deleteDraft(id: Long) = ask { deleteDraft(id) }
 
+    override suspend fun forgetsFile(draft: Draft): Boolean = ask { forgetsFile(draft.toRust()) }
+
     override suspend fun send(draft: Draft): Long = ask { sendDraft(draft.toRust()) }
 
     override suspend fun takeBack(sent: Long): Draft? = ask { takeBack(sent)?.toScreen() }
@@ -337,6 +340,7 @@ private fun RustDraft.toScreen() = Draft(
     bcc.map { it.toScreen() },
     subject,
     text,
+    styled.map { StyledPart(it.start.toInt(), it.end.toInt(), it.bold, it.italic, it.underline, it.link) },
     quote?.let { Quote(it.from, it.text) },
     files.map { DraftFile(it.name, it.mime, it.size.toLong(), it.path) },
     origin,
@@ -350,6 +354,9 @@ private fun Draft.toRust() = RustDraft(
     bcc = bcc.map { it.toRust() },
     subject = subject,
     text = text,
+    styled = styled.map {
+        RustStyledPart(it.start.toUInt(), it.end.toUInt(), it.bold, it.italic, it.underline, it.link)
+    },
     quote = quote?.let { RustQuote(it.from, it.text) },
     files = files.map { RustDraftFile(it.name, it.mime, it.size.toULong(), it.path) },
     origin = origin,
