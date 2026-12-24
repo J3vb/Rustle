@@ -12,8 +12,6 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -42,8 +40,11 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge(dark, dark)
         setContent {
             NightTheme(FONTS) {
-                val reading by main.app.reading.collectAsState()
-                RustleScreens(main.app, { Now(seconds(), ZoneId.systemDefault()) }) { mail, modifier ->
+                RustleScreens(
+                    main.app,
+                    clock = { Now(seconds(), ZoneId.systemDefault()) },
+                    back = { enabled, onBack -> BackHandler(enabled, onBack) },
+                ) { mail, modifier ->
                     MailWebView(
                         mail,
                         // The web view asks on a thread of its own and waits for the answer.
@@ -52,7 +53,6 @@ class MainActivity : ComponentActivity() {
                         modifier,
                     )
                 }
-                BackHandler(reading != null) { main.app.close() }
             }
         }
     }

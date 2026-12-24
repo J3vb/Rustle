@@ -7,6 +7,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
@@ -19,7 +20,11 @@ import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
@@ -36,6 +41,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.j3vb.rustle.Reading
+import com.j3vb.rustle.core.MailFile
 import com.j3vb.rustle.core.OpenMail
 
 class ReadingActions(
@@ -45,6 +51,7 @@ class ReadingActions(
     val flag: () -> Unit,
     val more: () -> Unit,
     val showPictures: () -> Unit,
+    val file: (MailFile) -> Unit,
     val reply: () -> Unit,
     val replyAll: () -> Unit,
     val forward: () -> Unit,
@@ -72,7 +79,7 @@ fun ReadingScreen(
         )
         IconButton(Icons.more, "More", onClick = actions.more)
     }
-    MailHead(reading, now)
+    MailHead(reading, now, actions.file)
     if (reading.mail?.picturesHidden == true) PicturesHidden(actions.showPictures)
     Box(
         Modifier
@@ -107,17 +114,21 @@ fun ReadingScreen(
 }
 
 @Composable
-private fun MailHead(reading: Reading, now: Now) = Column(
+private fun MailHead(reading: Reading, now: Now, onFile: (MailFile) -> Unit) = Column(
     Modifier
         .fillMaxWidth()
         .lineBelow(Night.border)
         .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
-        .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 12.dp),
+        .padding(top = 14.dp, bottom = 12.dp),
     Arrangement.spacedBy(10.dp),
 ) {
     val row = reading.row
-    Words(subjectOrNone(row.subject), size = 18.sp, weight = FontWeight.SemiBold, lines = 4, lineHeight = 23.4.sp)
-    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+    Words(
+        subjectOrNone(row.subject),
+        Modifier.padding(horizontal = 16.dp),
+        18.sp, weight = FontWeight.SemiBold, lines = 4, lineHeight = 23.4.sp,
+    )
+    Row(Modifier.padding(horizontal = 16.dp), Arrangement.spacedBy(10.dp), Alignment.CenterVertically) {
         Box(
             Modifier.size(34.dp).background(Night.accentSoft, CircleShape).clearAndSetSemantics {},
             contentAlignment = Alignment.Center,
@@ -128,6 +139,49 @@ private fun MailHead(reading: Reading, now: Now) = Column(
             Words(row.from, weight = FontWeight.SemiBold, lines = 1)
             val to = reading.mail?.let { receivers(it.to, it.cc) + " · " }.orEmpty()
             Mono(to + longDate(row.date, now))
+        }
+    }
+    val files = reading.mail?.files.orEmpty()
+    if (files.isNotEmpty()) Files(files, onFile)
+}
+
+/** One row, however many there are: the rest slides in from the right. */
+@Composable
+private fun Files(files: List<MailFile>, onOpen: (MailFile) -> Unit) = LazyRow(
+    contentPadding = PaddingValues(horizontal = 16.dp),
+    horizontalArrangement = Arrangement.spacedBy(8.dp),
+) {
+    items(files) { file -> FileButton(file) { onOpen(file) } }
+}
+
+@Composable
+private fun FileButton(file: MailFile, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(8.dp)
+    Row(
+        Modifier
+            .clip(shape)
+            .background(Night.bar)
+            .border(1.dp, Night.border, shape)
+            .clickable(role = Role.Button, onClick = onClick)
+            .heightIn(min = 48.dp)
+            .padding(start = 7.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
+        Arrangement.spacedBy(8.dp),
+        Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier
+                .clearAndSetSemantics {}
+                .sizeIn(34.dp, 34.dp)
+                .background(Night.badge, RoundedCornerShape(6.dp))
+                .padding(horizontal = 3.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Mono(fileKind(file), color = if (file.isPicture()) Night.green else Night.blue)
+        }
+        // A very long name must not push the next file out of sight.
+        Column(Modifier.widthIn(max = 220.dp), Arrangement.spacedBy(2.dp)) {
+            Words(file.name, size = 13.sp, lines = 1)
+            Mono(fileSize(file.size))
         }
     }
 }

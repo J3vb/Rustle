@@ -1,8 +1,13 @@
 // Dates and other small texts on the screens.
 package com.j3vb.rustle.ui
 
+import com.j3vb.rustle.core.Account
+import com.j3vb.rustle.core.FolderRole
+import com.j3vb.rustle.core.MailFile
 import com.j3vb.rustle.core.MailFilter
+import com.j3vb.rustle.core.MailList
 import com.j3vb.rustle.core.Person
+import com.j3vb.rustle.core.Security
 import com.j3vb.rustle.core.SyncStatus
 import java.time.Instant
 import java.time.ZoneId
@@ -73,6 +78,44 @@ fun syncLine(sync: SyncStatus, now: Now): String {
         next == null -> "Synced $last"
         else -> "Synced $last · next check $next"
     }
+}
+
+data class Title(val name: String, val below: String)
+
+/** What stands above the list. [list] is null while it is not there yet. */
+fun title(folder: Long?, accounts: List<Account>, list: MailList?): Title {
+    val unread = list?.let { " · ${it.unread} unread" }.orEmpty()
+    for (account in accounts) {
+        val found = account.folders.find { it.id == folder } ?: continue
+        // Nothing in there waits to be read.
+        val own = found.role == FolderRole.Drafts || found.role == FolderRole.Sent
+        return Title(found.name, account.name + if (own) "" else unread)
+    }
+    return Title("Inbox", "All inboxes$unread")
+}
+
+/** The same way as on the desktop: 90 B, 180 KB, 2.3 MB. */
+fun fileSize(bytes: Long): String = when {
+    bytes < 1024 -> "$bytes B"
+    bytes < 1024 * 1024 -> "%.0f KB".format(Locale.ENGLISH, bytes / 1024.0)
+    else -> "%.1f MB".format(Locale.ENGLISH, bytes / (1024.0 * 1024.0))
+}
+
+/** The letters on the badge: what the name ends with, or a short word from the type. */
+fun fileKind(file: MailFile): String {
+    val ending = file.name.substringAfterLast('.', "")
+    return when {
+        ending.length in 1..4 && ending.all(Char::isLetterOrDigit) -> ending.uppercase(Locale.ENGLISH)
+        file.isPicture() -> "IMG"
+        else -> "FILE"
+    }
+}
+
+fun MailFile.isPicture(): Boolean = mime.startsWith("image/", ignoreCase = true)
+
+fun Security.label(): String = when (this) {
+    Security.Tls -> "TLS"
+    Security.StartTls -> "STARTTLS"
 }
 
 fun MailFilter.label(): String = when (this) {

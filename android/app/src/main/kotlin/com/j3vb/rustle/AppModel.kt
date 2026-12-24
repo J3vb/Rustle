@@ -1,6 +1,7 @@
 // What the screens show and what a tap does. No Android in here, so it is tested on the PC.
 package com.j3vb.rustle
 
+import com.j3vb.rustle.core.Account
 import com.j3vb.rustle.core.CoreException
 import com.j3vb.rustle.core.MailCore
 import com.j3vb.rustle.core.MailFilter
@@ -28,8 +29,8 @@ import kotlinx.coroutines.launch
 
 private const val PAGE = 200
 
-/** Which part of the Inbox is asked for. */
-data class Asked(val filter: MailFilter = MailFilter.All, val limit: Int = PAGE)
+/** Which mail is asked for. No folder means every Inbox together. */
+data class Asked(val folder: Long? = null, val filter: MailFilter = MailFilter.All, val limit: Int = PAGE)
 
 /** What came back, with the question it answers. */
 data class Shown(val asked: Asked, val list: MailList)
@@ -42,13 +43,20 @@ class AppModel(private val core: MailCore, private val scope: CoroutineScope) {
     private val asked = MutableStateFlow(Asked())
     private val open = MutableStateFlow<Reading?>(null)
     private val said = Channel<String>(Channel.CONFLATED)
+    private val add = MutableStateFlow<AddAccount?>(null)
     private var opening: Job? = null
 
-    val filter: StateFlow<MailFilter> =
-        asked.map { it.filter }.stateIn(scope, SharingStarted.Eagerly, MailFilter.All)
-    val inbox: StateFlow<Shown?> =
+    /** The screens to add an account, while they are open. */
+    val adding: StateFlow<AddAccount?> = add.asStateFlow()
+
+    /** What the list is about, also before its mail is there. */
+    val place: StateFlow<Asked> = asked.asStateFlow()
+
+    /** Null until the store has answered. */
+    val accounts: StateFlow<List<Account>?> = core.accounts.stateIn(scope, SharingStarted.Eagerly, null)
+    val list: StateFlow<Shown?> =
         asked.flatMapLatest { now ->
-            core.mails(null, now.filter, now.limit)
+            core.mails(now.folder, now.filter, now.limit)
                 .map { Shown(now, it) }
                 .catch { if (it is CoreException) say(it.message) else throw it }
         }.stateIn(scope, SharingStarted.Eagerly, null)
@@ -58,17 +66,37 @@ class AppModel(private val core: MailCore, private val scope: CoroutineScope) {
     /** Short messages for the bottom of the screen. */
     val notices: Flow<String> = said.receiveAsFlow()
 
+    init {
+        // Without an account there is only one thing to do.
+        scope.launch {
+            accounts.collect {
+                if (it != null && it.isEmpty() && add.value == null) {
+                    add.value = AddAccount(core, scope, first = true, close = { add.value = null }, say = ::say)
+                }
+            }
+        }
+    }
+
     fun say(text: String) {
         said.trySend(text)
     }
 
     fun show(filter: MailFilter) {
-        if (filter != asked.value.filter) asked.value = Asked(filter)
+        val now = asked.value
+        if (filter != now.filter) asked.value = Asked(now.folder, filter)
+    }
+
+    fun goTo(folder: Long?) {
+        if (folder != asked.value.folder) asked.value = Asked(folder)
+    }
+
+    fun addAccount() {
+        add.value = AddAccount(core, scope, first = false, close = { add.value = null }, say = ::say)
     }
 
     /** The end of the list is on the screen. */
     fun loadMore() {
-        val shown = inbox.value ?: return
+        val shown = list.value ?: return
         // Not while the last question is still waiting for its answer.
         if (shown.asked != asked.value || !shown.list.hasMore) return
         asked.value = shown.asked.copy(limit = shown.asked.limit + PAGE)

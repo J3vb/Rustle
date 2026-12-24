@@ -1,7 +1,8 @@
-// Small building blocks both screens use.
+// Small building blocks the screens share.
 package com.j3vb.rustle.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -15,11 +16,15 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -54,11 +59,11 @@ fun Words(
 
 /** Times and counts. */
 @Composable
-fun Mono(text: String, modifier: Modifier = Modifier, lines: Int = 1) = Text(
+fun Mono(text: String, modifier: Modifier = Modifier, lines: Int = 1, color: Color = Night.muted) = Text(
     text, modifier,
     maxLines = lines,
     overflow = TextOverflow.Ellipsis,
-    style = TextStyle(Night.muted, 11.sp, fontFamily = LocalFonts.current.mono),
+    style = TextStyle(color, 11.sp, fontFamily = LocalFonts.current.mono),
 )
 
 /** The bar at the top. Its colour goes on behind the clock of the phone. */
@@ -82,6 +87,30 @@ fun IconButton(icon: ImageVector, label: String, tint: Color = Night.text, onCli
 ) {
     Icon(icon, contentDescription = label, Modifier.size(22.dp), tint)
 }
+
+/** One of a few choices. It is 32 high as drawn; the finger gets 48. */
+@Composable
+fun Chip(text: String, on: Boolean, onClick: () -> Unit) = Box(
+    Modifier.heightIn(min = 48.dp).selectable(on, role = Role.Tab, onClick = onClick),
+    contentAlignment = Alignment.Center,
+) {
+    Box(
+        Modifier
+            .heightIn(min = 32.dp)
+            .clip(CHIP)
+            .background(if (on) Night.selected else Color.Transparent)
+            .border(1.dp, if (on) Night.accent else Night.border, CHIP)
+            .padding(horizontal = 12.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Words(text, size = 13.sp, color = if (on) Night.text else Night.muted, lines = 1)
+    }
+}
+
+private val CHIP = RoundedCornerShape(6.dp)
+
+@Composable
+fun Dot(color: Color) = Box(Modifier.size(6.dp).background(color, CircleShape))
 
 /** Stands where the mail would be when the web view gave up on it. */
 @Composable

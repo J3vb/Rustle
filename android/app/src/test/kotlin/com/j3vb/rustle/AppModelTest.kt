@@ -1,6 +1,8 @@
 package com.j3vb.rustle
 
+import com.j3vb.rustle.core.Account
 import com.j3vb.rustle.core.CoreException
+import com.j3vb.rustle.core.FolderRole
 import com.j3vb.rustle.core.MailCore
 import com.j3vb.rustle.core.MailFilter
 import com.j3vb.rustle.core.MailList
@@ -10,6 +12,7 @@ import com.j3vb.rustle.sample.SampleCore
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.TestScope
@@ -27,7 +30,7 @@ class AppModelTest {
     private fun test(core: MailCore = SampleCore(1_797_000_000), body: suspend TestScope.(AppModel) -> Unit) =
         runTest(UnconfinedTestDispatcher()) { body(AppModel(core, backgroundScope)) }
 
-    private val AppModel.rows: List<MailRow> get() = inbox.value!!.list.rows
+    private val AppModel.rows: List<MailRow> get() = list.value!!.list.rows
 
     @Test
     fun theFiltersShowOnlyWhatTheySay() = test { model ->
@@ -38,7 +41,7 @@ class AppModelTest {
         assertTrue(model.rows.isNotEmpty() && model.rows.all { it.flagged })
         model.show(MailFilter.HasFiles)
         assertTrue(model.rows.isNotEmpty() && model.rows.all { it.hasFiles })
-        assertEquals("the count is for the whole Inbox", 2, model.inbox.value!!.list.unread)
+        assertEquals("the count is for the whole Inbox", 2, model.list.value!!.list.unread)
     }
 
     @Test
@@ -46,7 +49,7 @@ class AppModelTest {
         model.open(model.rows[0])
         assertNotNull(model.reading.value!!.mail)
         assertFalse(model.rows[0].unread)
-        assertEquals(1, model.inbox.value!!.list.unread)
+        assertEquals(1, model.list.value!!.list.unread)
     }
 
     @Test
@@ -143,5 +146,51 @@ class AppModelTest {
             assertEquals(listOf(200, 400, 600), limits)
             assertEquals(450, model.rows.size)
         }
+    }
+
+    @Test
+    fun everyFolderHasItsOwnMail() = test { model ->
+        val home = model.accounts.value!!.first()
+        val drafts = home.folders.first { it.role == FolderRole.Drafts }
+        assertEquals(2, drafts.total)
+        model.show(MailFilter.Unread)
+        model.goTo(drafts.id)
+        assertEquals("another folder starts without a filter", MailFilter.All, model.place.value.filter)
+        assertEquals(2, model.rows.size)
+        model.goTo(null)
+        assertEquals(9, model.rows.size)
+    }
+
+    @Test
+    fun theCountsInTheMenuFollowTheMail() = test { model ->
+        fun home(role: FolderRole) = model.accounts.value!!.first().folders.first { it.role == role }
+        assertEquals(1, home(FolderRole.Inbox).unread)
+        model.open(model.rows[0])
+        assertEquals(0, home(FolderRole.Inbox).unread)
+        model.archive()
+        assertEquals(1, home(FolderRole.Archive).total)
+    }
+
+    @Test
+    fun withoutAnAccountTheFirstScreenIsAddingOne() {
+        val accounts = MutableStateFlow(emptyList<Account>())
+        val core = object : MailCore by SampleCore(1_797_000_000) {
+            override val accounts = accounts
+        }
+        test(core) { model ->
+            val adding = model.adding.value!!
+            assertTrue(adding.first)
+            adding.back()
+            assertNotNull("there is nothing to go back to", model.adding.value)
+        }
+    }
+
+    @Test
+    fun withAnAccountTheAppStartsWithTheMail() = test { model ->
+        assertNull(model.adding.value)
+        model.addAccount()
+        assertFalse(model.adding.value!!.first)
+        model.adding.value!!.back()
+        assertNull(model.adding.value)
     }
 }

@@ -2,6 +2,8 @@ package com.j3vb.rustle
 
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -16,14 +18,20 @@ import org.robolectric.RobolectricTestRunner
 class MainActivityTest {
     @get:Rule val compose = createAndroidComposeRule<MainActivity>()
 
+    /** Above the list. The same word stands in the folder menu, but there it can be tapped. */
+    private fun title(text: String) = compose.onNode(hasText(text) and !hasClickAction())
+
+    private fun back() =
+        compose.activityRule.scenario.onActivity { it.onBackPressedDispatcher.onBackPressed() }
+
     @Test
     fun theAppStartsOpensAMailAndGoesBack() {
-        compose.onNodeWithText("Inbox").assertIsDisplayed()
+        title("Inbox").assertIsDisplayed()
         compose.onNodeWithText("Kade & Co").performClick()
         compose.onNodeWithContentDescription("Archive").assertIsDisplayed()
         // The back gesture of the phone closes the mail, not the app.
-        compose.activityRule.scenario.onActivity { it.onBackPressedDispatcher.onBackPressed() }
-        compose.onNodeWithText("Inbox").assertIsDisplayed()
+        back()
+        title("Inbox").assertIsDisplayed()
         compose.onAllNodesWithContentDescription("Archive").assertCountEquals(0)
     }
 
@@ -33,5 +41,27 @@ class MainActivityTest {
         compose.activityRule.scenario.recreate()
         compose.onNodeWithText("Saturday plans").assertIsDisplayed()
         compose.onNodeWithContentDescription("Archive").assertIsDisplayed()
+    }
+
+    @Test
+    fun backGoesFromAFolderToTheInbox() {
+        compose.onNodeWithContentDescription("Folders").performClick()
+        compose.onNodeWithText("Drafts").performClick()
+        title("Drafts").assertIsDisplayed()
+        back()
+        title("Inbox").assertIsDisplayed()
+        compose.onNodeWithText("Kade & Co").assertIsDisplayed()
+    }
+
+    @Test
+    fun backGoesFromTheFormToTheChoicesToTheInbox() {
+        compose.onNodeWithContentDescription("Folders").performClick()
+        compose.onNodeWithText("Add account").performClick()
+        compose.onNodeWithText("Other mail").performClick()
+        compose.onNodeWithContentDescription("Mail address").assertIsDisplayed()
+        back()
+        compose.onNodeWithText("Gmail").assertIsDisplayed()
+        back()
+        title("Inbox").assertIsDisplayed()
     }
 }

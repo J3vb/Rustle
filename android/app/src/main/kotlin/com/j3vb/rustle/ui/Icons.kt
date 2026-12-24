@@ -28,6 +28,23 @@ object Icons {
     )
     val reply = icon("reply", "M10 7L4 12l6 5M4 12h10a6 6 0 0 1 6 6", mirrored = true)
     val replyAll = icon("replyAll", "M11 7l-5 5 5 5M7 7l-5 5 5 5M6 12h9a5 5 0 0 1 5 5", mirrored = true)
+    val inbox = icon("inbox", "M4 13l2.5 -8h11L20 13v6H4zM4 13h5l1 2.5h4l1 -2.5h5")
+    val sent = icon("sent", "M21 3L10 14M21 3l-7 18 -4 -7 -7 -4z")
+    val folder = icon("folder", "M3.5 6h6l2 2.5h9V19h-17z")
+    val mail = icon("mail", "M3.5 6h17v12h-17zM3.5 7l8.5 6 8.5 -6")
+    val down = icon("down", "M6 9l6 6 6 -6")
+    val right = icon("right", "M9 5l7 7 -7 7", mirrored = true)
+    val add = icon("add", "M12 5v14M5 12h14")
+    val settings = icon(
+        "settings",
+        circle(12f, 12f, 3f) + "M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.2 2.2M16.2 16.2l2.2 2.2" +
+            "M5.6 18.4l2.2 -2.2M16.2 7.8l2.2 -2.2",
+    )
+    val code = icon(
+        "code",
+        "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h2v2h-2zM18 14h2v2h-2zM14 18h2v2h-2zM18 18h2v2h-2z",
+    )
+    val server = icon("server", "M4 5h16v6H4zM4 13h16v6H4zM8 8h.01M8 16h.01")
     val forward = icon("forward", "M14 7l6 5 -6 5M20 12H10a6 6 0 0 0 -6 6", mirrored = true)
 }
 

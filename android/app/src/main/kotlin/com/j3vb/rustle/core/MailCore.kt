@@ -9,6 +9,9 @@ import kotlinx.coroutines.flow.StateFlow
 interface MailCore {
     val sync: StateFlow<SyncStatus>
 
+    /** Every account with its folders, in the order to show them. */
+    val accounts: Flow<List<Account>>
+
     /**
      * The newest [limit] mails of a folder, and again each time the store changes.
      * No [folder] means every Inbox together.
@@ -34,10 +37,50 @@ interface MailCore {
 
     /** Move to Trash. */
     suspend fun delete(mails: List<Long>)
+
+    /** The servers that go with a mail address, or null when they cannot be guessed. */
+    suspend fun findServers(address: String): Servers?
+
+    /** Sign in, and only when that works keep the account and get its mail. */
+    suspend fun addAccount(account: NewAccount)
 }
 
 /** Something did not work. [message] can be shown as it is. */
 class CoreException(override val message: String) : Exception(message)
+
+/** The ten colours of the desktop. */
+enum class AccountColour { Amber, Orange, Red, Pink, Purple, Blue, Sky, Teal, Green, Grey }
+
+data class Account(
+    val id: Long,
+    val name: String,
+    val address: String,
+    val colour: AccountColour,
+    val folders: List<Folder>,
+)
+
+enum class FolderRole { Inbox, Drafts, Sent, Archive, Junk, Trash, Other }
+
+data class Folder(
+    val id: Long,
+    val name: String,
+    val role: FolderRole,
+    val unread: Int,
+    val total: Int,
+    /** How many folders it is inside of. */
+    val depth: Int = 0,
+    /** False for a folder that only holds other folders. */
+    val holdsMail: Boolean = true,
+)
+
+enum class Security { Tls, StartTls }
+
+data class Server(val host: String, val port: Int, val security: Security)
+
+data class Servers(val incoming: Server, val outgoing: Server)
+
+/** Not a data class, so the password cannot end up in a log by printing it. */
+class NewAccount(val address: String, val password: String, val name: String, val servers: Servers)
 
 enum class MailFilter { All, Unread, Flagged, HasFiles }
 
@@ -60,7 +103,7 @@ data class MailList(
 
 data class MailRow(
     val id: Long,
-    /** The sender's name, or the address when there is no name. */
+    /** The sender's name, or the address when there is no name. In Sent and Drafts: who it goes to. */
     val from: String,
     val subject: String,
     /** Unix seconds. */

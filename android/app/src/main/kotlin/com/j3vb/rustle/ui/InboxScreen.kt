@@ -1,8 +1,7 @@
-// The Inbox: the filter chips, the list of mail, the line that says when mail was last checked.
+// A folder, or every Inbox together: the filter chips, the list of mail, the line that says when mail was last checked.
 package com.j3vb.rustle.ui
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -24,9 +23,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
@@ -36,7 +33,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.Role
@@ -61,6 +57,7 @@ class InboxActions(
 
 @Composable
 fun InboxScreen(
+    title: Title,
     shown: Shown?,
     filter: MailFilter,
     sync: SyncStatus,
@@ -71,8 +68,8 @@ fun InboxScreen(
     TopBar {
         IconButton(Icons.menu, "Folders", onClick = actions.folders)
         Column(Modifier.weight(1f).padding(start = 4.dp), Arrangement.spacedBy(1.dp)) {
-            Words("Inbox", size = 17.sp, weight = FontWeight.SemiBold, lines = 1)
-            Mono("All inboxes" + shown?.let { " · ${it.list.unread} unread" }.orEmpty())
+            Words(title.name, size = 17.sp, weight = FontWeight.SemiBold, lines = 1)
+            Mono(title.below)
         }
         IconButton(Icons.search, "Search", onClick = actions.search)
     }
@@ -95,31 +92,8 @@ private fun Filters(chosen: MailFilter, onChoose: (MailFilter) -> Unit) = Row(
         .selectableGroup(),
     Arrangement.spacedBy(8.dp),
 ) {
-    for (filter in MailFilter.entries) {
-        val on = filter == chosen
-        // The chip is 32 high as drawn; the finger gets 48.
-        Box(
-            Modifier
-                .heightIn(min = 48.dp)
-                .selectable(on, role = Role.Tab, onClick = { onChoose(filter) }),
-            contentAlignment = Alignment.Center,
-        ) {
-            Box(
-                Modifier
-                    .heightIn(min = 32.dp)
-                    .clip(CHIP)
-                    .background(if (on) Night.selected else Color.Transparent)
-                    .border(1.dp, if (on) Night.accent else Night.border, CHIP)
-                    .padding(horizontal = 12.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Words(filter.label(), size = 13.sp, color = if (on) Night.text else Night.muted, lines = 1)
-            }
-        }
-    }
+    for (filter in MailFilter.entries) Chip(filter.label(), filter == chosen) { onChoose(filter) }
 }
-
-private val CHIP = RoundedCornerShape(6.dp)
 
 @Composable
 private fun MailRows(shown: Shown, now: Now, scroll: LazyListState, actions: InboxActions) {
@@ -215,6 +189,3 @@ private fun SyncStrip(sync: SyncStatus, now: Now) = Row(
     )
     Mono(syncLine(sync, now), Modifier.padding(vertical = 4.dp), lines = 3)
 }
-
-@Composable
-private fun Dot(color: Color) = Box(Modifier.size(6.dp).background(color, CircleShape))
