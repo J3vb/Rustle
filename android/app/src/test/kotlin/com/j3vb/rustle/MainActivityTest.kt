@@ -7,9 +7,7 @@ import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsSelected
-import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasClickAction
-import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
@@ -19,7 +17,6 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
-import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.printToString
 import androidx.lifecycle.Lifecycle
@@ -33,6 +30,7 @@ import org.junit.rules.ExternalResource
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
 class MainActivityTest {
@@ -194,14 +192,14 @@ class MainActivityTest {
         assertEquals(false, staysOn())
     }
 
+    /** Fits on the screen of a real phone. The one of the other tests is much smaller. */
     private fun openBill() {
-        val mails = hasScrollToNodeAction() and hasAnyDescendant(hasText("Kade & Co"))
-        compose.onNode(mails).performScrollToNode(hasText("Energy supplier"))
         compose.onNodeWithText("Energy supplier").performClick()
         compose.onNodeWithText("bill-december.pdf").performClick()
     }
 
     @Test
+    @Config(qualifiers = PHONE)
     fun openingAFileHandsItToAnotherApp() {
         openBill()
         compose.onNodeWithText("Open").performScrollTo().performClick()
@@ -214,6 +212,7 @@ class MainActivityTest {
     }
 
     @Test
+    @Config(qualifiers = PHONE)
     fun savingAFileAsksForAFolder() {
         openBill()
         compose.onNodeWithText("Save").performScrollTo().performClick()
@@ -223,3 +222,5 @@ class MainActivityTest {
         assertEquals("bill-december.pdf", asked.getStringExtra(Intent.EXTRA_TITLE))
     }
 }
+
+private const val PHONE = "w390dp-h844dp"
