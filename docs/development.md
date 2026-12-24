@@ -46,7 +46,7 @@ Separate process tests exercise the updater handoff with the mutex held or relea
 
 ### Android app
 
-The phone app is a Gradle project in `android/`. It needs Java 21 and the Android SDK (Android Studio brings both). From that folder:
+The phone app is a Gradle project in `android/`. It needs Java 21, the Android SDK (Android Studio brings both), the Android NDK and Rust. The build runs `scripts/android-native.sh`, which compiles `crates/mobile` and generates the Kotlin code for it. That script needs Linux; on Windows use WSL. The first build takes a while, later ones only compile what changed. From that folder:
 
 ```bash
 ./gradlew testDebugUnitTest   # tests on the PC, no phone needed; pictures of the screens go to app/build/outputs/roborazzi
