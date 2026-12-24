@@ -1,0 +1,74 @@
+name: Android
+
+# Builds the phone app: tests, screenshots of the screens, a debug APK to try,
+# and the release APK. The release APK is signed here with a key made on the
+# spot, by the same commands the release workflow uses with the real key, so a
+# mistake there shows up before a tag is pushed.
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - "android/**"
+      - "scripts/android-*"
+      - "Cargo.toml"
+      - ".github/workflows/android.yml"
+      - ".github/workflows/release.yml"
+  pull_request:
+    paths: *paths
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    name: Build the APK (arm64)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Java 21
+        run: echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('android/gradle/**', 'android/**/*.gradle.kts') }}
+          restore-keys: gradle-${{ runner.os }}-
+      - name: Tests, with pictures of the screens
+        run: ./gradlew testDebugUnitTest
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: android-screens
+          path: android/app/build/outputs/roborazzi
+          if-no-files-found: ignore
+      - name: Lint and build
+        run: ./gradlew lintDebug assembleDebug assembleRelease
+      - name: Sign the release APK as the release workflow does, with a throwaway key
+        run: |
+          RUSTLE_KEY_ONLY=1 bash ../scripts/android-key.sh "$RUNNER_TEMP/key"
+          mkdir "$RUNNER_TEMP/sign"
+          cp app/build/outputs/apk/release/app-release-unsigned.apk "$RUNNER_TEMP/sign/rustle-unsigned.apk"
+          yq '.jobs["sign-android"].steps[] | select(.name == "Sign the APK") | .run' \
+            ../.github/workflows/release.yml > "$RUNNER_TEMP/sign.sh"
+          test -s "$RUNNER_TEMP/sign.sh"
+          cd "$RUNNER_TEMP/sign"
+          RUSTLE_ANDROID_KEY="$(openssl base64 -A -in ../key/rustle-android.p12)" \
+          RUSTLE_ANDROID_KEY_PASSWORD="$(cat ../key/password.txt)" \
+          CERT_SHA256="$(cat ../key/fingerprint.txt)" \
+            bash -e "$RUNNER_TEMP/sign.sh"
+          ls -l rustle.apk
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rustle-android-debug
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error

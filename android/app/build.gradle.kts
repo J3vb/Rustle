@@ -1,0 +1,86 @@
+plugins {
+    alias(libs.plugins.android.application)
+    alias(libs.plugins.kotlin.compose)
+    alias(libs.plugins.roborazzi)
+}
+
+// One version for the desktop and the phone: the one in the root Cargo.toml.
+val rustleVersion: String =
+    providers.fileContents(rootProject.layout.projectDirectory.file("../Cargo.toml")).asText.get()
+        .lineSequence()
+        .first { it.startsWith("version") }
+        .substringAfter('"')
+        .substringBefore('"')
+
+// 0.5.0 becomes 5000 and 1.2.3 becomes 1002003. Android only installs an equal or higher number.
+fun versionCodeOf(version: String): Int {
+    val parts = version.substringBefore('-').split('.').map(String::toInt)
+    require(parts.size == 3 && parts[1] < 1000 && parts[2] < 1000) { "No version code for $version" }
+    return parts[0] * 1_000_000 + parts[1] * 1_000 + parts[2]
+}
+
+android {
+    namespace = "com.j3vb.rustle"
+    compileSdk {
+        version = release(37) { minorApiLevel = 1 }
+    }
+
+    defaultConfig {
+        // Never change this: Android would see another app, and everyone's mail stays in the old one.
+        applicationId = "com.j3vb.rustle"
+        minSdk = 29
+        targetSdk = 36
+        versionCode = versionCodeOf(rustleVersion)
+        versionName = rustleVersion
+        ndk { abiFilters += "arm64-v8a" }
+    }
+
+    buildTypes {
+        // A test build sits next to the real app, because the two have different signatures.
+        debug {
+            applicationIdSuffix = ".debug"
+            versionNameSuffix = "-debug"
+            manifestPlaceholders["appLabel"] = "Rustle debug"
+        }
+        // Comes out unsigned: the release workflow signs it in a job of its own.
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            manifestPlaceholders["appLabel"] = "Rustle"
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    buildFeatures { compose = true }
+
+    testOptions.unitTests.isIncludeAndroidResources = true
+}
+
+dependencies {
+    implementation(platform(libs.compose.bom))
+    implementation(libs.compose.ui)
+    implementation(libs.compose.foundation)
+    implementation(libs.compose.material3)
+    implementation(libs.compose.ui.tooling.preview)
+    implementation(libs.activity.compose)
+    implementation(libs.lifecycle.viewmodel.compose)
+    implementation(libs.lifecycle.runtime.compose)
+    implementation(libs.coroutines.android)
+    implementation(libs.webkit)
+
+    debugImplementation(libs.compose.ui.tooling)
+    debugImplementation(libs.compose.ui.test.manifest)
+
+    testImplementation(platform(libs.compose.bom))
+    testImplementation(libs.junit)
+    testImplementation(libs.coroutines.test)
+    testImplementation(libs.robolectric)
+    testImplementation(libs.compose.ui.test.junit4)
+    testImplementation(libs.roborazzi)
+    testImplementation(libs.roborazzi.compose)
+}
