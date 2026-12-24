@@ -22,3 +22,13 @@ updates:
     groups:
       actions:
         patterns: ["*"]
+  - package-ecosystem: gradle
+    directory: /android
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 5
+    labels: ["dependencies", "android"]
+    groups:
+      android:
+        update-types: ["minor", "patch"]

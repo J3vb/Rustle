@@ -44,6 +44,22 @@ CI builds the original 0.1.0, 0.2.0, 0.3.0 and 0.4.0 command-line tools from pin
 
 Separate process tests exercise the updater handoff with the mutex held or released during a send. The desktop check launches the built Windows app in demo mode with a temporary profile. These tests do not require a live account or signed release.
 
+### Android app
+
+The phone app is a Gradle project in `android/`. It needs Java 21 and the Android SDK (Android Studio brings both). From that folder:
+
+```bash
+./gradlew testDebugUnitTest   # tests on the PC, no phone needed; pictures of the screens go to app/build/outputs/roborazzi
+./gradlew installDebug        # puts "Rustle debug" on a connected phone, next to a normal Rustle
+./gradlew phoneDebugAndroidTest   # tests of the web view on an emulator that Gradle starts itself
+```
+
+The screens (`ui/`) know the mail engine only as the Kotlin interface `core/MailCore.kt`. `sample/SampleCore.kt` answers it with made-up mail, in the tests and until the Rust engine is connected. `AppModel.kt` holds what the screens show and has no Android in it. A mail's page is drawn by the web view in `mailpage/`: every request of the page is answered by `MailPage`, so the web view never goes online.
+
+The workflow `.github/workflows/android.yml` does the same for a PR that touches the app. Its run page has two downloads: `android-screens` (the pictures) and `rustle-android-debug` (an APK to try). Each run signs the debug APK with another key, so remove the old "Rustle debug" from the phone before installing a newer one.
+
+Library versions live once, in `android/gradle/libs.versions.toml`. To raise Gradle itself, run `./gradlew wrapper --gradle-version <version> --gradle-distribution-sha256-sum <checksum>` twice, with the checksum from [gradle.org](https://gradle.org/release-checksums/), and put the new wrapper checksum in `crates/repo-rules/tests/release.rs`.
+
 ### Dependencies
 
 `cargo deny check` (rules in `deny.toml`, workflow `.github/workflows/deny.yml`) fails on a known security hole, a licence that is not on the list, or a crate from outside crates.io. It runs when a `Cargo.toml` or `Cargo.lock` changes, on main, and every day. Add a crate only when it saves real work, and say why in the PR.
