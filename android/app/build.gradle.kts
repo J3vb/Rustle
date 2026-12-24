@@ -14,6 +14,45 @@ val rustleVersion: String =
         .substringAfter('"')
         .substringBefore('"')
 
+// The part of rustls that asks Android itself whether to trust a mail server. Its Kotlin half
+// must be the version of the Rust half in Cargo.lock.
+val rustlsVerifierVersion: String =
+    providers.fileContents(rootProject.layout.projectDirectory.file("../Cargo.lock")).asText.get()
+        .substringAfter("name = \"rustls-platform-verifier-android\"")
+        .substringAfter('"')
+        .substringBefore('"')
+
+// Which processors to build for. Phones are arm64-v8a; the emulator needs -Prustle.abis=x86_64.
+val rustAbis: List<String> = providers.gradleProperty("rustle.abis").getOrElse("arm64-v8a").split(',')
+
+// The Rust core. Cargo knows best what changed, so this always runs and is quick when nothing did.
+abstract class BuildRust @Inject constructor(private val exec: ExecOperations) : DefaultTask() {
+    @get:Internal abstract val script: RegularFileProperty
+    @get:Input abstract val abis: ListProperty<String>
+    @get:OutputDirectory abstract val libraries: DirectoryProperty
+    @get:OutputDirectory abstract val kotlin: DirectoryProperty
+
+    init {
+        outputs.upToDateWhen { false }
+    }
+
+    @TaskAction
+    fun build() {
+        exec.exec {
+            commandLine(
+                listOf("bash", script.get().asFile.path, libraries.get().asFile.path, kotlin.get().asFile.path) + abis.get()
+            )
+        }
+    }
+}
+
+val buildRust = tasks.register<BuildRust>("buildRust") {
+    script = rootProject.layout.projectDirectory.file("../scripts/android-native.sh")
+    abis = rustAbis
+    libraries = layout.buildDirectory.dir("rustJniLibs")
+    kotlin = layout.buildDirectory.dir("generated/uniffi")
+}
+
 // 0.5.0 becomes 5000 and 1.2.3 becomes 1002003. Android only installs an equal or higher number.
 fun versionCodeOf(version: String): Int {
     val parts = version.substringBefore('-').split('.').map(String::toInt)
@@ -34,7 +73,7 @@ android {
         targetSdk = 36
         versionCode = versionCodeOf(rustleVersion)
         versionName = rustleVersion
-        ndk { abiFilters += "arm64-v8a" }
+        ndk { abiFilters += rustAbis }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -74,6 +113,13 @@ android {
     }
 }
 
+androidComponents {
+    onVariants { variant ->
+        variant.sources.jniLibs?.addGeneratedSourceDirectory(buildRust, BuildRust::libraries)
+        variant.sources.kotlin?.addGeneratedSourceDirectory(buildRust, BuildRust::kotlin)
+    }
+}
+
 dependencies {
     implementation(platform(libs.compose.bom))
     implementation(libs.compose.ui)
@@ -85,6 +131,8 @@ dependencies {
     implementation(libs.lifecycle.runtime.compose)
     implementation(libs.coroutines.android)
     implementation(libs.webkit)
+    implementation(variantOf(libs.jna) { artifactType("aar") })
+    implementation("org.rustls:rustls-platform-verifier:$rustlsVerifierVersion")
 
     debugImplementation(libs.compose.ui.tooling)
     debugImplementation(libs.compose.ui.test.manifest)

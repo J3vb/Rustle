@@ -1,0 +1,3 @@
+# Bash cannot read these with Windows line ends, which Git on Windows may put in.
+*.sh text eol=lf
+gradlew text eol=lf

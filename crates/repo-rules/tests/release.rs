@@ -324,6 +324,19 @@ fn the_key_script_makes_a_key_that_opens_and_never_a_second_one() {
     assert_eq!(read("password.txt"), password, "the first key is untouched");
 }
 
+/// Git on Windows turned the line ends of the key script around, and Bash stopped at line 9.
+#[cfg(target_os = "linux")]
+#[test]
+fn scripts_keep_their_line_ends_on_windows() {
+    let out = Command::new("git")
+        .current_dir(repo_root())
+        .args(["check-attr", "eol", "scripts/android-key.sh", "scripts/android-native.sh", "android/gradlew"])
+        .output()
+        .unwrap();
+    let attributes = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(attributes.lines().filter(|line| line.ends_with("eol: lf")).count(), 3, "{attributes}");
+}
+
 /// Gradle runs before anything else in the Android build, so both the small jar in the
 /// repository and the Gradle it downloads are pinned.
 #[cfg(target_os = "linux")]
