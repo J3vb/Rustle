@@ -6,6 +6,8 @@ use std::process::Command;
 
 const GUIDE: &str = include_str!("../../../docs/releasing.md");
 const RELEASE: &str = include_str!("../../../.github/workflows/release.yml");
+#[cfg(target_os = "linux")]
+const ANDROID: &str = include_str!("../../../.github/workflows/android.yml");
 const CI: &str = include_str!("../../../.github/workflows/ci.yml");
 const LICENSES: [&str; 3] = ["Rustle-LICENSE.txt", "AtkinsonHyperlegible-LICENSE.txt", "OpenDyslexic-LICENSE.txt"];
 
@@ -205,10 +207,13 @@ fn the_sign_job_checks_what_it_runs_and_signs_before_the_key_is_there() {
 #[test]
 fn a_tag_on_a_commit_outside_main_is_not_released() {
     let build = job("build");
-    assert!(build.contains(&"fetch-depth: 0"), "the check needs the history of main");
-    let check = build.iter().position(|l| l.contains("must point at a commit on main")).expect("the check");
-    let compile = build.iter().position(|l| l.contains("cargo test")).expect("the tests");
-    assert!(check < compile, "nothing of the tagged commit runs before the check");
+    let android = job("android");
+    for (lines, tests) in [(&build, "cargo test"), (&android, "./gradlew")] {
+        assert!(lines.contains(&"fetch-depth: 0"), "the check needs the history of main");
+        let check = lines.iter().position(|l| l.contains("must point at a commit on main")).expect("the check");
+        let compile = lines.iter().position(|l| l.contains(tests)).expect("the tests");
+        assert!(check < compile, "nothing of the tagged commit runs before the check");
+    }
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -231,7 +236,113 @@ fn a_tag_on_a_commit_outside_main_is_not_released() {
     git("commit -q --allow-empty -m elsewhere");
     let outside = git("rev-parse HEAD");
 
-    let check = script(&build, "The tag must point at a commit on main");
-    assert!(bash(root, &check, &[("GITHUB_SHA", &on_main), ("GITHUB_REF_NAME", "v9.9.9")]));
-    assert!(!bash(root, &check, &[("GITHUB_SHA", &outside), ("GITHUB_REF_NAME", "v9.9.9")]));
+    for lines in [&build, &android] {
+        let check = script(lines, "The tag must point at a commit on main");
+        assert!(bash(root, &check, &[("GITHUB_SHA", &on_main), ("GITHUB_REF_NAME", "v9.9.9")]));
+        assert!(!bash(root, &check, &[("GITHUB_SHA", &outside), ("GITHUB_REF_NAME", "v9.9.9")]));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn repo_root() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().expect("the repository")
+}
+
+/// Without the fingerprint a release is Windows only. With a wrong one it must stop, not
+/// quietly leave the APK out.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_apk_joins_a_release_once_its_fingerprint_is_in_the_repository() {
+    let gate = script(&job("android"), "Is the phone app part of this release");
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("android")).unwrap();
+    let output = root.join("output");
+    let run = |content: Option<&str>| {
+        let _ = fs::remove_file(root.join("android/release-cert.sha256"));
+        if let Some(content) = content {
+            fs::write(root.join("android/release-cert.sha256"), content).unwrap();
+        }
+        fs::write(&output, "").unwrap();
+        let ok = bash(root, &gate, &[("GITHUB_OUTPUT", output.to_str().unwrap())]);
+        (ok, fs::read_to_string(&output).unwrap())
+    };
+    let good = "0123456789abcdef".repeat(4);
+    assert_eq!(run(None), (true, String::new()));
+    assert_eq!(run(Some(&format!("{good}\r\n"))), (true, format!("sha256={good}\n")));
+    assert_eq!(run(Some("")), (false, String::new()));
+    assert_eq!(run(Some("not a fingerprint")), (false, String::new()));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_apk_is_checked_before_its_key_is_there_and_nothing_else_runs_next_to_it() {
+    let sign = job("sign-android");
+    let check = sign.iter().position(|l| l.contains("is the file its job built")).expect("the check");
+    let key = sign.iter().position(|l| l.contains("secrets.RUSTLE_ANDROID_KEY")).expect("the key");
+    assert!(check < key, "the APK is checked before the step that gets the key");
+    assert!(sign.contains(&"environment: release"));
+    assert!(sign.iter().all(|l| !l.contains("actions/checkout") && !l.contains("gradlew") && !l.contains("cache")));
+    assert!(sign.contains(&"APK_SHA256: ${{ needs.android.outputs.sha256 }}"));
+    assert!(job("publish").contains(&"APK_SHA256: ${{ needs.sign-android.outputs.sha256 }}"));
+    // The key is in no other job, and CI signs with a key of its own.
+    assert_eq!(RELEASE.matches("secrets.RUSTLE_ANDROID_KEY }}").count(), 1);
+    assert!(!ANDROID.contains("secrets."));
+    assert!(ANDROID.contains("select(.name == \"Sign the APK\")"));
+}
+
+/// A new key would lock everyone out of updates, so the script never replaces one.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_key_script_makes_a_key_that_opens_and_never_a_second_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = dir.path().join("key");
+    let script = repo_root().join("scripts/android-key.sh");
+    let run = || {
+        Command::new("bash").arg(&script).arg(&key).env("RUSTLE_KEY_ONLY", "1").output().expect("run the key script")
+    };
+    let first = run();
+    assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
+    let read = |name: &str| fs::read_to_string(key.join(name)).unwrap().trim().to_string();
+    let (password, fingerprint) = (read("password.txt"), read("fingerprint.txt"));
+    let shown = String::from_utf8(first.stdout).unwrap();
+    assert!(shown.trim_end().ends_with(&fingerprint));
+    assert!(!shown.contains(&password), "the password is not printed");
+    let opens = Command::new("bash")
+        .args([
+            "-c",
+            "openssl pkcs12 -in \"$1\" -passin env:PW -nokeys -clcerts | openssl x509 -outform DER | sha256sum",
+        ])
+        .arg("bash")
+        .arg(key.join("rustle-android.p12"))
+        .env("PW", &password)
+        .output()
+        .unwrap();
+    assert!(String::from_utf8(opens.stdout).unwrap().starts_with(&fingerprint));
+
+    assert!(!run().status.success());
+    assert_eq!(read("password.txt"), password, "the first key is untouched");
+}
+
+/// Gradle runs before anything else in the Android build, so both the small jar in the
+/// repository and the Gradle it downloads are pinned.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_gradle_wrapper_is_the_official_one() {
+    // From https://services.gradle.org/versions/current: wrapperChecksum of the version in use.
+    const JAR: &str = "621008afc4f5d59357fcf06ffa644dd5aade5e091bdc363742710445f73cdaf8";
+    let wrapper = repo_root().join("android/gradle/wrapper");
+    let sum = Command::new("sha256sum").arg(wrapper.join("gradle-wrapper.jar")).output().unwrap();
+    assert!(String::from_utf8(sum.stdout).unwrap().starts_with(JAR), "not the wrapper of the pinned Gradle");
+    let properties = fs::read_to_string(wrapper.join("gradle-wrapper.properties")).unwrap();
+    assert!(properties.contains("distributionUrl=https\\://services.gradle.org/distributions/"));
+    assert!(properties.lines().any(|l| l.strip_prefix("distributionSha256Sum=").is_some_and(|sum| sum.len() == 64)));
+}
+
+/// Mail and passwords must not end up in a Google backup.
+#[test]
+fn the_phone_app_is_left_out_of_backups() {
+    const MANIFEST: &str = include_str!("../../../android/app/src/main/AndroidManifest.xml");
+    assert!(MANIFEST.contains("android:allowBackup=\"false\""));
+    assert!(MANIFEST.contains("android:dataExtractionRules=\"@xml/data_extraction_rules\""));
 }
