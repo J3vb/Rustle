@@ -3,6 +3,7 @@ package com.j3vb.rustle
 
 import com.j3vb.rustle.core.Account
 import com.j3vb.rustle.core.CoreException
+import com.j3vb.rustle.core.FolderRole
 import com.j3vb.rustle.core.MailCore
 import com.j3vb.rustle.core.MailFilter
 import com.j3vb.rustle.core.MailList
@@ -14,6 +15,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -28,6 +30,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 private const val PAGE = 200
+private const val READ_PAUSE = 2_000L
 
 /** Which mail is asked for. No folder means every Inbox together. */
 data class Asked(val folder: Long? = null, val filter: MailFilter = MailFilter.All, val limit: Int = PAGE)
@@ -39,7 +42,13 @@ data class Shown(val asked: Asked, val list: MailList)
 data class Reading(val row: MailRow, val mail: OpenMail? = null, val error: String? = null)
 
 @OptIn(ExperimentalCoroutinesApi::class)
-class AppModel(private val core: MailCore, private val scope: CoroutineScope) {
+class AppModel(
+    private val core: MailCore,
+    private val scope: CoroutineScope,
+    file: SettingsFile = InMemory(),
+) {
+    val settings = SettingsModel(file)
+
     private val asked = MutableStateFlow(Asked())
     private val open = MutableStateFlow<Reading?>(null)
     private val said = Channel<String>(Channel.CONFLATED)
@@ -153,19 +162,31 @@ class AppModel(private val core: MailCore, private val scope: CoroutineScope) {
         opening?.cancel()
         opening = scope.launch {
             try {
-                val mail = core.open(row.id)
+                var mail = core.open(row.id)
+                if (mail.picturesHidden && picturesAlwaysShown()) {
+                    core.allowPictures(row.id)
+                    mail = core.open(row.id)
+                }
                 change(row.id) { it.copy(mail = mail, error = null) }
             } catch (e: CoreException) {
                 change(row.id) { it.copy(error = e.message) }
                 return@launch
             }
             if (row.unread) {
+                // Closing the mail before then cancels this, and it stays unread.
+                if (settings.settings.value.markRead == MarkRead.AfterAMoment) delay(READ_PAUSE)
                 attempt {
                     core.setRead(listOf(row.id), true)
                     change(row.id) { it.copy(row = it.row.copy(unread = false)) }
                 }
             }
         }
+    }
+
+    /** A sender of junk must not learn that this address is read. */
+    private fun picturesAlwaysShown(): Boolean {
+        val folder = accounts.value.orEmpty().flatMap { it.folders }.find { it.id == asked.value.folder }
+        return settings.settings.value.alwaysShowPictures && folder?.role != FolderRole.Junk
     }
 
     private fun change(id: Long, new: (Reading) -> Reading) {

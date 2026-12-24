@@ -1,8 +1,11 @@
 // The one window of the app. It ties the screens to the phone: fonts, web view, back, links.
 package com.j3vb.rustle
 
+import android.app.Application
 import android.content.ActivityNotFoundException
+import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
@@ -15,10 +18,11 @@ import androidx.activity.viewModels
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.lifecycle.ViewModel
+import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.j3vb.rustle.mailpage.MailWebView
 import com.j3vb.rustle.sample.SampleCore
+import com.j3vb.rustle.ui.AboutApp
 import com.j3vb.rustle.ui.Fonts
 import com.j3vb.rustle.ui.NightTheme
 import com.j3vb.rustle.ui.Now
@@ -27,8 +31,16 @@ import java.time.ZoneId
 import kotlinx.coroutines.runBlocking
 
 /** Keeps the open mail and the list when the phone is turned. */
-class MainModel : ViewModel() {
-    val app = AppModel(SampleCore(seconds()), viewModelScope)
+class MainModel(app: Application) : AndroidViewModel(app) {
+    private val file = PhoneSettings(app.getSharedPreferences("settings", Context.MODE_PRIVATE))
+
+    val app = AppModel(SampleCore(seconds()), viewModelScope, file)
+}
+
+private class PhoneSettings(private val preferences: SharedPreferences) : SettingsFile {
+    override fun read(name: String): String? = preferences.getString(name, null)
+
+    override fun write(name: String, value: String) = preferences.edit().putString(name, value).apply()
 }
 
 class MainActivity : ComponentActivity() {
@@ -38,11 +50,14 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         val dark = SystemBarStyle.dark(Color.TRANSPARENT)
         enableEdgeToEdge(dark, dark)
+        val version = packageManager.getPackageInfo(packageName, 0).versionName.orEmpty()
+        val about = AboutApp(version, ::openLink)
         setContent {
             NightTheme(FONTS) {
                 RustleScreens(
                     main.app,
                     clock = { Now(seconds(), ZoneId.systemDefault()) },
+                    about,
                     back = { enabled, onBack -> BackHandler(enabled, onBack) },
                 ) { mail, modifier ->
                     MailWebView(

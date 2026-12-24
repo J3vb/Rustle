@@ -44,6 +44,13 @@ object Icons {
         "code",
         "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h2v2h-2zM18 14h2v2h-2zM14 18h2v2h-2zM18 18h2v2h-2z",
     )
+    val text = icon("text", "M5 6h14M5 11h14M5 16h9")
+    val lock = icon("lock", "M6 11h12v9H6zM8.5 11V8a3.5 3.5 0 0 1 7 0v3")
+    val person = icon("person", circle(12f, 8f, 4f) + "M4.5 20a7.5 7.5 0 0 1 15 0")
+    val help = icon(
+        "help",
+        circle(12f, 12f, 8.5f) + "M9.5 9.5a2.5 2.5 0 1 1 3.4 2.3c-.6 .3 -.9 .7 -.9 1.4M12 16.5h.01",
+    )
     val server = icon("server", "M4 5h16v6H4zM4 13h16v6H4zM8 8h.01M8 16h.01")
     val forward = icon("forward", "M14 7l6 5 -6 5M20 12H10a6 6 0 0 0 -6 6", mirrored = true)
 }

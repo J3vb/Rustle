@@ -15,15 +15,19 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import com.j3vb.rustle.AddAccount
 import com.j3vb.rustle.AppModel
@@ -34,14 +38,17 @@ import kotlinx.coroutines.launch
 fun RustleScreens(
     model: AppModel,
     clock: () -> Now,
+    about: AboutApp,
     /** Tells the phone what its back gesture does, or that it should do its own thing. */
     back: @Composable (enabled: Boolean, onBack: () -> Unit) -> Unit,
-    page: @Composable (OpenMail, Modifier) -> Unit,
+    mailPage: @Composable (OpenMail, Modifier) -> Unit,
 ) {
     val shown by model.list.collectAsState()
     val place by model.place.collectAsState()
     val accounts by model.accounts.collectAsState()
     val adding by model.adding.collectAsState()
+    val settings by model.settings.settings.collectAsState()
+    val settingsPage by model.settings.page.collectAsState()
     val sync by model.sync.collectAsState()
     val reading by model.reading.collectAsState()
     // Looked at again with each check for mail, so "today" is right after midnight too.
@@ -74,7 +81,10 @@ fun RustleScreens(
                 model.goTo(it)
                 moves.launch { drawer.close() }
             },
-            settings = { model.say(notYet("Settings")) },
+            settings = {
+                model.settings.open()
+                moves.launch { drawer.snapTo(DrawerValue.Closed) }
+            },
             addAccount = {
                 model.addAccount()
                 moves.launch { drawer.snapTo(DrawerValue.Closed) }
@@ -100,40 +110,52 @@ fun RustleScreens(
     val listed = shown?.asked?.copy(limit = 0)
     LaunchedEffect(listed) { if (listed != null) scroll.scrollToItem(0) }
 
-    Box(Modifier.fillMaxSize()) {
-        val add = adding
-        val open = reading
-        when {
-            add != null -> AddAccountScreens(model, add, back)
-            open != null -> {
-                ReadingScreen(open, now, mail, page)
-                back(true, model::close)
-            }
-            else -> {
-                // Until the new folder has answered, not the mail of the last one under its name.
-                val list = shown?.takeIf { it.asked.folder == place.folder }
-                ModalNavigationDrawer(
-                    drawerContent = {
-                        ModalDrawerSheet(
-                            Modifier.width(316.dp),
-                            drawerShape = RectangleShape,
-                            drawerContainerColor = Night.panel,
-                            drawerTonalElevation = 0.dp,
-                        ) { FolderMenu(accounts.orEmpty(), place.folder, menu) }
-                    },
-                    drawerState = drawer,
-                    scrimColor = Color.Black.copy(alpha = .55f),
-                ) {
-                    val title = title(place.folder, accounts.orEmpty(), list?.list)
-                    InboxScreen(title, list, place.filter, sync, now, scroll, inbox)
+    val density = LocalDensity.current
+    val letters = Density(density.density, density.fontScale * settings.textSize.scale)
+    CompositionLocalProvider(LocalDensity provides letters) {
+        Box(Modifier.fillMaxSize()) {
+            val add = adding
+            val open = reading
+            val page = settingsPage
+            when {
+                add != null -> AddAccountScreens(model, add, back)
+                page != null -> {
+                    // A new page starts at its top.
+                    key(page) {
+                        SettingsScreen(page, settings, accounts.orEmpty(), about, model.settings, model::addAccount)
+                    }
+                    back(true, model.settings::back)
                 }
-                back(drawer.isOpen || place.folder != null) {
-                    if (drawer.isOpen) moves.launch { drawer.close() } else model.goTo(null)
+                open != null -> {
+                    ReadingScreen(open, now, mail, mailPage)
+                    back(true, model::close)
+                }
+                else -> {
+                    // Until the new folder has answered, not the mail of the last one under its name.
+                    val list = shown?.takeIf { it.asked.folder == place.folder }
+                    ModalNavigationDrawer(
+                        drawerContent = {
+                            ModalDrawerSheet(
+                                Modifier.width(316.dp),
+                                drawerShape = RectangleShape,
+                                drawerContainerColor = Night.panel,
+                                drawerTonalElevation = 0.dp,
+                            ) { FolderMenu(accounts.orEmpty(), place.folder, menu) }
+                        },
+                        drawerState = drawer,
+                        scrimColor = Color.Black.copy(alpha = .55f),
+                    ) {
+                        val title = title(place.folder, accounts.orEmpty(), list?.list)
+                        InboxScreen(title, list, place.filter, sync, now, scroll, inbox)
+                    }
+                    back(drawer.isOpen || place.folder != null) {
+                        if (drawer.isOpen) moves.launch { drawer.close() } else model.goTo(null)
+                    }
                 }
             }
-        }
-        SnackbarHost(notices, Modifier.align(Alignment.BottomCenter).safeDrawingPadding().padding(bottom = 72.dp)) {
-            Snackbar(Modifier.padding(12.dp), containerColor = Night.selected) { Words(it.visuals.message) }
+            SnackbarHost(notices, Modifier.align(Alignment.BottomCenter).safeDrawingPadding().padding(bottom = 72.dp)) {
+                Snackbar(Modifier.padding(12.dp), containerColor = Night.selected) { Words(it.visuals.message) }
+            }
         }
     }
 }

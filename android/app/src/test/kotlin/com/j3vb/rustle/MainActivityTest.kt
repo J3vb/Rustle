@@ -1,5 +1,6 @@
 package com.j3vb.rustle
 
+import android.content.Context
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasClickAction
@@ -10,6 +11,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -62,6 +64,19 @@ class MainActivityTest {
         compose.onNodeWithContentDescription("Mail address").assertIsDisplayed()
         back()
         compose.onNodeWithText("Gmail").performScrollTo().assertIsDisplayed()
+        back()
+        title("Inbox").assertIsDisplayed()
+    }
+
+    @Test
+    fun aSettingIsKeptOnThePhone() {
+        val file = compose.activity.getSharedPreferences("settings", Context.MODE_PRIVATE)
+        compose.onNodeWithContentDescription("Folders").performClick()
+        compose.onNodeWithText("Settings").performClick()
+        compose.onNodeWithText("Reading").performClick()
+        compose.onNodeWithText("Large").performClick()
+        assertEquals("Large", file.getString("text size", null))
+        back()
         back()
         title("Inbox").assertIsDisplayed()
     }

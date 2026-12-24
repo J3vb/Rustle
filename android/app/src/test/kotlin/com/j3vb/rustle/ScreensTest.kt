@@ -11,6 +11,8 @@ import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasStateDescription
@@ -26,6 +28,7 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import com.github.takahirom.roborazzi.captureRoboImage
 import com.j3vb.rustle.sample.SampleCore
+import com.j3vb.rustle.ui.AboutApp
 import com.j3vb.rustle.ui.NightTheme
 import com.j3vb.rustle.ui.Now
 import com.j3vb.rustle.ui.RustleScreens
@@ -58,7 +61,7 @@ class ScreensTest {
             CompositionLocalProvider(LocalDensity provides density) {
                 NightTheme(FONTS) {
                     // A web view draws nothing in these tests, so the page is only named.
-                    RustleScreens(model, { now }, back = { _, _ -> }) { mail, modifier ->
+                    RustleScreens(model, { now }, AboutApp("0.4.0") {}, back = { _, _ -> }) { mail, modifier ->
                         Box(modifier) {
                             Words("Page of ${mail.row.from}", Modifier.padding(20.dp), color = Color.Black)
                         }
@@ -173,5 +176,24 @@ class ScreensTest {
         compose.onNodeWithText("Change").performClick()
         compose.onNodeWithContentDescription("Incoming server, port").assertIsDisplayed()
         picture("add-account-servers")
+    }
+
+    @Test
+    fun theSettings() {
+        show()
+        compose.onNodeWithContentDescription("Folders").performClick()
+        compose.onNodeWithText("Settings").performClick()
+        compose.onNodeWithText("Home, Work, Club").assertIsDisplayed()
+        picture("settings")
+        compose.onNodeWithText("Reading").performClick()
+        compose.onNodeWithText("Normal").assertIsSelected()
+        compose.onNodeWithText("Extra large").performClick()
+        compose.onNodeWithText("Extra large").assertIsSelected()
+        picture("settings-reading")
+        compose.onNodeWithContentDescription("Back").performClick()
+        compose.onNodeWithText("Privacy and security").performClick()
+        compose.onNodeWithText("Always show web pictures").assertIsOff().performClick()
+        compose.onNodeWithText("Always show web pictures").assertIsOn()
+        picture("settings-privacy")
     }
 }
