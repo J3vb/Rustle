@@ -45,6 +45,7 @@ directories = "6"
 futures = "0.3"
 gpui = "0.3"
 gpui_platform = "0.3"
+qrcodegen = "1.8"
 if-addrs = "0.16"
 html2text = { version = "0.17", features = ["css"] }
 html5ever = "0.40"

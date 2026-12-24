@@ -9,6 +9,10 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+# Made-up QR texts and digits, for tests of a window that shows them.
+test-support = []
+
 [dependencies]
 rustle-domain.workspace = true
 if-addrs.workspace = true

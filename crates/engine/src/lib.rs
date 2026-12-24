@@ -36,6 +36,7 @@ pub use rules::RuleTrouble;
 pub use runtime::{
     Command, Engine, EngineConfig, EngineHandle, Event, Kept, PhonePick, PhoneStep, Skipped, UPDATES_OFF,
 };
+pub use rustle_transfer::TransferError;
 pub use sync::{OlderReport, SyncOptions, SyncReport, load_older, sync_account};
 pub use watch::WatchOptions;
 

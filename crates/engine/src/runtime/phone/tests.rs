@@ -67,6 +67,7 @@ async fn run(
                 confirm.send(pick).unwrap();
             }
         }
+        PhoneStep::Ended(why) => assert_eq!(why, TransferError::Cancelled),
         other => panic!("{other:?}"),
     };
     let phone = async {
@@ -112,6 +113,16 @@ async fn without_passwords_none_is_sent() {
     let (done, got) = run(&w, Some(w.pick(&[w.own, w.gmail], false))).await;
     assert!(got.unwrap().accounts.iter().all(|a| a.secret.is_none()));
     assert_eq!(done, Ok(PhoneStep::Moved { accounts: 2, sign_in: vec!["Own".into(), "Gmail".into()] }));
+}
+
+/// Without the user's own ids a sign-in cannot be renewed on the phone, so it does not leave.
+#[tokio::test]
+async fn a_sign_in_without_its_ids_is_not_sent() {
+    let w = world();
+    let pick = PhonePick { clients: OAuthClients::default(), ..w.pick(&[w.gmail], true) };
+    let (done, got) = run(&w, Some(pick)).await;
+    assert_eq!(got.unwrap().accounts[0].secret, None);
+    assert_eq!(done, Ok(PhoneStep::Moved { accounts: 1, sign_in: vec!["Gmail".into()] }));
 }
 
 /// The servers were changed and the password still belongs to the old ones.

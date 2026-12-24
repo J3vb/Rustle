@@ -402,8 +402,8 @@ impl MailView {
                             return false;
                         }
                         // Windows the user closed are let go.
-                        view.text_windows.retain(|w| w.is_active(cx).is_some());
-                        view.text_windows.push(window);
+                        view.small.text.retain(|w| w.is_active(cx).is_some());
+                        view.small.text.push(window);
                         true
                     });
                     if !kept.unwrap_or(false) {

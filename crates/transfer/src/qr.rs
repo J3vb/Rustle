@@ -23,6 +23,12 @@ const LETTERS: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 pub struct QrText(Zeroizing<String>);
 
 impl QrText {
+    /// As long as a real one, and good for nothing.
+    #[cfg(feature = "test-support")]
+    pub fn sample() -> Self {
+        Self(Zeroizing::new(format!("{PREFIX}{}", "A2".repeat(67))))
+    }
+
     /// Only for drawing the QR code: never log or store it.
     pub fn expose(&self) -> &str {
         &self.0

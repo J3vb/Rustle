@@ -126,6 +126,8 @@ async fn move_to_phone(
     let (bundle, sign_in) = gather(sources, &pick).await;
     if bundle.accounts.is_empty() {
         phone.cancel().await;
+        // The user did not cancel this: the picked accounts were removed meanwhile.
+        tell(PhoneStep::Ended(TransferError::Cancelled));
         return Err(TransferError::Cancelled);
     }
     phone.send(&bundle).await?;
@@ -141,21 +143,28 @@ async fn gather(sources: &Sources, pick: &PhonePick) -> (Bundle, Vec<String>) {
             warn!(account = %id, "account is gone; not moved to the phone");
             continue;
         };
-        let secret = if pick.secrets { secret_of(sources, &account).await } else { None };
-        if secret.is_none() {
-            sign_in.push(account.config.display_name.clone());
-        }
-        // A moved sign-in only works with the ids it was made with.
+        // A moved sign-in only works with the ids it was made with: without them it stays here.
+        let mut usable = true;
         if account.config.auth == AuthKind::OAuth2 {
             let moved = |client: &rustle_accounts::oauth::ClientConfig| MovedClient {
                 client_id: client.client_id.clone(),
                 client_secret: client.client_secret.clone().map(Secret::new),
             };
-            match account.config.provider {
-                Provider::Gmail => bundle.google = pick.clients.google.as_ref().map(moved),
-                Provider::Microsoft => bundle.microsoft = pick.clients.microsoft.as_ref().map(moved),
-                Provider::Telenet | Provider::Custom => {}
-            }
+            usable = match account.config.provider {
+                Provider::Gmail => {
+                    bundle.google = pick.clients.google.as_ref().map(moved);
+                    bundle.google.is_some()
+                }
+                Provider::Microsoft => {
+                    bundle.microsoft = pick.clients.microsoft.as_ref().map(moved);
+                    bundle.microsoft.is_some()
+                }
+                Provider::Telenet | Provider::Custom => true,
+            };
+        }
+        let secret = if pick.secrets && usable { secret_of(sources, &account).await } else { None };
+        if secret.is_none() {
+            sign_in.push(account.config.display_name.clone());
         }
         bundle.accounts.push(MovedAccount {
             signature: sources.store.signature(*id).unwrap_or_else(|e| {

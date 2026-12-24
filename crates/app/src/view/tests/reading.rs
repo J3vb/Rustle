@@ -269,7 +269,7 @@ fn copy_and_source_follow_the_open_mail_after_the_unread_row_disappears(cx: &mut
     assert_eq!(clipboard(cx).as_deref(), Some("Jeroen,\n\nSee"));
     cx.simulate_keystrokes("ctrl-u");
     cx.run_until_parked();
-    let source = view.read_with(cx, |v, _| v.text_windows[0]);
+    let source = view.read_with(cx, |v, _| v.small.text[0]);
     let text = source.read_with(cx, |t, cx| t.text(cx)).unwrap();
     assert_eq!(text, crate::view::mail_file::source_text(RAW_WITH_ATTACHMENT));
 }

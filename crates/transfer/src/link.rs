@@ -55,6 +55,11 @@ impl Kind {
 pub struct Code(Secret);
 
 impl Code {
+    #[cfg(feature = "test-support")]
+    pub fn sample() -> Self {
+        Self(Secret::new("482913"))
+    }
+
     /// The handshake hash is different for every connection and the same on both sides.
     fn of(handshake_hash: &[u8]) -> Self {
         let mut first = [0; 8];
