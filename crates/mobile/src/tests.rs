@@ -506,3 +506,13 @@ async fn signing_in_opens_the_phones_browser_and_hears_the_answer() {
     browser.join().unwrap();
     assert!(mailbox.accounts().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn mail_is_there_before_it_is_opened() {
+    let dir = tempfile::tempdir().unwrap();
+    let mailbox = open(dir.path(), Arc::default());
+    with_mail(&mailbox).await;
+    eventually("every small mail downloaded", || mailbox.store.messages_without_body(250 * 1024).unwrap().is_empty());
+    let newest = mailbox.mails(None, Filter::All, 1).unwrap().rows[0].id;
+    assert!(mailbox.store.has_body(rustle_domain::MessageId(newest)).unwrap());
+}

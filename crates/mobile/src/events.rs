@@ -33,6 +33,8 @@ type Answer<T> = oneshot::Sender<Result<T, String>>;
 #[derive(Default)]
 struct State {
     bodies: HashMap<MessageId, Vec<Answer<()>>>,
+    /// Bodies fetched ahead of time.
+    quiet: HashSet<MessageId>,
     pictures: HashMap<MessageId, Vec<Answer<()>>>,
     send: Option<Answer<i64>>,
     setups: Vec<(SetupAttempt, Answer<AccountId>)>,
@@ -98,6 +100,14 @@ impl Events {
         rx
     }
 
+    /// Like [`Self::wait_for_body`], without telling the screen to read its lists again:
+    /// for fetching many mails in a row.
+    pub(crate) fn wait_quietly_for_body(&self, message: MessageId) -> oneshot::Receiver<Result<(), String>> {
+        let answer = self.wait_for_body(message);
+        self.state().quiet.insert(message);
+        answer
+    }
+
     pub(crate) fn wait_for_pictures(&self, message: MessageId) -> oneshot::Receiver<Result<(), String>> {
         let (tx, rx) = oneshot::channel();
         self.state().pictures.entry(message).or_default().push(tx);
@@ -114,6 +124,7 @@ impl Events {
     pub(crate) fn close(&self) {
         let mut state = self.state();
         state.bodies.clear();
+        state.quiet.clear();
         state.pictures.clear();
         state.setups.clear();
         state.send = None;
@@ -167,12 +178,23 @@ impl Events {
                 self.changed();
             }
             Event::BodyReady { message } => {
-                let waiting = self.state().bodies.remove(&message);
+                let (waiting, quiet) = {
+                    let mut state = self.state();
+                    (state.bodies.remove(&message), state.quiet.remove(&message))
+                };
+                // Someone who opened this mail while it came in waits as well.
+                let opened = waiting.as_ref().is_some_and(|w| w.len() > 1);
                 Self::answer(waiting, &Ok(()));
-                self.changed();
+                if !quiet || opened {
+                    self.changed();
+                }
             }
             Event::BodyFailed { message, error } => {
-                let waiting = self.state().bodies.remove(&message);
+                let waiting = {
+                    let mut state = self.state();
+                    state.quiet.remove(&message);
+                    state.bodies.remove(&message)
+                };
                 Self::answer(waiting, &Err(error));
             }
             Event::ImagesReady { message } => {

@@ -32,6 +32,21 @@ impl Store {
             .query_row("SELECT EXISTS(SELECT 1 FROM message_bodies WHERE message_id = ?1)", [id.0], |r| r.get(0))?)
     }
 
+    /// Mail of at most `max_size` bytes (as the server counts it) that is not downloaded
+    /// yet, newest first. Mail that was moved or deleted here is left out.
+    pub fn messages_without_body(&self, max_size: u32) -> Result<Vec<MessageId>> {
+        let conn = self.conn();
+        let mut query = conn.prepare(
+            "SELECT id FROM messages
+             WHERE size <= ?1
+               AND id NOT IN (SELECT message_id FROM message_bodies)
+               AND id NOT IN (SELECT message_id FROM hidden_messages)
+             ORDER BY date DESC, id DESC",
+        )?;
+        let found = query.query_map([max_size], |r| r.get(0).map(MessageId))?;
+        Ok(found.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Remember a downloaded picture. An empty `data` marks one that should not be
     /// shown (failed, too big, or a tracking pixel), so it is not downloaded again.
     pub fn save_web_image(&self, url: &str, mime: &str, data: &[u8]) -> Result<()> {
