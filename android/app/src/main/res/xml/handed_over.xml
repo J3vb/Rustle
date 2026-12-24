@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The only folder other apps can get a file from, and only the file Rustle hands them. -->
+<paths>
+    <cache-path name="files" path="opened/" />
+</paths>
