@@ -1,24 +1,68 @@
 package com.j3vb.rustle
 
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
-import androidx.compose.ui.test.onRoot
-import com.github.takahirom.roborazzi.captureRoboImage
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
-import org.robolectric.annotation.GraphicsMode
 
 @RunWith(RobolectricTestRunner::class)
-@GraphicsMode(GraphicsMode.Mode.NATIVE)
 class MainActivityTest {
     @get:Rule val compose = createAndroidComposeRule<MainActivity>()
 
+    /** Above the list. The same word stands in the folder menu, but there it can be tapped. */
+    private fun title(text: String) = compose.onNode(hasText(text) and !hasClickAction())
+
+    private fun back() =
+        compose.activityRule.scenario.onActivity { it.onBackPressedDispatcher.onBackPressed() }
+
     @Test
-    fun theAppStarts() {
-        compose.onNodeWithText("Rustle").assertIsDisplayed()
-        compose.onRoot().captureRoboImage("build/outputs/roborazzi/start.png")
+    fun theAppStartsOpensAMailAndGoesBack() {
+        title("Inbox").assertIsDisplayed()
+        compose.onNodeWithText("Kade & Co").performClick()
+        compose.onNodeWithContentDescription("Archive").assertIsDisplayed()
+        // The back gesture of the phone closes the mail, not the app.
+        back()
+        title("Inbox").assertIsDisplayed()
+        compose.onAllNodesWithContentDescription("Archive").assertCountEquals(0)
+    }
+
+    @Test
+    fun turningThePhoneKeepsTheMailOpen() {
+        compose.onNodeWithText("Lotte Janssens").performClick()
+        compose.activityRule.scenario.recreate()
+        compose.onNodeWithText("Saturday plans").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Archive").assertIsDisplayed()
+    }
+
+    @Test
+    fun backGoesFromAFolderToTheInbox() {
+        compose.onNodeWithContentDescription("Folders").performClick()
+        compose.onNodeWithText("Drafts").performClick()
+        title("Drafts").assertIsDisplayed()
+        back()
+        title("Inbox").assertIsDisplayed()
+        compose.onNodeWithText("Kade & Co").assertIsDisplayed()
+    }
+
+    @Test
+    fun backGoesFromTheFormToTheChoicesToTheInbox() {
+        compose.onNodeWithContentDescription("Folders").performClick()
+        compose.onNodeWithText("Add account").performClick()
+        compose.onNodeWithText("Other mail").performScrollTo().performClick()
+        compose.onNodeWithContentDescription("Mail address").assertIsDisplayed()
+        back()
+        compose.onNodeWithText("Gmail").performScrollTo().assertIsDisplayed()
+        back()
+        title("Inbox").assertIsDisplayed()
     }
 }
