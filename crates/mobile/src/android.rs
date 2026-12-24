@@ -2,6 +2,8 @@
 //! verifier has to be handed the app. Kotlin side:
 //! `object com.j3vb.rustle.core.NativeInit { external fun init(context: Context) }`.
 
+#![expect(unsafe_code, reason = "JNI looks the start hook up by its exported name")]
+
 use jni::EnvUnowned;
 use jni::errors::ThrowRuntimeExAndDefault;
 use jni::objects::JObject;

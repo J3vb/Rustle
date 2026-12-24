@@ -2,9 +2,6 @@
 //! [`Mailbox`]; it reads the store, sends commands to the engine and tells the app when
 //! something changed. UniFFI writes the Kotlin side from what is exported here.
 
-// UniFFI's scaffolding exports C symbols, and the Android start hook is one.
-#![expect(unsafe_code, reason = "exported C symbols written by UniFFI and the JNI start hook")]
-
 #[cfg(target_os = "android")]
 mod android;
 mod events;
