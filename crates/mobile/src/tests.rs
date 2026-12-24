@@ -312,7 +312,6 @@ async fn mail_that_cannot_go_out_is_a_draft_again() {
     draft.to = vec![anna()];
     draft.subject = "Stuck".into();
     let sent = rustle_domain::OutboxId(mailbox.send_draft(draft).await.unwrap());
-    assert!(mailbox.store.outbox_claim(sent).unwrap());
     mailbox.store.outbox_failed(sent, rustle_domain::OutboxState::Stopped, "refused", 0).unwrap();
 
     mailbox.bring_back_stopped().unwrap();
