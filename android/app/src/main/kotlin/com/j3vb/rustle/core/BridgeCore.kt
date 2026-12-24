@@ -21,6 +21,7 @@ import uniffi.rustle_mobile.MailboxInterface
 import uniffi.rustle_mobile.NewMailInfo
 import uniffi.rustle_mobile.SearchPlace
 import uniffi.rustle_mobile.ServerSecurity
+import uniffi.rustle_mobile.SignInProvider as RustSignIn
 import uniffi.rustle_mobile.CoreException as RustException
 import uniffi.rustle_mobile.Answer as RustAnswer
 import uniffi.rustle_mobile.Draft as RustDraft
@@ -43,6 +44,8 @@ import uniffi.rustle_mobile.Tag as RustTag
 class BridgeCore(
     open: (CoreListener) -> MailboxInterface,
     private val io: CoroutineDispatcher = Dispatchers.IO,
+    /** Show a web page in the phone's browser; false when there is none. */
+    private val browse: (String) -> Boolean = { false },
 ) : MailCore, CoreListener {
     /** Goes up each time the store changed, so the lists are read again. */
     private val version = MutableStateFlow(0L)
@@ -70,6 +73,8 @@ class BridgeCore(
 
     /** No notices yet: new mail shows up in the list. */
     override fun newMail(mail: List<NewMailInfo>) = Unit
+
+    override fun openBrowser(url: String): Boolean = browse(url)
 
     override fun failed(what: String) {
         failures.trySend(what)
@@ -221,6 +226,15 @@ class BridgeCore(
         findServers(address)?.toScreen()
     }
 
+    override suspend fun hasSignInIds(with: SignInProvider): Boolean = ask { hasSignInIds(with.toRust()) }
+
+    override suspend fun saveSignInIds(with: SignInProvider, clientId: String, clientSecret: String?) =
+        ask { saveSignInIds(with.toRust(), clientId, clientSecret) }
+
+    override suspend fun addSignedIn(with: SignInProvider, address: String, name: String) {
+        ask { addSignedIn(with.toRust(), address, name) }
+    }
+
     override suspend fun addAccount(account: NewAccount) {
         ask {
             addAccount(
@@ -351,3 +365,8 @@ private fun Server.toRust() = RustServer(
     port.toUShort(),
     if (security == Security.Tls) ServerSecurity.TLS else ServerSecurity.START_TLS,
 )
+
+private fun SignInProvider.toRust() = when (this) {
+    SignInProvider.Google -> RustSignIn.GOOGLE
+    SignInProvider.Microsoft -> RustSignIn.MICROSOFT
+}

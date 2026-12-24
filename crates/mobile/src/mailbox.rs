@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rustle_accounts::{
-    BrowserAuthorizer, OAuthSource, SecretStore, StoredCredentials, preset, presets::guess_provider,
+    BrowserAuthorizer, OAuthSource, SecretStore, StoredCredentials, oauth::OpenBrowser, preset, presets::guess_provider,
 };
 use rustle_domain::{AccountId, FolderId, FolderRole, MessageId, Provider};
 use rustle_engine::{
@@ -19,6 +19,7 @@ use tracing::{info, warn};
 
 use crate::CoreError;
 use crate::events::{CoreListener, Events, SYNC_EVERY};
+use crate::prefetch;
 use crate::reading::Opened;
 use crate::secrets::{Keystore, PhoneSecrets};
 use crate::types::{AccountInfo, Filter, FolderInfo, MailList, MailRow, Servers, SyncStatus};
@@ -52,6 +53,13 @@ fn start_logs(paths: &AppPaths) {
             ..Default::default()
         }));
     }
+}
+
+fn phone_browser(listener: Arc<dyn CoreListener>) -> OpenBrowser {
+    Arc::new(move |url| match listener.open_browser(url.to_owned()) {
+        true => Ok(()),
+        false => Err("this phone has no browser Rustle can open".into()),
+    })
 }
 
 #[uniffi::export]
@@ -184,8 +192,7 @@ impl Mailbox {
             backend,
             credentials: Arc::new(StoredCredentials::new(secrets.clone(), oauth.clone())),
             secrets,
-            // Browser sign-in comes later: Kotlin has to open the page.
-            authorizer: Arc::new(BrowserAuthorizer::new(oauth)),
+            authorizer: Arc::new(BrowserAuthorizer::new(oauth).with_browser(phone_browser(listener.clone()))),
             sync_interval: Some(SYNC_EVERY),
             sync_options: SyncOptions { initial_window: FIRST_SYNC_WINDOW, ..Default::default() },
             updates: None,
@@ -205,12 +212,23 @@ impl Mailbox {
             opened: Mutex::default(),
         });
         let weak = Arc::downgrade(&mailbox);
+        let (synced, rounds) = std::sync::mpsc::channel();
+        let ahead = Arc::downgrade(&mailbox);
+        std::thread::Builder::new()
+            .name("rustle-ahead".into())
+            .spawn(move || prefetch::run(ahead, rounds))
+            .map_err(CoreError::new)?;
         std::thread::Builder::new()
             .name("rustle-events".into())
             .spawn(move || {
                 while let Ok(event) = incoming.recv_blocking() {
                     let unsent = matches!(event, Event::OutboxChanged | Event::SendFailed { kept: Kept::Stopped, .. });
+                    let new_mail = matches!(event, Event::SyncFinished { .. } | Event::OlderLoaded { .. });
                     events.handle(event);
+                    if new_mail {
+                        // The thread only ends when this sender is gone.
+                        let _ = synced.send(());
+                    }
                     if unsent
                         && let Some(mailbox) = weak.upgrade()
                         && let Err(e) = mailbox.bring_back_stopped()

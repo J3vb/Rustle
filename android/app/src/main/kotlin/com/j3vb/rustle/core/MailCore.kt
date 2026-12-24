@@ -116,6 +116,18 @@ interface MailCore {
     /** Off this phone, with its mail, its drafts and what was not sent yet. The mail on the server stays. */
     suspend fun removeAccount(account: Long)
 
+    /** Whether the user's own sign-in ids for Google or Microsoft are on this phone. */
+    suspend fun hasSignInIds(with: SignInProvider): Boolean
+
+    /** Keep those ids (docs/oauth-setup.md). Google needs a secret, Microsoft has none. */
+    suspend fun saveSignInIds(with: SignInProvider, clientId: String, clientSecret: String?)
+
+    /**
+     * Add a Gmail or Outlook account: the browser opens and this waits until the user
+     * signed in there. Cancel the call to give up.
+     */
+    suspend fun addSignedIn(with: SignInProvider, address: String, name: String)
+
     /** Connect to the computer that shows the QR code [qr]. It holds a key: never log it. */
     suspend fun scanComputer(qr: String): ComputerLink
 
@@ -144,6 +156,8 @@ interface ComputerLink {
 
 /** [missed] has a line that can be shown for every account that was not added. */
 data class Moved(val added: Int, val missed: List<String>)
+
+enum class SignInProvider { Google, Microsoft }
 
 /** Something did not work. [message] can be shown as it is. */
 class CoreException(override val message: String) : Exception(message)

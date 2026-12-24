@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use rustle_domain::Provider;
 
 use crate::AccountsError;
-use crate::oauth::{self, OAuthSource, TokenSet};
+use crate::oauth::{self, OAuthSource, OpenBrowser, TokenSet};
 
 #[async_trait]
 pub trait Authorizer: Send + Sync {
@@ -12,14 +12,21 @@ pub trait Authorizer: Send + Sync {
     async fn sign_in(&self, provider: Provider, email: &str) -> Result<TokenSet, AccountsError>;
 }
 
-/// The real thing: system browser plus a loopback redirect.
+/// The real thing: a browser plus a loopback redirect.
 pub struct BrowserAuthorizer {
     source: OAuthSource,
+    browser: OpenBrowser,
 }
 
 impl BrowserAuthorizer {
     pub fn new(source: impl Into<OAuthSource>) -> Self {
-        Self { source: source.into() }
+        Self { source: source.into(), browser: oauth::system_browser() }
+    }
+
+    /// Another way to show the sign-in page, for a phone.
+    pub fn with_browser(mut self, browser: OpenBrowser) -> Self {
+        self.browser = browser;
+        self
     }
 }
 
@@ -44,7 +51,7 @@ impl Authorizer for BrowserAuthorizer {
             other => other?,
         };
         tracing::info!(provider = p.name, "opening browser for sign-in");
-        Ok(oauth::authorize_interactive(&p, email).await?)
+        Ok(oauth::authorize_interactive(&p, email, &self.browser).await?)
     }
 }
 
