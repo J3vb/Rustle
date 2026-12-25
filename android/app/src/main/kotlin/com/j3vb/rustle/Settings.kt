@@ -23,6 +23,8 @@ data class Settings(
     /** Ask for a fingerprint, a face or the PIN of the phone before the mail shows. */
     val lock: Boolean = false,
     val lockAfter: LockAfter = LockAfter.OneMinute,
+    /** Look for a newer Rustle once a day. Off: only when asked under Help. */
+    val updatesByThemselves: Boolean = true,
 )
 
 /** Where the choices are kept. */
@@ -76,6 +78,8 @@ class SettingsModel(private val file: SettingsFile) {
 
     fun lockAfter(time: LockAfter) = keep(now.value.copy(lockAfter = time))
 
+    fun updatesByThemselves(on: Boolean) = keep(now.value.copy(updatesByThemselves = on))
+
     private fun keep(new: Settings) {
         now.value = new
         file.write("text size", new.textSize.name)
@@ -83,6 +87,7 @@ class SettingsModel(private val file: SettingsFile) {
         file.write("always show pictures", new.alwaysShowPictures.toString())
         file.write("lock", new.lock.toString())
         file.write("lock after", new.lockAfter.name)
+        file.write("updates by themselves", new.updatesByThemselves.toString())
     }
 
     /** What another version wrote and this one does not know stays standard. The rest is kept. */
@@ -94,6 +99,7 @@ class SettingsModel(private val file: SettingsFile) {
             file.read("always show pictures")?.toBooleanStrictOrNull() ?: standard.alwaysShowPictures,
             file.read("lock")?.toBooleanStrictOrNull() ?: standard.lock,
             LockAfter.entries.find { it.name == file.read("lock after") } ?: standard.lockAfter,
+            file.read("updates by themselves")?.toBooleanStrictOrNull() ?: standard.updatesByThemselves,
         )
     }
 }

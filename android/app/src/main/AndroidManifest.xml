@@ -7,6 +7,8 @@
     <!-- Only to scan the code on the computer. The phone asks first, and a phone without a camera can do without. -->
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
+    <!-- To install a newer Rustle. Android asks the person first, every time. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <!-- No backup: mail and passwords stay on this phone, also when it copies its apps to a new one. -->
     <application

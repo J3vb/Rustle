@@ -60,6 +60,14 @@ From then on every release tag also builds `rustle.apk`:
 
 The exe is not code-signed, so Windows SmartScreen may warn the first time a new download runs.
 
+## How the phone app updates
+
+- When Rustle is opened it asks GitHub for the latest release, at most once a day while it stays open. **Settings > Help** can turn that off, and checks on request.
+- A newer release with `rustle.apk` shows on a card under the mail list. **Download** and then **Install**; Android asks to confirm, and the first time also to let Rustle install apps.
+- The download goes to the app's own cache. Before **Install** shows, Rustle checks that it is `com.j3vb.rustle`, has a higher version number and is signed with the same key. There is no minisign signature: Android's own signature does that job.
+- A debug build never looks: no release can replace it.
+- Version 0.6.0 and older cannot do this, so the first version that can is installed by hand.
+
 ## Updating from 0.1.0 or 0.2.0
 
 Wait for the Outbox to finish sending before clicking **Restart** in either older version. Both installers can launch the new copy while the old one is still closing. The new Windows app waits for the previous process to exit before opening the Outbox. If Windows cannot identify the launching process, choose **Retry** to check again or **Cancel** to stop the new copy. Wait for the old copy to close before reopening Rustle.

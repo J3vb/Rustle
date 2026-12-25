@@ -59,8 +59,11 @@ class AppModel(
     private val core: MailCore,
     private val scope: CoroutineScope,
     file: SettingsFile = InMemory(),
+    updater: Updater = NoUpdates,
+    clock: () -> Long = System::currentTimeMillis,
 ) {
     val settings = SettingsModel(file)
+    val updates = UpdateModel(updater, scope, settings, clock)
 
     private val asked = MutableStateFlow(Asked())
     private val open = MutableStateFlow<Reading?>(null)
