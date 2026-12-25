@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for helping. Rustle is a small personal project, so things move fast and may change.
+Thanks for helping. Rustle is a small personal project in alpha, so things move fast and may change.
 
 ## Before you start
 

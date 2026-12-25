@@ -3,6 +3,7 @@
 # Rustle
 
 [![CI](https://github.com/J3vb/Rustle/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/J3vb/Rustle/actions/workflows/ci.yml)
+[![Status: alpha](https://img.shields.io/badge/status-alpha-orange)](#status)
 [![Platform: Windows and Android](https://img.shields.io/badge/platform-Windows%20%7C%20Android-0078D6)](#platforms)
 [![Latest release](https://img.shields.io/github/v/release/J3vb/Rustle)](https://github.com/J3vb/Rustle/releases/latest)
 [![Rust 1.100+](https://img.shields.io/badge/rust-1.100%2B-B7410E?logo=rust)](rust-toolchain.toml)
@@ -83,6 +84,10 @@ A fast email client for Windows, with a companion app for Android. Built in Rust
 - 🔒 **Private**: mail is encrypted on the phone, with an optional fingerprint lock.
 
 Gmail and Outlook come along with the QR code. Signing in to them on the phone itself, and bold, lists and links while writing, arrive in the first release after 0.5.0.
+
+## Status
+
+**Alpha**, but usable every day.
 
 ## Try it
 
