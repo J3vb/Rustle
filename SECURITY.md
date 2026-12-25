@@ -11,11 +11,12 @@ Say what the problem is, how to trigger it, and what an attacker could do with i
 
 ## Supported versions
 
-Rustle is in early alpha. Only the latest `main` gets fixes.
+Fixes go into `main` and come with the next release. Older releases are not patched.
 
 ## How Rustle stores secrets
 
 - Passwords and OAuth tokens go to Windows Credential Manager, never to disk or log files.
+- On Android they are saved encrypted, with a key that stays in the Android Keystore.
 - OAuth client settings live in `%APPDATA%\Rustle\config\oauth_clients.toml`, outside the repo.
 - Mail is cached in a local database under `%LOCALAPPDATA%\Rustle\`. The whole file is encrypted (SQLCipher, AES-256): headers, bodies, pictures, attachments, the search index, drafts and the outbox. Its key is in Credential Manager, optionally locked with an unlock password (Settings).
 - Log files and support bundles never hold mail content (subjects, text, addresses of other people), local Windows usernames in file paths (including JSON-escaped `\\Users\\` paths), OAuth query/fragment parameters, `Basic`/`Bearer` credentials, API keys, or the names of folders you made (they show as a code like `#3f9a` that changes at each start); tests check this.

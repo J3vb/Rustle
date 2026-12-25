@@ -3,17 +3,26 @@
 # Rustle
 
 [![CI](https://github.com/J3vb/Rustle/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/J3vb/Rustle/actions/workflows/ci.yml)
-[![Status: early alpha](https://img.shields.io/badge/status-early%20alpha-orange)](#status)
-[![Platform: Windows](https://img.shields.io/badge/platform-Windows-0078D6)](#try-it)
+[![Status: alpha](https://img.shields.io/badge/status-alpha-orange)](#status)
+[![Platform: Windows and Android](https://img.shields.io/badge/platform-Windows%20%7C%20Android-0078D6)](#platforms)
 [![Latest release](https://img.shields.io/github/v/release/J3vb/Rustle)](https://github.com/J3vb/Rustle/releases/latest)
 [![Rust 1.100+](https://img.shields.io/badge/rust-1.100%2B-B7410E?logo=rust)](rust-toolchain.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![Last commit](https://img.shields.io/github/last-commit/J3vb/Rustle)](https://github.com/J3vb/Rustle/commits/main)
 
 
-A fast email client for Windows. Built in Rust with [GPUI](https://www.gpui.rs/), the UI toolkit behind the Zed editor.
+A fast email client for Windows, with a companion app for Android. Built in Rust: the Windows app uses [GPUI](https://www.gpui.rs/), the UI toolkit behind the Zed editor, and the Android app uses Jetpack Compose on the same Rust mail core.
 
-## What it does
+## Platforms
+
+| | Windows | Android (10 or newer, 64-bit ARM) |
+|---|---|---|
+| Mail | ✅ | ✅ |
+| Calendar, tasks and contacts | ✅ | No |
+| Notifications for new mail | ✅ | No, new mail comes in while Rustle is open |
+| Updates | Rustle tells you | Install the new `rustle.apk` yourself |
+
+## On Windows
 
 ### Mail
 - 📬 **Accounts**: Gmail, Outlook and any IMAP/SMTP account. **All inboxes** shows them together.
@@ -65,19 +74,30 @@ A fast email client for Windows. Built in Rust with [GPUI](https://www.gpui.rs/)
 - 🔄 **Updates**: Rustle tells you when a new version is out. Updates are signed.
 - 🧰 **Support bundle**: Settings > Help makes one zip with the logs, with your private details taken out.
 
+## On your phone
+
+- 📲 **Set up with a QR code**: your accounts, signatures and passwords come over from your PC on your own Wi-Fi. You can also add an account on the phone itself.
+- 📬 **Mail**: All inboxes, folders, search, original or clean look.
+- ✍️ **Writing**: new mail, reply and forward, with files.
+- 🗂️ **Sorting out**: archive, junk, delete, move, flag, colour tags and snooze.
+- 📎 **Attachments**: open, save or share them.
+- 🔒 **Private**: mail is encrypted on the phone, with an optional fingerprint lock.
+
+Gmail and Outlook come along with the QR code. Signing in to them on the phone itself, and bold, lists and links while writing, arrive in the first release after 0.5.0.
+
 ## Status
 
-- **Early alpha**, but usable every day.
-- **Windows only.**
-- **Coming later**: spam filtering.
+**Alpha**, but usable every day.
 
 ## Try it
 
-**Download**: get `rustle.exe` from the [latest release](https://github.com/J3vb/Rustle/releases/latest) and run it. There is no installer: put it in a folder of your own, for example `C:\Users\you\Apps\Rustle`. The exe is not code-signed yet, so Windows SmartScreen may warn the first time: click **More info**, then **Run anyway**.
+**Windows**: get `rustle.exe` from the [latest release](https://github.com/J3vb/Rustle/releases/latest) and run it. There is no installer: put it in a folder of your own, for example `C:\Users\you\Apps\Rustle`. The exe is not code-signed yet, so Windows SmartScreen may warn the first time: click **More info**, then **Run anyway**.
+
+**Android**: get `rustle.apk` from the same release page and open it on your phone. Android asks you to allow installing apps from your browser. Then pick **From Rustle on your computer** and scan the code from **Settings > Accounts and folders > Set up your phone** on your PC.
 
 Gmail and Outlook need sign-in ids that you register yourself (see [Gmail and Outlook sign-in](docs/oauth-setup.md)). Gmail can also use an app password, and other IMAP accounts work right away.
 
-**Build it yourself**: you need Rust 1.100 or newer. With rustup, the first `cargo` command gets the right version for you.
+**Build it yourself** (Windows app; for Android see [Developing](docs/development.md#android-app)): you need Rust 1.100 or newer. With rustup, the first `cargo` command gets the right version for you.
 
 ```powershell
 # Fake mailbox, no account needed
