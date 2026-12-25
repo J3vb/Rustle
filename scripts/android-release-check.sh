@@ -45,7 +45,7 @@ within() {
 booted() { [ "$(timeout 10 "$adb" shell getprop sys.boot_completed 2> /dev/null | tr -d '\r')" = 1 ]; }
 # The app only asks for an account after the Rust core opened its store and found none.
 first_screen_is_there() {
-  "$adb" shell uiautomator dump /data/local/tmp/screen.xml > /dev/null 2>&1 || true
+  "$adb" shell uiautomator dump /data/local/tmp/screen.xml > "$work/dump.log" 2>&1 || true
   timeout 10 "$adb" exec-out cat /data/local/tmp/screen.xml > "$work/screen.xml" 2> /dev/null || true
   grep -q "Add your mail" "$work/screen.xml"
 }
@@ -60,7 +60,16 @@ within 240 booted || { echo "The emulator did not start"; tail -n 30 "$work/emul
 "$adb" install "$apk"
 "$adb" logcat -c
 "$adb" shell am start -W -n "$app/.MainActivity"
-within 60 first_screen_is_there || { echo "No \"Add your mail\" on the screen, only this:"; cat "$work/screen.xml"; exit 1; }
+if ! within 60 first_screen_is_there; then
+  echo "No \"Add your mail\" on the screen, only this:"
+  cat "$work/screen.xml" || true
+  echo "== What reading the screen said"
+  cat "$work/dump.log" || true
+  echo "== Is the app running, and did the phone find anything not answering?"
+  "$adb" shell pidof "$app" || echo "The app is not running"
+  "$adb" logcat -d | grep -E "ANR in|not responding" || echo "Nothing"
+  exit 1
+fi
 "$adb" shell pidof "$app" > /dev/null || { echo "The app stopped"; exit 1; }
 if "$adb" logcat -d | grep -q "FATAL EXCEPTION"; then
   echo "Something in the app crashed"; exit 1

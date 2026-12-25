@@ -66,7 +66,7 @@ The exe is not code-signed, so Windows SmartScreen may warn the first time a new
 - A newer release with `rustle.apk` shows on a card under the mail list. **Download** and then **Install**; Android asks to confirm, and the first time also to let Rustle install apps.
 - The download goes to the app's own cache. Before **Install** shows, Rustle checks that it is `com.j3vb.rustle`, has a higher version number and is signed with the same key. There is no minisign signature: Android's own signature does that job.
 - A debug build never looks: no release can replace it.
-- Version 0.6.0 and older cannot do this, so the first version that can is installed by hand.
+- A phone app without **Check for updates** under **Settings > Help** is from before this. Install a newer `rustle.apk` over it by hand once.
 
 ## Updating from 0.1.0 or 0.2.0
 

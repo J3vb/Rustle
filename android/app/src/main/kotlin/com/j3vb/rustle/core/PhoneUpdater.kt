@@ -6,6 +6,8 @@ import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import com.j3vb.rustle.Updater
 import java.io.File
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import uniffi.rustle_mobile.downloadUpdate
 import uniffi.rustle_mobile.findUpdate
 import uniffi.rustle_mobile.CoreException as RustException
@@ -35,16 +37,17 @@ class PhoneUpdater(context: Context) : Updater {
 
     private val version get() = app.packageManager.getPackageInfo(app.packageName, 0).versionName.orEmpty()
 
-    override suspend fun find(): String? {
-        if (testBuild) return null
+    // Loading the library and reading an APK take time: never on the thread that draws.
+    override suspend fun find(): String? = withContext(Dispatchers.IO) {
+        if (testBuild) return@withContext null
         NativeInit.load(app)
-        return ask { findUpdate(version) }
+        ask { findUpdate(version) }
     }
 
-    override suspend fun download(version: String) {
+    override suspend fun download(version: String) = withContext(Dispatchers.IO) {
         val file = updateFile(app)
         NativeInit.load(app)
-        ask { downloadUpdate(this.version, version, file.path) }
+        ask { downloadUpdate(this@PhoneUpdater.version, version, file.path) }
         val wrong = wrongWith(
             facts(app.packageManager.getPackageArchiveInfo(file.path, FLAGS)),
             facts(app.packageManager.getPackageInfo(app.packageName, FLAGS)) ?: throw CoreException("Try again."),
