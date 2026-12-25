@@ -28,6 +28,7 @@ Fixes go into `main` and come with the next release. Older releases are not patc
 
 - Every crate it uses is checked each day and on each change (`cargo deny`, rules in `deny.toml`): known security holes, licences, and only crates.io as a source.
 - Updates use HTTPS only (redirects are followed only to public HTTPS addresses) and are signed (minisign). Rustle atomically stages and re-verifies a download with its release key for exactly that version before launch; see `docs/releasing.md`.
+- The Android app downloads `rustle.apk` over HTTPS only when you ask, and checks that it is Rustle, newer and signed with the same key before Android asks you to install it. Android refuses another key too.
 - Accepted advisories are listed in `deny.toml` with the reason. Today: `chrono` and `chrono-tz` are unmaintained (no known security hole); moving off them is planned.
 
 ## What the encryption protects, and what not

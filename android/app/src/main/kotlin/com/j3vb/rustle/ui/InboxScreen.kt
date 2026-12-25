@@ -66,6 +66,8 @@ fun InboxScreen(
     now: Now,
     scroll: LazyListState,
     actions: InboxActions,
+    /** Stands between the mail and the line about checking. */
+    card: @Composable () -> Unit = {},
 ) = Column(Modifier.fillMaxSize().background(Night.ground)) {
     TopBar {
         IconButton(Icons.menu, "Folders", onClick = actions.folders)
@@ -82,6 +84,7 @@ fun InboxScreen(
         }
         WriteButton(Modifier.align(Alignment.BottomEnd), actions.write)
     }
+    card()
     SyncStrip(sync, now)
 }
 

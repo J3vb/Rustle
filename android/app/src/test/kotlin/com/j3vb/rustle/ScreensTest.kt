@@ -69,8 +69,8 @@ class ScreensTest {
     /** What the camera calls with the text of a code. */
     private var seen: (String) -> Unit = {}
 
-    private fun show(letters: Float = 1f) {
-        val model = AppModel(SampleCore(now.seconds), CoroutineScope(Dispatchers.Unconfined))
+    private fun show(letters: Float = 1f, updater: Updater = NoUpdates): AppModel {
+        val model = AppModel(SampleCore(now.seconds), CoroutineScope(Dispatchers.Unconfined), updater = updater)
         compose.setContent {
             val density = Density(LocalDensity.current.density, letters)
             CompositionLocalProvider(LocalDensity provides density) {
@@ -94,6 +94,27 @@ class ScreensTest {
                 }
             }
         }
+        return model
+    }
+
+    @Test
+    fun aNewerVersionShowsUnderTheListAndUnderHelp() {
+        val model = show(
+            updater = object : Updater {
+                override suspend fun find() = "0.7.0"
+
+                override suspend fun download(version: String) = Unit
+            },
+        )
+        model.updates.lookByItself()
+        compose.onNodeWithText("Rustle 0.7.0 is available").assertIsDisplayed()
+        picture("update-card")
+        compose.onNodeWithText("Later").performClick()
+        compose.onAllNodesWithText("Rustle 0.7.0 is available").assertCountEquals(0)
+        model.settings.open(SettingsPage.Help)
+        compose.onNodeWithText("Download 0.7.0").performClick()
+        compose.onNodeWithText("Install 0.7.0").assertIsDisplayed()
+        picture("update-help")
     }
 
     private fun picture(name: String) = compose.onRoot().captureRoboImage("build/outputs/roborazzi/$name.png")

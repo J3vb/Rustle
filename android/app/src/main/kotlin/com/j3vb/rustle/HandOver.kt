@@ -29,6 +29,12 @@ fun shareIntent(context: Context, file: File): Intent {
     return Intent.createChooser(send, null)
 }
 
+/** Android shows what it is about to install and asks. The first time it also asks to let Rustle do this. */
+fun installIntent(context: Context, apk: File): Intent =
+    Intent(Intent.ACTION_VIEW)
+        .setDataAndType(address(context, apk), "application/vnd.android.package-archive")
+        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+
 private fun address(context: Context, file: File): Uri =
     FileProvider.getUriForFile(context, "${context.packageName}.files", file)
 

@@ -15,6 +15,7 @@ mod secrets;
 mod sign_in;
 mod styled;
 mod types;
+mod update;
 mod writing;
 
 #[cfg(test)]
@@ -31,6 +32,7 @@ pub use types::{
     SearchPlace, Server, ServerSecurity, Servers, SyncStatus, Tag,
 };
 
+pub use update::{download_update, find_update};
 pub use writing::{Answer, Draft, DraftFile, Quote};
 
 uniffi::setup_scaffolding!();

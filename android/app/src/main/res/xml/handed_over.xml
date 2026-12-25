@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The only folder other apps can get a file from, and only the file Rustle hands them. -->
+<!-- The only folders other apps can get a file from, and only the file Rustle hands them. -->
 <paths>
     <cache-path name="files" path="opened/" />
+    <!-- A newer Rustle, for Android's installer. -->
+    <cache-path name="update" path="update/" />
 </paths>

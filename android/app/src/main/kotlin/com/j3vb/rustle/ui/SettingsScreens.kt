@@ -47,6 +47,7 @@ import com.j3vb.rustle.Settings
 import com.j3vb.rustle.SettingsModel
 import com.j3vb.rustle.SettingsPage
 import com.j3vb.rustle.TextSize
+import com.j3vb.rustle.Update
 import com.j3vb.rustle.core.Account
 
 /** What the phone knows and the screens do not. */
@@ -55,6 +56,8 @@ class AboutApp(
     /** The phone asks who this is, and only then goes on. */
     val confirm: (then: () -> Unit) -> Unit = { it() },
     val openLink: (String) -> Unit,
+    /** Hands the downloaded version to Android. */
+    val install: () -> Unit = {},
 )
 
 internal const val WEBSITE = "https://github.com/J3vb/Rustle"
@@ -69,6 +72,9 @@ fun SettingsScreen(
     about: AboutApp,
     model: SettingsModel,
     list: AccountListActions,
+    update: Update,
+    updates: UpdateActions,
+    check: () -> Unit,
 ) = Column(Modifier.fillMaxSize().background(Night.ground)) {
     TopBar {
         IconButton(Icons.back, "Back", onClick = model::back)
@@ -121,13 +127,23 @@ fun SettingsScreen(
                 }
                 Card { Tap("Add account", Icons.add, list.add) }
             }
-            SettingsPage.Help -> Card {
-                Line {
-                    Words("Version", Modifier.weight(1f), 15.sp)
-                    Mono(about.version)
+            SettingsPage.Help -> {
+                AboutCard(about.version, update, check, updates)
+                Card {
+                    Words("Look for updates", Modifier.padding(start = 16.dp, end = 16.dp, top = 14.dp), 15.sp)
+                    Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp).selectableGroup(), Arrangement.spacedBy(8.dp)) {
+                        Chip("Once a day", settings.updatesByThemselves, Role.RadioButton) {
+                            model.updatesByThemselves(true)
+                        }
+                        Chip("Only when I ask", !settings.updatesByThemselves, Role.RadioButton) {
+                            model.updatesByThemselves(false)
+                        }
+                    }
                 }
-                Tap("Rustle on the web", Icons.right) { about.openLink(WEBSITE) }
-                Tap("Report a problem", Icons.right) { about.openLink("$WEBSITE/issues") }
+                Card {
+                    Tap("Rustle on the web", Icons.right) { about.openLink(WEBSITE) }
+                    Tap("Report a problem", Icons.right) { about.openLink("$WEBSITE/issues") }
+                }
             }
         }
     }
@@ -168,7 +184,7 @@ private fun Groups(accounts: List<Account>, onOpen: (SettingsPage) -> Unit) {
     Group(Icons.mail, Night.green, SettingsPage.Mail, "When a mail counts as read", onOpen)
     Group(Icons.lock, Night.accent, SettingsPage.Privacy, "Fingerprint lock, web pictures", onOpen)
     Group(Icons.person, Night.purple, SettingsPage.Accounts, names, onOpen)
-    Group(Icons.help, Night.muted, SettingsPage.Help, "Version, report a problem", onOpen)
+    Group(Icons.help, Night.muted, SettingsPage.Help, "Version, updates, report a problem", onOpen)
 }
 
 @Composable

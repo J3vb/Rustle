@@ -17,6 +17,8 @@ use tracing::{debug, info, warn};
 
 use crate::EngineError;
 
+pub mod apk;
+
 pub const EXE_ASSET: &str = "rustle.exe";
 pub const SIG_ASSET: &str = "rustle.exe.minisig";
 /// The public half of Rustle's release key. The secret half is the
@@ -147,9 +149,9 @@ pub fn sig_path_for(exe_path: &std::path::Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// Read the GitHub release JSON. Returns an offer only for a published, stable
-/// release that is newer than `current` and has the exe and its signature.
-pub fn pick_offer(release_json: &[u8], current: &str) -> Result<Option<Offer>, EngineError> {
+/// The version and files of a release that is published, stable and newer than
+/// `current`. `None` for any other.
+fn newer_release(release_json: &[u8], current: &str) -> Result<Option<(String, Vec<Asset>)>, EngineError> {
     let release: Release =
         serde_json::from_slice(release_json).map_err(|e| EngineError::Server(format!("release info: {e}")))?;
     if release.draft || release.prerelease {
@@ -163,20 +165,27 @@ pub fn pick_offer(release_json: &[u8], current: &str) -> Result<Option<Offer>, E
     if !new.pre.is_empty() || new <= now {
         return Ok(None);
     }
-    let url = |name: &str| release.assets.iter().find(|a| a.name == name).map(|a| a.browser_download_url.clone());
-    match (url(EXE_ASSET), url(SIG_ASSET)) {
-        (Some(exe_url), Some(sig_url))
-            if reqwest::Url::parse(&exe_url).is_ok_and(|u| rustle_protocol::net::is_public_url(&u, true))
-                && reqwest::Url::parse(&sig_url).is_ok_and(|u| rustle_protocol::net::is_public_url(&u, true)) =>
-        {
-            Ok(Some(Offer { version, exe_url, sig_url }))
-        }
-        (Some(_), Some(_)) => {
-            warn!(%version, "release asset URL is not public https, ignored");
-            Ok(None)
-        }
+    Ok(Some((version, release.assets)))
+}
+
+/// Where the release has `name`, if that is public https.
+fn asset_url(assets: &[Asset], name: &str) -> Option<String> {
+    let url = &assets.iter().find(|a| a.name == name)?.browser_download_url;
+    let public = reqwest::Url::parse(url).is_ok_and(|u| rustle_protocol::net::is_public_url(&u, true));
+    if !public {
+        warn!(name, "release asset URL is not public https, ignored");
+    }
+    public.then(|| url.clone())
+}
+
+/// Read the GitHub release JSON. Returns an offer only for a published, stable
+/// release that is newer than `current` and has the exe and its signature.
+pub fn pick_offer(release_json: &[u8], current: &str) -> Result<Option<Offer>, EngineError> {
+    let Some((version, assets)) = newer_release(release_json, current)? else { return Ok(None) };
+    match (asset_url(&assets, EXE_ASSET), asset_url(&assets, SIG_ASSET)) {
+        (Some(exe_url), Some(sig_url)) => Ok(Some(Offer { version, exe_url, sig_url })),
         _ => {
-            warn!(%version, "release has no rustle.exe or signature, ignored");
+            warn!(%version, "release has no usable rustle.exe or signature, ignored");
             Ok(None)
         }
     }

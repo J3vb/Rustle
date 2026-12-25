@@ -41,6 +41,7 @@ class MainActivityTest {
         override fun before() {
             forgetFolders()
             makeCore = { SampleCore(System.currentTimeMillis() / 1000) }
+            makeUpdater = { NoUpdates }
         }
     }
 

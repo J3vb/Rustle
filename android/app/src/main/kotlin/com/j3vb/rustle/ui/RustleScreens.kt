@@ -71,6 +71,8 @@ fun RustleScreens(
     val settingsPage by model.settings.page.collectAsState()
     val editing by model.editing.collectAsState()
     val sync by model.sync.collectAsState()
+    val update by model.updates.state.collectAsState()
+    val later by model.updates.hidden.collectAsState()
     val reading by model.reading.collectAsState()
     // Looked at again with each check for mail, so "today" is right after midnight too.
     val now = remember(sync, shown, reading) { clock() }
@@ -127,6 +129,9 @@ fun RustleScreens(
             },
         )
     }
+    val updates = remember(model, about) {
+        UpdateActions(model.updates::download, about.install, model.updates::later)
+    }
     val mail = remember(model) {
         ReadingActions(
             back = model::close,
@@ -173,7 +178,10 @@ fun RustleScreens(
                     // A new page starts at its top.
                     key(page) {
                         val list = AccountListActions(model::editAccount, model::addAccount)
-                        SettingsScreen(page, settings, accounts.orEmpty(), about, model.settings, list)
+                        SettingsScreen(
+                            page, settings, accounts.orEmpty(), about, model.settings, list,
+                            update, updates, model.updates::check,
+                        )
                     }
                     back(true, model.settings::back)
                 }
@@ -223,7 +231,9 @@ fun RustleScreens(
                         scrimColor = Color.Black.copy(alpha = .55f),
                     ) {
                         val title = title(place.folder, accounts.orEmpty(), list?.list)
-                        InboxScreen(title, list, place.filter, sync, now, scroll, inbox)
+                        InboxScreen(title, list, place.filter, sync, now, scroll, inbox) {
+                            if (update != later) UpdateCard(update, about.version, updates)
+                        }
                     }
                     back(drawer.isOpen || place.folder != null) {
                         if (drawer.isOpen) moves.launch { drawer.close() } else model.goTo(null)

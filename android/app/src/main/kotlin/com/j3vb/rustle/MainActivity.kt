@@ -33,7 +33,9 @@ import androidx.lifecycle.viewModelScope
 import com.j3vb.rustle.core.CoreException
 import com.j3vb.rustle.core.MailCore
 import com.j3vb.rustle.core.MailFile
+import com.j3vb.rustle.core.PhoneUpdater
 import com.j3vb.rustle.core.phoneCore
+import com.j3vb.rustle.core.updateFile
 import com.j3vb.rustle.mailpage.MailWebView
 import com.j3vb.rustle.ui.AboutApp
 import com.j3vb.rustle.ui.FileActions
@@ -64,6 +66,9 @@ import kotlinx.coroutines.withContext
 /** Where the mail comes from. The tests of the window put made-up mail here. */
 internal var makeCore: (Context) -> MailCore = ::phoneCore
 
+/** Where newer versions come from. The tests of the window have none. */
+internal var makeUpdater: (Context) -> Updater = ::PhoneUpdater
+
 /** Keeps the open mail and the list when the phone is turned. */
 class MainModel(app: Application) : AndroidViewModel(app) {
     private val file = PhoneSettings(app.getSharedPreferences("settings", Context.MODE_PRIVATE))
@@ -82,13 +87,15 @@ class MainModel(app: Application) : AndroidViewModel(app) {
     /** Files that are ready for another app. */
     val handOvers: Flow<Intent> = fetched.receiveAsFlow()
 
-    val app = AppModel(core, viewModelScope, file)
+    val app = AppModel(core, viewModelScope, file, makeUpdater(app))
     val lock = LockModel(this.app.settings.settings, SystemClock::elapsedRealtime)
 
     init {
         // Copies that stayed behind when the phone ended the app.
         picked.clear()
         files.clear()
+        // A download that was not installed, or that is installed by now.
+        updateFile(app).delete()
         val screens = this.app
         viewModelScope.launch { core.problems.collect(screens::say) }
     }
@@ -198,7 +205,7 @@ class MainActivity : ComponentActivity() {
         val dark = SystemBarStyle.dark(Color.TRANSPARENT)
         enableEdgeToEdge(dark, dark)
         val version = packageManager.getPackageInfo(packageName, 0).versionName.orEmpty()
-        val about = AboutApp(version, ::confirm, ::openLink)
+        val about = AboutApp(version, ::confirm, ::openLink, ::install)
         phoneLock.hideInOpenApps(main.app.settings.settings.value.lock)
         lifecycleScope.launch {
             main.app.settings.settings.map { it.lock }.distinctUntilChanged().collect(phoneLock::hideInOpenApps)
@@ -245,6 +252,7 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         main.lock.returned()
         main.refresh()
+        main.app.updates.lookByItself()
     }
 
     override fun onStop() {
@@ -278,6 +286,14 @@ class MainActivity : ComponentActivity() {
             startActivity(intent)
         } catch (_: ActivityNotFoundException) {
             main.app.say("No app on this phone opens this file. You can save it.")
+        }
+    }
+
+    private fun install() {
+        try {
+            startActivity(installIntent(this, updateFile(this)))
+        } catch (_: ActivityNotFoundException) {
+            main.app.say("This phone can not install the download.")
         }
     }
 
