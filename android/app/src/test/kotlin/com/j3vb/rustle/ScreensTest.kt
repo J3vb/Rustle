@@ -76,7 +76,7 @@ class ScreensTest {
             CompositionLocalProvider(LocalDensity provides density) {
                 NightTheme(FONTS) {
                     // A web view draws nothing in these tests, so the page is only named.
-                    val about = AboutApp("0.4.0") {}
+                    val about = AboutApp("0.4.0", openLink = {})
                     val files = FileActions(
                         open = { mail, file -> asked += "open $mail ${file.name}" },
                         save = { mail, file -> asked += "save $mail ${file.name}" },
