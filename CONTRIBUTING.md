@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for helping. Rustle is a small personal project in early alpha, so things move fast and may change.
+Thanks for helping. Rustle is a small personal project, so things move fast and may change.
 
 ## Before you start
 
@@ -16,6 +16,8 @@ Needs Rust 1.100 or newer (`rust-toolchain.toml` pins it; rustup picks it up by 
 cargo run -p rustle-app -- --demo   # UI with fake data
 cargo test --workspace              # all tests that need no network
 ```
+
+The Android app is in `android/`; [docs/development.md](docs/development.md#android-app) says how to build it.
 
 See [docs/architecture.md](docs/architecture.md) for how the crates fit together. The UI never does network work itself: it sends `Command`s to `rustle-engine` and gets `Event`s back.
 
