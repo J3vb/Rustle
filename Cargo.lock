@@ -6325,7 +6325,7 @@ dependencies = [
 
 [[package]]
 name = "rustle-accounts"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "keyring",
@@ -6345,7 +6345,7 @@ dependencies = [
 
 [[package]]
 name = "rustle-app"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-channel 2.5.0",
@@ -6387,7 +6387,7 @@ dependencies = [
 
 [[package]]
 name = "rustle-calendar"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -6397,7 +6397,7 @@ dependencies = [
 
 [[package]]
 name = "rustle-cli"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -6417,7 +6417,7 @@ dependencies = [
 
 [[package]]
 name = "rustle-domain"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "serde",
  "zeroize",
@@ -6425,7 +6425,7 @@ dependencies = [
 
 [[package]]
 name = "rustle-engine"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-channel 2.5.0",
  "async-trait",
@@ -6456,7 +6456,7 @@ dependencies = [
 
 [[package]]
 name = "rustle-mobile"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "jni 0.22.5",
  "reqwest",
@@ -6480,7 +6480,7 @@ dependencies = [
 
 [[package]]
 name = "rustle-protocol"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-imap",
  "base64 0.23.1",
@@ -6511,7 +6511,7 @@ dependencies = [
 
 [[package]]
 name = "rustle-release-sign"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "minisign",
  "rustle-engine",
@@ -6519,7 +6519,7 @@ dependencies = [
 
 [[package]]
 name = "rustle-repo-rules"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "tempfile",
  "toml 1.2.3+spec-1.1.0",
@@ -6527,7 +6527,7 @@ dependencies = [
 
 [[package]]
 name = "rustle-storage"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "argon2",
  "aws-lc-rs",
@@ -6547,7 +6547,7 @@ dependencies = [
 
 [[package]]
 name = "rustle-telemetry"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "tempfile",
@@ -6559,7 +6559,7 @@ dependencies = [
 
 [[package]]
 name = "rustle-transfer"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "if-addrs",
  "rustle-domain",
@@ -6574,7 +6574,7 @@ dependencies = [
 
 [[package]]
 name = "rustle-webpane"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-channel 2.5.0",
  "raw-window-handle",
@@ -6589,7 +6589,7 @@ dependencies = [
 
 [[package]]
 name = "rustle-winshell"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-channel 2.5.0",
  "raw-window-handle",
