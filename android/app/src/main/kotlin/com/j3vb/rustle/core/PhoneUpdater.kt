@@ -47,7 +47,7 @@ class PhoneUpdater(context: Context) : Updater {
     override suspend fun download(version: String) = withContext(Dispatchers.IO) {
         val file = updateFile(app)
         NativeInit.load(app)
-        ask { downloadUpdate(this.version, version, file.path) }
+        ask { downloadUpdate(this@PhoneUpdater.version, version, file.path) }
         val wrong = wrongWith(
             facts(app.packageManager.getPackageArchiveInfo(file.path, FLAGS)),
             facts(app.packageManager.getPackageInfo(app.packageName, FLAGS)) ?: throw CoreException("Try again."),
