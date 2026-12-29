@@ -37,6 +37,7 @@ mod lock;
 mod notices;
 mod notify;
 mod office;
+mod open_request;
 mod pdf;
 mod phone_window;
 mod problems;
@@ -115,8 +116,11 @@ fn main() -> Result<()> {
     if std::env::args().nth(1).as_deref() == Some(pdf::worker::WORKER_ARG) {
         std::process::exit(pdf::worker::run_worker());
     }
-    let demo = std::env::args().any(|a| a == "--demo");
-    START_HIDDEN.store(!demo && autostart::started_in_background(), Ordering::Relaxed);
+    // With a link or file to open, other arguments are not ours: a crafted link could add them.
+    let request = open_request::from_args(std::env::args_os());
+    let demo = request.is_none() && std::env::args().any(|a| a == "--demo");
+    let background = request.is_none() && autostart::started_in_background();
+    START_HIDDEN.store(!demo && background, Ordering::Relaxed);
     let paths = AppPaths::resolve();
     let telemetry = rustle_telemetry::init(TelemetryOptions {
         log_dir: Some(paths.log_dir()),
@@ -126,6 +130,15 @@ fn main() -> Result<()> {
     });
     tracing::info!(demo, db = %paths.db_path().display(), "starting Rustle");
 
+    // Before asking for the single copy: the one that runs reads this when it wakes.
+    let requests = open_requests_dir(&paths);
+    if !demo
+        && let Some(request) = &request
+        && let Err(e) = open_request::leave(&requests, request)
+    {
+        tracing::warn!(kind = ?e.kind(), "could not keep what was asked to open");
+    }
+
     let slot: Arc<dyn KeySlot> = Arc::new(KeyringKeySlot::for_db(paths.db_path()));
     let (start, second_starts) = if demo {
         (Start::Ready(Box::new(demo_setup()?), None), None)
@@ -133,10 +146,11 @@ fn main() -> Result<()> {
         let instance = start_instance(
             single::NAME,
             std::env::args_os().len(),
-            || single::claim(!autostart::started_in_background()),
+            || single::claim(!background),
             || Ok(first_start(&paths, &slot).unwrap_or_else(Start::Failed)),
         )?;
         let Some((start, asks)) = instance else { return Ok(()) };
+        offer_as_mail_program();
         (start, Some(asks))
     };
     let logs = telemetry.buffer.clone();
@@ -162,6 +176,9 @@ fn main() -> Result<()> {
                     cx.update(|cx| {
                         START_HIDDEN.store(false, Ordering::Relaxed);
                         show_front_window(cx);
+                        if let Some(view) = view::main_view(cx) {
+                            view.update(cx, |v, cx| v.open_waiting(&requests, cx));
+                        }
                     });
                 }
             })
@@ -513,6 +530,9 @@ fn open_main(
         FRONT.set(Some(window.window_handle()));
         notify::open_on_click(window, &view, cx);
         view::set_main_window(&view, cx);
+        if !demo {
+            view.update(cx, |v, cx| v.open_waiting(&open_requests_dir(&paths), cx));
+        }
         view::show_unread_on_taskbar(window, &view, cx);
         // The windows that show one mail close together with the main window.
         let main = view.downgrade();
@@ -567,6 +587,28 @@ fn open_main(
         }
         view
     })
+}
+
+fn open_requests_dir(paths: &AppPaths) -> std::path::PathBuf {
+    paths.data_dir.join("open")
+}
+
+/// List Rustle in Windows' default apps. Not from a development build or a test profile,
+/// which would take the place of the installed copy.
+fn offer_as_mail_program() {
+    if !rustle_winshell::mail_app::AVAILABLE
+        || cfg!(debug_assertions)
+        || std::env::var_os(rustle_storage::paths::HOME_ENV).is_some()
+    {
+        return;
+    }
+    let done =
+        std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| rustle_winshell::mail_app::register(&exe));
+    match done {
+        Ok(true) => tracing::info!("listed as a mail program in Windows"),
+        Ok(false) => {}
+        Err(e) => tracing::warn!(error = %e, "could not list Rustle as a mail program"),
+    }
 }
 
 /// HTML mail in its original look needs the system's web view (WebView2), so it is there

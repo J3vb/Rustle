@@ -41,7 +41,7 @@ fn recipients(field: &mut String, raw: &str) -> Option<()> {
 }
 
 /// Only fill fields the user can review. Compose reveals Bcc when it has a value.
-pub(super) fn prefill(rest: &str) -> Option<Seed> {
+pub(in crate::view) fn prefill(rest: &str) -> Option<Seed> {
     let rest = rest.split_once('#').map_or(rest, |(s, _)| s);
     let (to, query) = rest.split_once('?').unwrap_or((rest, ""));
     let mut seed = Seed::default();

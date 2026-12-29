@@ -47,6 +47,8 @@ pub struct Seed {
     pub references: Vec<String>,
     pub replying_to: Option<MessageId>,
     pub attachments_from: Option<MessageId>,
+    /// The mail that was quoted, so its formatting can go along.
+    pub quoted: Option<MessageId>,
     /// Names of attachments that will be sent along (forward).
     pub attachment_names: Vec<String>,
 }
@@ -257,12 +259,14 @@ pub fn seed(
                 in_reply_to,
                 references: thread.references.clone(),
                 replying_to: Some(m.id),
+                quoted: Some(m.id),
                 ..Default::default()
             }
         }
         ComposeKind::Forward => Seed {
             subject: prefixed("Fwd:", &m.subject),
             body: forward_block(m, original_text),
+            quoted: Some(m.id),
             attachments_from: (!attachment_names.is_empty()).then_some(m.id),
             attachment_names,
             ..Default::default()

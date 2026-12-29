@@ -544,6 +544,36 @@ fn is_script_address(value: &str) -> bool {
     v.starts_with("javascript:") || v.starts_with("vbscript:") || v.starts_with("data:text/html")
 }
 
+/// One part of a mail for quoting in a new one: its style sheets and body, cleaned like
+/// the page Rustle shows. Pictures are still named `/pic?src=…`.
+pub(crate) fn quotable(html: &str) -> Option<(String, Vec<String>)> {
+    let (dom, pictures) = cleaned(html, View::Original, &rule_budget::RuleBudget::new())?;
+    Some((styles_html(&dom) + &body_html(&dom), pictures))
+}
+
+fn styles_html(dom: &RcDom) -> String {
+    let mut out = Vec::new();
+    let mut todo = vec![dom.document.clone()];
+    while let Some(node) = todo.pop() {
+        match &node.data {
+            NodeData::Element { name, .. } if &*name.local == "body" => continue,
+            NodeData::Element { name, .. } if &*name.local == "style" => {
+                let handle: SerializableHandle = node.clone().into();
+                let opts = SerializeOpts {
+                    scripting_enabled: false,
+                    traversal_scope: html5ever::serialize::TraversalScope::IncludeNode,
+                    ..Default::default()
+                };
+                if serialize(&mut out, &handle, opts).is_err() {
+                    return String::new();
+                }
+            }
+            _ => todo.extend(node.children.borrow().iter().rev().cloned()),
+        }
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+
 /// The address inside the web view that stands for the picture `src` of the mail.
 pub fn picture_address(src: &str) -> String {
     let mut out = format!("{PICTURE_PATH}?src=");

@@ -2,7 +2,7 @@
 
 use super::*;
 
-mod mailto;
+pub(super) mod mailto;
 
 /// Where the text lines of the open message are on screen: (line number, layout).
 pub(super) type BodyLayouts = Rc<RefCell<Vec<(usize, gpui::TextLayout)>>>;

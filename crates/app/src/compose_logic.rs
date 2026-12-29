@@ -1,6 +1,6 @@
 //! Filling in a new message, reply or forward. Plain Rust, no UI.
 
-use rustle_domain::{Address, OutgoingDraft};
+use rustle_domain::{Address, OutgoingDraft, QuotedOriginal};
 pub use rustle_protocol::compose::*;
 
 use rustle_protocol::rich::{Spans, to_html, wants_html};
@@ -69,7 +69,30 @@ fn draft_with(seed: &Seed, typed: &Typed, to: Vec<String>, cc: Vec<String>, bcc:
         message_id: None,
         local_draft: None,
         upload_revision: None,
+        quoted: None,
+        pictures: Vec::new(),
     }
+}
+
+/// Keep the original's formatting when its quote was not touched: `tail` still ends the
+/// body and nothing in it was marked. An edited quote goes out as it reads, in plain text.
+pub fn keep_original(draft: &mut OutgoingDraft, seed: &Seed, typed: &Typed, tail: &str, forward: bool) {
+    let Some(message) = seed.quoted else { return };
+    let body = typed.body.trim_end();
+    let tail = tail.trim_end();
+    let Some(own) = body.strip_suffix(tail).filter(|_| !tail.is_empty()) else { return };
+    if typed.marks.to_saved().iter().any(|(_, end, _)| *end > own.len()) {
+        return;
+    }
+    let lines = tail.trim_start().lines();
+    let heading: Vec<&str> =
+        if forward { lines.take_while(|l| !l.is_empty()).collect() } else { lines.take(1).collect() };
+    draft.quoted = Some(QuotedOriginal {
+        message,
+        own_html: to_html(own.trim_end(), &typed.marks, &[]),
+        heading: heading.join("\n"),
+        reply: !forward,
+    });
 }
 
 /// What the server's Drafts folder gets: like [`to_draft`], but nothing has to be

@@ -20,6 +20,8 @@ use crate::backend::{MailBackend, MailSession};
 
 mod flags;
 pub(crate) mod folders;
+#[cfg(test)]
+mod quoting_tests;
 mod relocate;
 mod rule_moves;
 mod send;

@@ -10,7 +10,8 @@ use crate::{Result, Store};
 
 /// A draft here still forwards this mail.
 const DRAFT_NEEDS_IT: &str = "EXISTS (SELECT 1 FROM drafts WHERE
-    (CASE WHEN json_valid(data) THEN json_extract(data, '$.attachments_from') END) = forward_sources.message_id)";
+    (CASE WHEN json_valid(data) THEN forward_sources.message_id IN
+        (json_extract(data, '$.attachments_from'), json_extract(data, '$.quoted')) ELSE 0 END))";
 
 impl Store {
     /// A forward of `message` is open. Nothing is copied while the mail stays.

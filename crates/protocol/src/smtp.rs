@@ -270,6 +270,18 @@ fn compose_inner(
     // With formatting the mail holds the text twice: plain, and as HTML. The
     // reader's mail program picks the one it can show.
     let html = d.html.as_ref().map(|html| SinglePart::html(html.clone()));
+    // Pictures inside the HTML travel next to it, in one "related" part.
+    let mut related = None;
+    if let Some(page) = &html
+        && !d.pictures.is_empty()
+    {
+        let mut parts = MultiPart::related().singlepart(page.clone());
+        for p in &d.pictures {
+            let ct = ContentType::parse(&p.mime).map_err(|e| ProtocolError::Smtp(format!("bad picture: {e}")))?;
+            parts = parts.singlepart(Attachment::new_inline(p.cid.clone()).body(p.data.clone(), ct));
+        }
+        related = Some(parts);
+    }
     // An answer to an invitation: the organizer's calendar program reads this part.
     let calendar = match &d.calendar {
         Some(c) => {
@@ -282,8 +294,16 @@ fn compose_inner(
     };
     let both = (html.is_some() || calendar.is_some()).then(|| {
         let mut parts = MultiPart::alternative().singlepart(text.clone());
-        for part in [html, calendar].into_iter().flatten() {
-            parts = parts.singlepart(part);
+        match related {
+            Some(related) => parts = parts.multipart(related),
+            None => {
+                if let Some(html) = html {
+                    parts = parts.singlepart(html);
+                }
+            }
+        }
+        if let Some(calendar) = calendar {
+            parts = parts.singlepart(calendar);
         }
         parts
     });

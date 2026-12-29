@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::click::once;
+use crate::open_request::OpenRequest;
 
 impl MailView {
     /// Open the compose screen for a new message, or a reply/forward of the selected one.
@@ -151,6 +152,36 @@ impl MailView {
             return;
         };
         self.open_editor(ComposeKind::New, Some(seed), Some(account), cx);
+    }
+
+    /// Open what Windows asked for, once the window can show it.
+    pub fn open_waiting(&mut self, dir: &std::path::Path, cx: &mut Context<Self>) {
+        if self.store_if_unlocked(cx).is_none() {
+            return;
+        }
+        for request in crate::open_request::take(dir) {
+            self.open_request(request, cx);
+        }
+    }
+
+    /// A mail link becomes a new message, a mail file gets its own window.
+    pub(super) fn open_request(&mut self, request: OpenRequest, cx: &mut Context<Self>) {
+        match request {
+            OpenRequest::File(path) => {
+                self.open_mail_files(vec![path], cx);
+            }
+            OpenRequest::Link(link) => {
+                let problem = match link.get(7..).and_then(super::body::mailto::prefill) {
+                    None => "That mail link could not be read.",
+                    Some(_) if self.compose.is_some() => {
+                        "Finish or close the message you are writing, then click the link again."
+                    }
+                    Some(seed) => return self.open_editor(ComposeKind::New, Some(seed), None, cx),
+                };
+                self.state.status = Status::Error(problem.into());
+                cx.notify();
+            }
+        }
     }
 
     fn open_editor(

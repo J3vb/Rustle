@@ -13,8 +13,8 @@ use rustle_storage::Store;
 use tracing::{debug, warn};
 
 use crate::compose_logic::{
-    ComposeKind, Seed, Typed, changed_part, complete, mentions_attachment, swap_signature, to_draft, with_signature,
-    worth_suggesting,
+    ComposeKind, Seed, Typed, changed_part, complete, keep_original, mentions_attachment, swap_signature, to_draft,
+    with_signature, worth_suggesting,
 };
 use crate::input::{Changed, TextInput};
 use crate::tab_inside::tab_inside;
@@ -186,9 +186,13 @@ impl ComposeView {
         view
     }
 
-    /// The mail whose attachments this message sends along (a forward).
+    /// The mail a forward takes attachments or pictures from, for the virus check.
     pub fn forwards_from(&self) -> Option<rustle_domain::MessageId> {
-        self.seed.attachments_from
+        let pictures = || {
+            let kept = |id: &_| self.store.as_ref().is_some_and(|s| s.has_forward_source(*id).unwrap_or(false));
+            self.seed.quoted.filter(|_| self.kind == ComposeKind::Forward).filter(kept)
+        };
+        self.seed.attachments_from.or_else(pictures)
     }
 
     /// Open a saved draft again, as it was left.
@@ -204,6 +208,7 @@ impl ComposeView {
             references: c.references.clone(),
             replying_to: c.replying_to,
             attachments_from: c.attachments_from,
+            quoted: c.quoted,
             attachment_names: c.attachment_names.clone(),
         };
         let from = c.from.as_ref().map(|a| a.email.as_str());
@@ -353,6 +358,7 @@ impl ComposeView {
             references: s.references.clone(),
             replying_to: s.replying_to,
             attachments_from: s.attachments_from,
+            quoted: s.quoted,
             attachment_names: s.attachment_names.clone(),
             saved_attachments: self.saved_attachments.clone(),
             files: self.files.iter().map(|(p, _)| p.clone()).collect(),
@@ -676,6 +682,7 @@ impl ComposeView {
                 self.set_error(FORGOT_ATTACHMENT.into(), cx);
             }
             Ok(mut draft) => {
+                keep_original(&mut draft, &self.seed, &typed, &self.tail, self.kind == ComposeKind::Forward);
                 draft.files = self.files.iter().map(|(p, _)| p.clone()).collect();
                 draft.saved_attachments = self.saved_attachments.clone();
                 draft.file_selection = self.file_selection;
