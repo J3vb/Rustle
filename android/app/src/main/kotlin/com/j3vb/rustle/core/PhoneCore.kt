@@ -5,10 +5,12 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import java.io.File
 import uniffi.rustle_mobile.Mailbox
 
 fun phoneCore(context: Context, before: () -> Unit = {}, tell: (List<Arrival>) -> Unit = {}): MailCore {
     val app = context.applicationContext
+    CrashFile.keep(File(app.filesDir, "logs"))
     return BridgeCore(
         { listener ->
             before()

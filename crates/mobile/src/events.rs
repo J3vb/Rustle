@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rustle_domain::{AccountId, MessageId};
+use rustle_domain::{AccountId, FolderId, MessageId};
 use rustle_engine::setup::SetupAttempt;
 use rustle_engine::{Event, Kept};
 use tokio::sync::oneshot;
@@ -41,6 +41,8 @@ struct State {
     /// Who waits for a look at these accounts to be over.
     checks: Vec<(HashSet<AccountId>, oneshot::Sender<()>)>,
     syncing: HashSet<AccountId>,
+    /// Folders whose older mail is on its way.
+    older: HashSet<FolderId>,
     /// Accounts whose last sync failed, and whether they need signing in.
     errors: HashMap<AccountId, (String, bool)>,
     last_check: Option<i64>,
@@ -146,6 +148,15 @@ impl Events {
             // Nobody left waiting is fine: the phone stopped the check.
             let _ = tx.send(());
         }
+    }
+
+    /// False when that folder's older mail is already being fetched.
+    pub(crate) fn start_older(&self, folder: FolderId) -> bool {
+        self.state().older.insert(folder)
+    }
+
+    pub(crate) fn end_older(&self, folder: FolderId) {
+        self.state().older.remove(&folder);
     }
 
     /// The engine is gone: every waiting call ends with "closed".
@@ -268,7 +279,16 @@ impl Events {
                 self.listener.new_mail(mail);
                 self.changed();
             }
-            Event::ActionFailed { error, .. } | Event::OlderFailed { error, .. } => {
+            Event::ActionFailed { error, .. } => {
+                self.listener.failed(error);
+                self.changed();
+            }
+            Event::OlderLoaded { folder, .. } => {
+                self.end_older(folder);
+                self.changed();
+            }
+            Event::OlderFailed { folder, error } => {
+                self.end_older(folder);
                 self.listener.failed(error);
                 self.changed();
             }
@@ -280,7 +300,6 @@ impl Events {
             }
             Event::FlagsUpdated { .. }
             | Event::FoldersRefreshed { .. }
-            | Event::OlderLoaded { .. }
             | Event::AccountAdded { .. }
             | Event::SignedIn { .. } => self.changed(),
             Event::SendQueued { id, .. } => {
