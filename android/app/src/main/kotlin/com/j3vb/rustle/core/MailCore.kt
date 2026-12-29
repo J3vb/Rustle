@@ -34,6 +34,9 @@ interface MailCore {
 
     suspend fun open(mail: Long): OpenMail
 
+    /** Look at the link [url] of [mail] before it goes to the browser. */
+    suspend fun checkLink(mail: Long, url: String): LinkCheck
+
     /**
      * What the page of [mail] asks for: [request] is the path and query, like `/pic?src=…`.
      * Null when that picture is not there or not allowed. The web view itself never goes online.
@@ -116,6 +119,12 @@ interface MailCore {
      */
     suspend fun signIn(account: Long, password: String, servers: Servers?)
 
+    /**
+     * Sign a Gmail or Outlook account in again: the browser opens and this waits. Its mail,
+     * drafts and unsent mail stay. Cancel the call to give up.
+     */
+    suspend fun signInAgain(account: Long)
+
     /** Off this phone, with its mail, its drafts and what was not sent yet. The mail on the server stays. */
     suspend fun removeAccount(account: Long)
 
@@ -181,6 +190,8 @@ data class Account(
     val password: Boolean = true,
     /** Null when they cannot be changed, because they go with the address. */
     val servers: Servers? = null,
+    /** Its login was turned down: no mail comes or goes until the user signs in again. */
+    val needsSignIn: Boolean = false,
 )
 
 enum class FolderRole { Inbox, Drafts, Sent, Archive, Junk, Trash, Other }
@@ -266,7 +277,15 @@ data class OpenMail(
     /** The mail has web pictures that were not asked for. */
     val picturesHidden: Boolean,
     val files: List<MailFile>,
+    /** Why this mail looks like a scam, one sentence each. Empty when nothing was found. */
+    val scam: List<String> = emptyList(),
 )
+
+/**
+ * [address] is what to open, or null when it may not be opened. With [reasons], ask first and
+ * show [site], where it really goes.
+ */
+data class LinkCheck(val address: String?, val site: String = "", val reasons: List<String> = emptyList())
 
 data class MailFile(val index: Int, val name: String, val mime: String, val size: Long)
 

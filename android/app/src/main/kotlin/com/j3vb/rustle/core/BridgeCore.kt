@@ -145,6 +145,7 @@ class BridgeCore(
                 },
                 account.password,
                 account.servers?.toScreen(),
+                account.needsSignIn,
             )
         }
     }.catch { if (it !is CoreException) throw it }
@@ -183,6 +184,9 @@ class BridgeCore(
     }
 
     override suspend fun open(mail: Long): OpenMail = ask { openMail(mail).toScreen() }
+
+    override suspend fun checkLink(mail: Long, url: String): LinkCheck =
+        ask { checkLink(mail, url).let { LinkCheck(it.address, it.site, it.reasons) } }
 
     override suspend fun picture(mail: Long, request: String): Picture? =
         ask { picture(mail, request)?.let { Picture(it.mime, it.data) } }
@@ -278,6 +282,11 @@ class BridgeCore(
         changed()
     }
 
+    override suspend fun signInAgain(account: Long) {
+        ask { signInAgain(account) }
+        changed()
+    }
+
     override suspend fun removeAccount(account: Long) {
         ask { removeAccount(account) }
         changed()
@@ -340,6 +349,7 @@ private fun RustOpenMail.toScreen() = OpenMail(
     html,
     picturesHidden,
     files.map { MailFile(it.index.toInt(), it.name, it.mime, it.size.toLong()) },
+    scam,
 )
 
 private fun RustDraft.toScreen() = Draft(

@@ -95,7 +95,10 @@ impl Mailbox {
     pub fn accounts(&self) -> Result<Vec<AccountInfo>, CoreError> {
         let colours = self.colours()?;
         let mut accounts: Vec<AccountInfo> = self.store.list_accounts()?.iter().map(AccountInfo::from).collect();
-        accounts.iter_mut().for_each(|a| a.colour = colours.get(&a.email).cloned());
+        for account in &mut accounts {
+            account.colour = colours.get(&account.email).cloned();
+            account.needs_sign_in = self.events.needs_sign_in(AccountId(account.id));
+        }
         Ok(accounts)
     }
 
