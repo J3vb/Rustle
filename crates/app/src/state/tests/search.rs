@@ -75,3 +75,16 @@ fn search_results_found_elsewhere_are_shown_like_a_search_done_here() {
     s.show_search("  ", Vec::new());
     assert_eq!((s.search.clone(), s.messages.len()), (None, 3));
 }
+
+#[test]
+fn search_results_follow_mail_fetched_ahead() {
+    let (store, _, inbox, _) = store_with_mail();
+    let mut s = MailState::new(store.clone());
+    s.set_search("zebra");
+    assert!(s.messages.is_empty());
+    let id = store.list_messages(inbox, 1, 0).unwrap()[0].id;
+    store.save_body(id, b"Subject: s2\r\n\r\nA zebra\r\n").unwrap();
+    store.index_body_texts(&[(id, "A zebra".into())]).unwrap();
+    s.apply_event(&Event::FetchedAhead);
+    assert_eq!(s.messages.len(), 1);
+}
