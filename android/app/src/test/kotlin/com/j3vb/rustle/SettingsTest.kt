@@ -28,7 +28,12 @@ class SettingsTest {
         first.alwaysShowPictures(true)
         first.lock(true)
         first.lockAfter(LockAfter.FiveMinutes)
-        val chosen = Settings(TextSize.Large, MarkRead.AfterAMoment, true, true, LockAfter.FiveMinutes)
+        first.swipeRight(SwipeAction.Flag)
+        first.swipeLeft(SwipeAction.Nothing)
+        val chosen = Settings(
+            TextSize.Large, MarkRead.AfterAMoment, true, true, LockAfter.FiveMinutes,
+            swipeRight = SwipeAction.Flag, swipeLeft = SwipeAction.Nothing,
+        )
         assertEquals(chosen, SettingsModel(file).settings.value)
     }
 

@@ -29,6 +29,7 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -68,10 +69,10 @@ fun Mono(text: String, modifier: Modifier = Modifier, lines: Int = 1, color: Col
 
 /** The bar at the top. Its colour goes on behind the clock of the phone. */
 @Composable
-fun TopBar(content: @Composable RowScope.() -> Unit) = Row(
+fun TopBar(colour: Color = Night.panel, content: @Composable RowScope.() -> Unit) = Row(
     Modifier
         .fillMaxWidth()
-        .background(Night.panel)
+        .background(colour)
         .lineBelow(Night.border)
         .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
         .heightIn(min = 56.dp)
@@ -127,3 +128,6 @@ fun Modifier.lineAbove(color: Color): Modifier = drawBehind {
     val y = 0.5.dp.toPx()
     drawLine(color, Offset(0f, y), Offset(size.width, y), 1.dp.toPx())
 }
+
+/** Tells [then] how many pixels wide this is. */
+fun Modifier.measuredWidth(then: (Float) -> Unit): Modifier = onSizeChanged { then(it.width.toFloat().coerceAtLeast(1f)) }

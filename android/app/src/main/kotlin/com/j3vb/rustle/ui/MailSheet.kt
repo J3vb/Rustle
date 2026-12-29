@@ -226,7 +226,7 @@ private fun RowScope.Tile(icon: ImageVector, tint: Color, label: String, onClick
 }
 
 @Composable
-private fun SheetLine(
+internal fun SheetLine(
     text: String,
     start: Dp = 0.dp,
     end: @Composable () -> Unit = {},

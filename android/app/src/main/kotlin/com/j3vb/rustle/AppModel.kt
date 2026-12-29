@@ -26,6 +26,8 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
@@ -35,6 +37,7 @@ import kotlinx.coroutines.launch
 
 private const val PAGE = 200
 private const val READ_PAUSE = 2_000L
+private const val PULL_SHOWN = 800L
 
 /** Which mail is asked for. No folder means every Inbox together. */
 data class Asked(val folder: Long? = null, val filter: MailFilter = MailFilter.All, val limit: Int = PAGE)
@@ -53,6 +56,13 @@ data class Reading(
     /** The clean view: the page with only the text. Null for the original look. */
     val clean: OpenMail? = null,
 )
+
+private fun Shown.without(gone: Map<Long, Long>): Shown {
+    if (gone.isEmpty()) return this
+    val (away, rows) = list.rows.partition { gone[it.id] == it.folder }
+    val unread = (list.unread - away.count { it.unread }).coerceAtLeast(0)
+    return Shown(asked, MailList(rows, unread, list.hasMore))
+}
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class AppModel(
@@ -74,6 +84,13 @@ class AppModel(
     private val edit = MutableStateFlow<EditAccount?>(null)
     private var opening: Job? = null
 
+    /** The list the open mail was opened from, for swiping to the one next to it. */
+    private var trail = emptyList<MailRow>()
+    private val pulled = MutableStateFlow(false)
+
+    /** The list was pulled down and Rustle is looking for mail. */
+    val pulling: StateFlow<Boolean> = pulled.asStateFlow()
+
     /** The mail that is being written. */
     val writing: StateFlow<WriteModel?> = pen.asStateFlow()
     val search: StateFlow<SearchModel?> = finding.asStateFlow()
@@ -89,12 +106,14 @@ class AppModel(
 
     /** Null until the store has answered. */
     val accounts: StateFlow<List<Account>?> = core.accounts.stateIn(scope, SharingStarted.Eagerly, null)
+    val triage = Triage(core, scope, ::roleOfFolder, ::say)
     val list: StateFlow<Shown?> =
         asked.flatMapLatest { now ->
             core.mails(now.folder, now.filter, now.limit)
                 .map { Shown(now, it) }
                 .catch { if (it is CoreException) say(it.message) else throw it }
-        }.stateIn(scope, SharingStarted.Eagerly, null)
+        }.combine(triage.gone) { shown, gone -> shown.without(gone) }
+            .stateIn(scope, SharingStarted.Eagerly, null)
     val sync: StateFlow<SyncStatus> = core.sync
     val reading: StateFlow<Reading?> = open.asStateFlow()
 
@@ -132,6 +151,7 @@ class AppModel(
     private fun write(draft: suspend () -> Draft) = attempt { show(draft()) }
 
     private fun show(draft: Draft) {
+        triage.unpick()
         // Undo can bring back a mail while the next one is being written.
         pen.value?.keepNow()
         pen.value = WriteModel(core, scope, draft, close = { pen.value = null }, say = ::say, reopen = ::show)
@@ -139,11 +159,30 @@ class AppModel(
 
     fun show(filter: MailFilter) {
         val now = asked.value
-        if (filter != now.filter) asked.value = Asked(now.folder, filter)
+        if (filter == now.filter) return
+        triage.unpick()
+        asked.value = Asked(now.folder, filter)
     }
 
     fun goTo(folder: Long?) {
-        if (folder != asked.value.folder) asked.value = Asked(folder)
+        if (folder == asked.value.folder) return
+        triage.unpick()
+        asked.value = Asked(folder)
+    }
+
+    /** The list was pulled down. The circle stays long enough to be seen. */
+    fun pullToRefresh() {
+        if (pulled.value) return
+        pulled.value = true
+        scope.launch {
+            try {
+                core.refresh()
+                delay(PULL_SHOWN)
+                core.sync.first { !it.running }
+            } finally {
+                pulled.value = false
+            }
+        }
     }
 
     fun addAccount() {
@@ -163,6 +202,7 @@ class AppModel(
     }
 
     fun startSearch() {
+        triage.unpick()
         finding.value = SearchModel(core, scope, asked.value.folder, ::say)
     }
 
@@ -180,6 +220,34 @@ class AppModel(
 
     fun open(row: MailRow) {
         if (roleOf(row) == FolderRole.Drafts) return write { core.openDraft(row.id) }
+        trail = listed()
+        show(row)
+    }
+
+    /** The mail [step] places further down the list than the open one, or null at its ends. */
+    fun neighbour(step: Int): MailRow? {
+        val id = open.value?.row?.id ?: return null
+        // More mail can have come in, or the next page of it.
+        val now = listed()
+        if (now.any { it.id == id }) trail = now
+        val at = trail.indexOfFirst { it.id == id }
+        return if (at < 0) null else trail.getOrNull(at + step)
+    }
+
+    fun openNeighbour(step: Int) {
+        val row = neighbour(step) ?: return
+        show(row)
+        if (neighbour(1) == null) {
+            if (finding.value != null) finding.value?.loadMore() else loadMore()
+        }
+    }
+
+    private fun listed(): List<MailRow> {
+        val search = finding.value
+        return if (search != null) search.found.value?.list?.rows.orEmpty() else list.value?.list?.rows.orEmpty()
+    }
+
+    private fun show(row: MailRow) {
         open.value = Reading(row)
         load(row)
     }
@@ -252,10 +320,18 @@ class AppModel(
         }
     }
 
+    /** Where all of [rows] can go: nowhere when they are of more than one account. */
+    fun foldersFor(rows: List<MailRow>): List<Folder> {
+        val each = rows.distinctBy { it.folder }.map { otherFolders(it) }
+        return each.firstOrNull().orEmpty().filter { folder -> each.all { folder in it } }
+    }
+
     fun isJunk(row: MailRow): Boolean = roleOf(row) == FolderRole.Junk
 
-    private fun roleOf(row: MailRow): FolderRole? =
-        accounts.value.orEmpty().firstNotNullOfOrNull { all -> all.folders.find { it.id == row.folder } }?.role
+    private fun roleOf(row: MailRow): FolderRole? = roleOfFolder(row.folder)
+
+    private fun roleOfFolder(folder: Long): FolderRole? =
+        accounts.value.orEmpty().firstNotNullOfOrNull { all -> all.folders.find { it.id == folder } }?.role
 
     private fun leaveWith(notice: String? = null, action: suspend (Long) -> Unit) {
         val id = open.value?.row?.id ?: return
