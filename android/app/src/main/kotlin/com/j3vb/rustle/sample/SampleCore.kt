@@ -10,6 +10,7 @@ import com.j3vb.rustle.core.Draft
 import com.j3vb.rustle.core.DraftFile
 import com.j3vb.rustle.core.Folder
 import com.j3vb.rustle.core.FolderRole
+import com.j3vb.rustle.core.LinkCheck
 import com.j3vb.rustle.core.MailCore
 import com.j3vb.rustle.core.MailFile
 import com.j3vb.rustle.core.MailFilter
@@ -283,6 +284,13 @@ class SampleCore(private val now: Long) : MailCore {
         change(account) { it.copy(signature = text.trim()) }
 
     /** Here too, the password "wrong" is refused. */
+    override suspend fun checkLink(mail: Long, url: String) = LinkCheck(url)
+
+    override suspend fun signInAgain(account: Long) {
+        delay(CONFIRMING)
+        change(account) { it.copy(needsSignIn = false) }
+    }
+
     override suspend fun signIn(account: Long, password: String, servers: Servers?) {
         if (password == "wrong") throw CoreException("The server does not accept this address and password.")
         if (servers != null) change(account) { it.copy(servers = servers) }

@@ -99,6 +99,7 @@ impl Mailbox {
         for account in &mut accounts {
             account.colour = colours.get(&account.email).cloned();
             account.signature = self.store.signature(AccountId(account.id))?;
+            account.needs_sign_in = self.events.needs_sign_in(AccountId(account.id));
         }
         Ok(accounts)
     }

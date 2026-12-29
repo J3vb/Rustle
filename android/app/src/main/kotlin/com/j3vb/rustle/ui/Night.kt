@@ -41,6 +41,9 @@ object Night {
     val badge get() = pick(0xFF2A2D35, 0xFFE6E9EE)
     val paper = Color.White
     val onPaper = Color(0xFF444444)
+    val scam get() = pick(0xFF3A2224, 0xFFFDECEA)
+    val scamBorder get() = pick(0xFF7A3A3A, 0xFFE8A39D)
+    val scamText get() = pick(0xFFEBC3C0, 0xFF5C1A15)
 
     fun pick(dark: Long, bright: Long) = Color(if (light) bright else dark)
 }

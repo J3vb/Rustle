@@ -11,6 +11,8 @@ pub struct AccountInfo {
     pub colour: Option<String>,
     /// Signs in with a password, not in the browser.
     pub password: bool,
+    /// The server or the provider turned its login down: the user has to sign in again.
+    pub needs_sign_in: bool,
     /// Only for an account whose servers can be changed.
     pub servers: Option<Servers>,
     /// Goes under new mail. Empty means none.
@@ -29,6 +31,7 @@ impl From<&Account> for AccountInfo {
             colour: None,
             signature: String::new(),
             password,
+            needs_sign_in: false,
             servers: own_servers
                 .then(|| Servers { imap: config.imap.clone().into(), smtp: config.smtp.clone().into() }),
         }
@@ -151,7 +154,20 @@ pub struct OpenMail {
     pub html: String,
     /// Web pictures were left out until the user allows them.
     pub pictures_hidden: bool,
+    /// Why this mail looks like a scam, one sentence each. Empty when nothing was found.
+    pub scam: Vec<String>,
     pub files: Vec<FileInfo>,
+}
+
+/// What [`crate::Mailbox::check_link`] found about a tapped link.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct LinkCheck {
+    /// The address to open. Nothing when it is not one that may be opened.
+    pub address: Option<String>,
+    /// The site it really goes to.
+    pub site: String,
+    /// Why to ask first. Empty: open it.
+    pub reasons: Vec<String>,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
