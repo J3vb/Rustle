@@ -43,7 +43,13 @@ private const val PULL_SHOWN = 800L
 data class Asked(val folder: Long? = null, val filter: MailFilter = MailFilter.All, val limit: Int = PAGE)
 
 /** A short message, with a button when [action] has a name. */
-class Notice(val text: String, val action: String? = null, val onAction: () -> Unit = {})
+class Notice(
+    val text: String,
+    val action: String? = null,
+    /** In milliseconds, when it has to stay exactly this long. */
+    val stays: Long? = null,
+    val onAction: () -> Unit = {},
+)
 
 /** What came back, with the question it answers. */
 data class Shown(val asked: Asked, val list: MailList)
@@ -154,7 +160,7 @@ class AppModel(
         triage.unpick()
         // Undo can bring back a mail while the next one is being written.
         pen.value?.keepNow()
-        pen.value = WriteModel(core, scope, draft, close = { pen.value = null }, say = ::say, reopen = ::show)
+        pen.value = WriteModel(core, scope, draft, close = { pen.value = null }, say = ::say, reopen = ::show) { settings.settings.value.undoSend }
     }
 
     fun show(filter: MailFilter) {

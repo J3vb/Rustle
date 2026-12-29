@@ -255,6 +255,8 @@ internal fun Field(
     spoken: String = label,
     /** Stands in the field while it is empty. */
     hint: String = "",
+    /** More than one makes it a box that takes Enter. */
+    lines: Int = 1,
 ) = Column(modifier, Arrangement.spacedBy(6.dp)) {
     var text by remember { mutableStateOf(value) }
     Words(label, Modifier.clearAndSetSemantics {}, 13.sp, Night.muted)
@@ -266,7 +268,8 @@ internal fun Field(
         },
         Modifier.fillMaxWidth().semantics { contentDescription = spoken },
         enabled = enabled,
-        singleLine = true,
+        singleLine = lines == 1,
+        minLines = lines,
         textStyle = TextStyle(if (enabled) Night.text else Night.muted, 15.sp, fontFamily = LocalFonts.current.text),
         cursorBrush = SolidColor(Night.accent),
         keyboardOptions = KeyboardOptions(keyboardType = keyboard),
@@ -280,7 +283,7 @@ internal fun Field(
                     .border(1.dp, Night.fieldBorder, FIELD)
                     .heightIn(min = 48.dp)
                     .padding(horizontal = 12.dp, vertical = 8.dp),
-                contentAlignment = Alignment.CenterStart,
+                contentAlignment = if (lines == 1) Alignment.CenterStart else Alignment.TopStart,
             ) {
                 if (text.isEmpty()) Words(hint, Modifier.clearAndSetSemantics {}, 15.sp, Night.muted, lines = 1)
                 field()

@@ -54,6 +54,13 @@ fun AccountScreen(account: Account, form: EditForm, actions: EditAccount) = Box(
             Field("Your name", form.name, actions::name, modifier = Modifier.padding(16.dp, 14.dp, 16.dp, 16.dp))
         }
         Note("People see this name on the mail you send.")
+        Card {
+            Field(
+                "Signature", form.signature, actions::signature,
+                modifier = Modifier.padding(16.dp, 14.dp, 16.dp, 16.dp), lines = 3,
+            )
+        }
+        Note("Goes under every new mail from this account.")
         Card { Colours(account.colour, actions::colour) }
         if (account.password) {
             Card {

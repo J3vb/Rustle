@@ -80,11 +80,10 @@ impl Mailbox {
         let found = self.store.search_in(&words, &scope, SearchOrder::Newest, limit.saturating_add(1))?;
         let has_more = found.len() > limit as usize;
         let unread = self.store.search_unread(&words, &scope, SearchOrder::Newest)?.len();
-        Ok(MailList {
-            rows: found.iter().take(limit as usize).map(|m| self.row(m)).collect::<Result<_, _>>()?,
-            unread: u32::try_from(unread).unwrap_or(u32::MAX),
-            has_more,
-        })
+        let mut rows: Vec<MailRow> =
+            found.iter().take(limit as usize).map(|m| self.row(m)).collect::<Result<_, _>>()?;
+        self.add_previews(&mut rows)?;
+        Ok(MailList { rows, unread: u32::try_from(unread).unwrap_or(u32::MAX), has_more })
     }
 
     pub fn recent_searches(&self) -> Result<Vec<String>, CoreError> {

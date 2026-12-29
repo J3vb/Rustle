@@ -34,6 +34,8 @@ mod threads;
 mod ui_state;
 pub mod vault;
 
+pub use bodies::ATTACHMENT_NAMES;
+
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 

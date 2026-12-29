@@ -20,6 +20,7 @@ data class ServerPair(val incoming: ServerFields, val outgoing: ServerFields)
 /** [toString] leaves the password out, for the logs. */
 data class EditForm(
     val name: String,
+    val signature: String = "",
     val password: String = "",
     /** The page with the servers, while it is open. */
     val servers: ServerPair? = null,
@@ -42,9 +43,11 @@ class EditAccount(
     private val gone: (Account) -> Unit,
     private val say: (String) -> Unit,
 ) {
-    private val fields = MutableStateFlow(EditForm(account.name))
+    private val fields = MutableStateFlow(EditForm(account.name, account.signature))
     private var kept = account.name
+    private var keptSignature = account.signature
     private var typing: Job? = null
+    private var signing: Job? = null
     private var checking: Job? = null
 
     val form: StateFlow<EditForm> = fields.asStateFlow()
@@ -64,6 +67,30 @@ class EditAccount(
         if (name.isEmpty() || name == kept) return
         kept = name
         attempt { core.setName(account.id, name) }
+    }
+
+    fun signature(text: String) {
+        fields.update { it.copy(signature = text) }
+        signing?.cancel()
+        signing = scope.launch {
+            delay(TYPING_PAUSE)
+            keepSignature()
+        }
+    }
+
+    private fun keepSignature() {
+        val text = fields.value.signature.trim()
+        if (text == keptSignature) return
+        keptSignature = text
+        attempt { core.setSignature(account.id, text) }
+    }
+
+    /** The app goes to the background, and the phone may end it there. */
+    fun keepNow() {
+        typing?.cancel()
+        signing?.cancel()
+        keepName()
+        keepSignature()
     }
 
     fun colour(colour: AccountColour) = attempt { core.setColour(account.id, colour) }
@@ -90,7 +117,7 @@ class EditAccount(
         if (form.password.isEmpty()) return refuse("Enter your password.")
         work {
             core.signIn(account.id, form.password, servers)
-            fields.update { EditForm(it.name, signedIn = it.signedIn + 1) }
+            fields.update { EditForm(it.name, it.signature, signedIn = it.signedIn + 1) }
             say("Signed in.")
             // The page still has the old servers.
             if (servers != null) leave()
@@ -104,6 +131,7 @@ class EditAccount(
     fun remove() {
         if (fields.value.busy) return
         typing?.cancel()
+        signing?.cancel()
         work {
             core.removeAccount(account.id)
             gone(account)
@@ -119,7 +147,7 @@ class EditAccount(
             now.asking -> keep()
             now.servers != null -> {
                 checking?.cancel()
-                fields.update { EditForm(it.name, signedIn = it.signedIn + 1) }
+                fields.update { EditForm(it.name, it.signature, signedIn = it.signedIn + 1) }
             }
             else -> {
                 checking?.cancel()
@@ -129,8 +157,7 @@ class EditAccount(
     }
 
     private fun leave() {
-        typing?.cancel()
-        keepName()
+        keepNow()
         close()
     }
 

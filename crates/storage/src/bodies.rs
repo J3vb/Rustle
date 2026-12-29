@@ -1,5 +1,7 @@
 //! Message body, web image cache, and search body indexing on [`Store`].
 
+use std::collections::HashMap;
+
 use rusqlite::{OptionalExtension, params};
 use rustle_domain::MessageId;
 
@@ -154,6 +156,20 @@ impl Store {
         Ok(())
     }
 
+    /// The start of the readable text of those mails that are indexed. The rest is left out.
+    pub fn body_starts(&self, ids: &[MessageId]) -> Result<HashMap<MessageId, String>> {
+        let conn = self.conn();
+        let mut start = conn.prepare_cached("SELECT substr(body, 1, 1000) FROM message_search WHERE rowid = ?1")?;
+        let mut out = HashMap::new();
+        for id in ids {
+            let text: Option<String> = start.query_row([id.0], |r| r.get(0)).optional()?;
+            if let Some(text) = text.filter(|t| !t.is_empty()) {
+                out.insert(*id, text);
+            }
+        }
+        Ok(out)
+    }
+
     /// Downloaded messages whose text is not searchable yet, capped by both row count
     /// and total raw bytes so indexing a burst of huge mails does not spike RAM.
     pub fn unindexed_bodies(&self, limit: u32) -> Result<Vec<(MessageId, Vec<u8>)>> {
@@ -176,6 +192,10 @@ impl Store {
         Ok(out)
     }
 }
+
+/// Stands between the text of a mail and the names of its files in the search index.
+/// Search treats it as a space.
+pub const ATTACHMENT_NAMES: char = '\u{1e}';
 
 #[cfg(test)]
 mod tests {

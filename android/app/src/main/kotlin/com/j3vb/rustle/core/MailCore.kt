@@ -89,9 +89,9 @@ interface MailCore {
 
     /**
      * Put it in the outbox, where it waits a moment before it goes out. Gives a number for [takeBack].
-     * From then on it is no draft any more.
+     * From then on it is no draft any more. It waits [undoSeconds]; 0 sends it at once.
      */
-    suspend fun send(draft: Draft): Long
+    suspend fun send(draft: Draft, undoSeconds: Int): Long
 
     /** Null when it is too late. */
     suspend fun takeBack(sent: Long): Draft?
@@ -109,6 +109,9 @@ interface MailCore {
     suspend fun setName(account: Long, name: String)
 
     suspend fun setColour(account: Long, colour: AccountColour)
+
+    /** The text under new mail from this account. Empty takes it away. */
+    suspend fun setSignature(account: Long, text: String)
 
     /**
      * Sign in with a new [password], and with other [servers] for an account that has its own ([Account.servers]).
@@ -184,6 +187,7 @@ data class Account(
     val password: Boolean = true,
     /** Null when they cannot be changed, because they go with the address. */
     val servers: Servers? = null,
+    val signature: String = "",
 )
 
 enum class FolderRole { Inbox, Drafts, Sent, Archive, Junk, Trash, Other }
@@ -255,6 +259,8 @@ data class MailRow(
     val flagged: Boolean,
     val hasFiles: Boolean,
     val tags: Set<Tag> = emptySet(),
+    /** The start of the text, on one line. Empty as long as the mail is not on the phone. */
+    val preview: String = "",
 )
 
 data class Person(val name: String?, val address: String, val isMe: Boolean = false)
