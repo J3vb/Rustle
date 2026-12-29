@@ -3,6 +3,7 @@ package com.j3vb.rustle
 import com.j3vb.rustle.core.Account
 import com.j3vb.rustle.core.CoreException
 import com.j3vb.rustle.core.FolderRole
+import com.j3vb.rustle.core.LinkCheck
 import com.j3vb.rustle.core.MailCore
 import com.j3vb.rustle.core.MailFilter
 import com.j3vb.rustle.core.MailList
@@ -282,5 +283,57 @@ class AppModelTest {
         model.cleanView(false)
         assertNull(model.reading.value!!.clean)
         assertTrue(model.reading.value!!.mail!!.html.contains("<img"))
+    }
+
+    @Test
+    fun onlyALinkThatLooksWrongWaitsForTheUser() {
+        val core = object : MailCore by SampleCore(1_797_000_000) {
+            override suspend fun checkLink(mail: Long, url: String) =
+                if ("odd" in url) LinkCheck(url, "odd.example", listOf("It goes elsewhere.")) else LinkCheck(url)
+        }
+        test(core) { model ->
+            val went = mutableListOf<String>()
+            model.open(model.rows[0])
+            model.tapLink("https://fine.example/") { went += it }
+            assertNull(model.linkWarning.value)
+            model.tapLink("https://odd.example/") { went += it }
+            assertEquals("odd.example", model.linkWarning.value!!.site)
+            assertEquals(listOf("https://fine.example/"), went)
+            model.close()
+            assertNull(model.linkWarning.value)
+        }
+    }
+
+    @Test
+    fun notAScamStaysSaidWhenTheMailIsOpenedAgain() = test { model ->
+        val row = model.rows[0]
+        model.open(row)
+        assertFalse(model.reading.value!!.trusted)
+        model.notAScam()
+        model.close()
+        model.open(row)
+        assertTrue(model.reading.value!!.trusted)
+    }
+
+    @Test
+    fun signingInAgainIsAskedOfTheCore() {
+        val asked = mutableListOf<Long>()
+        val done = CompletableDeferred<Unit>()
+        val core = object : MailCore by SampleCore(1_797_000_000) {
+            override suspend fun signInAgain(account: Long) {
+                asked += account
+                done.await()
+            }
+        }
+        test(core) { model ->
+            val account = model.accounts.value!!.first()
+            model.signInAgain(account)
+            // A second tap starts over, and the screen keeps waiting.
+            model.signInAgain(account)
+            assertEquals(account.id, model.signingAgain.value)
+            done.complete(Unit)
+            assertNull(model.signingAgain.value)
+            assertEquals(listOf(account.id, account.id), asked)
+        }
     }
 }

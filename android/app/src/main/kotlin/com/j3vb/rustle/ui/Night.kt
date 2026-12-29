@@ -34,6 +34,9 @@ object Night {
     val badge = Color(0xFF2A2D35)
     val paper = Color.White
     val onPaper = Color(0xFF444444)
+    val scam = Color(0xFF3A2224)
+    val scamBorder = Color(0xFF7A3A3A)
+    val scamText = Color(0xFFEBC3C0)
 }
 
 /** The account colours as the desktop shows them on dark. */

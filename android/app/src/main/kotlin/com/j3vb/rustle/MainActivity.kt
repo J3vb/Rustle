@@ -271,7 +271,7 @@ class MainActivity : ComponentActivity() {
                 mail,
                 // The web view asks on a thread of its own and waits for the answer.
                 picture = { request -> runBlocking { main.app.picture(mail.row.id, request) } },
-                onLink = ::openLink,
+                onLink = { main.app.tapLink(it, ::openLink) },
                 modifier,
             )
         }
