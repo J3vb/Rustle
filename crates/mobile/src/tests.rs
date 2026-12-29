@@ -53,7 +53,7 @@ impl CoreListener for Screen {
 
 fn open(dir: &std::path::Path, phone: Arc<Phone>) -> Arc<Mailbox> {
     let paths = AppPaths::in_dir(dir.to_path_buf());
-    Mailbox::open_with(&paths, phone, Arc::<Screen>::default(), Arc::new(FakeBackend::with_demo_data())).unwrap()
+    Mailbox::open_with(&paths, phone, Arc::<Screen>::default(), Arc::new(FakeBackend::with_demo_data()), 500).unwrap()
 }
 
 fn new_account() -> NewAccount {
@@ -117,6 +117,23 @@ async fn read_delete_and_archive_change_the_list() {
 }
 
 #[tokio::test]
+async fn older_mail_comes_when_asked_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = AppPaths::in_dir(dir.path().to_path_buf());
+    let backend = Arc::new(FakeBackend::with_demo_data());
+    let mailbox = Mailbox::open_with(&paths, Arc::<Phone>::default(), Arc::<Screen>::default(), backend, 2).unwrap();
+    mailbox.add_account(new_account()).await.unwrap();
+    let all = || mailbox.mails(None, Filter::All, 500).unwrap();
+    eventually("first sync", || !all().rows.is_empty() && !mailbox.status().running);
+    let first = all();
+    assert_eq!(first.rows.len(), 2);
+    assert!(first.has_more, "the server has older mail, also for all inboxes together");
+
+    mailbox.load_older(None).unwrap();
+    eventually("the older mail", || all().rows.len() > 2);
+}
+
+#[tokio::test]
 async fn a_second_start_finds_the_same_mail() {
     let dir = tempfile::tempdir().unwrap();
     let phone = Arc::new(Phone::default());
@@ -136,7 +153,7 @@ async fn a_check_tells_about_new_mail_before_it_returns() {
     let paths = AppPaths::in_dir(dir.path().to_path_buf());
     let server = Arc::new(FakeBackend::with_demo_data());
     let screen = Arc::<Screen>::default();
-    let mailbox = Mailbox::open_with(&paths, Arc::<Phone>::default(), screen.clone(), server.clone()).unwrap();
+    let mailbox = Mailbox::open_with(&paths, Arc::<Phone>::default(), screen.clone(), server.clone(), 500).unwrap();
     mailbox.check_mail().await.unwrap();
 
     with_mail(&mailbox).await;
@@ -547,7 +564,7 @@ async fn signing_in_opens_the_phones_browser_and_hears_the_answer() {
     let screen = Arc::<Screen>::default();
     let paths = AppPaths::in_dir(dir.path().to_path_buf());
     let server = Arc::new(FakeBackend::with_demo_data());
-    let mailbox = Mailbox::open_with(&paths, Arc::<Phone>::default(), screen.clone(), server).unwrap();
+    let mailbox = Mailbox::open_with(&paths, Arc::<Phone>::default(), screen.clone(), server, 500).unwrap();
     let sign_in = || mailbox.add_signed_in(SignInProvider::Google, "me@gmail.com".into(), "Me".into());
 
     assert!(!mailbox.has_sign_in_ids(SignInProvider::Google).unwrap());
@@ -592,7 +609,7 @@ async fn giving_up_the_browser_sign_in_lets_the_next_one_start_at_once() {
     let screen = Arc::<Screen>::default();
     let paths = AppPaths::in_dir(dir.path().to_path_buf());
     let server = Arc::new(FakeBackend::with_demo_data());
-    let mailbox = Mailbox::open_with(&paths, Arc::<Phone>::default(), screen.clone(), server).unwrap();
+    let mailbox = Mailbox::open_with(&paths, Arc::<Phone>::default(), screen.clone(), server, 500).unwrap();
     mailbox.save_sign_in_ids(SignInProvider::Microsoft, "made-up-id".into(), None).unwrap();
     let port = |nth: usize| {
         let page = url::Url::parse(&screen.pages.lock().unwrap()[nth]).unwrap();

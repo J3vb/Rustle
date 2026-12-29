@@ -221,6 +221,8 @@ class AppModel(
         val shown = list.value ?: return
         // Not while the last question is still waiting for its answer.
         if (shown.asked != asked.value || !shown.list.hasMore) return
+        // The phone has no more than this: the rest is still on the server.
+        if (shown.list.rows.size < shown.asked.limit) return attempt { core.loadOlder(shown.asked.folder) }
         asked.value = shown.asked.copy(limit = shown.asked.limit + PAGE)
     }
 
