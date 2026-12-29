@@ -23,7 +23,7 @@ pub fn parts(log_dir: Option<PathBuf>, settings: &Settings, logs: &LogBuffer) ->
     let settings_json = serde_json::to_string_pretty(settings)
         .inspect_err(|e| tracing::warn!(error = %e, "settings could not be written for the support bundle"))
         .ok();
-    BundleParts { log_dir, about: about(), settings_json, activity, names: own_names() }
+    BundleParts { log_dir, about: about(), settings_json, activity, names: own_names(), ..Default::default() }
 }
 
 fn about() -> Vec<(String, String)> {

@@ -74,7 +74,7 @@ impl Mailbox {
     ) -> Result<Arc<Self>, CoreError> {
         let paths = AppPaths::in_dir(PathBuf::from(data_dir));
         start_logs(&paths);
-        Self::open_with(&paths, secrets, listener, Arc::new(ImapBackend))
+        Self::open_with(&paths, secrets, listener, Arc::new(ImapBackend), FIRST_SYNC_WINDOW)
     }
 
     /// Stop the engine; waiting calls end with an error. To sync again, open a new one.
@@ -105,10 +105,7 @@ impl Mailbox {
 
     /// The newest `limit` mails of a folder, or of every Inbox together without one.
     pub fn mails(&self, folder: Option<i64>, filter: Filter, limit: u32) -> Result<MailList, CoreError> {
-        let folders = match folder {
-            Some(id) => vec![self.store.folder(FolderId(id))?],
-            None => self.inboxes()?,
-        };
+        let folders = self.scope(folder)?;
         let quick = QuickFilter {
             unread: filter == Filter::Unread,
             flagged: filter == Filter::Flagged,
@@ -119,10 +116,10 @@ impl Mailbox {
         let ids: Vec<FolderId> = folders.iter().map(|f| f.id).collect();
         let found = self.store.list_messages_in(&ids, &quick, ListOrder::default(), limit.saturating_add(1))?;
         let more_here = found.len() > limit as usize;
-        let more_on_server = match folder {
-            Some(id) => self.store.older_on_server(FolderId(id))? > 0,
-            None => false,
-        };
+        let mut more_on_server = false;
+        for id in &ids {
+            more_on_server |= self.store.older_on_server(*id)? > 0;
+        }
         let role = |id: FolderId| folders.iter().find(|f| f.id == id).and_then(|f| f.role);
         Ok(MailList {
             rows: found.iter().take(limit as usize).map(|m| MailRow::new(m, role(m.folder_id))).collect(),
@@ -135,9 +132,19 @@ impl Mailbox {
         self.send(Command::SyncAll)
     }
 
-    /// Fetch the next batch of mail older than what the folder holds.
-    pub fn load_older(&self, folder: i64) -> Result<(), CoreError> {
-        self.send(Command::LoadOlder(FolderId(folder)))
+    /// Fetch the next batch of mail older than what the folder holds, or every Inbox
+    /// without one. A folder that is already being fetched is not asked again.
+    pub fn load_older(&self, folder: Option<i64>) -> Result<(), CoreError> {
+        for folder in self.scope(folder)? {
+            if self.store.older_on_server(folder.id)? == 0 || !self.events.start_older(folder.id) {
+                continue;
+            }
+            if let Err(e) = self.send(Command::LoadOlder(folder.id)) {
+                self.events.end_older(folder.id);
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 
     pub fn set_read(&self, ids: Vec<i64>, read: bool) -> Result<(), CoreError> {
@@ -175,6 +182,7 @@ impl Mailbox {
         secrets: Arc<dyn PhoneSecrets>,
         listener: Arc<dyn CoreListener>,
         backend: Arc<dyn MailBackend>,
+        window: usize,
     ) -> Result<Arc<Self>, CoreError> {
         let keystore = Arc::new(Keystore(secrets));
         let db = paths.db_path();
@@ -194,7 +202,7 @@ impl Mailbox {
             secrets,
             authorizer: Arc::new(BrowserAuthorizer::new(oauth).with_browser(phone_browser(listener.clone()))),
             sync_interval: Some(SYNC_EVERY),
-            sync_options: SyncOptions { initial_window: FIRST_SYNC_WINDOW, ..Default::default() },
+            sync_options: SyncOptions { initial_window: window, ..Default::default() },
             updates: None,
             watch: Some(WatchOptions::default()),
             outbox: Default::default(),
@@ -260,6 +268,14 @@ impl Mailbox {
     pub(crate) fn set_flags(&self, ids: Vec<i64>, change: FlagChange) -> Result<(), CoreError> {
         let messages = ids.into_iter().map(MessageId).collect();
         self.send(Command::SetFlagsMany { messages, change })
+    }
+
+    /// The folders a list is about: the one asked for, or every Inbox together.
+    fn scope(&self, folder: Option<i64>) -> Result<Vec<rustle_domain::Folder>, CoreError> {
+        Ok(match folder {
+            Some(id) => vec![self.store.folder(FolderId(id))?],
+            None => self.inboxes()?,
+        })
     }
 
     pub(crate) fn inboxes(&self) -> Result<Vec<rustle_domain::Folder>, CoreError> {

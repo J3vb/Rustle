@@ -283,6 +283,8 @@ class BridgeCore(
         changed()
     }
 
+    override suspend fun loadOlder(folder: Long?) = ask { loadOlder(folder) }
+
     override suspend fun refresh() {
         try {
             ask { syncNow() }
