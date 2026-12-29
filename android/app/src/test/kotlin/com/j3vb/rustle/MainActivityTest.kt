@@ -47,6 +47,7 @@ class MainActivityTest {
             // Or the question about notifications is the first thing the window starts.
             shadowOf(RuntimeEnvironment.getApplication()).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
             makeUpdater = { NoUpdates }
+            makeLogs = { _, to -> to.writeText("made up") }
         }
     }
 
@@ -67,6 +68,21 @@ class MainActivityTest {
         back()
         title("Inbox").assertIsDisplayed()
         compose.onAllNodesWithContentDescription("Archive").assertCountEquals(0)
+    }
+
+    @Test
+    fun sharingTheLogsAsksWhichAppGetsThem() {
+        compose.onNodeWithContentDescription("Folders").performClick()
+        compose.onNodeWithText("Settings").performClick()
+        compose.onNodeWithText("Help").performScrollTo().performClick()
+        compose.onNodeWithText("Share…").performScrollTo().performClick()
+        var started: Intent? = null
+        compose.waitUntil(5_000) {
+            shadowOf(Looper.getMainLooper()).idle()
+            compose.activityRule.scenario.onActivity { started = started ?: shadowOf(it).nextStartedActivity }
+            started != null
+        }
+        assertEquals(Intent.ACTION_CHOOSER, started?.action)
     }
 
     @Test

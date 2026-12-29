@@ -28,6 +28,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.Density
@@ -275,6 +276,17 @@ class ScreensTest {
         compose.onNodeWithText("Always show web pictures").assertIsOff().performClick()
         compose.onNodeWithText("Always show web pictures").assertIsOn()
         picture("settings-privacy")
+    }
+
+    @Test
+    fun helpHasTheLogsToShareOrSave() {
+        show()
+        compose.onNodeWithContentDescription("Folders").performClick()
+        compose.onNodeWithText("Settings").performClick()
+        compose.onNodeWithText("Help").performScrollTo().performClick()
+        compose.onNodeWithText("Logs for a problem").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithText("Save to phone").performScrollTo()
+        picture("settings-help-logs")
     }
 
     @Test

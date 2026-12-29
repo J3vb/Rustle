@@ -59,6 +59,8 @@ class AboutApp(
     val openLink: (String) -> Unit,
     /** Hands the downloaded version to Android. */
     val install: () -> Unit = {},
+    val shareLogs: () -> Unit = {},
+    val saveLogs: () -> Unit = {},
 )
 
 internal const val WEBSITE = "https://github.com/J3vb/Rustle"
@@ -151,6 +153,7 @@ fun SettingsScreen(
                         }
                     }
                 }
+                LogsCard(about.shareLogs, about.saveLogs)
                 Card {
                     Tap("Rustle on the web", Icons.right) { about.openLink(WEBSITE) }
                     Tap("Report a problem", Icons.right) { about.openLink("$WEBSITE/issues") }
