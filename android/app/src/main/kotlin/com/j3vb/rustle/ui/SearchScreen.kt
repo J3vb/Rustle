@@ -68,6 +68,7 @@ fun SearchScreen(
     now: Now,
     onOpen: (MailRow) -> Unit,
     onBack: () -> Unit,
+    previewLines: Int,
 ) = Column(Modifier.fillMaxSize().background(Night.ground)) {
     val typed by search.typed.collectAsState()
     val where by search.where.collectAsState()
@@ -105,6 +106,7 @@ fun SearchScreen(
                             onOpen(it)
                         },
                         onEnd = search::loadMore,
+                        previewLines = previewLines,
                     )
                 }
             }

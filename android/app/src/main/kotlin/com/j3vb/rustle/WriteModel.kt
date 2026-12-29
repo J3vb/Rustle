@@ -48,6 +48,7 @@ class WriteModel(
     private val say: (Notice) -> Unit,
     /** Open a mail that was taken back. */
     private val reopen: (Draft) -> Unit,
+    private val undoSend: () -> UndoSend = { UndoSend.Ten },
 ) {
     private val first = start
     private val now = MutableStateFlow(
@@ -156,7 +157,7 @@ class WriteModel(
         if (now.value.busy) return
         val draft = now.value.draft
         if (draft.id == null && draft.sameAs(first)) return close()
-        say(Notice("Throw this mail away?", "Throw away", ::reallyThrowAway))
+        say(Notice("Throw this mail away?", "Throw away", onAction = ::reallyThrowAway))
     }
 
     private fun reallyThrowAway() {
@@ -194,10 +195,16 @@ class WriteModel(
                 if (!sure && core.forgetsFile(now.value.draft)) {
                     return@launch now.update { it.copy(busy = false, forgotFile = true) }
                 }
-                val sent = oneAtATime.withLock { core.send(now.value.draft) }
+                val wait = undoSend().seconds
+                val sent = oneAtATime.withLock { core.send(now.value.draft, wait) }
                 now.value.draft.files.forEach(::drop)
                 close()
-                say(Notice("Sending in a moment…", "Undo") { takeBack(sent) })
+                val notice = if (wait == 0) {
+                    Notice("Sending…")
+                } else {
+                    Notice("Sending in a moment…", "Undo", stays = wait * 1000L) { takeBack(sent) }
+                }
+                say(notice)
             } catch (e: CoreException) {
                 now.update { it.copy(busy = false, error = e.message) }
             }

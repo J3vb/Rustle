@@ -47,13 +47,27 @@ import com.j3vb.rustle.core.Account
 import com.j3vb.rustle.core.AccountColour
 
 @Composable
-fun AccountScreen(account: Account, form: EditForm, actions: EditAccount) = Box(Modifier.fillMaxSize()) {
+fun AccountScreen(
+    account: Account,
+    form: EditForm,
+    actions: EditAccount,
+    /** The browser is open for this account. */
+    waiting: Boolean = false,
+    signInAgain: () -> Unit = {},
+) = Box(Modifier.fillMaxSize()) {
     // The page behind the question is not there for a screen reader.
     Page(account.name, actions::back, if (form.asking) Modifier.clearAndSetSemantics {} else Modifier) {
         Card {
             Field("Your name", form.name, actions::name, modifier = Modifier.padding(16.dp, 14.dp, 16.dp, 16.dp))
         }
         Note("People see this name on the mail you send.")
+        Card {
+            Field(
+                "Signature", form.signature, actions::signature,
+                modifier = Modifier.padding(16.dp, 14.dp, 16.dp, 16.dp), lines = 3,
+            )
+        }
+        Note("Goes under every new mail from this account.")
         Card { Colours(account.colour, actions::colour) }
         if (account.password) {
             Card {
@@ -65,10 +79,13 @@ fun AccountScreen(account: Account, form: EditForm, actions: EditAccount) = Box(
                 }
             }
         } else {
-            Note(
-                "This account signs in with Google or Microsoft. When that stops working, " +
-                    "remove it here and add it again.",
-            )
+            Card {
+                Column(Modifier.padding(16.dp, 14.dp, 16.dp, 16.dp), Arrangement.spacedBy(10.dp)) {
+                    Words("This account signs in with Google or Microsoft.")
+                    val text = if (waiting) "Waiting for the browser…" else "Sign in again"
+                    Answer(text, Night.accent, Color.Transparent, Night.accent, true, signInAgain)
+                }
+            }
         }
         Card {
             Line(Modifier.clickable(!form.busy, role = Role.Button, onClick = actions::askToRemove)) {
@@ -157,7 +174,7 @@ private fun RemoveQuestion(account: Account, form: EditForm, actions: EditAccoun
     }
 
 @Composable
-private fun Answer(text: String, letters: Color, fill: Color, edge: Color, enabled: Boolean, onClick: () -> Unit) =
+internal fun Answer(text: String, letters: Color, fill: Color, edge: Color, enabled: Boolean, onClick: () -> Unit) =
     Box(
         Modifier
             .fillMaxWidth()

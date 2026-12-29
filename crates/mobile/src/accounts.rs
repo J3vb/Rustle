@@ -39,6 +39,11 @@ impl Mailbox {
         Ok(self.store.set_display_name(AccountId(account), &name)?)
     }
 
+    /// The text put under new mail from this account. Empty takes it away.
+    pub fn set_account_signature(&self, account: i64, signature: String) -> Result<(), CoreError> {
+        Ok(self.store.set_signature(AccountId(account), &signature)?)
+    }
+
     /// `colour` is a name from the ten of the computer.
     pub fn set_account_colour(&self, account: i64, colour: String) -> Result<(), CoreError> {
         let email = self.store.get_account(AccountId(account))?.config.email;
@@ -54,6 +59,19 @@ impl Mailbox {
         let servers = servers.map(|s| (s.imap.into(), s.smtp.into()));
         let account = AccountId(account);
         self.set_up(Command::SignIn { account, password: Some(Secret::new(password)), servers }).await?;
+        Ok(())
+    }
+
+    /// Sign a Gmail or Outlook account in again: opens the browser and waits. The account
+    /// keeps its mail, drafts and what was not sent yet.
+    #[instrument(skip(self))]
+    pub async fn sign_in_again(&self, account: i64) -> Result<(), CoreError> {
+        let account = AccountId(account);
+        if self.store.get_account(account)?.config.auth != AuthKind::OAuth2 {
+            return Err(CoreError::new("This account signs in with a password."));
+        }
+        self.set_up(Command::SignIn { account, password: None, servers: None }).await?;
+        info!(%account, "signed in again");
         Ok(())
     }
 

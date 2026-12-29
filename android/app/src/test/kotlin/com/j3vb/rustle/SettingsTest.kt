@@ -30,9 +30,13 @@ class SettingsTest {
         first.lockAfter(LockAfter.FiveMinutes)
         first.swipeRight(SwipeAction.Flag)
         first.swipeLeft(SwipeAction.Nothing)
+        first.undoSend(UndoSend.Thirty)
+        first.theme(Theme.Phone)
+        first.preview(PreviewLines.Two)
         val chosen = Settings(
             TextSize.Large, MarkRead.AfterAMoment, true, true, LockAfter.FiveMinutes,
             swipeRight = SwipeAction.Flag, swipeLeft = SwipeAction.Nothing,
+            undoSend = UndoSend.Thirty, theme = Theme.Phone, preview = PreviewLines.Two,
         )
         assertEquals(chosen, SettingsModel(file).settings.value)
     }
@@ -43,6 +47,14 @@ class SettingsTest {
         SettingsModel(file).alwaysShowPictures(true)
         file.write("text size", "Gigantic")
         assertEquals(Settings(alwaysShowPictures = true), SettingsModel(file).settings.value)
+    }
+
+    @Test
+    fun lightOrDarkFollowsThePhoneOnlyWhenAsked() {
+        assertFalse(Theme.Dark.isLight(phoneIsDark = false))
+        assertTrue(Theme.Light.isLight(phoneIsDark = true))
+        assertTrue(Theme.Phone.isLight(phoneIsDark = false))
+        assertFalse(Theme.Phone.isLight(phoneIsDark = true))
     }
 
     @Test

@@ -34,6 +34,9 @@ interface MailCore {
 
     suspend fun open(mail: Long): OpenMail
 
+    /** Look at the link [url] of [mail] before it goes to the browser. */
+    suspend fun checkLink(mail: Long, url: String): LinkCheck
+
     /**
      * What the page of [mail] asks for: [request] is the path and query, like `/pic?src=…`.
      * Null when that picture is not there or not allowed. The web view itself never goes online.
@@ -89,9 +92,9 @@ interface MailCore {
 
     /**
      * Put it in the outbox, where it waits a moment before it goes out. Gives a number for [takeBack].
-     * From then on it is no draft any more.
+     * From then on it is no draft any more. It waits [undoSeconds]; 0 sends it at once.
      */
-    suspend fun send(draft: Draft): Long
+    suspend fun send(draft: Draft, undoSeconds: Int): Long
 
     /** Null when it is too late. */
     suspend fun takeBack(sent: Long): Draft?
@@ -110,11 +113,20 @@ interface MailCore {
 
     suspend fun setColour(account: Long, colour: AccountColour)
 
+    /** The text under new mail from this account. Empty takes it away. */
+    suspend fun setSignature(account: Long, text: String)
+
     /**
      * Sign in with a new [password], and with other [servers] for an account that has its own ([Account.servers]).
      * Nothing changes when that does not work. Another incoming server means that all mail is fetched again.
      */
     suspend fun signIn(account: Long, password: String, servers: Servers?)
+
+    /**
+     * Sign a Gmail or Outlook account in again: the browser opens and this waits. Its mail,
+     * drafts and unsent mail stay. Cancel the call to give up.
+     */
+    suspend fun signInAgain(account: Long)
 
     /** Off this phone, with its mail, its drafts and what was not sent yet. The mail on the server stays. */
     suspend fun removeAccount(account: Long)
@@ -184,6 +196,9 @@ data class Account(
     val password: Boolean = true,
     /** Null when they cannot be changed, because they go with the address. */
     val servers: Servers? = null,
+    val signature: String = "",
+    /** Its login was turned down: no mail comes or goes until the user signs in again. */
+    val needsSignIn: Boolean = false,
 )
 
 enum class FolderRole { Inbox, Drafts, Sent, Archive, Junk, Trash, Other }
@@ -255,6 +270,8 @@ data class MailRow(
     val flagged: Boolean,
     val hasFiles: Boolean,
     val tags: Set<Tag> = emptySet(),
+    /** The start of the text, on one line. Empty as long as the mail is not on the phone. */
+    val preview: String = "",
 )
 
 data class Person(val name: String?, val address: String, val isMe: Boolean = false)
@@ -269,7 +286,15 @@ data class OpenMail(
     /** The mail has web pictures that were not asked for. */
     val picturesHidden: Boolean,
     val files: List<MailFile>,
+    /** Why this mail looks like a scam, one sentence each. Empty when nothing was found. */
+    val scam: List<String> = emptyList(),
 )
+
+/**
+ * [address] is what to open, or null when it may not be opened. With [reasons], ask first and
+ * show [site], where it really goes.
+ */
+data class LinkCheck(val address: String?, val site: String = "", val reasons: List<String> = emptyList())
 
 data class MailFile(val index: Int, val name: String, val mime: String, val size: Long)
 

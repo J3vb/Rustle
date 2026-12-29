@@ -10,6 +10,19 @@ enum class TextSize(val scale: Float) { Small(.875f), Normal(1f), Large(1.125f),
 
 enum class MarkRead { AtOnce, AfterAMoment }
 
+/** How long a sent mail waits, so it can be taken back. */
+enum class UndoSend(val seconds: Int) { Off(0), Five(5), Ten(10), Twenty(20), Thirty(30) }
+
+/** [Phone]: light or dark, as the phone itself is set. */
+enum class Theme {
+    Dark, Light, Phone;
+
+    fun isLight(phoneIsDark: Boolean) = this == Light || (this == Phone && !phoneIsDark)
+}
+
+/** How much of the text of a mail stands under its subject in the list. */
+enum class PreviewLines(val lines: Int) { Off(0), One(1), Two(2) }
+
 /** Counted from leaving Rustle. */
 enum class LockAfter(val millis: Long) {
     AtOnce(0), OneMinute(60_000), FiveMinutes(300_000), FifteenMinutes(900_000)
@@ -30,6 +43,9 @@ data class Settings(
     val updatesByThemselves: Boolean = true,
     val swipeRight: SwipeAction = SwipeAction.Archive,
     val swipeLeft: SwipeAction = SwipeAction.Delete,
+    val undoSend: UndoSend = UndoSend.Ten,
+    val theme: Theme = Theme.Dark,
+    val preview: PreviewLines = PreviewLines.One,
     /** Look for mail while Rustle is closed and tell about it. */
     val notifications: Boolean = true,
 )
@@ -93,6 +109,12 @@ class SettingsModel(private val file: SettingsFile) {
 
     fun notifications(on: Boolean) = keep(now.value.copy(notifications = on))
 
+    fun undoSend(wait: UndoSend) = keep(now.value.copy(undoSend = wait))
+
+    fun theme(theme: Theme) = keep(now.value.copy(theme = theme))
+
+    fun preview(lines: PreviewLines) = keep(now.value.copy(preview = lines))
+
     private fun keep(new: Settings) {
         now.value = new
         file.write("text size", new.textSize.name)
@@ -103,6 +125,9 @@ class SettingsModel(private val file: SettingsFile) {
         file.write("updates by themselves", new.updatesByThemselves.toString())
         file.write("swipe right", new.swipeRight.name)
         file.write("swipe left", new.swipeLeft.name)
+        file.write("undo send", new.undoSend.name)
+        file.write("theme", new.theme.name)
+        file.write("preview", new.preview.name)
         file.write("notifications", new.notifications.toString())
     }
 
@@ -118,6 +143,9 @@ class SettingsModel(private val file: SettingsFile) {
             file.read("updates by themselves")?.toBooleanStrictOrNull() ?: standard.updatesByThemselves,
             SwipeAction.entries.find { it.name == file.read("swipe right") } ?: standard.swipeRight,
             SwipeAction.entries.find { it.name == file.read("swipe left") } ?: standard.swipeLeft,
+            UndoSend.entries.find { it.name == file.read("undo send") } ?: standard.undoSend,
+            Theme.entries.find { it.name == file.read("theme") } ?: standard.theme,
+            PreviewLines.entries.find { it.name == file.read("preview") } ?: standard.preview,
             file.read("notifications")?.toBooleanStrictOrNull() ?: standard.notifications,
         )
     }
