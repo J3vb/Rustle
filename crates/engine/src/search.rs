@@ -12,6 +12,9 @@ const BATCH: u32 = 50;
 pub fn searchable_text(raw: &[u8]) -> String {
     let body = rustle_protocol::mime::parse_body(raw);
     let mut text = body.text;
+    if !body.attachments.is_empty() {
+        text.push(rustle_storage::ATTACHMENT_NAMES);
+    }
     for a in &body.attachments {
         text.push('\n');
         text.push_str(&a.filename);

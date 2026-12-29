@@ -1,6 +1,7 @@
 //! The bridge against the engine's fake mail server, with a Keystore in memory.
 
 use std::collections::HashMap;
+use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -287,7 +288,7 @@ async fn a_sent_reply_waits_and_can_be_taken_back() {
     draft.text = "Fine by me.".into();
     let quote = draft.quote.as_ref().map(|q| q.text.clone()).unwrap();
 
-    let sent = mailbox.send_draft(draft).await.unwrap();
+    let sent = mailbox.send_draft(draft, 10).await.unwrap();
     assert!(mailbox.store.list_drafts().unwrap().is_empty(), "no draft any more");
     assert_eq!(mailbox.store.outbox_list().unwrap().len(), 1);
 
@@ -313,7 +314,7 @@ async fn bold_words_and_links_are_kept_and_go_out_as_html() {
     // Saved without going to the server, and read again from the store.
     let id = mailbox.save_draft(draft.clone()).unwrap();
     draft.id = Some(id);
-    let sent = mailbox.send_draft(draft).await.unwrap();
+    let sent = mailbox.send_draft(draft, 10).await.unwrap();
     let mail = mailbox.store.outbox_list().unwrap().remove(0).draft;
     assert!(mail.body.starts_with("Here is the route <https://example.org/r>."), "{}", mail.body);
     let html = mail.html.expect("has an HTML version");
@@ -349,9 +350,9 @@ async fn a_mail_without_a_good_address_is_refused() {
     with_mail(&mailbox).await;
 
     let mut draft = mailbox.new_draft(None).unwrap();
-    assert!(mailbox.send_draft(draft.clone()).await.unwrap_err().to_string().contains("recipient"));
+    assert!(mailbox.send_draft(draft.clone(), 10).await.unwrap_err().to_string().contains("recipient"));
     draft.to = vec![Person { name: None, address: "anna".into(), is_me: false }];
-    assert!(mailbox.send_draft(draft).await.unwrap_err().to_string().contains("anna"));
+    assert!(mailbox.send_draft(draft, 10).await.unwrap_err().to_string().contains("anna"));
     assert!(mailbox.store.list_drafts().unwrap().is_empty());
 }
 
@@ -423,7 +424,7 @@ async fn mail_that_cannot_go_out_is_a_draft_again() {
     let mut draft = mailbox.new_draft(None).unwrap();
     draft.to = vec![anna()];
     draft.subject = "Stuck".into();
-    let sent = rustle_domain::OutboxId(mailbox.send_draft(draft).await.unwrap());
+    let sent = rustle_domain::OutboxId(mailbox.send_draft(draft, 10).await.unwrap());
     mailbox.store.outbox_failed(sent, rustle_domain::OutboxState::Stopped, "refused", 0).unwrap();
 
     mailbox.bring_back_stopped().unwrap();
@@ -558,8 +559,6 @@ mod from_the_computer {
 
 #[tokio::test]
 async fn signing_in_opens_the_phones_browser_and_hears_the_answer() {
-    use std::io::{Read, Write};
-
     let dir = tempfile::tempdir().unwrap();
     let screen = Arc::<Screen>::default();
     let paths = AppPaths::in_dir(dir.path().to_path_buf());
@@ -630,4 +629,153 @@ async fn giving_up_the_browser_sign_in_lets_the_next_one_start_at_once() {
         let gone = port(nth);
         eventually("the old listener closed", || std::net::TcpStream::connect(("127.0.0.1", gone)).is_err());
     }
+}
+
+#[tokio::test]
+async fn without_an_undo_time_the_mail_leaves_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let mailbox = open(dir.path(), Arc::default());
+    let list = with_mail(&mailbox).await;
+    let mut draft = mailbox.answer(list.rows[0].id, Answer::Reply).await.unwrap();
+    draft.text = "Now.".into();
+
+    let sent = mailbox.send_draft(draft, 0).await.unwrap();
+    eventually("sent", || mailbox.store.outbox_list().unwrap().is_empty());
+    assert!(mailbox.take_back(sent).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_signature_can_be_set_and_goes_under_new_mail() {
+    let dir = tempfile::tempdir().unwrap();
+    let mailbox = open(dir.path(), Arc::default());
+    with_mail(&mailbox).await;
+    let account = mailbox.accounts().unwrap()[0].id;
+
+    mailbox.set_account_signature(account, "Groeten,\nJeroen\n".into()).unwrap();
+    assert_eq!(mailbox.accounts().unwrap()[0].signature, "Groeten,\nJeroen");
+    assert!(mailbox.new_draft(Some(account)).unwrap().text.contains("Groeten,\nJeroen"));
+
+    mailbox.set_account_signature(account, String::new()).unwrap();
+    assert_eq!(mailbox.accounts().unwrap()[0].signature, "");
+}
+
+#[tokio::test]
+async fn the_list_shows_the_start_of_a_mail_that_is_on_the_phone() {
+    let dir = tempfile::tempdir().unwrap();
+    let mailbox = open(dir.path(), Arc::default());
+    let list = with_mail(&mailbox).await;
+    let id = list.rows[0].id;
+    mailbox.open_mail(id).await.unwrap();
+
+    eventually("the text is indexed", || {
+        mailbox.mails(None, Filter::All, 50).unwrap().rows.iter().any(|r| r.id == id && !r.preview.is_empty())
+    });
+}
+
+#[test]
+fn a_preview_is_one_line_without_quotes_and_file_names() {
+    use crate::mailbox::preview_of;
+    assert_eq!(preview_of("Hi  there,\n\n> old text\nsee you\u{1e}\nplan.pdf"), "Hi there, see you");
+    assert_eq!(preview_of(&"é".repeat(500)).chars().count(), 200);
+    assert_eq!(preview_of(&"ab ".repeat(500)).chars().count(), 200);
+    assert_eq!(preview_of(""), "");
+}
+
+#[tokio::test]
+async fn a_scam_mail_says_why_and_its_lying_link_is_held_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = AppPaths::in_dir(dir.path().to_path_buf());
+    let server = Arc::new(FakeBackend::with_demo_data());
+    let mailbox =
+        Mailbox::open_with(&paths, Arc::<Phone>::default(), Arc::<Screen>::default(), server.clone(), 500).unwrap();
+    with_mail(&mailbox).await;
+    let raw = concat!(
+        "From: Parcel <delivery@parcel-help.example>\r\n",
+        "To: demo@example.org\r\n",
+        "Subject: Your parcel\r\n",
+        "MIME-Version: 1.0\r\n",
+        "Content-Type: text/html; charset=utf-8\r\n\r\n",
+        "<a href=\"https://pay-now.example/x\">www.bank.example</a> <a href=\"https://fine.example/\">our site</a>\r\n",
+    );
+    server.deliver_with_raw("INBOX", "Your parcel", "delivery@parcel-help.example", now(), raw.as_bytes().to_vec());
+    mailbox.sync_now().unwrap();
+    let find = || mailbox.mails(None, Filter::All, 50).unwrap().rows.into_iter().find(|r| r.subject == "Your parcel");
+    eventually("the scam mail", || find().is_some());
+    let id = find().unwrap().id;
+
+    let mail = mailbox.open_mail(id).await.unwrap();
+    assert!(mail.scam.iter().any(|why| why.contains("pay-now.example")), "{:?}", mail.scam);
+
+    let lying = mailbox.check_link(id, "https://pay-now.example/x".into()).await.unwrap();
+    assert_eq!(lying.site, "pay-now.example");
+    assert_eq!(lying.address.as_deref(), Some("https://pay-now.example/x"));
+    assert!(!lying.reasons.is_empty());
+
+    let fine = mailbox.check_link(id, "https://fine.example/".into()).await.unwrap();
+    assert!(fine.reasons.is_empty(), "{:?}", fine.reasons);
+
+    // Also after another mail was opened, as when the reader swipes on.
+    let other = mailbox.mails(None, Filter::All, 50).unwrap().rows.into_iter().find(|r| r.id != id).unwrap().id;
+    mailbox.open_mail(other).await.unwrap();
+    assert!(!mailbox.check_link(id, "https://pay-now.example/x".into()).await.unwrap().reasons.is_empty());
+
+    let mail_to = mailbox.check_link(id, "mailto:anna@example.org".into()).await.unwrap();
+    assert_eq!(mail_to.address.as_deref(), Some("mailto:anna@example.org"));
+}
+
+#[tokio::test]
+async fn signing_in_again_is_for_browser_accounts_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let mailbox = open(dir.path(), Arc::default());
+    with_mail(&mailbox).await;
+    let account = &mailbox.accounts().unwrap()[0];
+    assert!(!account.needs_sign_in);
+    let error = mailbox.sign_in_again(account.id).await.unwrap_err().to_string();
+    assert!(error.contains("password"), "{error}");
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
+}
+
+#[tokio::test]
+async fn a_refused_login_is_marked_on_its_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let mailbox = open(dir.path(), Arc::default());
+    with_mail(&mailbox).await;
+    let account = rustle_domain::AccountId(mailbox.accounts().unwrap()[0].id);
+
+    mailbox.events.handle(rustle_engine::Event::SyncFailed { account, error: "refused".into(), needs_sign_in: true });
+    assert!(mailbox.accounts().unwrap()[0].needs_sign_in);
+    mailbox.events.handle(rustle_engine::Event::SyncFinished { account, report: Default::default() });
+    assert!(!mailbox.accounts().unwrap()[0].needs_sign_in);
+}
+
+#[tokio::test]
+async fn signing_in_again_that_is_refused_keeps_the_account_and_its_mail() {
+    let dir = tempfile::tempdir().unwrap();
+    let screen = Arc::<Screen>::default();
+    let paths = AppPaths::in_dir(dir.path().to_path_buf());
+    let server = Arc::new(FakeBackend::with_demo_data());
+    let mailbox = Mailbox::open_with(&paths, Arc::<Phone>::default(), screen.clone(), server, 500).unwrap();
+    mailbox.save_sign_in_ids(SignInProvider::Google, "made-up-id".into(), None).unwrap();
+    let mut config = rustle_accounts::preset(rustle_domain::Provider::Gmail, "me@gmail.com", "Me");
+    config.auth = rustle_domain::AuthKind::OAuth2;
+    let id = mailbox.store.insert_account(&config).unwrap().0;
+
+    let pages = screen.clone();
+    let browser = std::thread::spawn(move || {
+        eventually("the sign-in page", || !pages.pages.lock().unwrap().is_empty());
+        let page = url::Url::parse(&pages.pages.lock().unwrap()[0]).unwrap();
+        let value = |key: &str| page.query_pairs().find(|(k, _)| k == key).unwrap().1.into_owned();
+        let back = url::Url::parse(&value("redirect_uri")).unwrap();
+        let mut line = std::net::TcpStream::connect(("127.0.0.1", back.port().unwrap())).unwrap();
+        write!(line, "GET /?error=access_denied&state={} HTTP/1.1\r\n\r\n", value("state")).unwrap();
+        let mut answer = String::new();
+        let _ = line.read_to_string(&mut answer);
+    });
+    let error = mailbox.sign_in_again(id).await.unwrap_err().to_string();
+    assert!(error.contains("access_denied"), "{error}");
+    browser.join().unwrap();
+    assert_eq!(mailbox.accounts().unwrap().len(), 1);
 }

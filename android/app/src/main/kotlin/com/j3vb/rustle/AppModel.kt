@@ -7,6 +7,7 @@ import com.j3vb.rustle.core.CoreException
 import com.j3vb.rustle.core.Draft
 import com.j3vb.rustle.core.Folder
 import com.j3vb.rustle.core.FolderRole
+import com.j3vb.rustle.core.LinkCheck
 import com.j3vb.rustle.core.MailCore
 import com.j3vb.rustle.core.MailFilter
 import com.j3vb.rustle.core.MailList
@@ -33,6 +34,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 private const val PAGE = 200
@@ -43,7 +45,13 @@ private const val PULL_SHOWN = 800L
 data class Asked(val folder: Long? = null, val filter: MailFilter = MailFilter.All, val limit: Int = PAGE)
 
 /** A short message, with a button when [action] has a name. */
-class Notice(val text: String, val action: String? = null, val onAction: () -> Unit = {})
+class Notice(
+    val text: String,
+    val action: String? = null,
+    /** In milliseconds, when it has to stay exactly this long. */
+    val stays: Long? = null,
+    val onAction: () -> Unit = {},
+)
 
 /** What came back, with the question it answers. */
 data class Shown(val asked: Asked, val list: MailList)
@@ -55,6 +63,8 @@ data class Reading(
     val error: String? = null,
     /** The clean view: the page with only the text. Null for the original look. */
     val clean: OpenMail? = null,
+    /** The user said this one is not a scam: its warning stays away until Rustle restarts. */
+    val trusted: Boolean = false,
 )
 
 private fun Shown.without(gone: Map<Long, Long>): Shown {
@@ -83,6 +93,16 @@ class AppModel(
     private val finding = MutableStateFlow<SearchModel?>(null)
     private val edit = MutableStateFlow<EditAccount?>(null)
     private var opening: Job? = null
+    private val odd = MutableStateFlow<LinkCheck?>(null)
+    private val notScams = mutableSetOf<Long>()
+    private val signing = MutableStateFlow<Long?>(null)
+    private var signingIn: Job? = null
+
+    /** A tapped link that looks wrong: it waits for the user's choice. */
+    val linkWarning: StateFlow<LinkCheck?> = odd.asStateFlow()
+
+    /** The account that waits for its sign-in in the browser. */
+    val signingAgain: StateFlow<Long?> = signing.asStateFlow()
 
     /** The list the open mail was opened from, for swiping to the one next to it. */
     private var trail = emptyList<MailRow>()
@@ -154,7 +174,7 @@ class AppModel(
         triage.unpick()
         // Undo can bring back a mail while the next one is being written.
         pen.value?.keepNow()
-        pen.value = WriteModel(core, scope, draft, close = { pen.value = null }, say = ::say, reopen = ::show)
+        pen.value = WriteModel(core, scope, draft, close = { pen.value = null }, say = ::say, reopen = ::show) { settings.settings.value.undoSend }
     }
 
     fun show(filter: MailFilter) {
@@ -199,6 +219,55 @@ class AppModel(
         if (account.folders.any { it.id == asked.value.folder }) asked.value = Asked()
         if (accounts.value.orEmpty().none { it.id != account.id }) settings.close()
         say("${account.name} is removed from this phone.")
+    }
+
+    /** Gmail or Outlook: opens the browser. Asked again, the last try is given up. */
+    fun signInAgain(account: Account) {
+        signingIn?.cancel()
+        signing.value = account.id
+        signingIn = scope.launch {
+            try {
+                core.signInAgain(account.id)
+                say("Signed in.")
+            } catch (e: CoreException) {
+                say(e.message)
+            } finally {
+                // A newer try has taken over when this one was cancelled.
+                if (isActive) signing.value = null
+            }
+        }
+    }
+
+    /** A link of the open mail was tapped. [go] opens it, at once when nothing is wrong with it. */
+    fun tapLink(url: String, go: (String) -> Unit) {
+        val id = open.value?.row?.id ?: return
+        attempt {
+            val check = core.checkLink(id, url)
+            // Another mail can be open by now.
+            if (open.value?.row?.id != id) return@attempt
+            val address = check.address
+            when {
+                address == null -> say("This link can not be opened.")
+                check.reasons.isEmpty() -> go(address)
+                else -> odd.value = check
+            }
+        }
+    }
+
+    fun closeLinkWarning() {
+        odd.value = null
+    }
+
+    fun notAScam() {
+        val id = open.value?.row?.id ?: return
+        notScams += id
+        change(id) { it.copy(trusted = true) }
+    }
+
+    /** Whether there is a Junk folder for this mail to go to. */
+    fun canJunk(row: MailRow): Boolean {
+        val account = accounts.value.orEmpty().find { all -> all.folders.any { it.id == row.folder } }
+        return !isJunk(row) && account?.folders.orEmpty().any { it.role == FolderRole.Junk && it.holdsMail }
     }
 
     fun startSearch() {
@@ -250,12 +319,14 @@ class AppModel(
     }
 
     private fun show(row: MailRow) {
-        open.value = Reading(row)
+        odd.value = null
+        open.value = Reading(row, trusted = row.id in notScams)
         load(row)
     }
 
     fun close() {
         opening?.cancel()
+        odd.value = null
         open.value = null
     }
 

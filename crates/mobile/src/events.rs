@@ -76,6 +76,10 @@ impl Events {
         Self { state: Mutex::default(), listener }
     }
 
+    pub(crate) fn needs_sign_in(&self, account: AccountId) -> bool {
+        self.state().errors.get(&account).is_some_and(|(_, sign_in)| *sign_in)
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -245,6 +249,10 @@ impl Events {
                 };
                 if let Event::AccountRemoved { account } = result.as_ref() {
                     self.forget(*account);
+                }
+                if let Event::SignedIn { account } = result.as_ref() {
+                    self.state().errors.remove(account);
+                    self.tell_status();
                 }
                 let answer = match result.as_ref() {
                     Event::AccountAdded { account }

@@ -145,6 +145,8 @@ class BridgeCore(
                 },
                 account.password,
                 account.servers?.toScreen(),
+                account.signature,
+                account.needsSignIn,
             )
         }
     }.catch { if (it !is CoreException) throw it }
@@ -183,6 +185,9 @@ class BridgeCore(
     }
 
     override suspend fun open(mail: Long): OpenMail = ask { openMail(mail).toScreen() }
+
+    override suspend fun checkLink(mail: Long, url: String): LinkCheck =
+        ask { checkLink(mail, url).let { LinkCheck(it.address, it.site, it.reasons) } }
 
     override suspend fun picture(mail: Long, request: String): Picture? =
         ask { picture(mail, request)?.let { Picture(it.mime, it.data) } }
@@ -229,7 +234,8 @@ class BridgeCore(
 
     override suspend fun forgetsFile(draft: Draft): Boolean = ask { forgetsFile(draft.toRust()) }
 
-    override suspend fun send(draft: Draft): Long = ask { sendDraft(draft.toRust()) }
+    override suspend fun send(draft: Draft, undoSeconds: Int): Long =
+        ask { sendDraft(draft.toRust(), undoSeconds.toUInt()) }
 
     override suspend fun takeBack(sent: Long): Draft? = ask { takeBack(sent)?.toScreen() }
 
@@ -273,8 +279,18 @@ class BridgeCore(
         changed()
     }
 
+    override suspend fun setSignature(account: Long, text: String) {
+        ask { setAccountSignature(account, text) }
+        changed()
+    }
+
     override suspend fun signIn(account: Long, password: String, servers: Servers?) {
         ask { signIn(account, password, servers?.let { RustServers(it.incoming.toRust(), it.outgoing.toRust()) }) }
+        changed()
+    }
+
+    override suspend fun signInAgain(account: Long) {
+        ask { signInAgain(account) }
         changed()
     }
 
@@ -328,6 +344,7 @@ private fun RustMailRow.toScreen() = MailRow(
     flagged,
     hasFiles,
     tags.map { Tag.entries[it.ordinal] }.toSet(),
+    preview,
 )
 
 private fun RustPerson.toScreen() = Person(name, address, isMe)
@@ -342,6 +359,7 @@ private fun RustOpenMail.toScreen() = OpenMail(
     html,
     picturesHidden,
     files.map { MailFile(it.index.toInt(), it.name, it.mime, it.size.toLong()) },
+    scam,
 )
 
 private fun RustDraft.toScreen() = Draft(
