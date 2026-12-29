@@ -4,6 +4,7 @@ package com.j3vb.rustle.core
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
@@ -42,11 +43,14 @@ import uniffi.rustle_mobile.Tag as RustTag
 /**
  * [open] makes the mailbox; it runs away from the screen, because it opens the encrypted store.
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 class BridgeCore(
     open: (CoreListener) -> MailboxInterface,
     private val io: CoroutineDispatcher = Dispatchers.IO,
     /** Show a web page in the phone's browser; false when there is none. */
     private val browse: (String) -> Boolean = { false },
+    /** New mail. Done before [checkMail] returns. */
+    private val tell: (List<Arrival>) -> Unit = {},
 ) : MailCore, CoreListener {
     /** Goes up each time the store changed, so the lists are read again. */
     private val version = MutableStateFlow(0L)
@@ -72,8 +76,14 @@ class BridgeCore(
         this.status.value = status.toScreen()
     }
 
-    /** No notices yet: new mail shows up in the list. */
-    override fun newMail(mail: List<NewMailInfo>) = Unit
+    override fun newMail(mail: List<NewMailInfo>) {
+        val names = runCatching { opened.getCompleted().accounts().associate { it.id to it.name } }.getOrDefault(emptyMap())
+        tell(mail.map { Arrival(it.id, names[it.account].orEmpty(), it.from, it.subject) })
+    }
+
+    override suspend fun checkMail() {
+        ask { checkMail() }
+    }
 
     override fun openBrowser(url: String): Boolean = browse(url)
 

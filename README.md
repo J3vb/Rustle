@@ -19,7 +19,7 @@ A fast email client for Windows, with a companion app for Android. Built in Rust
 |---|---|---|
 | Mail | ✅ | ✅ |
 | Calendar, tasks and contacts | ✅ | No |
-| Notifications for new mail | ✅ | No, new mail comes in while Rustle is open |
+| Notifications for new mail | ✅ | ✅ Also when Rustle is closed, about every 15 minutes |
 | Updates | Rustle tells you | Rustle tells you and can install it |
 
 ## On Windows

@@ -282,6 +282,10 @@ pub enum Event {
         account: AccountId,
         mail: Vec<NewMail>,
     },
+    /// A sync of the account is over and its `NewMail`, if any, has been sent.
+    MailAnnounced {
+        account: AccountId,
+    },
     /// A batch of older mail was downloaded. `remaining` is still only on the server.
     OlderLoaded {
         folder: FolderId,

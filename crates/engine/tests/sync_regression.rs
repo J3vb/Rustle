@@ -399,6 +399,7 @@ fn the_sync_interval_can_be_changed_and_turned_off_while_running() {
     handle.send(Command::SetSyncInterval(Some(Duration::from_millis(100))));
     assert_eq!(wait(5000).unwrap().unwrap(), Event::SyncStarted { account: s.account.id });
     assert!(matches!(wait(5000).unwrap().unwrap(), Event::SyncFinished { .. }));
+    assert_eq!(wait(5000).unwrap().unwrap(), Event::MailAnnounced { account: s.account.id });
     assert_eq!(wait(5000).unwrap().unwrap(), Event::SyncStarted { account: s.account.id }, "and it keeps going");
 
     handle.send(Command::SetSyncInterval(None));

@@ -22,6 +22,7 @@ import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.printToString
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
+import com.j3vb.rustle.core.SharedCore
 import com.j3vb.rustle.sample.SampleCore
 import org.junit.Assert.assertEquals
 import org.junit.Assert.fail
@@ -40,7 +41,8 @@ class MainActivityTest {
     val madeUpMail = object : ExternalResource() {
         override fun before() {
             forgetFolders()
-            makeCore = { SampleCore(System.currentTimeMillis() / 1000) }
+            cores = SharedCore { SampleCore(System.currentTimeMillis() / 1000) }
+            background = { _, _ -> }
             makeUpdater = { NoUpdates }
         }
     }

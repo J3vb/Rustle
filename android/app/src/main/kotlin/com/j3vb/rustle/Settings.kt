@@ -30,6 +30,8 @@ data class Settings(
     val updatesByThemselves: Boolean = true,
     val swipeRight: SwipeAction = SwipeAction.Archive,
     val swipeLeft: SwipeAction = SwipeAction.Delete,
+    /** Look for mail while Rustle is closed and tell about it. */
+    val notifications: Boolean = true,
 )
 
 /** Where the choices are kept. */
@@ -89,6 +91,8 @@ class SettingsModel(private val file: SettingsFile) {
 
     fun swipeLeft(action: SwipeAction) = keep(now.value.copy(swipeLeft = action))
 
+    fun notifications(on: Boolean) = keep(now.value.copy(notifications = on))
+
     private fun keep(new: Settings) {
         now.value = new
         file.write("text size", new.textSize.name)
@@ -99,6 +103,7 @@ class SettingsModel(private val file: SettingsFile) {
         file.write("updates by themselves", new.updatesByThemselves.toString())
         file.write("swipe right", new.swipeRight.name)
         file.write("swipe left", new.swipeLeft.name)
+        file.write("notifications", new.notifications.toString())
     }
 
     /** What another version wrote and this one does not know stays standard. The rest is kept. */
@@ -113,6 +118,7 @@ class SettingsModel(private val file: SettingsFile) {
             file.read("updates by themselves")?.toBooleanStrictOrNull() ?: standard.updatesByThemselves,
             SwipeAction.entries.find { it.name == file.read("swipe right") } ?: standard.swipeRight,
             SwipeAction.entries.find { it.name == file.read("swipe left") } ?: standard.swipeLeft,
+            file.read("notifications")?.toBooleanStrictOrNull() ?: standard.notifications,
         )
     }
 }

@@ -38,6 +38,8 @@ struct State {
     pictures: HashMap<MessageId, Vec<Answer<()>>>,
     send: Option<Answer<i64>>,
     setups: Vec<(SetupAttempt, Answer<AccountId>)>,
+    /// Who waits for a look at these accounts to be over.
+    checks: Vec<(HashSet<AccountId>, oneshot::Sender<()>)>,
     syncing: HashSet<AccountId>,
     /// Accounts whose last sync failed, and whether they need signing in.
     errors: HashMap<AccountId, (String, bool)>,
@@ -120,6 +122,28 @@ impl Events {
         rx
     }
 
+    /// Answers once every one of `accounts` was synced and its new mail told.
+    pub(crate) fn wait_for_check(&self, accounts: HashSet<AccountId>) -> oneshot::Receiver<()> {
+        let (tx, rx) = oneshot::channel();
+        self.state().checks.push((accounts, tx));
+        rx
+    }
+
+    fn checked(&self, account: AccountId) {
+        let done: Vec<_> = self
+            .state()
+            .checks
+            .extract_if(.., |(waiting, _)| {
+                waiting.remove(&account);
+                waiting.is_empty()
+            })
+            .collect();
+        for (_, tx) in done {
+            // Nobody left waiting is fine: the phone stopped the check.
+            let _ = tx.send(());
+        }
+    }
+
     /// The engine is gone: every waiting call ends with "closed".
     pub(crate) fn close(&self) {
         let mut state = self.state();
@@ -127,6 +151,7 @@ impl Events {
         state.quiet.clear();
         state.pictures.clear();
         state.setups.clear();
+        state.checks.clear();
         state.send = None;
     }
 
@@ -226,10 +251,11 @@ impl Events {
                 self.forget(account);
                 self.changed();
             }
-            Event::NewMail { mail, .. } => {
+            Event::MailAnnounced { account } => self.checked(account),
+            Event::NewMail { account, mail } => {
                 let mail = mail
                     .into_iter()
-                    .map(|m| NewMailInfo { id: m.message.0, from: m.from, subject: m.subject })
+                    .map(|m| NewMailInfo { id: m.message.0, account: account.0, from: m.from, subject: m.subject })
                     .collect();
                 self.listener.new_mail(mail);
                 self.changed();

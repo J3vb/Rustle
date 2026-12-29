@@ -10,6 +10,9 @@
     <!-- To install a newer Rustle. Android asks the person first, every time. -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
+    <!-- To tell about new mail. The phone asks the person first. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
     <!-- No backup: mail and passwords stay on this phone, also when it copies its apps to a new one. -->
     <application
         android:allowBackup="false"
