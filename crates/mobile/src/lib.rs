@@ -10,7 +10,6 @@ mod events;
 mod mailbox;
 mod organise;
 mod phone;
-mod prefetch;
 mod reading;
 mod secrets;
 mod sign_in;

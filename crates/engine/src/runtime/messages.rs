@@ -292,6 +292,8 @@ pub enum Event {
         loaded: usize,
         remaining: usize,
     },
+    /// Mail was downloaded before being opened: list previews can show it now.
+    FetchedAhead,
     OlderFailed {
         folder: FolderId,
         error: String,

@@ -1,7 +1,7 @@
 //! Message body, web image cache, and search body indexing on [`Store`].
 
 use rusqlite::{OptionalExtension, params};
-use rustle_domain::MessageId;
+use rustle_domain::{AccountId, MessageId};
 
 use super::{Result, Store};
 
@@ -33,17 +33,23 @@ impl Store {
     }
 
     /// Mail of at most `max_size` bytes (as the server counts it) that is not downloaded
-    /// yet, newest first. Mail that was moved or deleted here is left out.
-    pub fn messages_without_body(&self, max_size: u32) -> Result<Vec<MessageId>> {
+    /// yet, newest first, with its account and size. Left out: Junk, mail that was moved
+    /// or deleted here, and the "All Mail" copy of a mail that is in another folder too.
+    pub fn messages_without_body(&self, max_size: u32) -> Result<Vec<(MessageId, AccountId, u32)>> {
         let conn = self.conn();
         let mut query = conn.prepare(
-            "SELECT id FROM messages
-             WHERE size <= ?1
-               AND id NOT IN (SELECT message_id FROM message_bodies)
-               AND id NOT IN (SELECT message_id FROM hidden_messages)
-             ORDER BY date DESC, id DESC",
+            "SELECT m.id, f.account_id, m.size FROM messages m JOIN folders f ON f.id = m.folder_id
+             WHERE m.size <= ?1
+               AND f.role IS NOT 'junk'
+               AND m.id NOT IN (SELECT message_id FROM message_bodies)
+               AND m.id NOT IN (SELECT message_id FROM hidden_messages)
+               AND NOT (f.role IS 'all' AND m.message_id_header IS NOT NULL AND m.message_id_header IN (
+                   SELECT o.message_id_header FROM messages o JOIN folders g ON g.id = o.folder_id
+                   WHERE g.account_id = f.account_id AND g.role IS NOT 'all' AND g.role IS NOT 'junk'
+                     AND o.message_id_header IS NOT NULL))
+             ORDER BY m.date DESC, m.id DESC",
         )?;
-        let found = query.query_map([max_size], |r| r.get(0).map(MessageId))?;
+        let found = query.query_map([max_size], |r| Ok((MessageId(r.get(0)?), AccountId(r.get(1)?), r.get(2)?)))?;
         Ok(found.collect::<rusqlite::Result<_>>()?)
     }
 

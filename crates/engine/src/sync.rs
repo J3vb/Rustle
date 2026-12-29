@@ -68,6 +68,9 @@ pub struct SyncOptions {
     pub leaving: Arc<crate::Leaving>,
     /// Serializes syncs of the same folder across timed sync, inbox watch, and refreshes.
     pub folder_locks: FolderLocks,
+    /// The running engine downloads mail of at most this many bytes before it is opened,
+    /// so it can be read and searched without a connection. `None`: only on opening.
+    pub fetch_ahead: Option<u32>,
 }
 
 impl Default for SyncOptions {
@@ -79,6 +82,7 @@ impl Default for SyncOptions {
             local_flags_seconds: rustle_storage::LOCAL_FLAGS_WIN,
             leaving: Default::default(),
             folder_locks: Default::default(),
+            fetch_ahead: None,
         }
     }
 }

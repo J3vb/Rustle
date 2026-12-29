@@ -104,6 +104,7 @@ impl MailState {
             Event::CalendarSynced { .. }
             | Event::DraftCopyChanged
             | Event::MailAnnounced { .. }
+            | Event::FetchedAhead
             | Event::ContactsSynced { changed: false, .. }
             | Event::WebCalendarAdded { .. }
             | Event::WebCalendarsChanged { .. }

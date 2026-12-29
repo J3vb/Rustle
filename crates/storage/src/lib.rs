@@ -32,6 +32,7 @@ mod tasks;
 mod templates;
 mod threads;
 mod ui_state;
+mod update_backup;
 pub mod vault;
 
 use std::path::Path;
@@ -46,6 +47,7 @@ use rustle_domain::{
 use tracing::{debug, info, instrument};
 
 pub use listing::{ListOrder, QuickFilter, SortBy};
+pub use update_backup::update_backup_path;
 
 pub use calendars::DavEndpoint;
 pub use contacts::{ContactLists, Person};
@@ -114,6 +116,10 @@ impl Store {
         // A power cut can lose the last moments of writes: fine for what the next sync
         // fetches again. Mail only kept here (outbox, drafts) is written with `durable`.
         conn.pragma_update(None, "synchronous", "NORMAL")?;
+        let version: u32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version > 0 && (version as usize) < MIGRATIONS.len() {
+            update_backup::make(&conn, path)?;
+        }
         Self::init(conn)
     }
 
