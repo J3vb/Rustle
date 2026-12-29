@@ -10,7 +10,7 @@
 use std::fmt::Write;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum Piece {
+pub(in crate::original) enum Piece {
     /// White space, or the `<!--` and `-->` that old mail puts around a sheet.
     White,
     Comment,
@@ -34,13 +34,13 @@ pub(super) enum Piece {
     Mark(u8),
 }
 
-pub(super) struct Reader<'a> {
+pub(in crate::original) struct Reader<'a> {
     css: &'a str,
     from: usize,
     at: usize,
     /// What the last piece says, with its escapes read: the name, the string, the address,
     /// or the unit of a number.
-    pub(super) said: String,
+    pub(in crate::original) said: String,
     /// Where the unit of a number starts.
     unit_at: usize,
     /// The sheet ended in the middle of the last piece.
@@ -69,7 +69,7 @@ fn is_plain_in_a_name(c: char) -> bool {
 }
 
 impl<'a> Reader<'a> {
-    pub(super) fn new(css: &'a str) -> Self {
+    pub(in crate::original) fn new(css: &'a str) -> Self {
         Self { css, from: 0, at: 0, said: String::new(), unit_at: 0, cut_off: false }
     }
 
@@ -249,7 +249,7 @@ impl<'a> Reader<'a> {
     }
 
     /// The next piece, `None` at the end of the sheet.
-    pub(super) fn read(&mut self) -> Option<Piece> {
+    pub(in crate::original) fn read(&mut self) -> Option<Piece> {
         self.from = self.at;
         self.cut_off = false;
         self.said.clear();
@@ -298,16 +298,16 @@ impl<'a> Reader<'a> {
     }
 
     /// One of these characters comes next.
-    pub(super) fn next_is(&self, any_of: &[u8]) -> bool {
+    pub(in crate::original) fn next_is(&self, any_of: &[u8]) -> bool {
         self.byte(self.at).is_some_and(|b| any_of.contains(&b))
     }
 
-    pub(super) fn says(&self, word: &str) -> bool {
+    pub(in crate::original) fn says(&self, word: &str) -> bool {
         self.said.eq_ignore_ascii_case(word)
     }
 
     /// Write the last piece. It is copied when it can be read in one way only.
-    pub(super) fn write(&self, piece: Piece, out: &mut String) {
+    pub(in crate::original) fn write(&self, piece: Piece, out: &mut String) {
         let raw = &self.css[self.from..self.at];
         let odd = |c: char| matches!(c, '\\' | '<' | '\0'..='\x1F' | '\x7F');
         match piece {

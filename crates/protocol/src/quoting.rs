@@ -26,7 +26,7 @@ pub fn with_original(quoted: &QuotedOriginal, raw: &[u8], room: usize) -> Option
             let shown = format!("src=\"{}\"", attribute(&address));
             let new = if src.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("cid:")) {
                 let found = (pictures.len() < MAX_PICTURES)
-                    .then(|| inline_image(raw, &src[4..]))
+                    .then(|| inline_image(raw, &src))
                     .flatten()
                     .filter(|(mime, data)| data.len() <= left && is_picture(mime, data));
                 match found {
@@ -113,7 +113,7 @@ mod tests {
             "Subject: x\r\nMIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=b\r\n\r\n\
              --b\r\nContent-Type: text/html; charset=utf-8\r\n\r\n\
              <html><head><style>.big{{font-size:20px}}</style></head><body><p class=\"big\" onclick=\"x()\">\
-             <b>Bold news</b></p><script>bad()</script><img src=\"cid:logo@x\" width=\"40\">\
+             <b>Bold news</b></p><script>bad()</script><img src=\"cid:logo%40x\" width=\"40\">\
              <img src=\"https://shop.example/a.png?x=1&amp;y=2\" width=\"40\">\
              <img src=\"https://track.example/p.gif\" width=\"1\" height=\"1\"></body></html>\r\n\
              --b\r\nContent-Type: image/png\r\nContent-ID: <logo@x>\r\nContent-Transfer-Encoding: base64\r\n\r\n{PNG}\r\n--b--\r\n"
