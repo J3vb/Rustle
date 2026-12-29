@@ -254,6 +254,12 @@ fun RustleScreens(
                 else -> {
                     // Until the new folder has answered, not the mail of the last one under its name.
                     val list = shown?.takeIf { it.asked.folder == place.folder }
+                    val ticks = list?.list?.rows.orEmpty().filter { it.id in ticked }
+                    val swipes = { row: MailRow ->
+                        fun side(action: SwipeAction) =
+                            swipe(model, row, action) { page -> listSheet = ListSheetState(page, listOf(row)) }
+                        Swipes(side(settings.swipeRight), side(settings.swipeLeft))
+                    }
                     val asked = listSheet
                     val behind = if (asked != null) Modifier.clearAndSetSemantics {} else Modifier
                     ModalNavigationDrawer(
@@ -271,12 +277,6 @@ fun RustleScreens(
                         scrimColor = Color.Black.copy(alpha = .55f),
                     ) {
                         val title = title(place.folder, accounts.orEmpty(), list?.list)
-                    val ticks = list?.list?.rows.orEmpty().filter { it.id in ticked }
-                    val swipes = { row: MailRow ->
-                        fun side(action: SwipeAction) =
-                            swipe(model, row, action) { page -> listSheet = ListSheetState(page, listOf(row)) }
-                        Swipes(side(settings.swipeRight), side(settings.swipeLeft))
-                    }
                         InboxScreen(title, list, place.filter, sync, now, scroll, inbox, ticks, pulling, swipes) {
                             if (update != later) UpdateCard(update, about.version, updates)
                         }
