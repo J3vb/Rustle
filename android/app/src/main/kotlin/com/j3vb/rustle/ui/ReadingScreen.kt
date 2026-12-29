@@ -66,6 +66,8 @@ class ReadingActions(
     /** Is there a mail [step] places down the list from this one? */
     val has: (step: Int) -> Boolean = { false },
     val go: (step: Int) -> Unit = {},
+    val junk: () -> Unit = {},
+    val notScam: () -> Unit = {},
 )
 
 /** [page] draws the mail's own HTML: the web view on the phone, something else in tests. */
@@ -74,6 +76,8 @@ fun ReadingScreen(
     reading: Reading,
     now: Now,
     actions: ReadingActions,
+    /** Whether the scam warning can offer Junk. */
+    canJunk: Boolean = false,
     page: @Composable (OpenMail, Modifier) -> Unit,
 ) = Column(Modifier.fillMaxSize().background(Night.ground)) {
     val flagged = reading.row.flagged
@@ -98,6 +102,10 @@ fun ReadingScreen(
         Column(Modifier.fillMaxSize().offset { IntOffset(turn.at.roundToInt(), 0) }) {
             MailHead(reading, now, turn, actions.file)
             val shown = reading.clean ?: reading.mail
+            val scam = shown?.scam.orEmpty()
+            if (scam.isNotEmpty() && !reading.trusted) {
+                ScamBox(scam, actions.junk.takeIf { canJunk }, actions.notScam)
+            }
             if (shown?.picturesHidden == true) PicturesHidden(actions.showPictures)
             Box(
                 Modifier

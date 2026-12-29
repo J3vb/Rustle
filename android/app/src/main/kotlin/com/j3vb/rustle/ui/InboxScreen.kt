@@ -85,6 +85,8 @@ fun InboxScreen(
     pulling: Boolean = false,
     swipes: (MailRow) -> Swipes = { Swipes() },
     previewLines: Int = 1,
+    /** Stands above the mail. */
+    warnings: @Composable () -> Unit = {},
     /** Stands between the mail and the line about checking. */
     card: @Composable () -> Unit = {},
 ) = Column(Modifier.fillMaxSize().background(Night.ground)) {
@@ -98,6 +100,7 @@ fun InboxScreen(
             IconButton(Icons.search, "Search", onClick = actions.search)
         }
         Filters(filter, actions.filter)
+        warnings()
     } else {
         PickBar(picked, actions.picking)
     }

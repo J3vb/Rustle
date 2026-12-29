@@ -33,6 +33,8 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import com.github.takahirom.roborazzi.captureRoboImage
+import com.j3vb.rustle.core.LinkCheck
+import com.j3vb.rustle.core.MailCore
 import com.j3vb.rustle.sample.SampleCore
 import com.j3vb.rustle.ui.AboutApp
 import com.j3vb.rustle.ui.Camera
@@ -48,6 +50,7 @@ import java.time.ZoneId
 import java.time.ZonedDateTime
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.map
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
@@ -71,8 +74,12 @@ class ScreensTest {
     /** What the camera calls with the text of a code. */
     private var seen: (String) -> Unit = {}
 
-    private fun show(letters: Float = 1f, updater: Updater = NoUpdates): AppModel {
-        val model = AppModel(SampleCore(now.seconds), CoroutineScope(Dispatchers.Unconfined), updater = updater)
+    private fun show(
+        letters: Float = 1f,
+        updater: Updater = NoUpdates,
+        core: MailCore = SampleCore(now.seconds),
+    ): AppModel {
+        val model = AppModel(core, CoroutineScope(Dispatchers.Unconfined), updater = updater)
         compose.setContent {
             val density = Density(LocalDensity.current.density, letters)
             CompositionLocalProvider(LocalDensity provides density) {
@@ -559,5 +566,52 @@ class ScreensTest {
         compose.onNodeWithText("Outlook").performClick()
         compose.onNodeWithText("Microsoft needs a key first").assertIsDisplayed()
         compose.onAllNodesWithText("Use an app password").assertCountEquals(0)
+    }
+
+    @Test
+    fun aScamMailWarnsAndALyingLinkAsksFirst() {
+        val sample = SampleCore(now.seconds)
+        val core = object : MailCore by sample {
+            override suspend fun open(mail: Long) = sample.open(mail).copy(scam = listOf("A link goes elsewhere."))
+
+            override suspend fun checkLink(mail: Long, url: String) =
+                LinkCheck(url, "pay-now.example", listOf("The mail shows another site."))
+        }
+        val model = show(core = core)
+        compose.onNodeWithText("Kade & Co", substring = true).performClick()
+        compose.onNodeWithText("Be careful: this mail looks like a scam").assertIsDisplayed()
+        picture("scam")
+
+        model.tapLink("https://pay-now.example/") { asked += "went $it" }
+        compose.onNodeWithText("It really goes to").assertIsDisplayed()
+        picture("link")
+        compose.onNodeWithText("Don't open").performClick()
+        compose.onNodeWithText("It really goes to").assertDoesNotExist()
+        assertEquals(emptyList<String>(), asked)
+
+        compose.onNodeWithText("Not a scam").performClick()
+        compose.onNodeWithText("Be careful: this mail looks like a scam").assertDoesNotExist()
+    }
+
+    @Test
+    fun aSignedOutAccountSaysSoAboveTheList() {
+        val sample = SampleCore(now.seconds)
+        val signedIn = mutableListOf<Long>()
+        val core = object : MailCore by sample {
+            override val accounts = sample.accounts.map { all ->
+                all.mapIndexed { i, account ->
+                    if (i == 0) account.copy(password = false, needsSignIn = true) else account
+                }
+            }
+
+            override suspend fun signInAgain(account: Long) {
+                signedIn += account
+            }
+        }
+        show(core = core)
+        compose.onNodeWithText("is signed out", substring = true).assertIsDisplayed()
+        picture("signed-out")
+        compose.onNodeWithText("Sign in").performClick()
+        assertEquals(1, signedIn.size)
     }
 }

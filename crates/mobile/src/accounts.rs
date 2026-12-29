@@ -62,6 +62,19 @@ impl Mailbox {
         Ok(())
     }
 
+    /// Sign a Gmail or Outlook account in again: opens the browser and waits. The account
+    /// keeps its mail, drafts and what was not sent yet.
+    #[instrument(skip(self))]
+    pub async fn sign_in_again(&self, account: i64) -> Result<(), CoreError> {
+        let account = AccountId(account);
+        if self.store.get_account(account)?.config.auth != AuthKind::OAuth2 {
+            return Err(CoreError::new("This account signs in with a password."));
+        }
+        self.set_up(Command::SignIn { account, password: None, servers: None }).await?;
+        info!(%account, "signed in again");
+        Ok(())
+    }
+
     /// Take the account and its mail off the phone, with its drafts and unsent mail.
     /// The mail on the server stays.
     #[instrument(skip(self))]

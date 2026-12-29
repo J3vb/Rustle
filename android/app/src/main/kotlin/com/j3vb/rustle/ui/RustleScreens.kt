@@ -84,6 +84,8 @@ fun RustleScreens(
     val ticked by model.triage.picked.collectAsState()
     val undoable by model.triage.undoable.collectAsState()
     val pulling by model.pulling.collectAsState()
+    val linkWarning by model.linkWarning.collectAsState()
+    val signingAgain by model.signingAgain.collectAsState()
     // Looked at again with each check for mail, so "today" is right after midnight too.
     val now = remember(sync, shown, reading) { clock() }
     val scroll = rememberLazyListState()
@@ -187,6 +189,8 @@ fun RustleScreens(
                 picked = null
                 model.openNeighbour(step)
             },
+            junk = { model.junk(true) },
+            notScam = model::notAScam,
         )
     }
 
@@ -211,7 +215,7 @@ fun RustleScreens(
                     // Until it is gone, the account as it was last seen.
                     val account = accounts.orEmpty().find { it.id == edit.account.id } ?: edit.account
                     if (form.servers == null) {
-                        AccountScreen(account, form, edit)
+                        AccountScreen(account, form, edit, signingAgain == account.id) { model.signInAgain(account) }
                     } else {
                         AccountServersScreen(form, edit)
                     }
@@ -237,8 +241,10 @@ fun RustleScreens(
                     val page = sheet
                     val file = picked
                     // The mail behind the sheet is not there for a screen reader.
-                    Box(if (page != null || file != null) Modifier.clearAndSetSemantics {} else Modifier) {
-                        ReadingScreen(open, now, mail, mailPage)
+                    val link = linkWarning
+                    val covered = page != null || file != null || link != null
+                    Box(if (covered) Modifier.clearAndSetSemantics {} else Modifier) {
+                        ReadingScreen(open, now, mail, model.canJunk(open.row), mailPage)
                     }
                     if (page != null) {
                         val row = open.row
@@ -246,8 +252,16 @@ fun RustleScreens(
                         MailSheet(page, about, now, sheetActions)
                     }
                     if (file != null) FileSheet(open.row.id, file, files) { picked = null }
+                    if (link != null) {
+                        val go = {
+                            link.address?.let(about.openLink)
+                            model.closeLinkWarning()
+                        }
+                        LinkSheet(link, go, model::closeLinkWarning)
+                    }
                     back(true) {
                         when {
+                            linkWarning != null -> model.closeLinkWarning()
                             picked != null -> picked = null
                             sheet != null -> sheet = null
                             else -> model.close()
@@ -284,8 +298,18 @@ fun RustleScreens(
                         scrimColor = Color.Black.copy(alpha = .55f),
                     ) {
                         val title = title(place.folder, accounts.orEmpty(), list?.list)
+                        val warnings = @Composable {
+                            for (account in accounts.orEmpty().filter { it.needsSignIn }) {
+                                SignedOutCard(account, signingAgain == account.id) {
+                                    // A password is typed on the account's own page.
+                                    if (account.password) model.editAccount(account) else model.signInAgain(account)
+                                }
+                            }
+                        }
                         val lines = settings.preview.lines
-                        InboxScreen(title, list, place.filter, sync, now, scroll, inbox, ticks, pulling, swipes, lines) {
+                        InboxScreen(
+                            title, list, place.filter, sync, now, scroll, inbox, ticks, pulling, swipes, lines, warnings,
+                        ) {
                             if (update != later) UpdateCard(update, about.version, updates)
                         }
                     }
