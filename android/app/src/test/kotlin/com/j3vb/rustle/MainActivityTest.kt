@@ -31,6 +31,7 @@ import org.junit.Test
 import org.junit.rules.ExternalResource
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 
@@ -43,6 +44,8 @@ class MainActivityTest {
             forgetFolders()
             cores = SharedCore { SampleCore(System.currentTimeMillis() / 1000) }
             background = { _, _ -> }
+            // Or the question about notifications is the first thing the window starts.
+            shadowOf(RuntimeEnvironment.getApplication()).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
             makeUpdater = { NoUpdates }
         }
     }
