@@ -39,6 +39,11 @@ impl Mailbox {
         Ok(self.store.set_display_name(AccountId(account), &name)?)
     }
 
+    /// The text put under new mail from this account. Empty takes it away.
+    pub fn set_account_signature(&self, account: i64, signature: String) -> Result<(), CoreError> {
+        Ok(self.store.set_signature(AccountId(account), &signature)?)
+    }
+
     /// `colour` is a name from the ten of the computer.
     pub fn set_account_colour(&self, account: i64, colour: String) -> Result<(), CoreError> {
         let email = self.store.get_account(AccountId(account))?.config.email;

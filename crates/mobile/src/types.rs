@@ -13,6 +13,8 @@ pub struct AccountInfo {
     pub password: bool,
     /// Only for an account whose servers can be changed.
     pub servers: Option<Servers>,
+    /// Goes under new mail. Empty means none.
+    pub signature: String,
 }
 
 impl From<&Account> for AccountInfo {
@@ -25,6 +27,7 @@ impl From<&Account> for AccountInfo {
             name: config.display_name.clone(),
             email: config.email.clone(),
             colour: None,
+            signature: String::new(),
             password,
             servers: own_servers
                 .then(|| Servers { imap: config.imap.clone().into(), smtp: config.smtp.clone().into() }),
@@ -76,6 +79,8 @@ pub struct MailRow {
     /// who the mail goes to.
     pub from: String,
     pub subject: String,
+    /// The start of the text, on one line. Empty as long as the mail is not on the phone.
+    pub preview: String,
     /// Unix seconds.
     pub date: i64,
     pub unread: bool,
@@ -94,6 +99,7 @@ impl MailRow {
             folder_id: m.folder_id.0,
             from: who.map(|a| a.display().to_string()).unwrap_or_default(),
             subject: m.subject.clone(),
+            preview: String::new(),
             date: m.date,
             unread: !m.flags.seen,
             flagged: m.flags.flagged,

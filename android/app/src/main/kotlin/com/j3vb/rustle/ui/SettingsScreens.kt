@@ -47,6 +47,9 @@ import com.j3vb.rustle.Settings
 import com.j3vb.rustle.SettingsModel
 import com.j3vb.rustle.SettingsPage
 import com.j3vb.rustle.SwipeAction
+import com.j3vb.rustle.PreviewLines
+import com.j3vb.rustle.Theme
+import com.j3vb.rustle.UndoSend
 import com.j3vb.rustle.TextSize
 import com.j3vb.rustle.Update
 import com.j3vb.rustle.core.Account
@@ -94,12 +97,20 @@ fun SettingsScreen(
     ) {
         when (page) {
             SettingsPage.Groups -> Groups(accounts, model::open)
-            SettingsPage.Reading -> Card {
-                Choices("Text size", TextSize.entries, settings.textSize, TextSize::label, model::textSize)
+            SettingsPage.Reading -> {
+                Card { Choices("Text size", TextSize.entries, settings.textSize, TextSize::label, model::textSize) }
+                Card { Choices("Colours", Theme.entries, settings.theme, Theme::label, model::theme) }
+                Card {
+                    val all = PreviewLines.entries
+                    Choices("Text in the list", all, settings.preview, PreviewLines::label, model::preview)
+                }
+                Note("The first words of each mail, under its subject. Mail that is not on the phone yet shows none.")
             }
             SettingsPage.Mail -> {
                 Card { Switch("New mail notifications", settings.notifications, model::notifications) }
                 Note("Looks for mail about every 15 minutes, also when Rustle is closed.")
+                Card { Choices("Undo send", UndoSend.entries, settings.undoSend, UndoSend::label, model::undoSend) }
+                Note("A sent mail waits this long. You can still take it back.")
                 Card {
                     Choices("Mark as read", MarkRead.entries, settings.markRead, MarkRead::label, model::markRead)
                 }
@@ -179,6 +190,20 @@ private fun TextSize.label() = when (this) {
     TextSize.ExtraLarge -> "Extra large"
 }
 
+private fun UndoSend.label() = if (this == UndoSend.Off) "Off" else "$seconds s"
+
+private fun Theme.label() = when (this) {
+    Theme.Dark -> "Dark"
+    Theme.Light -> "Light"
+    Theme.Phone -> "Like the phone"
+}
+
+private fun PreviewLines.label() = when (this) {
+    PreviewLines.Off -> "Off"
+    PreviewLines.One -> "1 line"
+    PreviewLines.Two -> "2 lines"
+}
+
 private fun LockAfter.label() = when (this) {
     LockAfter.AtOnce -> "At once"
     LockAfter.OneMinute -> "After 1 minute"
@@ -204,7 +229,7 @@ private fun MarkRead.label() = when (this) {
 @Composable
 private fun Groups(accounts: List<Account>, onOpen: (SettingsPage) -> Unit) {
     val names = accounts.joinToString { it.name }.ifEmpty { "Add your mail" }
-    Group(Icons.text, Night.blue, SettingsPage.Reading, "Text size", onOpen)
+    Group(Icons.text, Night.blue, SettingsPage.Reading, "Text size, colours, the list", onOpen)
     Group(Icons.mail, Night.green, SettingsPage.Mail, "Notifications, swiping, marking as read", onOpen)
     Group(Icons.lock, Night.accent, SettingsPage.Privacy, "Fingerprint lock, web pictures", onOpen)
     Group(Icons.person, Night.purple, SettingsPage.Accounts, names, onOpen)

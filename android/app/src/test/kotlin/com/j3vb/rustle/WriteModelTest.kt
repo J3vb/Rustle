@@ -28,6 +28,7 @@ class WriteModelTest {
     private val kept = mutableListOf<Draft>()
     private val sent = mutableListOf<Draft>()
     private val deleted = mutableListOf<Long>()
+    private val waits = mutableListOf<Int>()
     private var broken = false
     private val sample = SampleCore(1_797_000_000)
     private val core = object : MailCore by sample {
@@ -37,10 +38,11 @@ class WriteModelTest {
             return sample.saveDraft(draft)
         }
 
-        override suspend fun send(draft: Draft): Long {
+        override suspend fun send(draft: Draft, undoSeconds: Int): Long {
             if (broken) throw CoreException("The disk is full.")
             sent += draft
-            return sample.send(draft)
+            waits += undoSeconds
+            return sample.send(draft, undoSeconds)
         }
 
         override suspend fun deleteDraft(id: Long) {
@@ -66,6 +68,24 @@ class WriteModelTest {
         val drafts = accounts.first { it != null }!!.first().folders.first { it.role == FolderRole.Drafts }
         goTo(drafts.id)
         return list.first { it?.asked?.folder == drafts.id }!!.list.rows.map { it.subject }
+    }
+
+    @Test
+    fun theChosenWaitGoesToTheCoreAndOnTheNotice() = test { model ->
+        model.write()
+        model.pen.add(Line.To, sofie)
+        model.pen.send()
+        val usual = model.notices.first()
+        assertEquals("Undo", usual.action)
+        assertEquals(10_000L, usual.stays)
+        model.settings.undoSend(UndoSend.Off)
+        model.write()
+        model.pen.add(Line.To, sofie)
+        model.pen.send()
+        val none = model.notices.first()
+        assertEquals("Sending…", none.text)
+        assertNull(none.action)
+        assertEquals(listOf(10, 0), waits)
     }
 
     @Test

@@ -19,8 +19,8 @@ use crate::mailbox::{Mailbox, closed};
 use crate::styled::{self, StyledPart};
 use crate::types::Person;
 
-/// How long a sent mail waits, so it can still be taken back.
-const UNDO_MS: i64 = 10_000;
+/// The longest a sent mail may wait to be taken back.
+const MAX_UNDO_SECONDS: u32 = 30;
 /// Most mail servers take no more than this.
 const MAX_FILES: u64 = 25 * 1_048_576;
 
@@ -498,9 +498,10 @@ impl Mailbox {
         Ok(())
     }
 
-    /// Put it in the outbox, where it waits a moment. Gives the number for `take_back`.
-    #[instrument(skip_all, fields(account = draft.account))]
-    pub async fn send_draft(&self, draft: Draft) -> Result<i64, CoreError> {
+    /// Put it in the outbox, where it waits `undo_seconds` (0: not at all).
+    /// Gives the number for `take_back`.
+    #[instrument(skip_all, fields(account = draft.account, undo_seconds))]
+    pub async fn send_draft(&self, draft: Draft, undo_seconds: u32) -> Result<i64, CoreError> {
         // One at a time: the engine's answer does not say which mail it is about.
         let _one = self.sending.lock().await;
         // Say what is wrong before anything is stored.
@@ -510,8 +511,9 @@ impl Mailbox {
         let account = AccountId(draft.account);
         let (id, content, _) = self.keep(&draft, false)?;
         let mut mail = to_send(&content)?;
-        mail.send_at = Some(now_ms() + UNDO_MS);
-        mail.undo_delay = true;
+        let wait = i64::from(undo_seconds.min(MAX_UNDO_SECONDS)) * 1000;
+        mail.send_at = (wait > 0).then(|| now_ms() + wait);
+        mail.undo_delay = wait > 0;
         mail.local_draft = Some(id);
         let answer = self.events.wait_for_send();
         self.send(Command::Send { account, draft: mail, source: Some(Box::new(content.clone())) })?;

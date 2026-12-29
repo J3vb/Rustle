@@ -1,11 +1,15 @@
-// The colours and fonts of the Night look, the same as on the desktop.
+// The colours and fonts, dark (Night) or light, the same as on the desktop.
 package com.j3vb.rustle.ui
 
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
@@ -13,41 +17,46 @@ import com.j3vb.rustle.core.AccountColour
 import com.j3vb.rustle.core.Tag
 
 object Night {
-    val ground = Color(0xFF1B1D22)
-    val panel = Color(0xFF1F2127)
-    val bar = Color(0xFF23262D)
-    val fieldBorder = Color(0xFF3A3F48)
-    val border = Color(0xFF31353D)
-    val rowBorder = Color(0xFF262930)
-    val selected = Color(0xFF2C3340)
-    val text = Color(0xFFD6D9DE)
-    val muted = Color(0xFF8A919C)
-    val accent = Color(0xFFE8914F)
-    val accentSoft = Color(0xFF3A2E25)
-    val note = Color(0xFF2A2520)
-    val ok = Color(0xFF7FC77A)
-    val error = Color(0xFFF28B82)
-    val blue = Color(0xFF6CA6F0)
-    val purple = Color(0xFFB48CF0)
-    val green = Color(0xFF6CC79A)
-    val amber = Color(0xFFE0B44C)
-    val badge = Color(0xFF2A2D35)
+    /** The light colours are those of the desktop. Screens that read a colour draw again when this changes. */
+    var light by mutableStateOf(false)
+
+    val ground get() = pick(0xFF1B1D22, 0xFFFFFFFF)
+    val panel get() = pick(0xFF1F2127, 0xFFF4F5F7)
+    val bar get() = pick(0xFF23262D, 0xFFECEEF1)
+    val fieldBorder get() = pick(0xFF3A3F48, 0xFFB9BFC8)
+    val border get() = pick(0xFF31353D, 0xFFD3D7DE)
+    val rowBorder get() = pick(0xFF262930, 0xFFECEEF1)
+    val selected get() = pick(0xFF2C3340, 0xFFD9E4F4)
+    val text get() = pick(0xFFD6D9DE, 0xFF1F2328)
+    val muted get() = pick(0xFF8A919C, 0xFF646B76)
+    val accent get() = pick(0xFFE8914F, 0xFFB85A17)
+    val accentSoft get() = pick(0xFF3A2E25, 0xFFFBE6D4)
+    val note get() = pick(0xFF2A2520, 0xFFFBF1E6)
+    val ok get() = pick(0xFF7FC77A, 0xFF2B7A30)
+    val error get() = pick(0xFFF28B82, 0xFFC0261D)
+    val blue get() = pick(0xFF6CA6F0, 0xFF275CA6)
+    val purple get() = pick(0xFFB48CF0, 0xFF6C45B5)
+    val green get() = pick(0xFF6CC79A, 0xFF226E46)
+    val amber get() = pick(0xFFE0B44C, 0xFF80600C)
+    val badge get() = pick(0xFF2A2D35, 0xFFE6E9EE)
     val paper = Color.White
     val onPaper = Color(0xFF444444)
+
+    fun pick(dark: Long, bright: Long) = Color(if (light) bright else dark)
 }
 
-/** The account colours as the desktop shows them on dark. */
+/** The account colours as the desktop shows them. */
 fun AccountColour.tint(): Color = when (this) {
     AccountColour.Amber -> Night.amber
-    AccountColour.Orange -> Night.accent
-    AccountColour.Red -> Night.error
-    AccountColour.Pink -> Color(0xFFEE8FC0)
+    AccountColour.Orange -> Night.pick(0xFFE8914F, 0xFFA34E12)
+    AccountColour.Red -> Night.pick(0xFFF28B82, 0xFFB5332A)
+    AccountColour.Pink -> Night.pick(0xFFEE8FC0, 0xFFA8336F)
     AccountColour.Purple -> Night.purple
     AccountColour.Blue -> Night.blue
-    AccountColour.Sky -> Color(0xFF64C3E8)
-    AccountColour.Teal -> Color(0xFF5CC6B4)
+    AccountColour.Sky -> Night.pick(0xFF64C3E8, 0xFF0C6685)
+    AccountColour.Teal -> Night.pick(0xFF5CC6B4, 0xFF0F6C5E)
     AccountColour.Green -> Night.green
-    AccountColour.Grey -> Color(0xFFA9B0BB)
+    AccountColour.Grey -> Night.pick(0xFFA9B0BB, 0xFF525A66)
 }
 
 /** The colours of the desktop's tags. */
@@ -71,7 +80,8 @@ val LocalFonts = staticCompositionLocalOf { Fonts(FontFamily.SansSerif, FontFami
 
 @Composable
 fun NightTheme(fonts: Fonts, content: @Composable () -> Unit) {
-    val colours = darkColorScheme(
+    val base = if (Night.light) lightColorScheme() else darkColorScheme()
+    val colours = base.copy(
         primary = Night.accent,
         onPrimary = Night.ground,
         background = Night.ground,
