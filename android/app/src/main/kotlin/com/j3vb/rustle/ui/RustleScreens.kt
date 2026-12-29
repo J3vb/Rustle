@@ -3,6 +3,7 @@ package com.j3vb.rustle.ui
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.heightIn
@@ -34,15 +35,20 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import com.j3vb.rustle.AddAccount
 import com.j3vb.rustle.AppModel
+import com.j3vb.rustle.SwipeAction
 import com.j3vb.rustle.core.Answer
 import com.j3vb.rustle.core.MailFile
+import com.j3vb.rustle.core.MailRow
 import com.j3vb.rustle.core.OpenMail
 import com.j3vb.rustle.core.SignInProvider
 import kotlinx.coroutines.flow.collectLatest
@@ -74,6 +80,9 @@ fun RustleScreens(
     val update by model.updates.state.collectAsState()
     val later by model.updates.hidden.collectAsState()
     val reading by model.reading.collectAsState()
+    val ticked by model.triage.picked.collectAsState()
+    val undoable by model.triage.undoable.collectAsState()
+    val pulling by model.pulling.collectAsState()
     // Looked at again with each check for mail, so "today" is right after midnight too.
     val now = remember(sync, shown, reading) { clock() }
     val scroll = rememberLazyListState()
@@ -92,6 +101,18 @@ fun RustleScreens(
 
     var sheet by remember { mutableStateOf<SheetPage?>(null) }
     var picked by remember { mutableStateOf<MailFile?>(null) }
+    var listSheet by remember { mutableStateOf<ListSheetState?>(null) }
+    fun pickedRows() = model.list.value?.list?.rows.orEmpty().filter { it.id in model.triage.picked.value }
+    val listSheetActions = remember(model) {
+        ListSheetActions(
+            go = { listSheet = it },
+            flag = model.triage::flag,
+            junk = model.triage::junk,
+            move = model.triage::move,
+            snooze = { rows, it -> model.triage.snooze(rows, it.at.toEpochSecond(), comesBack(it.at)) },
+            pickAll = { model.triage.pickAll(model.list.value?.list?.rows.orEmpty()) },
+        )
+    }
     val sheetActions = remember(model) {
         SheetActions(
             go = { sheet = it },
@@ -111,6 +132,15 @@ fun RustleScreens(
             filter = { model.show(it) },
             open = model::open,
             more = model::loadMore,
+            refresh = model::pullToRefresh,
+            pick = model.triage::pick,
+            picking = PickActions(
+                done = model.triage::unpick,
+                archive = { model.triage.archive(pickedRows()) },
+                delete = { model.triage.delete(pickedRows()) },
+                read = { model.triage.read(pickedRows()) },
+                more = { listSheet = ListSheetState(ListPage.More, pickedRows()) },
+            ),
         )
     }
     val menu = remember(model) {
@@ -144,6 +174,12 @@ fun RustleScreens(
             reply = { model.answer(Answer.Reply) },
             replyAll = { model.answer(Answer.ReplyAll) },
             forward = { model.answer(Answer.Forward) },
+            has = { model.neighbour(it) != null },
+            go = { step ->
+                sheet = null
+                picked = null
+                model.openNeighbour(step)
+            },
         )
     }
 
@@ -218,7 +254,17 @@ fun RustleScreens(
                 else -> {
                     // Until the new folder has answered, not the mail of the last one under its name.
                     val list = shown?.takeIf { it.asked.folder == place.folder }
+                    val ticks = list?.list?.rows.orEmpty().filter { it.id in ticked }
+                    val swipes = { row: MailRow ->
+                        fun side(action: SwipeAction) =
+                            swipe(model, row, action) { page -> listSheet = ListSheetState(page, listOf(row)) }
+                        Swipes(side(settings.swipeRight), side(settings.swipeLeft))
+                    }
+                    val asked = listSheet
+                    val behind = if (asked != null) Modifier.clearAndSetSemantics {} else Modifier
                     ModalNavigationDrawer(
+                        modifier = behind,
+                        gesturesEnabled = ticks.isEmpty(),
                         drawerContent = {
                             ModalDrawerSheet(
                                 Modifier.width(316.dp),
@@ -231,22 +277,32 @@ fun RustleScreens(
                         scrimColor = Color.Black.copy(alpha = .55f),
                     ) {
                         val title = title(place.folder, accounts.orEmpty(), list?.list)
-                        InboxScreen(title, list, place.filter, sync, now, scroll, inbox) {
+                        InboxScreen(title, list, place.filter, sync, now, scroll, inbox, ticks, pulling, swipes) {
                             if (update != later) UpdateCard(update, about.version, updates)
                         }
                     }
-                    back(drawer.isOpen || place.folder != null) {
-                        if (drawer.isOpen) moves.launch { drawer.close() } else model.goTo(null)
+                    if (asked != null) {
+                        val rows = asked.rows
+                        val folders = model.foldersFor(rows)
+                        ListSheet(asked, folders, rows.all(model::isJunk), now, listSheetActions)
+                    }
+                    back(asked != null || ticks.isNotEmpty() || drawer.isOpen || place.folder != null) {
+                        when {
+                            asked != null -> listSheet = null
+                            ticks.isNotEmpty() -> model.triage.unpick()
+                            drawer.isOpen -> moves.launch { drawer.close() }
+                            else -> model.goTo(null)
+                        }
                     }
                 }
             }
-            SnackbarHost(notices, Modifier.align(Alignment.BottomCenter).safeDrawingPadding().padding(bottom = 72.dp)) {
-                val button = it.visuals.actionLabel
-                Snackbar(Modifier.padding(12.dp), containerColor = Night.selected) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Words(it.visuals.message, Modifier.weight(1f))
-                        if (button != null) NoticeButton(button, it::performAction)
-                    }
+            Column(Modifier.align(Alignment.BottomCenter).safeDrawingPadding().padding(bottom = 72.dp)) {
+                val undo = undoable
+                if (undo != null && open == null && write == null) {
+                    NoticeBar(undo, "Undo", model.triage::undo, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                }
+                SnackbarHost(notices) {
+                    NoticeBar(it.visuals.message, it.visuals.actionLabel, it::performAction)
                 }
             }
         }
@@ -295,6 +351,39 @@ private fun AddAccountScreens(
     }
     back(form != null || computer != null || signIn != null || !adding.first, adding::back)
 }
+
+/** What [action] does to [row], or null when a swipe can not do that here. */
+private fun swipe(
+    model: AppModel,
+    row: MailRow,
+    action: SwipeAction,
+    ask: (ListPage) -> Unit,
+): Swipe? {
+    val one = listOf(row)
+    return when (action) {
+        SwipeAction.Archive -> Swipe("Archive", Icons.archive, Night.ok) { model.triage.archive(one) }
+            .takeIf { model.triage.canArchive(row) }
+        SwipeAction.Delete -> Swipe("Delete", Icons.delete, Night.error) { model.triage.delete(one) }
+        SwipeAction.Read -> Swipe(if (row.unread) "Read" else "Unread", Icons.mail, Night.blue) {
+            model.triage.read(one)
+        }
+        SwipeAction.Flag -> Swipe(if (row.flagged) "Unflag" else "Flag", Icons.flag, Night.accent) {
+            model.triage.flag(one)
+        }
+        SwipeAction.Move -> Swipe("Move", Icons.folder, Night.amber) { ask(ListPage.Folders) }
+        SwipeAction.Snooze -> Swipe("Snooze", Icons.clock, Night.purple) { ask(ListPage.Snooze) }
+        SwipeAction.Nothing -> null
+    }
+}
+
+@Composable
+private fun NoticeBar(text: String, button: String?, onClick: () -> Unit, modifier: Modifier = Modifier) =
+    Snackbar(modifier.padding(12.dp), containerColor = Night.selected) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Words(text, Modifier.weight(1f))
+            if (button != null) NoticeButton(button, onClick)
+        }
+    }
 
 @Composable
 private fun NoticeButton(text: String, onClick: () -> Unit) = Box(

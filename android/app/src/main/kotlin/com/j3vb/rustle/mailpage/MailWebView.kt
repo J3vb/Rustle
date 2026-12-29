@@ -26,6 +26,7 @@ import androidx.webkit.ProxyController
 import androidx.webkit.WebViewFeature
 import com.j3vb.rustle.core.OpenMail
 import com.j3vb.rustle.core.Picture
+import com.j3vb.rustle.ui.LocalSideways
 import com.j3vb.rustle.ui.PageNotShown
 
 @Composable
@@ -40,17 +41,21 @@ fun MailWebView(
         var crashed by remember { mutableStateOf(false) }
         val linkTapped by rememberUpdatedState(onLink)
         val textZoom = (LocalDensity.current.fontScale * 100).toInt()
+        val sideways = LocalSideways.current
         if (crashed) {
             PageNotShown(modifier)
         } else {
             AndroidView(
                 modifier = modifier,
-                factory = { context -> mailWebView(context, { linkTapped(it) }, { crashed = true }) },
+                factory = { context ->
+                    mailWebView(context, { linkTapped(it) }, { crashed = true }).also { sideways.view = it }
+                },
                 update = { view ->
                     view.settings.textZoom = textZoom
                     if ((view.webViewClient as MailClient).mail != mail) view.show(mail, picture)
                 },
                 onRelease = { view ->
+                    if (sideways.view === view) sideways.view = null
                     (view.webViewClient as MailClient).released = true
                     view.stopLoading()
                     view.destroy()

@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
@@ -29,20 +30,27 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.j3vb.rustle.Reading
 import com.j3vb.rustle.core.MailFile
 import com.j3vb.rustle.core.OpenMail
+import kotlin.math.roundToInt
 
 class ReadingActions(
     val back: () -> Unit,
@@ -55,6 +63,9 @@ class ReadingActions(
     val reply: () -> Unit,
     val replyAll: () -> Unit,
     val forward: () -> Unit,
+    /** Is there a mail [step] places down the list from this one? */
+    val has: (step: Int) -> Boolean = { false },
+    val go: (step: Int) -> Unit = {},
 )
 
 /** [page] draws the mail's own HTML: the web view on the phone, something else in tests. */
@@ -79,22 +90,30 @@ fun ReadingScreen(
         )
         IconButton(Icons.more, "More", onClick = actions.more)
     }
-    MailHead(reading, now, actions.file)
-    val shown = reading.clean ?: reading.mail
-    if (shown?.picturesHidden == true) PicturesHidden(actions.showPictures)
-    Box(
-        Modifier
-            .weight(1f)
-            .fillMaxWidth()
-            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
-            .padding(horizontal = 12.dp, vertical = 14.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        when {
-            shown != null ->
-                page(shown, Modifier.fillMaxSize().clip(RoundedCornerShape(8.dp)).background(Night.paper))
-            reading.error != null -> Words(reading.error, color = Night.muted, align = TextAlign.Center)
-            else -> Words("Getting the mail…", color = Night.muted)
+    val moves = rememberCoroutineScope()
+    val sideways = LocalSideways.current
+    val latest by rememberUpdatedState(actions)
+    val turn = remember(moves, sideways) { Turn(moves, sideways, { latest.has(it) }, { latest.go(it) }) }
+    Box(Modifier.weight(1f).fillMaxWidth().clipToBounds().measuredWidth { turn.width = it }.then(turn.area)) {
+        Column(Modifier.fillMaxSize().offset { IntOffset(turn.at.roundToInt(), 0) }) {
+            MailHead(reading, now, turn, actions.file)
+            val shown = reading.clean ?: reading.mail
+            if (shown?.picturesHidden == true) PicturesHidden(actions.showPictures)
+            Box(
+                Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+                    .padding(horizontal = 12.dp, vertical = 14.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                when {
+                    shown != null ->
+                        page(shown, Modifier.fillMaxSize().clip(RoundedCornerShape(8.dp)).background(Night.paper))
+                    reading.error != null -> Words(reading.error, color = Night.muted, align = TextAlign.Center)
+                    else -> Words("Getting the mail…", color = Night.muted)
+                }
+            }
         }
     }
     Row(
@@ -115,7 +134,7 @@ fun ReadingScreen(
 }
 
 @Composable
-private fun MailHead(reading: Reading, now: Now, onFile: (MailFile) -> Unit) = Column(
+private fun MailHead(reading: Reading, now: Now, turn: Turn, onFile: (MailFile) -> Unit) = Column(
     Modifier
         .fillMaxWidth()
         .lineBelow(Night.border)
@@ -126,7 +145,7 @@ private fun MailHead(reading: Reading, now: Now, onFile: (MailFile) -> Unit) = C
     val row = reading.row
     Words(
         subjectOrNone(row.subject),
-        Modifier.padding(horizontal = 16.dp),
+        Modifier.padding(horizontal = 16.dp).then(turn.spoken),
         18.sp, weight = FontWeight.SemiBold, lines = 4, lineHeight = 23.4.sp,
     )
     Row(Modifier.padding(horizontal = 16.dp), Arrangement.spacedBy(10.dp), Alignment.CenterVertically) {
@@ -143,12 +162,13 @@ private fun MailHead(reading: Reading, now: Now, onFile: (MailFile) -> Unit) = C
         }
     }
     val files = reading.mail?.files.orEmpty()
-    if (files.isNotEmpty()) Files(files, onFile)
+    if (files.isNotEmpty()) Files(files, turn.keepsFinger, onFile)
 }
 
 /** One row, however many there are: the rest slides in from the right. */
 @Composable
-private fun Files(files: List<MailFile>, onOpen: (MailFile) -> Unit) = LazyRow(
+private fun Files(files: List<MailFile>, modifier: Modifier, onOpen: (MailFile) -> Unit) = LazyRow(
+    modifier,
     contentPadding = PaddingValues(horizontal = 16.dp),
     horizontalArrangement = Arrangement.spacedBy(8.dp),
 ) {

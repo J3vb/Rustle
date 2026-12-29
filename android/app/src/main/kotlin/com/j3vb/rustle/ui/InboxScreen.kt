@@ -3,6 +3,7 @@ package com.j3vb.rustle.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -26,7 +27,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -36,8 +41,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
@@ -55,8 +63,15 @@ class InboxActions(
     val filter: (MailFilter) -> Unit,
     val open: (MailRow) -> Unit,
     val more: () -> Unit,
+    val refresh: () -> Unit,
+    val pick: (MailRow) -> Unit,
+    val picking: PickActions,
 )
 
+/** What a swipe to the right and to the left does with one mail. */
+class Swipes(val right: Swipe? = null, val left: Swipe? = null)
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun InboxScreen(
     title: Title,
@@ -66,23 +81,49 @@ fun InboxScreen(
     now: Now,
     scroll: LazyListState,
     actions: InboxActions,
+    picked: List<MailRow> = emptyList(),
+    pulling: Boolean = false,
+    swipes: (MailRow) -> Swipes = { Swipes() },
     /** Stands between the mail and the line about checking. */
     card: @Composable () -> Unit = {},
 ) = Column(Modifier.fillMaxSize().background(Night.ground)) {
-    TopBar {
-        IconButton(Icons.menu, "Folders", onClick = actions.folders)
-        Column(Modifier.weight(1f).padding(start = 4.dp), Arrangement.spacedBy(1.dp)) {
-            Words(title.name, size = 17.sp, weight = FontWeight.SemiBold, lines = 1)
-            Mono(title.below)
+    if (picked.isEmpty()) {
+        TopBar {
+            IconButton(Icons.menu, "Folders", onClick = actions.folders)
+            Column(Modifier.weight(1f).padding(start = 4.dp), Arrangement.spacedBy(1.dp)) {
+                Words(title.name, size = 17.sp, weight = FontWeight.SemiBold, lines = 1)
+                Mono(title.below)
+            }
+            IconButton(Icons.search, "Search", onClick = actions.search)
         }
-        IconButton(Icons.search, "Search", onClick = actions.search)
+        Filters(filter, actions.filter)
+    } else {
+        PickBar(picked, actions.picking)
     }
-    Filters(filter, actions.filter)
-    Box(Modifier.weight(1f).fillMaxWidth()) {
+    val pull = rememberPullToRefreshState()
+    PullToRefreshBox(
+        isRefreshing = pulling,
+        onRefresh = actions.refresh,
+        modifier = Modifier.weight(1f).fillMaxWidth(),
+        state = pull,
+        indicator = {
+            PullToRefreshDefaults.Indicator(
+                state = pull,
+                isRefreshing = pulling,
+                modifier = Modifier.align(Alignment.TopCenter),
+                containerColor = Night.badge,
+                color = Night.accent,
+            )
+        },
+    ) {
         if (shown != null) {
-            MailRows(shown.list.rows, shown.asked.filter.nothing(), now, scroll, actions.open, actions.more)
+            val ticked = picked.map { it.id }.toSet()
+            MailRows(
+                shown.list.rows, shown.asked.filter.nothing(), now, scroll, actions.open, actions.more,
+                ticked, actions.pick, swipes,
+            )
         }
-        WriteButton(Modifier.align(Alignment.BottomEnd), actions.write)
+        if (picked.isEmpty()) WriteButton(Modifier.align(Alignment.BottomEnd), actions.write)
     }
     card()
     SyncStrip(sync, now)
@@ -102,7 +143,10 @@ private fun Filters(chosen: MailFilter, onChoose: (MailFilter) -> Unit) = Row(
     for (filter in MailFilter.entries) Chip(filter.label(), filter == chosen) { onChoose(filter) }
 }
 
-/** [onEnd] is called when the last mail comes near: there can be more. */
+/**
+ * [onEnd] is called when the last mail comes near: there can be more. With [onPick], holding a mail picks it,
+ * and once one is [picked], tapping picks too.
+ */
 @Composable
 fun MailRows(
     rows: List<MailRow>,
@@ -111,10 +155,18 @@ fun MailRows(
     scroll: LazyListState,
     onOpen: (MailRow) -> Unit,
     onEnd: () -> Unit,
+    picked: Set<Long> = emptySet(),
+    onPick: ((MailRow) -> Unit)? = null,
+    swipes: (MailRow) -> Swipes = { Swipes() },
 ) {
     if (rows.isEmpty()) {
-        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Words(nothing, color = Night.muted)
+        // A list of one, so that it can still be pulled down.
+        LazyColumn(Modifier.fillMaxSize()) {
+            item {
+                Box(Modifier.fillParentMaxSize(), contentAlignment = Alignment.Center) {
+                    Words(nothing, color = Night.muted)
+                }
+            }
         }
         return
     }
@@ -132,23 +184,66 @@ fun MailRows(
         // The last mail can be scrolled out from under the Write button.
         contentPadding = PaddingValues(bottom = 80.dp),
     ) {
-        items(rows, key = { it.id }) { row -> MailLine(row, now, onOpen) }
+        items(rows, key = { it.id }) { row ->
+            val picking = picked.isNotEmpty()
+            val swipe = if (picking) Swipes() else swipes(row)
+            SwipeRow(swipe.right, swipe.left) {
+                MailLine(
+                    row, now,
+                    ticked = if (picking) row.id in picked else null,
+                    onClick = { if (picking && onPick != null) onPick(row) else onOpen(row) },
+                    onHold = onPick?.let { pick -> { pick(row) } },
+                    swipe = swipe,
+                )
+            }
+        }
     }
 }
 
 @Composable
-private fun MailLine(row: MailRow, now: Now, onOpen: (MailRow) -> Unit) = Row(
+private fun MailLine(
+    row: MailRow,
+    now: Now,
+    /** Null while nothing is being picked. */
+    ticked: Boolean?,
+    onClick: () -> Unit,
+    onHold: (() -> Unit)?,
+    swipe: Swipes,
+) = Row(
     Modifier
         .fillMaxWidth()
         .heightIn(min = 58.dp)
+        .background(if (ticked == true) Night.selected else Color.Transparent)
         .lineBelow(Night.rowBorder)
-        .clickable { onOpen(row) }
-        .semantics { if (row.unread) stateDescription = "Unread" }
+        .combinedClickable(onLongClickLabel = "Pick", onLongClick = onHold, onClick = onClick)
+        .semantics {
+            if (row.unread) stateDescription = "Unread"
+            if (ticked != null) selected = ticked
+            customActions = listOfNotNull(swipe.right, swipe.left).map { side ->
+                CustomAccessibilityAction(side.label) {
+                    side.run()
+                    true
+                }
+            }
+        }
         .padding(start = 10.dp, end = 14.dp, top = 6.dp, bottom = 6.dp),
     Arrangement.spacedBy(10.dp),
     Alignment.CenterVertically,
 ) {
-    Dot(if (row.unread) Night.accent else Color.Transparent)
+    if (ticked == null) {
+        Dot(if (row.unread) Night.accent else Color.Transparent)
+    } else {
+        Box(
+            Modifier.size(30.dp).background(if (ticked) Night.accent else Night.accentSoft, CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (ticked) {
+                Icon(Icons.done, null, Modifier.size(18.dp), Night.ground)
+            } else {
+                Words(initial(row.from), color = Night.accent, weight = FontWeight.SemiBold, lines = 1)
+            }
+        }
+    }
     Column(Modifier.weight(1f), Arrangement.spacedBy(3.dp)) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Words(

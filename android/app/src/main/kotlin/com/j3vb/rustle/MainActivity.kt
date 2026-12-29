@@ -258,6 +258,7 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         super.onStop()
         main.app.writing.value?.keepNow()
+        if (!isChangingConfigurations) main.app.triage.commit()
         // Turning the phone is not leaving.
         if (!isChangingConfigurations) main.lock.left()
     }

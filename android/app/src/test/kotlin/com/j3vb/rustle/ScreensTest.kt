@@ -7,6 +7,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.test.swipeLeft
+import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertHasClickAction
@@ -161,6 +163,38 @@ class ScreensTest {
         compose.onNodeWithContentDescription("Delete").performClick()
         compose.onNodeWithText("Kade & Co").assertIsDisplayed()
         compose.onAllNodesWithText("Lotte Janssens").assertCountEquals(0)
+    }
+
+    @Test
+    fun swipingAMailAwayCanBeUndone() {
+        show()
+        compose.onNodeWithText("Lotte Janssens").performTouchInput { swipeLeft() }
+        compose.onAllNodesWithText("Lotte Janssens").assertCountEquals(0)
+        picture("swiped-away")
+        compose.onNodeWithText("Undo").performClick()
+        compose.onNodeWithText("Lotte Janssens").assertIsDisplayed()
+    }
+
+    @Test
+    fun holdingAMailPicksIt() {
+        show()
+        compose.onNodeWithText("Kade & Co").performTouchInput { longClick() }
+        compose.onNodeWithText("Lotte Janssens").performClick()
+        compose.onNodeWithText("2 picked").assertIsDisplayed()
+        picture("picked")
+        compose.onNodeWithContentDescription("More").performClick()
+        compose.onNodeWithText("Select all").performClick()
+        compose.onNodeWithText("9 picked").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Stop picking").performClick()
+        compose.onNodeWithText("All inboxes · 2 unread").assertIsDisplayed()
+    }
+
+    @Test
+    fun swipingAnOpenMailShowsTheNextOne() {
+        show()
+        compose.onNodeWithText("Kade & Co").performClick()
+        compose.onNodeWithText("Page of Kade & Co").performTouchInput { swipeLeft(startX = right, endX = left - 800f) }
+        compose.onNodeWithText("Page of Lotte Janssens").assertIsDisplayed()
     }
 
     @Test

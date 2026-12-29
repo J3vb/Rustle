@@ -46,6 +46,7 @@ import com.j3vb.rustle.MarkRead
 import com.j3vb.rustle.Settings
 import com.j3vb.rustle.SettingsModel
 import com.j3vb.rustle.SettingsPage
+import com.j3vb.rustle.SwipeAction
 import com.j3vb.rustle.TextSize
 import com.j3vb.rustle.Update
 import com.j3vb.rustle.core.Account
@@ -94,8 +95,16 @@ fun SettingsScreen(
             SettingsPage.Reading -> Card {
                 Choices("Text size", TextSize.entries, settings.textSize, TextSize::label, model::textSize)
             }
-            SettingsPage.Mail -> Card {
-                Choices("Mark as read", MarkRead.entries, settings.markRead, MarkRead::label, model::markRead)
+            SettingsPage.Mail -> {
+                Card {
+                    Choices("Mark as read", MarkRead.entries, settings.markRead, MarkRead::label, model::markRead)
+                }
+                Card {
+                    val all = SwipeAction.entries
+                    Choices("Swipe right", all, settings.swipeRight, SwipeAction::label, model::swipeRight)
+                    Choices("Swipe left", all, settings.swipeLeft, SwipeAction::label, model::swipeLeft)
+                }
+                Note("What happens when you slide a mail in the list to the side.")
             }
             SettingsPage.Privacy -> {
                 Card {
@@ -172,6 +181,16 @@ private fun LockAfter.label() = when (this) {
     LockAfter.FifteenMinutes -> "After 15 minutes"
 }
 
+private fun SwipeAction.label() = when (this) {
+    SwipeAction.Archive -> "Archive"
+    SwipeAction.Delete -> "Delete"
+    SwipeAction.Read -> "Read or unread"
+    SwipeAction.Flag -> "Flag"
+    SwipeAction.Move -> "Move"
+    SwipeAction.Snooze -> "Snooze"
+    SwipeAction.Nothing -> "Nothing"
+}
+
 private fun MarkRead.label() = when (this) {
     MarkRead.AtOnce -> "At once"
     MarkRead.AfterAMoment -> "After 2 seconds"
@@ -181,7 +200,7 @@ private fun MarkRead.label() = when (this) {
 private fun Groups(accounts: List<Account>, onOpen: (SettingsPage) -> Unit) {
     val names = accounts.joinToString { it.name }.ifEmpty { "Add your mail" }
     Group(Icons.text, Night.blue, SettingsPage.Reading, "Text size", onOpen)
-    Group(Icons.mail, Night.green, SettingsPage.Mail, "When a mail counts as read", onOpen)
+    Group(Icons.mail, Night.green, SettingsPage.Mail, "Swiping, when a mail counts as read", onOpen)
     Group(Icons.lock, Night.accent, SettingsPage.Privacy, "Fingerprint lock, web pictures", onOpen)
     Group(Icons.person, Night.purple, SettingsPage.Accounts, names, onOpen)
     Group(Icons.help, Night.muted, SettingsPage.Help, "Version, updates, report a problem", onOpen)

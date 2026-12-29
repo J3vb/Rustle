@@ -15,6 +15,9 @@ enum class LockAfter(val millis: Long) {
     AtOnce(0), OneMinute(60_000), FiveMinutes(300_000), FifteenMinutes(900_000)
 }
 
+/** What a swipe over a mail in the list does. */
+enum class SwipeAction { Archive, Delete, Read, Flag, Move, Snooze, Nothing }
+
 data class Settings(
     val textSize: TextSize = TextSize.Normal,
     val markRead: MarkRead = MarkRead.AtOnce,
@@ -25,6 +28,8 @@ data class Settings(
     val lockAfter: LockAfter = LockAfter.OneMinute,
     /** Look for a newer Rustle once a day. Off: only when asked under Help. */
     val updatesByThemselves: Boolean = true,
+    val swipeRight: SwipeAction = SwipeAction.Archive,
+    val swipeLeft: SwipeAction = SwipeAction.Delete,
 )
 
 /** Where the choices are kept. */
@@ -80,6 +85,10 @@ class SettingsModel(private val file: SettingsFile) {
 
     fun updatesByThemselves(on: Boolean) = keep(now.value.copy(updatesByThemselves = on))
 
+    fun swipeRight(action: SwipeAction) = keep(now.value.copy(swipeRight = action))
+
+    fun swipeLeft(action: SwipeAction) = keep(now.value.copy(swipeLeft = action))
+
     private fun keep(new: Settings) {
         now.value = new
         file.write("text size", new.textSize.name)
@@ -88,6 +97,8 @@ class SettingsModel(private val file: SettingsFile) {
         file.write("lock", new.lock.toString())
         file.write("lock after", new.lockAfter.name)
         file.write("updates by themselves", new.updatesByThemselves.toString())
+        file.write("swipe right", new.swipeRight.name)
+        file.write("swipe left", new.swipeLeft.name)
     }
 
     /** What another version wrote and this one does not know stays standard. The rest is kept. */
@@ -100,6 +111,8 @@ class SettingsModel(private val file: SettingsFile) {
             file.read("lock")?.toBooleanStrictOrNull() ?: standard.lock,
             LockAfter.entries.find { it.name == file.read("lock after") } ?: standard.lockAfter,
             file.read("updates by themselves")?.toBooleanStrictOrNull() ?: standard.updatesByThemselves,
+            SwipeAction.entries.find { it.name == file.read("swipe right") } ?: standard.swipeRight,
+            SwipeAction.entries.find { it.name == file.read("swipe left") } ?: standard.swipeLeft,
         )
     }
 }
