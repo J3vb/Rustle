@@ -363,6 +363,12 @@ When something goes wrong (a server says no, a sign-in ran out, a file would not
 
 To report a bug, open **Settings > Help** and click **Export support bundle…**. Rustle asks where to save one zip file (Downloads by default) and then shows it in its folder. It holds the log of the last 3 days, the newest Activity lines, Rustle's version, the Windows version and your Settings choices. Passwords, sign-in tokens, the key of your encrypted mail, and mail, contacts and events never go in. Mail addresses, server names, IP addresses and your Windows user name are blanked (`[address 1]`, `[server 1]`), but big providers like Gmail and Outlook keep their name. **What goes in** shows the list first, and a `README.txt` in the zip says the same.
 
+## Back up your own data
+
+**Settings > Accounts and folders > Back up your own data**. **Export…** writes your own contacts and groups, tasks, mail rules, templates, saved searches, signatures and send-as addresses to one file. Passwords and mail are not in it. The file is not encrypted, so keep it somewhere safe.
+
+On the new PC: add your accounts first, wait for the first sync, then **Import…**. It only adds what is missing, so you can read the same file again. Rules and signatures belong to the account with the same address.
+
 ## Settings
 
 Open it with the **Settings** button at the top, or Ctrl+,. Every choice applies right away and is remembered.

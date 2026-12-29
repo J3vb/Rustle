@@ -58,6 +58,10 @@ pub enum SettingsEvent {
     StandardAccountOrder,
     /// Ask where to save a support bundle, then make it.
     ExportSupportBundle,
+    /// Write what only this PC has to a file the user picks.
+    ExportOwnData,
+    /// Read such a file back in.
+    ImportOwnData,
     /// Look for a newer Rustle now.
     CheckUpdate,
     /// The update button once a newer Rustle is known: download it, or restart into it.
@@ -106,6 +110,8 @@ pub struct SettingsView {
     show_bundle: bool,
     /// How the last support bundle went: where it was saved, or what went wrong.
     pub bundle_note: Option<Result<String, String>>,
+    /// How the last export or import of the user's own data went.
+    pub own_data_note: Option<Result<String, String>>,
     /// Updates as the About tab shows them; the main window keeps it fresh.
     pub about: AboutUpdate,
     /// "Copy version info" was clicked.
@@ -181,6 +187,7 @@ impl SettingsView {
             log_dir: None,
             show_bundle: false,
             bundle_note: None,
+            own_data_note: None,
             about: AboutUpdate::default(),
             version_copied: false,
             show_licenses: false,

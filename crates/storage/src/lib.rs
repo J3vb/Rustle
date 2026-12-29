@@ -17,6 +17,7 @@ mod listing;
 mod migrations;
 mod outbox;
 mod own_contacts;
+mod own_data;
 pub mod paths;
 mod queue_invite;
 mod recent_searches;
@@ -47,6 +48,7 @@ use rustle_domain::{
 use tracing::{debug, info, instrument};
 
 pub use listing::{ListOrder, QuickFilter, SortBy};
+pub use own_data::{Imported, OWN_DATA_MAX, OwnData};
 pub use update_backup::update_backup_path;
 
 pub use calendars::DavEndpoint;
