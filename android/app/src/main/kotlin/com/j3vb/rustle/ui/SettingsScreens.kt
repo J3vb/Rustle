@@ -96,6 +96,8 @@ fun SettingsScreen(
                 Choices("Text size", TextSize.entries, settings.textSize, TextSize::label, model::textSize)
             }
             SettingsPage.Mail -> {
+                Card { Switch("New mail notifications", settings.notifications, model::notifications) }
+                Note("Looks for mail about every 15 minutes, also when Rustle is closed.")
                 Card {
                     Choices("Mark as read", MarkRead.entries, settings.markRead, MarkRead::label, model::markRead)
                 }
@@ -200,7 +202,7 @@ private fun MarkRead.label() = when (this) {
 private fun Groups(accounts: List<Account>, onOpen: (SettingsPage) -> Unit) {
     val names = accounts.joinToString { it.name }.ifEmpty { "Add your mail" }
     Group(Icons.text, Night.blue, SettingsPage.Reading, "Text size", onOpen)
-    Group(Icons.mail, Night.green, SettingsPage.Mail, "Swiping, when a mail counts as read", onOpen)
+    Group(Icons.mail, Night.green, SettingsPage.Mail, "Notifications, swiping, marking as read", onOpen)
     Group(Icons.lock, Night.accent, SettingsPage.Privacy, "Fingerprint lock, web pictures", onOpen)
     Group(Icons.person, Night.purple, SettingsPage.Accounts, names, onOpen)
     Group(Icons.help, Night.muted, SettingsPage.Help, "Version, updates, report a problem", onOpen)

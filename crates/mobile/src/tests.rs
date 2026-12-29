@@ -34,12 +34,16 @@ impl PhoneSecrets for Phone {
 struct Screen {
     /// The sign-in pages the app was asked to show.
     pages: std::sync::Mutex<Vec<String>>,
+    /// The subjects of the mail told as new.
+    told: std::sync::Mutex<Vec<String>>,
 }
 
 impl CoreListener for Screen {
     fn changed(&self) {}
     fn sync(&self, _: SyncStatus) {}
-    fn new_mail(&self, _: Vec<NewMailInfo>) {}
+    fn new_mail(&self, mail: Vec<NewMailInfo>) {
+        self.told.lock().unwrap().extend(mail.into_iter().map(|m| m.subject));
+    }
     fn failed(&self, _: String) {}
     fn open_browser(&self, url: String) -> bool {
         self.pages.lock().unwrap().push(url);
@@ -124,6 +128,27 @@ async fn a_second_start_finds_the_same_mail() {
     let again = open(dir.path(), phone);
     assert_eq!(again.accounts().unwrap().len(), 1);
     assert!(!again.mails(None, Filter::All, 50).unwrap().rows.is_empty());
+}
+
+#[tokio::test]
+async fn a_check_tells_about_new_mail_before_it_returns() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = AppPaths::in_dir(dir.path().to_path_buf());
+    let server = Arc::new(FakeBackend::with_demo_data());
+    let screen = Arc::<Screen>::default();
+    let mailbox = Mailbox::open_with(&paths, Arc::<Phone>::default(), screen.clone(), server.clone()).unwrap();
+    mailbox.check_mail().await.unwrap();
+
+    with_mail(&mailbox).await;
+    mailbox.check_mail().await.unwrap();
+    assert!(screen.told.lock().unwrap().is_empty(), "the first sync announces nothing");
+
+    server.deliver("INBOX", "Just in", "ann@example.org", 1_900_000_000);
+    mailbox.check_mail().await.unwrap();
+    assert_eq!(*screen.told.lock().unwrap(), ["Just in"]);
+
+    mailbox.shutdown();
+    assert!(mailbox.check_mail().await.is_err(), "a closed mailbox says so");
 }
 
 #[tokio::test]

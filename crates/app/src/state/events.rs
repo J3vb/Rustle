@@ -103,6 +103,7 @@ impl MailState {
             Event::ContactsSynced { changed: true, .. } => self.refresh_contact_filter(),
             Event::CalendarSynced { .. }
             | Event::DraftCopyChanged
+            | Event::MailAnnounced { .. }
             | Event::ContactsSynced { changed: false, .. }
             | Event::WebCalendarAdded { .. }
             | Event::WebCalendarsChanged { .. }

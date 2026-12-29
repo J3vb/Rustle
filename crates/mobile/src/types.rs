@@ -167,6 +167,7 @@ pub struct SyncStatus {
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct NewMailInfo {
     pub id: i64,
+    pub account: i64,
     pub from: String,
     pub subject: String,
 }

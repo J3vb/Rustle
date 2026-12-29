@@ -1,14 +1,17 @@
 // The one window of the app. It ties the screens to the phone: fonts, web view, back, links.
 package com.j3vb.rustle
 
+import android.Manifest
 import android.app.Application
 import android.content.ActivityNotFoundException
 import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.WindowManager
@@ -34,6 +37,7 @@ import com.j3vb.rustle.core.CoreException
 import com.j3vb.rustle.core.MailCore
 import com.j3vb.rustle.core.MailFile
 import com.j3vb.rustle.core.PhoneUpdater
+import com.j3vb.rustle.core.SharedCore
 import com.j3vb.rustle.core.phoneCore
 import com.j3vb.rustle.core.updateFile
 import com.j3vb.rustle.mailpage.MailWebView
@@ -47,14 +51,15 @@ import com.j3vb.rustle.ui.RustleScreens
 import java.io.File
 import java.io.IOException
 import java.time.ZoneId
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
@@ -64,18 +69,25 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 
 /** Where the mail comes from. The tests of the window put made-up mail here. */
-internal var makeCore: (Context) -> MailCore = ::phoneCore
+internal var cores = SharedCore(::openPhoneCore)
+
+private fun openPhoneCore(context: Context): MailCore =
+    phoneCore(context, before = { cores.awaitClosed() }, tell = { Notices(context).show(it) })
+
+/** The check for new mail while Rustle is closed. The tests of the window have none. */
+internal var background: (Context, Boolean) -> Unit = ::scheduleMailCheck
 
 /** Where newer versions come from. The tests of the window have none. */
 internal var makeUpdater: (Context) -> Updater = ::PhoneUpdater
 
 /** Keeps the open mail and the list when the phone is turned. */
 class MainModel(app: Application) : AndroidViewModel(app) {
-    private val file = PhoneSettings(app.getSharedPreferences("settings", Context.MODE_PRIVATE))
+    private val file = PhoneSettings.of(app)
 
     private val picked = PickedFiles(app.contentResolver, File(app.cacheDir, "picked"))
 
-    private val core = makeCore(app)
+    private val holder = cores
+    private val core = holder.hold(app)
 
     private val files = MailFiles(core, File(app.cacheDir, "opened"))
     private val fetched = Channel<Intent>(Channel.CONFLATED)
@@ -98,6 +110,11 @@ class MainModel(app: Application) : AndroidViewModel(app) {
         updateFile(app).delete()
         val screens = this.app
         viewModelScope.launch { core.problems.collect(screens::say) }
+        viewModelScope.launch {
+            combine(screens.settings.settings, screens.accounts.filterNotNull()) { settings, accounts ->
+                settings.notifications && accounts.isNotEmpty()
+            }.distinctUntilChanged().collect { background(app, it) }
+        }
     }
 
     /** Back on the screen: look for new mail at once. */
@@ -106,8 +123,7 @@ class MainModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
-        // The model's own scope is gone by now.
-        CoroutineScope(Dispatchers.IO).launch { core.shutdown() }
+        holder.release()
     }
 
     fun open(mail: Long, file: MailFile) = fetch(mail, file) { viewIntent(getApplication<Application>(), it) }
@@ -184,10 +200,14 @@ class MainModel(app: Application) : AndroidViewModel(app) {
     }
 }
 
-private class PhoneSettings(private val preferences: SharedPreferences) : SettingsFile {
+internal class PhoneSettings(private val preferences: SharedPreferences) : SettingsFile {
     override fun read(name: String): String? = preferences.getString(name, null)
 
     override fun write(name: String, value: String) = preferences.edit().putString(name, value).apply()
+
+    companion object {
+        fun of(context: Context) = PhoneSettings(context.getSharedPreferences("settings", Context.MODE_PRIVATE))
+    }
 }
 
 class MainActivity : ComponentActivity() {
@@ -198,6 +218,9 @@ class MainActivity : ComponentActivity() {
         // No kind here, or the phone could change the end of the name.
         ActivityResultContracts.CreateDocument("application/octet-stream"),
     ) { main.save(it) }
+    private val asker = registerForActivityResult(ActivityResultContracts.RequestPermission()) { allowed ->
+        if (!allowed) main.app.say("To see new mail, allow notifications for Rustle in the settings of the phone.")
+    }
 
     @OptIn(ExperimentalCoroutinesApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -209,6 +232,12 @@ class MainActivity : ComponentActivity() {
         phoneLock.hideInOpenApps(main.app.settings.settings.value.lock)
         lifecycleScope.launch {
             main.app.settings.settings.map { it.lock }.distinctUntilChanged().collect(phoneLock::hideInOpenApps)
+        }
+        lifecycleScope.launch {
+            // Asked once there is mail to tell about, and again when the switch is turned on.
+            combine(main.app.settings.settings, main.app.accounts) { settings, accounts ->
+                settings.notifications && !accounts.isNullOrEmpty()
+            }.distinctUntilChanged().collect { if (it) askToNotify() }
         }
         lifecycleScope.launch {
             main.app.adding.flatMapLatest { it?.computer ?: flowOf(null) }
@@ -250,6 +279,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        onScreen = true
+        Notices(this).clear()
         main.lock.returned()
         main.refresh()
         main.app.updates.lookByItself()
@@ -257,6 +288,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
+        onScreen = false
         main.app.writing.value?.keepNow()
         if (!isChangingConfigurations) main.app.triage.commit()
         // Turning the phone is not leaving.
@@ -310,6 +342,12 @@ class MainActivity : ComponentActivity() {
     private fun stayAwake(on: Boolean) {
         val flag = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
         if (on) window.addFlags(flag) else window.clearFlags(flag)
+    }
+
+    private fun askToNotify() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) return
+        asker.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
 
     private fun pick() {

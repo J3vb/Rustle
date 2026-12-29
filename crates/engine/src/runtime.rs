@@ -883,6 +883,7 @@ impl Engine {
         if matches!(self.cfg.store.get_account(account), Err(rustle_storage::StoreError::NotFound(_))) {
             debug!(%account, "account removed during its sync");
             let _ = self.events.send(Event::SyncFinished { account, report: Default::default() }).await;
+            let _ = self.events.send(Event::MailAnnounced { account }).await;
             return;
         }
         let mail_ok = matches!(event, Event::SyncFinished { .. });
@@ -891,6 +892,7 @@ impl Engine {
         if !new_mail.is_empty() {
             let _ = self.events.send(Event::NewMail { account, mail: new_mail }).await;
         }
+        let _ = self.events.send(Event::MailAnnounced { account }).await;
         if mail_ok {
             // The server can be reached: mail that waited for a connection goes out now.
             self.hurry_outbox(account, false);

@@ -138,6 +138,9 @@ interface MailCore {
     val problems: Flow<String>
         get() = emptyFlow()
 
+    /** One look for new mail in every account. Returns when what came in has been told. */
+    suspend fun checkMail() {}
+
     /** Look for new mail now. */
     suspend fun refresh() {}
 
@@ -225,6 +228,9 @@ data class SyncStatus(
     val error: String? = null,
     val needsSignIn: Boolean = false,
 )
+
+/** A mail that just came in. [account] is the name of the account it came to. */
+data class Arrival(val id: Long, val account: String, val from: String, val subject: String)
 
 data class MailList(
     val rows: List<MailRow>,

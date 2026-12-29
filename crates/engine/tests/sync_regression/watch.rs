@@ -40,7 +40,7 @@ fn new_mail_shows_up_by_itself_without_a_sync() {
     s.server.deliver("INBOX", "Already there", "a@example.com", 100);
     let handle = watching_engine(&s);
     handle.send(Command::SyncAccount(s.account.id));
-    let events = events_until(&handle, |e| matches!(e, Event::SyncFinished { .. }));
+    let events = events_until(&handle, |e| matches!(e, Event::MailAnnounced { .. }));
     assert!(new_mail_subjects(&events).is_empty(), "mail from before the first sync is not news: {events:?}");
     wait_until("the inbox is being watched", || s.server.idle_counts().1 == 1);
 
@@ -71,7 +71,7 @@ fn the_watch_keeps_one_connection_through_many_quiet_waits() {
     let s = setup();
     let handle = watching_engine(&s);
     handle.send(Command::SyncAccount(s.account.id));
-    events_until(&handle, |e| matches!(e, Event::SyncFinished { .. }));
+    events_until(&handle, |e| matches!(e, Event::MailAnnounced { .. }));
     wait_until("several waits have passed", || s.server.idle_counts().0 >= 3);
     assert_eq!(s.server.connect_count(), 2, "one login for the sync, one for the watch");
 
@@ -86,7 +86,7 @@ fn the_watch_comes_back_after_its_connection_is_lost() {
     let s = setup();
     let handle = watching_engine(&s);
     handle.send(Command::SyncAccount(s.account.id));
-    events_until(&handle, |e| matches!(e, Event::SyncFinished { .. }));
+    events_until(&handle, |e| matches!(e, Event::MailAnnounced { .. }));
     wait_until("the inbox is being watched", || s.server.idle_counts().1 == 1);
 
     let waits = s.server.idle_counts().0;
@@ -110,7 +110,7 @@ fn a_server_without_idle_is_left_alone_and_the_sync_announces_new_mail() {
     s.server.without_idle(true);
     let handle = watching_engine(&s);
     handle.send(Command::SyncAccount(s.account.id));
-    events_until(&handle, |e| matches!(e, Event::SyncFinished { .. }));
+    events_until(&handle, |e| matches!(e, Event::MailAnnounced { .. }));
     wait_until("the watch has asked the server once", || s.server.connect_count() == 2);
 
     s.server.deliver("INBOX", "Found by the timed sync", "a@example.com", 300);
@@ -118,8 +118,8 @@ fn a_server_without_idle_is_left_alone_and_the_sync_announces_new_mail() {
     assert_eq!(s.server.idle_counts(), (0, 0));
 
     handle.send(Command::SyncAccount(s.account.id));
-    let events = events_until(&handle, |e| matches!(e, Event::NewMail { .. }));
-    assert!(matches!(&events[events.len() - 2], Event::SyncFinished { report, .. } if report.new_messages == 1));
+    let events = events_until(&handle, |e| matches!(e, Event::MailAnnounced { .. }));
+    assert!(matches!(&events[events.len() - 3], Event::SyncFinished { report, .. } if report.new_messages == 1));
     assert_eq!(new_mail_subjects(&events), vec!["Found by the timed sync"]);
     assert_quiet(&handle);
     // 2: the second sync reuses the first one's connection and starts no other watch.
@@ -134,7 +134,7 @@ fn a_refused_login_stops_the_watch_until_a_sync_works_again() {
     let s = setup();
     let handle = watching_engine(&s);
     handle.send(Command::SyncAccount(s.account.id));
-    events_until(&handle, |e| matches!(e, Event::SyncFinished { .. }));
+    events_until(&handle, |e| matches!(e, Event::MailAnnounced { .. }));
     wait_until("the inbox is being watched", || s.server.idle_counts().1 == 1);
 
     s.server.reject_login(true);
@@ -146,7 +146,7 @@ fn a_refused_login_stops_the_watch_until_a_sync_works_again() {
 
     s.server.reject_login(false);
     handle.send(Command::SyncAccount(s.account.id));
-    events_until(&handle, |e| matches!(e, Event::SyncFinished { .. }));
+    events_until(&handle, |e| matches!(e, Event::MailAnnounced { .. }));
     wait_until("the inbox is being watched again", || s.server.idle_counts().1 == 1);
     s.server.deliver("INBOX", "Back in business", "a@example.com", 300);
     let events = events_until(&handle, |e| matches!(e, Event::NewMail { .. }));
@@ -159,7 +159,7 @@ fn removing_an_account_ends_its_watch() {
     let s = setup();
     let handle = watching_engine(&s);
     handle.send(Command::SyncAccount(s.account.id));
-    events_until(&handle, |e| matches!(e, Event::SyncFinished { .. }));
+    events_until(&handle, |e| matches!(e, Event::MailAnnounced { .. }));
     wait_until("the inbox is being watched", || s.server.idle_counts().1 == 1);
 
     handle.send(Command::RemoveAccount(s.account.id));
@@ -216,7 +216,7 @@ fn idle_watches_inbox_again_after_a_rule_refreshes_another_folder() {
     s.server.add_folder("News", None);
     let handle = watching_engine(&s);
     handle.send(Command::SyncAccount(s.account.id));
-    events_until(&handle, |e| matches!(e, Event::SyncFinished { .. }));
+    events_until(&handle, |e| matches!(e, Event::MailAnnounced { .. }));
     let news = s.store.list_folders(s.account.id).unwrap().into_iter().find(|f| f.path == "News").unwrap().id;
     s.store
         .save_rule(&Rule {
@@ -338,7 +338,7 @@ fn manual_sync_requested_during_a_sync_runs_afterwards() {
     handle.send(Command::SyncAccount(s.account.id));
     events_until(&handle, |e| matches!(e, Event::SyncStarted { .. }));
     handle.send(Command::SyncAll);
-    events_until(&handle, |e| matches!(e, Event::SyncFinished { .. }));
+    events_until(&handle, |e| matches!(e, Event::MailAnnounced { .. }));
     events_until(&handle, |e| matches!(e, Event::SyncStarted { .. }));
     handle.shutdown();
 }

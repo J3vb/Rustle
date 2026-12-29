@@ -5,6 +5,7 @@
 mod accounts;
 #[cfg(target_os = "android")]
 mod android;
+mod checking;
 mod events;
 mod mailbox;
 mod organise;

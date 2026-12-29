@@ -135,6 +135,7 @@ dependencies {
     implementation(libs.camera.lifecycle)
     implementation(libs.camera.view)
     implementation(libs.zxing)
+    implementation(libs.work.runtime)
     implementation(variantOf(libs.jna) { artifactType("aar") })
     implementation("org.rustls:rustls-platform-verifier:$rustlsVerifierVersion")
 
