@@ -8,6 +8,7 @@ import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.content.res.Configuration
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.net.Uri
@@ -22,9 +23,12 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -45,6 +49,7 @@ import com.j3vb.rustle.ui.AboutApp
 import com.j3vb.rustle.ui.FileActions
 import com.j3vb.rustle.ui.Fonts
 import com.j3vb.rustle.ui.LockScreen
+import com.j3vb.rustle.ui.Night
 import com.j3vb.rustle.ui.NightTheme
 import com.j3vb.rustle.ui.Now
 import com.j3vb.rustle.ui.RustleScreens
@@ -225,8 +230,9 @@ class MainActivity : ComponentActivity() {
     @OptIn(ExperimentalCoroutinesApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val dark = SystemBarStyle.dark(Color.TRANSPARENT)
-        enableEdgeToEdge(dark, dark)
+        val phoneIsDark = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK ==
+            Configuration.UI_MODE_NIGHT_YES
+        dress(main.app.settings.settings.value.theme.isLight(phoneIsDark))
         val version = packageManager.getPackageInfo(packageName, 0).versionName.orEmpty()
         val about = AboutApp(version, ::confirm, ::openLink, ::install)
         phoneLock.hideInOpenApps(main.app.settings.settings.value.lock)
@@ -248,12 +254,27 @@ class MainActivity : ComponentActivity() {
             repeatOnLifecycle(Lifecycle.State.RESUMED) { main.handOvers.collect(::handOver) }
         }
         setContent {
+            val settings by main.app.settings.settings.collectAsState()
+            val light = settings.theme.isLight(isSystemInDarkTheme())
+            LaunchedEffect(light) { dress(light) }
             NightTheme(FONTS) {
                 val locked by main.lock.locked.collectAsState()
                 val problem by main.lock.problem.collectAsState()
                 if (locked) LockScreen(problem, ::unlock) else Screens(about)
             }
         }
+    }
+
+    /** The colours of the screens, and of what the phone draws around them. */
+    private fun dress(light: Boolean) {
+        Night.light = light
+        val bar = if (light) {
+            SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+        } else {
+            SystemBarStyle.dark(Color.TRANSPARENT)
+        }
+        enableEdgeToEdge(bar, bar)
+        window.decorView.setBackgroundColor(Night.ground.toArgb())
     }
 
     @Composable
@@ -290,6 +311,7 @@ class MainActivity : ComponentActivity() {
         super.onStop()
         onScreen = false
         main.app.writing.value?.keepNow()
+        main.app.editing.value?.keepNow()
         if (!isChangingConfigurations) main.app.triage.commit()
         // Turning the phone is not leaving.
         if (!isChangingConfigurations) main.lock.left()

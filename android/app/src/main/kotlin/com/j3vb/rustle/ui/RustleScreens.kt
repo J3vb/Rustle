@@ -53,6 +53,7 @@ import com.j3vb.rustle.core.OpenMail
 import com.j3vb.rustle.core.SignInProvider
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 @Composable
 fun RustleScreens(
@@ -93,8 +94,14 @@ fun RustleScreens(
     LaunchedEffect(model) {
         // A new notice does not wait for the old one to go.
         model.notices.collectLatest {
-            val length = if (it.action == null) SnackbarDuration.Short else SnackbarDuration.Long
-            val answer = notices.showSnackbar(it.text, it.action, duration = length)
+            val answer = if (it.stays == null) {
+                val length = if (it.action == null) SnackbarDuration.Short else SnackbarDuration.Long
+                notices.showSnackbar(it.text, it.action, duration = length)
+            } else {
+                withTimeoutOrNull(it.stays) {
+                    notices.showSnackbar(it.text, it.action, duration = SnackbarDuration.Indefinite)
+                }
+            }
             if (answer == SnackbarResult.ActionPerformed) it.onAction()
         }
     }
@@ -248,7 +255,7 @@ fun RustleScreens(
                     }
                 }
                 find != null -> {
-                    SearchScreen(find, accounts.orEmpty(), now, model::open, model::endSearch)
+                    SearchScreen(find, accounts.orEmpty(), now, model::open, model::endSearch, settings.preview.lines)
                     back(true, model::endSearch)
                 }
                 else -> {
@@ -277,7 +284,8 @@ fun RustleScreens(
                         scrimColor = Color.Black.copy(alpha = .55f),
                     ) {
                         val title = title(place.folder, accounts.orEmpty(), list?.list)
-                        InboxScreen(title, list, place.filter, sync, now, scroll, inbox, ticks, pulling, swipes) {
+                        val lines = settings.preview.lines
+                        InboxScreen(title, list, place.filter, sync, now, scroll, inbox, ticks, pulling, swipes, lines) {
                             if (update != later) UpdateCard(update, about.version, updates)
                         }
                     }

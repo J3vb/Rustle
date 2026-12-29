@@ -193,7 +193,9 @@ class SampleCore(private val now: Long) : MailCore {
         val id = draft.id ?: (mails.value.maxOf { it.row.id } + 1)
         val folder = draft.account * 10 + FolderRole.Drafts.ordinal
         val who = draft.to.firstOrNull()?.let { it.name ?: it.address } ?: "Nobody yet"
-        val row = MailRow(id, folder, who, draft.subject, now, false, false, draft.files.isNotEmpty())
+        val row = MailRow(
+            id, folder, who, draft.subject, now, false, false, draft.files.isNotEmpty(), preview = oneLine(draft.text),
+        )
         val text = "<p>" + draft.text.replace("&", "&amp;").replace("<", "&lt;").replace("\n", "<br>") + "</p>"
         val mail = OpenMail(row, "", draft.to, draft.cc, page(text), false, emptyList())
         mails.update { all -> listOf(mail) + all.filter { it.row.id != id } }
@@ -205,7 +207,7 @@ class SampleCore(private val now: Long) : MailCore {
 
     override suspend fun deleteDraft(id: Long) = mails.update { all -> all.filter { it.row.id != id } }
 
-    override suspend fun send(draft: Draft): Long {
+    override suspend fun send(draft: Draft, undoSeconds: Int): Long {
         val id = saveDraft(draft)
         move(listOf(id), FolderRole.Sent)
         val taken = draft.files.map { it.copy(path = null) }
@@ -277,6 +279,9 @@ class SampleCore(private val now: Long) : MailCore {
     override suspend fun setColour(account: Long, colour: AccountColour) =
         change(account) { it.copy(colour = colour) }
 
+    override suspend fun setSignature(account: Long, text: String) =
+        change(account) { it.copy(signature = text.trim()) }
+
     /** Here too, the password "wrong" is refused. */
     override suspend fun signIn(account: Long, password: String, servers: Servers?) {
         if (password == "wrong") throw CoreException("The server does not accept this address and password.")
@@ -307,6 +312,8 @@ private val PEOPLE = listOf(
 
 private fun plain(html: String) = html.substringAfter("<body>").substringBefore("</body>")
     .replace(Regex("</p>|<br>"), "\n").replace(Regex("<[^>]*>"), "").replace("&lt;", "<").replace("&amp;", "&").trim()
+
+private fun oneLine(text: String) = text.split(Regex("\\s+")).filter { it.isNotEmpty() }.joinToString(" ")
 
 private const val HOME = 1L
 private const val WORK = 2L
@@ -345,7 +352,10 @@ private class Sample(
     private val folder = account * 10 + role.ordinal
 
     fun at(id: Long, now: Long) = OpenMail(
-        row = MailRow(id, folder, from, subject, now - minutesAgo * 60, unread, flagged, files.isNotEmpty(), tags),
+        row = MailRow(
+            id, folder, from, subject, now - minutesAgo * 60, unread, flagged, files.isNotEmpty(), tags,
+            oneLine(plain(body)),
+        ),
         fromAddress = address,
         to = listOf(Person("Alex", "alex@example.com", isMe = true)),
         cc = emptyList(),

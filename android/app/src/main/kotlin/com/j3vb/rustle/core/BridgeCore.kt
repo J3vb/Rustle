@@ -145,6 +145,7 @@ class BridgeCore(
                 },
                 account.password,
                 account.servers?.toScreen(),
+                account.signature,
             )
         }
     }.catch { if (it !is CoreException) throw it }
@@ -229,7 +230,8 @@ class BridgeCore(
 
     override suspend fun forgetsFile(draft: Draft): Boolean = ask { forgetsFile(draft.toRust()) }
 
-    override suspend fun send(draft: Draft): Long = ask { sendDraft(draft.toRust()) }
+    override suspend fun send(draft: Draft, undoSeconds: Int): Long =
+        ask { sendDraft(draft.toRust(), undoSeconds.toUInt()) }
 
     override suspend fun takeBack(sent: Long): Draft? = ask { takeBack(sent)?.toScreen() }
 
@@ -270,6 +272,11 @@ class BridgeCore(
 
     override suspend fun setColour(account: Long, colour: AccountColour) {
         ask { setAccountColour(account, colour.name) }
+        changed()
+    }
+
+    override suspend fun setSignature(account: Long, text: String) {
+        ask { setAccountSignature(account, text) }
         changed()
     }
 
@@ -326,6 +333,7 @@ private fun RustMailRow.toScreen() = MailRow(
     flagged,
     hasFiles,
     tags.map { Tag.entries[it.ordinal] }.toSet(),
+    preview,
 )
 
 private fun RustPerson.toScreen() = Person(name, address, isMe)

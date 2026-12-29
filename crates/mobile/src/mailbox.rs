@@ -12,6 +12,7 @@ use rustle_engine::{
     Command, Engine, EngineConfig, EngineHandle, Event, FlagChange, ImapBackend, Kept, MailBackend, SyncOptions,
     WatchOptions,
 };
+use rustle_storage::ATTACHMENT_NAMES;
 use rustle_storage::paths::AppPaths;
 use rustle_storage::{ListOrder, QuickFilter, Store, Vault};
 use rustle_telemetry::{Telemetry, TelemetryOptions};
@@ -95,7 +96,10 @@ impl Mailbox {
     pub fn accounts(&self) -> Result<Vec<AccountInfo>, CoreError> {
         let colours = self.colours()?;
         let mut accounts: Vec<AccountInfo> = self.store.list_accounts()?.iter().map(AccountInfo::from).collect();
-        accounts.iter_mut().for_each(|a| a.colour = colours.get(&a.email).cloned());
+        for account in &mut accounts {
+            account.colour = colours.get(&account.email).cloned();
+            account.signature = self.store.signature(AccountId(account.id))?;
+        }
         Ok(accounts)
     }
 
@@ -124,11 +128,10 @@ impl Mailbox {
             None => false,
         };
         let role = |id: FolderId| folders.iter().find(|f| f.id == id).and_then(|f| f.role);
-        Ok(MailList {
-            rows: found.iter().take(limit as usize).map(|m| MailRow::new(m, role(m.folder_id))).collect(),
-            unread: folders.iter().map(|f| f.unread).sum(),
-            has_more: more_here || more_on_server,
-        })
+        let mut rows: Vec<MailRow> =
+            found.iter().take(limit as usize).map(|m| MailRow::new(m, role(m.folder_id))).collect();
+        self.add_previews(&mut rows)?;
+        Ok(MailList { rows, unread: folders.iter().map(|f| f.unread).sum(), has_more: more_here || more_on_server })
     }
 
     pub fn sync_now(&self) -> Result<(), CoreError> {
@@ -165,11 +168,44 @@ impl Mailbox {
     }
 }
 
+/// Enough for two lines on a wide phone.
+const PREVIEW_CHARS: usize = 200;
+
+/// The first words of a mail for the list, without what it quotes and without the names of its files.
+pub(crate) fn preview_of(text: &str) -> String {
+    let own = text.split(ATTACHMENT_NAMES).next().unwrap_or_default();
+    let mut out = String::new();
+    let mut length = 0;
+    for word in own.lines().filter(|l| !l.trim_start().starts_with('>')).flat_map(str::split_whitespace) {
+        if !out.is_empty() {
+            out.push(' ');
+            length += 1;
+        }
+        out.extend(word.chars().take(PREVIEW_CHARS - length.min(PREVIEW_CHARS)));
+        length += word.chars().count();
+        if length >= PREVIEW_CHARS {
+            break;
+        }
+    }
+    out
+}
+
 pub(crate) fn closed() -> CoreError {
     CoreError::new("Rustle is closing.")
 }
 
 impl Mailbox {
+    pub(crate) fn add_previews(&self, rows: &mut [MailRow]) -> Result<(), CoreError> {
+        let ids: Vec<MessageId> = rows.iter().map(|r| MessageId(r.id)).collect();
+        let texts = self.store.body_starts(&ids)?;
+        for row in rows {
+            if let Some(text) = texts.get(&MessageId(row.id)) {
+                row.preview = preview_of(text);
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn open_with(
         paths: &AppPaths,
         secrets: Arc<dyn PhoneSecrets>,
