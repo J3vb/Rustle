@@ -39,9 +39,30 @@ pub struct LogFile {
     pub bytes: u64,
 }
 
+/// The last crash of the phone app, written by the app itself next to its logs.
+pub const CRASH_FILE: &str = "crash.txt";
+
+/// Which app the bundle is from.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    #[default]
+    Desktop,
+    Phone,
+}
+
+impl Kind {
+    fn log_prefix(self) -> &'static str {
+        match self {
+            Self::Desktop => "rustle",
+            Self::Phone => "rustle-android",
+        }
+    }
+}
+
 /// What goes into a bundle. Only text that is safe to scrub: no store, no key.
 #[derive(Debug, Default)]
 pub struct BundleParts {
+    pub kind: Kind,
     pub log_dir: Option<PathBuf>,
     /// Lines for `system.txt`, like ("Rustle", "0.1.0").
     pub about: Vec<(String, String)>,
@@ -62,14 +83,14 @@ pub struct Summary {
 
 /// Today's log and the two preceding days. The daily tracing appender rolls at UTC midnight.
 pub fn recent_logs(dir: &Path) -> Vec<LogFile> {
-    recent_logs_on(dir, chrono::Utc::now().date_naive())
+    recent_logs_on(dir, Kind::Desktop, chrono::Utc::now().date_naive())
 }
 
-fn recent_logs_on(dir: &Path, today: chrono::NaiveDate) -> Vec<LogFile> {
+fn recent_logs_on(dir: &Path, kind: Kind, today: chrono::NaiveDate) -> Vec<LogFile> {
     (0..DAYS)
         .filter_map(|age| {
             let day = today.checked_sub_days(chrono::Days::new(age as u64))?;
-            let name = format!("rustle.{day}.jsonl");
+            let name = format!("{}.{day}.jsonl", kind.log_prefix());
             let path = dir.join(&name);
             // Do not follow symlinks inside the log directory.
             let meta = std::fs::symlink_metadata(&path).ok()?;
@@ -120,7 +141,8 @@ fn write_zip(parts: &BundleParts, file: std::fs::File) -> std::io::Result<Summar
         Ok(())
     };
 
-    let logs = parts.log_dir.as_deref().map(recent_logs).unwrap_or_default();
+    let today = chrono::Utc::now().date_naive();
+    let logs = parts.log_dir.as_deref().map(|dir| recent_logs_on(dir, parts.kind, today)).unwrap_or_default();
     for log in &logs {
         let text = match tail(&log.path, MAX_LOG_BYTES) {
             Ok(text) => text,
@@ -133,8 +155,21 @@ fn write_zip(parts: &BundleParts, file: std::fs::File) -> std::io::Result<Summar
         add(&mut zip, &format!("logs/{}", log.name), &clean)?;
     }
 
+    if let Some(dir) = parts.log_dir.as_deref() {
+        let path = dir.join(CRASH_FILE);
+        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+            match tail(&path, MAX_LOG_BYTES) {
+                Ok(text) => add(&mut zip, CRASH_FILE, &scrub_lines(&mut scrubber, &text))?,
+                Err(e) => tracing::warn!(error = %e, "the crash file could not be read; left out"),
+            }
+        }
+    }
+
     let activity: String = parts.activity.iter().map(activity_line).collect();
-    add(&mut zip, "activity.txt", &scrub_lines(&mut scrubber, &activity))?;
+    // The phone has no Activity panel.
+    if parts.kind == Kind::Desktop {
+        add(&mut zip, "activity.txt", &scrub_lines(&mut scrubber, &activity))?;
+    }
 
     if let Some(settings) = &parts.settings_json {
         add(&mut zip, "settings.json", &scrubber.scrub(settings))?;
@@ -147,7 +182,7 @@ fn write_zip(parts: &BundleParts, file: std::fs::File) -> std::io::Result<Summar
     let system = scrubber.scrub(&system);
     let blanked = scrubber.blanked.clone();
     add(&mut zip, "system.txt", &system)?;
-    add(&mut zip, "README.txt", &readme(&blanked))?;
+    add(&mut zip, "README.txt", &readme(parts.kind, &blanked))?;
 
     let file = zip.finish().map_err(std::io::Error::other)?;
     file.sync_all()?;
@@ -208,24 +243,40 @@ fn activity_line(e: &LogEntry) -> String {
     line
 }
 
-fn readme(blanked: &Blanked) -> String {
+const PHONE_GOES_IN: &[&str] = &[
+    "Rustle's log of the last 3 days (what it did, warnings and errors)",
+    "The last crash of the app, when there was one",
+    "Rustle's version, the Android version and the model of the phone",
+];
+
+const PHONE_LEFT_OUT: &[&str] = &[
+    "Passwords, sign-in tokens and the key of your encrypted mail",
+    "Mail and attachments",
+    "Mail addresses, server names and IP addresses: each becomes [address 1], [server 1], [ip 1]",
+];
+
+fn readme(kind: Kind, blanked: &Blanked) -> String {
+    let (goes_in, left_out) = match kind {
+        Kind::Desktop => (WHAT_GOES_IN, LEFT_OUT),
+        Kind::Phone => (PHONE_GOES_IN, PHONE_LEFT_OUT),
+    };
     let mut text = String::from(
         "Rustle support bundle\n\
          =====================\n\n\
-         Made with Settings > Help > Export support bundle, to send with a bug report.\n\n\
+         Made to send with a bug report.\n\n\
          What is in it:\n",
     );
-    for line in WHAT_GOES_IN {
+    for line in goes_in {
         text.push_str(&format!("- {line}\n"));
     }
     text.push_str("\nWhat is never in it:\n");
-    for line in LEFT_OUT {
+    for line in left_out {
         text.push_str(&format!("- {line}\n"));
     }
     text.push_str(&format!(
         "\nBlanked in this bundle: {} addresses, {} server names, {} IP addresses, {} secrets, \
          {} bits of mail text, {} user names.\n\n\
-         Files: logs/*.jsonl (one JSON line per log event), activity.txt, settings.json, system.txt.\n",
+         Logs are in logs/*.jsonl, one JSON line per event.\n",
         blanked.addresses,
         blanked.servers,
         blanked.ip_addresses,
@@ -292,13 +343,28 @@ mod tests {
     }
 
     #[test]
+    fn a_phone_bundle_holds_its_own_logs_and_its_last_crash() {
+        let dir = tempfile::tempdir().unwrap();
+        let today = chrono::Utc::now().date_naive();
+        std::fs::write(dir.path().join(format!("rustle-android.{today}.jsonl")), "from the phone\n").unwrap();
+        std::fs::write(dir.path().join(CRASH_FILE), "IllegalState for anna@example.org\n").unwrap();
+        let dest = dir.path().join("support.zip");
+        let parts = BundleParts { kind: Kind::Phone, log_dir: Some(dir.path().into()), ..Default::default() };
+        write(&parts, &dest).unwrap();
+        let files = read_zip(&dest);
+        assert!(files.iter().any(|(name, text)| name.starts_with("logs/rustle-android.") && text.contains("phone")));
+        let (_, crash) = files.iter().find(|(name, _)| name == CRASH_FILE).unwrap();
+        assert!(crash.contains("IllegalState") && !crash.contains("anna@example.org"), "{crash}");
+    }
+
+    #[test]
     fn missing_days_are_never_filled_with_old_or_future_logs() {
         let dir = tempfile::tempdir().unwrap();
         let today = chrono::NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
         for date in ["2027-01-02", "2026-12-30", "2026-12-29", "2026-12-10", "bad"] {
             std::fs::write(dir.path().join(format!("rustle.{date}.jsonl")), "line").unwrap();
         }
-        let logs = recent_logs_on(dir.path(), today);
+        let logs = recent_logs_on(dir.path(), Kind::Desktop, today);
         assert_eq!(logs.len(), 1);
         assert_eq!(logs[0].name, "rustle.2026-12-30.jsonl");
     }
@@ -322,6 +388,7 @@ mod tests {
         .unwrap();
         std::fs::write(logs.join("notes.txt"), "not a log").unwrap();
         let parts = BundleParts {
+            kind: Kind::Desktop,
             log_dir: Some(logs),
             about: vec![("Rustle".into(), "0.1.0".into()), ("Computer".into(), "JEROEN-PC".into())],
             settings_json: Some(r#"{"text_size":"large","font":"OpenDyslexic"}"#.into()),
