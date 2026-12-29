@@ -3,7 +3,7 @@
 //! send-as addresses. No passwords and no mail. Importing adds; it never replaces what
 //! is already there, so the same file can be read again.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::params;
 use rustle_domain::{Address, FolderId, Rule, RuleAction, RuleField};
@@ -51,8 +51,8 @@ struct Group {
 struct Member {
     name: String,
     email: String,
-    /// The address follows one of the user's own contacts.
-    follows_contact: bool,
+    /// The own contact this address follows, as its place in `contacts`.
+    contact: Option<usize>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -152,13 +152,19 @@ impl Store {
     #[instrument(skip_all)]
     pub fn export_own_data(&self) -> Result<OwnData> {
         let mut data = OwnData { format: FORMAT.into(), version: VERSION, ..Default::default() };
-        data.contacts =
-            self.own_contacts_all()?.into_iter().map(|(_, name, emails)| Contact { name, emails }).collect();
+        let mut places = HashMap::new();
+        for (id, name, emails) in self.own_contacts_all()? {
+            places.insert(id, data.contacts.len());
+            data.contacts.push(Contact { name, emails });
+        }
         for group in self.groups()? {
             let members = group
                 .members
                 .into_iter()
-                .map(|(name, email)| Member { follows_contact: group.linked.contains_key(&email), name, email })
+                .map(|(name, email)| {
+                    let contact = group.linked.get(&email).and_then(|id| places.get(id)).copied();
+                    Member { name, email, contact }
+                })
                 .collect();
             data.groups.push(Group { name: group.name, members });
         }
@@ -200,8 +206,8 @@ impl Store {
     #[instrument(skip_all)]
     pub fn import_own_data(&self, data: &OwnData, now: i64) -> Result<Imported> {
         let mut done = Imported::default();
-        self.import_contacts(data, now, &mut done)?;
-        self.import_groups(data, &mut done)?;
+        let contacts = self.import_contacts(data, now, &mut done)?;
+        self.import_groups(data, &contacts, &mut done)?;
 
         let mut have: HashSet<(String, Option<String>)> =
             self.all_tasks()?.into_iter().map(|t| (t.title, t.due)).collect();
@@ -240,27 +246,38 @@ impl Store {
         Ok(done)
     }
 
-    fn import_contacts(&self, data: &OwnData, now: i64, done: &mut Imported) -> Result<()> {
+    /// The id on this PC of each contact in the file, in the file's order.
+    fn import_contacts(&self, data: &OwnData, now: i64, done: &mut Imported) -> Result<Vec<Option<i64>>> {
         let key = |name: &str, emails: &[String]| {
             let mut emails: Vec<String> = emails.iter().filter_map(|e| clean_email(e)).collect();
             emails.sort();
             emails.dedup();
             (clean_name(name), emails)
         };
-        let mut have: HashSet<_> = self.own_contacts_all()?.iter().map(|(_, n, e)| key(n, e)).collect();
+        let mut have: HashMap<_, _> =
+            self.own_contacts_all()?.into_iter().map(|(id, n, e)| (key(&n, &e), id)).collect();
+        let mut ids = Vec::new();
         for c in &data.contacts {
             let new = key(&c.name, &c.emails);
-            if (new.0.is_empty() && new.1.is_empty()) || !have.insert(new) {
+            if new.0.is_empty() && new.1.is_empty() {
+                ids.push(None);
                 continue;
             }
-            self.save_own_contact(None, &c.name, &c.emails, now)?;
-            done.added += 1;
+            let id = match have.get(&new) {
+                Some(&id) => id,
+                None => {
+                    let id = self.save_own_contact(None, &c.name, &c.emails, now)?;
+                    have.insert(new, id);
+                    done.added += 1;
+                    id
+                }
+            };
+            ids.push(Some(id));
         }
-        Ok(())
+        Ok(ids)
     }
 
-    fn import_groups(&self, data: &OwnData, done: &mut Imported) -> Result<()> {
-        let contacts = self.own_contacts_all()?;
+    fn import_groups(&self, data: &OwnData, contacts: &[Option<i64>], done: &mut Imported) -> Result<()> {
         for group in &data.groups {
             let name = clean_name(&group.name);
             let existing = self.groups()?.into_iter().find(|g| g.name.to_lowercase() == name.to_lowercase());
@@ -278,8 +295,7 @@ impl Store {
                 if have.contains(&email) {
                     continue;
                 }
-                let contact = contacts.iter().find(|(_, _, emails)| emails.contains(&email)).map(|(id, _, _)| *id);
-                let added = match contact.filter(|_| m.follows_contact) {
+                let added = match m.contact.and_then(|i| contacts.get(i).copied().flatten()) {
                     Some(contact) => self.add_contact_to_group(id, contact, &email)?,
                     None => self.add_to_group(id, &m.name, &email)?,
                 };
@@ -394,6 +410,21 @@ mod tests {
         assert_eq!(new.export_own_data().unwrap().to_json().unwrap(), file, "everything came along");
 
         assert_eq!(new.import_own_data(&data, 3).unwrap().added, 0, "reading it again adds nothing");
+    }
+
+    #[test]
+    fn a_group_follows_the_same_contact_when_two_share_an_address() {
+        let (old, _, _) = pc();
+        old.save_own_contact(None, "Front desk", &["info@example.test".into()], 1).unwrap();
+        let ann = old.save_own_contact(None, "Ann", &["info@example.test".into()], 1).unwrap();
+        let group = old.add_group("Team").unwrap().unwrap();
+        old.add_contact_to_group(group, ann, "info@example.test").unwrap();
+
+        let (new, _, _) = pc();
+        new.import_own_data(&old.export_own_data().unwrap(), 2).unwrap();
+        let group = &new.groups().unwrap()[0];
+        assert_eq!(group.members[0].0, "Ann");
+        assert_eq!(new.own_contact(group.linked["info@example.test"]).unwrap().unwrap().0, "Ann");
     }
 
     #[test]

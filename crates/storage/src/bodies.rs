@@ -10,6 +10,19 @@ use super::{Result, Store};
 /// `ui_state` names of the bodies that are being read for the search index right now.
 const READING: &str = "search.reading.";
 
+// CROSS JOIN keeps `o` outermost, so the copy is found by its Message-ID instead of
+// reading every other mail of the account for every candidate.
+const WITHOUT_BODY: &str = "SELECT m.id, f.account_id, m.size FROM messages m JOIN folders f ON f.id = m.folder_id
+     WHERE m.size <= ?1
+       AND f.role IS NOT 'junk'
+       AND m.id NOT IN (SELECT message_id FROM message_bodies)
+       AND m.id NOT IN (SELECT message_id FROM hidden_messages)
+       AND NOT (f.role IS 'all' AND m.message_id_header IS NOT NULL AND EXISTS (
+           SELECT 1 FROM messages o CROSS JOIN folders g ON g.id = o.folder_id
+           WHERE o.message_id_header = m.message_id_header
+             AND g.account_id = f.account_id AND g.role IS NOT 'all' AND g.role IS NOT 'junk'))
+     ORDER BY m.date DESC, m.id DESC";
+
 impl Store {
     pub fn save_body(&self, id: MessageId, raw: &[u8]) -> Result<()> {
         self.conn().execute(
@@ -39,18 +52,7 @@ impl Store {
     /// or deleted here, and the "All Mail" copy of a mail that is in another folder too.
     pub fn messages_without_body(&self, max_size: u32) -> Result<Vec<(MessageId, AccountId, u32)>> {
         let conn = self.conn();
-        let mut query = conn.prepare(
-            "SELECT m.id, f.account_id, m.size FROM messages m JOIN folders f ON f.id = m.folder_id
-             WHERE m.size <= ?1
-               AND f.role IS NOT 'junk'
-               AND m.id NOT IN (SELECT message_id FROM message_bodies)
-               AND m.id NOT IN (SELECT message_id FROM hidden_messages)
-               AND NOT (f.role IS 'all' AND m.message_id_header IS NOT NULL AND m.message_id_header IN (
-                   SELECT o.message_id_header FROM messages o JOIN folders g ON g.id = o.folder_id
-                   WHERE g.account_id = f.account_id AND g.role IS NOT 'all' AND g.role IS NOT 'junk'
-                     AND o.message_id_header IS NOT NULL))
-             ORDER BY m.date DESC, m.id DESC",
-        )?;
+        let mut query = conn.prepare(WITHOUT_BODY)?;
         let found = query.query_map([max_size], |r| Ok((MessageId(r.get(0)?), AccountId(r.get(1)?), r.get(2)?)))?;
         Ok(found.collect::<rusqlite::Result<_>>()?)
     }
@@ -211,6 +213,15 @@ mod tests {
 
     /// Review 22 Dec 2026 (A1): the search index notes which bodies it is reading, so a body
     /// that stops the program is known at the next start.
+    #[test]
+    fn the_all_mail_copy_is_looked_up_by_its_message_id() {
+        let store = Store::open_in_memory().unwrap();
+        let conn = store.conn();
+        let mut plan = conn.prepare(&format!("EXPLAIN QUERY PLAN {}", super::WITHOUT_BODY)).unwrap();
+        let steps: Vec<String> = plan.query_map([1], |r| r.get(3)).unwrap().map(|r| r.unwrap()).collect();
+        assert!(steps.iter().any(|s| s.contains("o USING INDEX messages_message_id")), "{steps:?}");
+    }
+
     #[test]
     fn bodies_being_read_for_search_are_noted_until_the_reading_is_done() {
         let store = Store::open_in_memory().unwrap();
