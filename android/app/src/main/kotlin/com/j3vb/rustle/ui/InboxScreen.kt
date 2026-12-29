@@ -84,6 +84,7 @@ fun InboxScreen(
     picked: List<MailRow> = emptyList(),
     pulling: Boolean = false,
     swipes: (MailRow) -> Swipes = { Swipes() },
+    previewLines: Int = 1,
     /** Stands above the mail. */
     warnings: @Composable () -> Unit = {},
     /** Stands between the mail and the line about checking. */
@@ -123,7 +124,7 @@ fun InboxScreen(
             val ticked = picked.map { it.id }.toSet()
             MailRows(
                 shown.list.rows, shown.asked.filter.nothing(), now, scroll, actions.open, actions.more,
-                ticked, actions.pick, swipes,
+                ticked, actions.pick, swipes, previewLines,
             )
         }
         if (picked.isEmpty()) WriteButton(Modifier.align(Alignment.BottomEnd), actions.write)
@@ -161,6 +162,7 @@ fun MailRows(
     picked: Set<Long> = emptySet(),
     onPick: ((MailRow) -> Unit)? = null,
     swipes: (MailRow) -> Swipes = { Swipes() },
+    previewLines: Int = 1,
 ) {
     if (rows.isEmpty()) {
         // A list of one, so that it can still be pulled down.
@@ -197,6 +199,7 @@ fun MailRows(
                     onClick = { if (picking && onPick != null) onPick(row) else onOpen(row) },
                     onHold = onPick?.let { pick -> { pick(row) } },
                     swipe = swipe,
+                    previewLines = previewLines,
                 )
             }
         }
@@ -212,6 +215,7 @@ private fun MailLine(
     onClick: () -> Unit,
     onHold: (() -> Unit)?,
     swipe: Swipes,
+    previewLines: Int,
 ) = Row(
     Modifier
         .fillMaxWidth()
@@ -258,13 +262,17 @@ private fun MailLine(
             Mono(shortDate(row.date, now), Modifier.alignByBaseline())
         }
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-            Words(subjectOrNone(row.subject), Modifier.weight(1f), 13.sp, Night.muted, lines = 1)
+            val colour = if (previewLines > 0) Night.text else Night.muted
+            Words(subjectOrNone(row.subject), Modifier.weight(1f), 13.sp, colour, lines = 1)
             for (tag in row.tags.sorted()) {
                 val name = Modifier.semantics { contentDescription = tag.label() }
                 Box(name.size(8.dp).background(tag.tint(), CircleShape))
             }
             if (row.hasFiles) Icon(Icons.files, "Has files", Modifier.size(14.dp), Night.muted)
             if (row.flagged) Icon(Icons.flag, "Flagged", Modifier.size(14.dp), Night.accent)
+        }
+        if (previewLines > 0 && row.preview.isNotEmpty()) {
+            Words(row.preview, size = 13.sp, color = Night.muted, lines = previewLines)
         }
     }
 }

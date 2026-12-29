@@ -25,11 +25,17 @@ class EditAccountTest {
     private class Slow(private val core: MailCore = SampleCore(1_797_000_000)) : MailCore by core {
         val names = mutableListOf<String>()
         val signIns = mutableListOf<Servers?>()
+        val signatures = mutableListOf<String>()
         var wait: CompletableDeferred<Unit>? = null
 
         override suspend fun setName(account: Long, name: String) {
             names += name
             core.setName(account, name)
+        }
+
+        override suspend fun setSignature(account: Long, text: String) {
+            signatures += text
+            core.setSignature(account, text)
         }
 
         override suspend fun signIn(account: Long, password: String, servers: Servers?) {
@@ -78,6 +84,20 @@ class EditAccountTest {
         assertNull(model.editing.value)
         advanceTimeBy(1_000)
         assertEquals(listOf("Alex"), core.names)
+    }
+
+    @Test
+    fun aSignatureIsKeptAfterTypingAndOnTheWayOut() = test { model ->
+        val page = model.edit("Work")
+        page.signature("Greet")
+        advanceTimeBy(100)
+        page.signature("Greetings,\nAlex\n")
+        advanceTimeBy(700)
+        assertEquals(listOf("Greetings,\nAlex"), core.signatures)
+        page.signature("")
+        page.back()
+        assertEquals(listOf("Greetings,\nAlex", ""), core.signatures)
+        assertEquals("", model.account("Work").signature)
     }
 
     @Test

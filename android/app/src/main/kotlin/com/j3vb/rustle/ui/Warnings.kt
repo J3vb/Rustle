@@ -116,7 +116,7 @@ private fun BoxButton(text: String, strong: Boolean, onClick: () -> Unit) {
             Words(
                 text,
                 size = 13.sp,
-                color = if (strong) Color.White else Night.scamText,
+                color = if (strong) Night.pick(0xFFFFFFFF, 0xFF5C1A15) else Night.scamText,
                 weight = if (strong) FontWeight.SemiBold else FontWeight.Normal,
                 lines = 1,
             )
