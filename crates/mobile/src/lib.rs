@@ -14,6 +14,7 @@ mod reading;
 mod secrets;
 mod sign_in;
 mod styled;
+mod support;
 mod types;
 mod update;
 mod writing;
@@ -27,6 +28,7 @@ pub use phone::{ComputerLink, Moved};
 pub use secrets::PhoneSecrets;
 pub use sign_in::SignInProvider;
 pub use styled::StyledPart;
+pub use support::support_bundle;
 pub use types::{
     AccountInfo, FileInfo, Filter, FolderInfo, MailList, MailRow, NewAccount, NewMailInfo, OpenMail, Person, Picture,
     SearchPlace, Server, ServerSecurity, Servers, SyncStatus, Tag,

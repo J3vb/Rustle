@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
@@ -146,6 +147,29 @@ class AppModelTest {
             repeat(5) { model.loadMore() }
             assertEquals(listOf(200, 400, 600), limits)
             assertEquals(450, model.rows.size)
+        }
+    }
+
+    @Test
+    fun atTheEndOfWhatThePhoneHasOlderMailIsFetched() {
+        val asked = mutableListOf<Long?>()
+        val rows = MutableStateFlow(List(150) { MailRow(it.toLong(), 10, "x", "y", 0, false, false, false) })
+        val core = object : MailCore by SampleCore(1_797_000_000) {
+            override fun mails(folder: Long?, filter: MailFilter, limit: Int): Flow<MailList> =
+                rows.map { MailList(it.take(limit), 0, true) }
+
+            override suspend fun loadOlder(folder: Long?) {
+                asked += folder
+                rows.value += List(100) { MailRow(1000L + it, 10, "x", "y", 0, false, false, false) }
+            }
+        }
+        test(core) { model ->
+            model.loadMore()
+            assertEquals(listOf<Long?>(null), asked)
+            assertEquals("what came in fills the list", 200, model.rows.size)
+            model.loadMore()
+            assertEquals("first what the phone has", 1, asked.size)
+            assertEquals(250, model.rows.size)
         }
     }
 
