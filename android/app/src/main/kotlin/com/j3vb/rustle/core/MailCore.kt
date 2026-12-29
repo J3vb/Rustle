@@ -141,6 +141,9 @@ interface MailCore {
     /** One look for new mail in every account. Returns when what came in has been told. */
     suspend fun checkMail() {}
 
+    /** Ask the server for mail older than the phone has of [folder], or of every Inbox. The lists follow. */
+    suspend fun loadOlder(folder: Long?) {}
+
     /** Look for new mail now. */
     suspend fun refresh() {}
 
