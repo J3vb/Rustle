@@ -7,7 +7,7 @@ import android.content.Intent
 import android.net.Uri
 import uniffi.rustle_mobile.Mailbox
 
-fun phoneCore(context: Context, before: () -> Unit, tell: (List<Arrival>) -> Unit): MailCore {
+fun phoneCore(context: Context, before: () -> Unit = {}, tell: (List<Arrival>) -> Unit = {}): MailCore {
     val app = context.applicationContext
     return BridgeCore(
         { listener ->
