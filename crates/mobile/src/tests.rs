@@ -637,7 +637,7 @@ async fn a_scam_mail_says_why_and_its_lying_link_is_held_back() {
     let paths = AppPaths::in_dir(dir.path().to_path_buf());
     let server = Arc::new(FakeBackend::with_demo_data());
     let mailbox =
-        Mailbox::open_with(&paths, Arc::<Phone>::default(), Arc::<Screen>::default(), server.clone()).unwrap();
+        Mailbox::open_with(&paths, Arc::<Phone>::default(), Arc::<Screen>::default(), server.clone(), 500).unwrap();
     with_mail(&mailbox).await;
     let raw = concat!(
         "From: Parcel <delivery@parcel-help.example>\r\n",
@@ -707,7 +707,7 @@ async fn signing_in_again_that_is_refused_keeps_the_account_and_its_mail() {
     let screen = Arc::<Screen>::default();
     let paths = AppPaths::in_dir(dir.path().to_path_buf());
     let server = Arc::new(FakeBackend::with_demo_data());
-    let mailbox = Mailbox::open_with(&paths, Arc::<Phone>::default(), screen.clone(), server).unwrap();
+    let mailbox = Mailbox::open_with(&paths, Arc::<Phone>::default(), screen.clone(), server, 500).unwrap();
     mailbox.save_sign_in_ids(SignInProvider::Google, "made-up-id".into(), None).unwrap();
     let mut config = rustle_accounts::preset(rustle_domain::Provider::Gmail, "me@gmail.com", "Me");
     config.auth = rustle_domain::AuthKind::OAuth2;
