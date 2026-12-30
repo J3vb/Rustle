@@ -15,7 +15,7 @@
 
 The tag must point at a commit that is on `main`: the workflow stops for any other commit, before it builds or signs anything.
 
-The **Release** workflow builds `rustle.exe` on Windows, runs the tests, signs it, and publishes a GitHub Release with `rustle.exe`, `rustle.exe.minisig` (the signature) and `rustle.exe.sha256` (for copies from before signing). It also publishes `Rustle-LICENSE.txt`, `AtkinsonHyperlegible-LICENSE.txt` and `OpenDyslexic-LICENSE.txt` as separate downloads. The Windows test archive includes these three files alongside the executables. It stops if the tag doesn't match `Cargo.toml`. The phone app joins the release as described under "The Android key". No Gmail or Outlook sign-in ids go in: every user brings their own ([oauth-setup.md](oauth-setup.md)).
+The **Release** workflow also builds the Linux download `rustle-linux-x86_64.tar.gz` (with its `.sha256`; not signed). It builds `rustle.exe` on Windows, runs the tests, signs it, and publishes a GitHub Release with `rustle.exe`, `rustle.exe.minisig` (the signature) and `rustle.exe.sha256` (for copies from before signing). It also publishes `Rustle-LICENSE.txt`, `AtkinsonHyperlegible-LICENSE.txt` and `OpenDyslexic-LICENSE.txt` as separate downloads. The Windows test archive includes these three files alongside the executables. It stops if the tag doesn't match `Cargo.toml`. The phone app joins the release as described under "The Android key". No Gmail or Outlook sign-in ids go in: every user brings their own ([oauth-setup.md](oauth-setup.md)).
 
 The standalone executable includes Rustle’s MIT license and both bundled fonts’ SIL Open Font License texts, including their copyright notices. Check **Settings → About → Show licenses** offline in the release build.
 

@@ -30,5 +30,8 @@ windows = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+tracing.workspace = true
+
 [dev-dependencies]
 tracing.workspace = true

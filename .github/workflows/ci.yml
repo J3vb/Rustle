@@ -48,9 +48,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libfontconfig-dev libfreetype-dev libwayland-dev libx11-xcb-dev \
-            libxkbcommon-dev libxkbcommon-x11-dev libvulkan1
+            libxkbcommon-dev libxkbcommon-x11-dev libvulkan1 \
+            mesa-vulkan-drivers xvfb x11-utils
       - run: cargo clippy --locked --workspace --all-targets
       - run: cargo test --locked -p rustle-app -p rustle-webpane --no-fail-fast
+      - run: cargo build --locked -p rustle-app
+      - name: The app opens a window
+        timeout-minutes: 3
+        run: ./scripts/linux-desktop-smoke.sh target/debug/rustle
 
   test-linux:
     name: Tests (Linux, with real mail server)
