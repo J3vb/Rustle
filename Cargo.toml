@@ -45,7 +45,8 @@ clap = { version = "4.6", features = ["derive", "env"] }
 directories = "6"
 futures = "0.3"
 gpui = "0.3"
-gpui_platform = "0.3"
+# Without these two the Linux build has no window at all: it runs headless.
+gpui_platform = { version = "0.3", features = ["wayland", "x11"] }
 qrcodegen = "1.8"
 if-addrs = "0.16"
 html2text = { version = "0.17", features = ["css"] }

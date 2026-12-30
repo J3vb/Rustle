@@ -4,6 +4,10 @@
 //! event. A second copy finds the mutex taken, sets the event ("show yourself") and
 //! stops. Nothing but that one signal goes from one copy to the other: no data, no
 //! network port. The `Local\` names only reach programs of the same sign-in session.
+//! Linux does the same with a lock file and a socket (`single/unix.rs`).
+
+#[cfg(target_os = "linux")]
+mod unix;
 
 /// What [`claim`] found.
 pub enum Claim {
@@ -33,7 +37,11 @@ pub fn claim_named(name: &str, wake: bool) -> Claim {
     {
         windows_impl::claim(name, wake)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        unix::claim(name, wake)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (name, wake);
         // Elsewhere there is no guard; the channel just never gets a message.
@@ -47,6 +55,8 @@ pub fn claim_named(name: &str, wake: bool) -> Claim {
 pub fn release() {
     #[cfg(windows)]
     windows_impl::release();
+    #[cfg(target_os = "linux")]
+    unix::release();
 }
 
 #[cfg(windows)]
@@ -308,11 +318,10 @@ fn claim_unguarded() -> Claim {
     Claim::First { asks }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 
-    #[cfg(windows)]
     #[test]
     fn a_second_start_wakes_the_first_and_stops() {
         let name = format!("RustleTest.{}", std::process::id());
@@ -330,12 +339,5 @@ mod tests {
         release();
         assert!(matches!(claim_named(&name, false), Claim::First { .. }), "release frees the mutex and waiter");
         release();
-    }
-
-    #[cfg(not(windows))]
-    #[test]
-    fn elsewhere_every_start_is_the_first() {
-        assert!(matches!(claim(true), Claim::First { .. }));
-        assert!(matches!(claim(true), Claim::First { .. }));
     }
 }

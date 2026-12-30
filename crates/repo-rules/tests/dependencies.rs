@@ -111,3 +111,12 @@ fn every_crate_uses_workspace_lints() {
         .collect();
     assert!(missing.is_empty(), "add `[lints]\\nworkspace = true` to:\n{}", missing.join("\n"));
 }
+
+/// Without these features GPUI builds on Linux but runs headless: no window at all.
+#[test]
+fn the_linux_app_can_open_a_window() {
+    let manifest: Table = fs::read_to_string(root().join("Cargo.toml")).unwrap().parse().unwrap();
+    let features = manifest["workspace"]["dependencies"]["gpui_platform"].get("features").and_then(Value::as_array);
+    let has = |name: &str| features.is_some_and(|f| f.iter().any(|v| v.as_str() == Some(name)));
+    assert!(has("x11") && has("wayland"), "gpui_platform needs the x11 and wayland features");
+}

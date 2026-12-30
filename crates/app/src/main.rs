@@ -340,6 +340,8 @@ fn placed_window_options(title: &str, w: f32, h: f32, place: Option<WindowPlace>
         window_bounds: Some(bounds),
         display_id,
         focus: !start_hidden(),
+        // Linux matches the window to rustle.desktop (and so to its icon) by this.
+        app_id: Some("rustle".into()),
         titlebar: Some(TitlebarOptions { title: Some(title.to_string().into()), ..Default::default() }),
         ..Default::default()
     }

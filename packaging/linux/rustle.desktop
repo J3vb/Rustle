@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Rustle
+Comment=Email, calendar and contacts
+Exec=rustle %u
+Icon=rustle
+Terminal=false
+Categories=Network;Email;
+MimeType=x-scheme-handler/mailto;message/rfc822;
+StartupWMClass=rustle
