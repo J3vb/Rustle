@@ -108,3 +108,41 @@ fn engine_indexes_old_bodies_on_start() {
     handle.shutdown();
     assert!(found, "old body was never indexed");
 }
+
+/// Mail text was only downloaded when a mail was opened: it could not be read offline,
+/// and search did not know its words.
+#[test]
+fn mail_is_downloaded_after_a_sync_and_found_by_its_text() {
+    let s = setup();
+    let mail = |word: &str| format!("Subject: x\r\n\r\nremember the {word}\r\n").into_bytes();
+    s.server.deliver_with_raw("INBOX", "Small", "x@y.be", 1, mail("zebra"));
+    let big = s.server.deliver_with_raw("INBOX", "Big", "x@y.be", 2, mail("walrus"));
+    s.server.set_size("INBOX", big, 100_000);
+    s.server.add_folder("Junk", Some(FolderRole::Junk));
+    s.server.deliver_with_raw("Junk", "Spam", "x@y.be", 1, mail("heron"));
+    let handle = Engine::start(EngineConfig {
+        store: s.store.clone(),
+        backend: Arc::new(s.server.clone()),
+        credentials: s.creds.clone(),
+        secrets: Arc::new(MemorySecrets::default()),
+        authorizer: Arc::new(rustle_accounts::FakeAuthorizer { refuse: false }),
+        sync_interval: None,
+        sync_options: SyncOptions { fetch_ahead: Some(2000), ..Default::default() },
+        updates: None,
+        outbox: Default::default(),
+        watch: None,
+    });
+    handle.send(Command::SyncAll);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        match handle.events.try_recv() {
+            Ok(Event::FetchedAhead) => break,
+            _ => std::thread::sleep(std::time::Duration::from_millis(10)),
+        }
+        assert!(std::time::Instant::now() < deadline, "nothing was fetched ahead");
+    }
+    assert_eq!(s.store.search("zebra", 10).unwrap().len(), 1);
+    assert!(s.store.search("walrus", 10).unwrap().is_empty(), "too big: waits until opened");
+    assert!(s.store.search("heron", 10).unwrap().is_empty(), "junk waits until opened");
+    handle.shutdown();
+}

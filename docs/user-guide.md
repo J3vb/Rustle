@@ -339,6 +339,10 @@ Not now, later. Select a mail (or several) and press **Snooze** or B, then pick 
 
 The first sync brings in the newest 2000 messages of each folder. The list shows 500 at a time and loads more as you scroll. At the very end, the last row says how many older messages are still on the server; click it to load the next 2000.
 
+## Reading without a connection
+
+After each sync Rustle downloads the mail itself, newest first, so you can read and search it without internet. Mail over 2 MB (mostly mail with big files) and mail in Junk is downloaded when you open it. It takes at most about 1 GB per account per day, so a mail provider does not block you; the rest follows later.
+
 ## New mail
 
 Rustle keeps a connection open on each Inbox, so new mail shows up within seconds (on servers that support IMAP IDLE; most do). Windows shows a notification with the sender and subject; click it to open the mail. With an unlock password set it only says to open Rustle, with no sender, subject or **Delete** button; change that in Settings → **Notification details**. The window title shows how many unread messages your inboxes hold, like `(3) Rustle`. All folders are still checked every 5 minutes, and F5 checks right away.
@@ -360,6 +364,12 @@ When something goes wrong (a server says no, a sign-in ran out, a file would not
 **The activity log** (the **Activity** button or Ctrl+`) shows what Rustle is doing, newest first. **Errors**, **Warnings**, **Info** and **All** pick how much you see: each choice also shows everything worse. Type in the box beside them to keep only the lines with those words; Esc empties it. **Copy** puts every line that matches on the clipboard, oldest first, with the same names blanked as in the support bundle below.
 
 To report a bug, open **Settings > Help** and click **Export support bundle…**. Rustle asks where to save one zip file (Downloads by default) and then shows it in its folder. It holds the log of the last 3 days, the newest Activity lines, Rustle's version, the Windows version and your Settings choices. Passwords, sign-in tokens, the key of your encrypted mail, and mail, contacts and events never go in. Mail addresses, server names, IP addresses and your Windows user name are blanked (`[address 1]`, `[server 1]`), but big providers like Gmail and Outlook keep their name. **What goes in** shows the list first, and a `README.txt` in the zip says the same.
+
+## Back up your own data
+
+**Settings > Accounts and folders > Back up your own data**. **Export…** writes your own contacts and groups, tasks, mail rules, templates, saved searches, signatures and send-as addresses to one file. Passwords and mail are not in it. The file is not encrypted, so keep it somewhere safe.
+
+On the new PC: add your accounts first, wait for the first sync, then **Import…**. It only adds what is missing, so you can read the same file again. Rules and signatures belong to the account with the same address.
 
 ## Settings
 
@@ -393,5 +403,7 @@ With an unlock password, Rustle also locks itself when you are away: after 15 mi
 What it does not stop: a program spying on you while Rustle is open and unlocked. More in [SECURITY.md](../SECURITY.md).
 
 ## Updates
+
+When a new version changes how your mail is stored, Rustle first makes a copy of the encrypted file: `rustle.db.before-update`, next to `rustle.db` (`rustle-cli paths` shows where). One copy is kept, and it is deleted when you remove an account. To go back to the older version: close Rustle, rename `rustle.db` to something else, delete `rustle.db-wal` and `rustle.db-shm` if they are there, rename the copy to `rustle.db`, and start the older `rustle.exe` from its release page. What you did since the update is not in the copy.
 
 Release builds check GitHub Releases once a day. When a newer version is out, the status bar offers it; it downloads only when you click, must be signed with Rustle's release key, and installs on restart. How to publish a version: [releasing.md](releasing.md).

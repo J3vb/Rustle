@@ -2,6 +2,8 @@
 
 use super::*;
 
+mod own_data;
+
 impl MailView {
     /// Use the settings stored in this file, and save later changes there.
     pub fn use_settings(&mut self, file: SettingsFile, cx: &mut Context<Self>) {
@@ -67,6 +69,8 @@ impl MailView {
             SettingsEvent::StandardFolderOrder => this.reset_folder_order(cx),
             SettingsEvent::StandardAccountOrder => this.reset_account_order(cx),
             SettingsEvent::ExportSupportBundle => this.export_support_bundle(cx),
+            SettingsEvent::ExportOwnData => this.export_own_data(cx),
+            SettingsEvent::ImportOwnData => this.import_own_data(cx),
             SettingsEvent::CheckUpdate => {
                 let cmds = this.state.check_update();
                 this.send_all(cmds);

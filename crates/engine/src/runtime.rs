@@ -15,6 +15,7 @@ use tracing::{debug, error, info, warn};
 
 mod account_setup;
 mod after;
+mod ahead;
 
 use crate::actions::SessionPool;
 use crate::backend::MailBackend;
@@ -109,6 +110,8 @@ pub struct Engine {
     pub(crate) pool: Arc<SessionPool>,
     /// Wakes the outbox worker, see [`crate::outbox`].
     pub(crate) outbox_wake: tokio::sync::Notify,
+    /// Wakes the worker of [`ahead`]: there may be new mail to download.
+    pub(crate) ahead_wake: Arc<tokio::sync::Notify>,
     /// Held while a message is being sent, so closing the program can wait for it.
     pub(crate) outbox_busy: tokio::sync::Mutex<()>,
     /// Read-held while a move or delete is at the mail server, so closing the program can
@@ -183,6 +186,7 @@ impl Engine {
                     events: ev_tx,
                     pool,
                     outbox_wake: tokio::sync::Notify::new(),
+                    ahead_wake: Default::default(),
                     outbox_busy: tokio::sync::Mutex::new(()),
                     relocating: Arc::new(tokio::sync::RwLock::new(())),
                     stopping: std::sync::atomic::AtomicBool::new(false),
@@ -227,6 +231,7 @@ impl Engine {
             warn!(error = %e, "could not recover moves interrupted by shutdown");
         }
         let indexing = self.start_indexing();
+        self.start_fetching_ahead();
         // Keep release answers in order. A slow daily check must not reinstate
         // an offer that a later check or download found had been withdrawn.
         let update_work = Arc::new(tokio::sync::Mutex::new(()));
@@ -570,7 +575,10 @@ impl Engine {
                             Err(e) => Err(e.into()),
                         };
                         let ev = match result {
-                            Ok(r) => Event::OlderLoaded { folder, loaded: r.loaded, remaining: r.remaining },
+                            Ok(r) => {
+                                me.ahead_wake.notify_one();
+                                Event::OlderLoaded { folder, loaded: r.loaded, remaining: r.remaining }
+                            }
                             Err(e) => {
                                 warn!(%folder, error = %e, "loading older mail failed");
                                 Event::OlderFailed { folder, error: e.to_string() }
@@ -777,6 +785,7 @@ impl Engine {
             options,
             events: self.events.clone(),
             rules: self.pool.clone(),
+            ahead: self.ahead_wake.clone(),
         };
         watchers.insert(account, tokio::spawn(watcher.run(account)));
     }
@@ -894,6 +903,7 @@ impl Engine {
         }
         let _ = self.events.send(Event::MailAnnounced { account }).await;
         if mail_ok {
+            self.ahead_wake.notify_one();
             // The server can be reached: mail that waited for a connection goes out now.
             self.hurry_outbox(account, false);
             self.retry_server_drafts(account);

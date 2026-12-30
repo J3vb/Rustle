@@ -1,9 +1,10 @@
 //! The Accounts and folders tab of Settings: the order of the folder list, and "Set up your phone".
 
-use gpui::Context;
 use gpui::prelude::*;
+use gpui::{Context, div};
 
 use super::{Entry, SettingsEvent, SettingsView, chip, entry};
+use crate::theme::Theme;
 
 impl SettingsView {
     fn standard_folder_order(&mut self, cx: &mut Context<Self>) {
@@ -35,7 +36,29 @@ impl SettingsView {
         } else {
             chip("folder-order-is-standard".into(), "Standard order", true)
         };
+        let mut own_data = vec![
+            chip("own-data-export".into(), "Export…", false)
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::ExportOwnData))),
+            chip("own-data-import".into(), "Import…", false)
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::ImportOwnData))),
+        ];
+        if let Some(note) = &self.own_data_note {
+            let (text, colour) = match note {
+                Ok(text) => (text.clone(), Theme::muted()),
+                Err(text) => (text.clone(), Theme::error()),
+            };
+            own_data.push(
+                div().id("own-data-note").debug_selector(|| "own-data-note".into()).text_color(colour).child(text),
+            );
+        }
         vec![
+            entry(
+                group,
+                "Back up your own data",
+                "Your own contacts and groups, tasks, mail rules, templates, saved searches, signatures and \
+                 send-as addresses, in one file. No passwords and no mail. The file is not encrypted.",
+                own_data,
+            ),
             entry(
                 group,
                 "Account order",
