@@ -70,6 +70,14 @@ If the server refuses DELETE after the move, Rustle tries to return only the UID
 
 Mail older than the first window stays on the server. Each sync stores how many such messages a folder has (`folders.older_on_server`); the `LoadOlder` command fetches the next batch, newest first, and later syncs keep everything that was loaded.
 
+## Replying with the original's look
+
+The write window holds plain text. When the quote at the end is untouched, the draft carries `OutgoingDraft::quoted`, and the engine builds the HTML when it queues the message (`protocol/src/quoting.rs`): the user's own HTML, then the original cleaned like the page Rustle shows, its `cid:` pictures sent along and tracking pixels dropped. Drafts keep only the original's id; its body is held like a forward's (`forward_sources`). The phone app does not do this yet.
+
+## Links and mail files from Windows
+
+`winshell/src/mail_app.rs` lists Rustle under the user's own registry keys as a handler for `mailto:` and `.eml`. A start with such an argument leaves it in the `open` folder of the data directory before asking for the single copy; the copy that runs reads it when its window is unlocked (`app/src/open_request.rs`).
+
 ## Moving accounts to a phone
 
 Settings › Accounts and folders › Set up your phone opens a small window with a QR code. The phone scans it, both show the same 6 digits, and after Confirm on the computer the picked accounts go over the home network. What moves: servers, name, send-as addresses, signature and colour of each picked account, its password or sign-in (unless left out), and the user's own Gmail or Outlook ids when a picked account needs them. Mail, folders and rules do not move.

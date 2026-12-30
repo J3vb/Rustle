@@ -7,6 +7,7 @@ pub mod autostart;
 pub mod badge;
 #[cfg(windows)]
 mod com;
+pub mod mail_app;
 pub mod single;
 pub mod speech;
 pub mod spell;

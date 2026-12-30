@@ -25,6 +25,11 @@ pub fn set_main_window(view: &Entity<MailView>, cx: &mut gpui::App) {
     cx.set_global(MainWindow(view.downgrade()));
 }
 
+/// The mail window, while there is one.
+pub fn main_view(cx: &gpui::App) -> Option<Entity<MailView>> {
+    cx.try_global::<MainWindow>().and_then(|main| main.0.upgrade())
+}
+
 /// Ctrl+Q, in whatever window: the main window stops the app, so that every web view is
 /// let go before its window.
 pub fn quit_from_anywhere(cx: &mut gpui::App) {

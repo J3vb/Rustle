@@ -80,6 +80,11 @@ const MAX_ALIASES_PER_CID: usize = 4;
 const MAX_PREVIEWS: usize = 24;
 const MAX_PREVIEW_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 
+/// The HTML parts of a mail as they arrived (kept within the reading limits), if it has any.
+pub(crate) fn html_parts(raw: &[u8]) -> Option<Vec<String>> {
+    guarded(raw, || MessageParser::default().parse(raw).and_then(|msg| body::read(&msg).1), |_| None)
+}
+
 /// Everything the reading pane needs from a message, with one pass over it.
 /// Attached pictures over `preview_limit` bytes are left out.
 pub fn open_mail(raw: &[u8], preview_limit: usize) -> OpenedMail {

@@ -13,7 +13,7 @@ use markup5ever_rcdom::{Handle, Node, NodeData};
 
 use super::is_safe_raster_data_image;
 
-mod reader;
+pub(super) mod reader;
 
 use reader::{Piece, Reader};
 

@@ -504,3 +504,55 @@ fn app2_send_comes_first_and_stays_in_a_narrow_window(cx: &mut TestAppContext) {
     click(cx, "compose-send");
     assert!(matches!(&rec.take()[..], [Command::Send { .. }]));
 }
+
+/// Reply keeps the original's formatting only while its quote is left as it was.
+#[gpui::test]
+fn a_reply_asks_to_keep_the_originals_formatting_until_the_quote_is_edited(cx: &mut TestAppContext) {
+    let store = store_with_mail();
+    let inbox = store.list_folders(store.list_accounts().unwrap()[0].id).unwrap()[0].id;
+    for m in store.list_messages(inbox, 50, 0).unwrap() {
+        store.save_body(m.id, b"Subject: x\r\nContent-Type: text/html\r\n\r\n<p><b>Bold</b></p>\r\n").unwrap();
+    }
+    let (view, rec, cx) = open_with(cx, store);
+    cx.simulate_keystrokes("down ctrl-r");
+    cx.run_until_parked();
+    cx.simulate_input("Fine by me");
+    cx.simulate_keystrokes("ctrl-enter");
+    let account = view.read_with(cx, |v, _| v.state.accounts[0].account.id);
+    match &rec.take()[..] {
+        [.., Command::Send { draft, .. }] => {
+            let quoted = draft.quoted.as_ref().expect("the quote is untouched");
+            assert!(quoted.reply && quoted.heading.ends_with("wrote:"), "{quoted:?}");
+            assert!(quoted.own_html.contains("Fine by me") && !quoted.own_html.contains("Bold"));
+        }
+        other => panic!("{other:?}"),
+    }
+    rec.events.try_send(Event::SendFailed { account, error: "no".into(), kept: rustle_engine::Kept::No }).unwrap();
+    cx.run_until_parked();
+    let compose = compose_of(&view, cx).unwrap();
+    compose.update(cx, |c, cx| {
+        let body = c.fields(cx).3;
+        c.set_body_for_test(&body.replace("> Bold", "> Changed"), cx);
+    });
+    cx.simulate_keystrokes("ctrl-enter");
+    match &rec.take()[..] {
+        [.., Command::Send { draft, .. }] => assert_eq!(draft.quoted, None, "an edited quote goes as it reads"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A mail link from Windows becomes a new message; a second one does not overwrite it.
+#[gpui::test]
+fn a_mail_link_from_windows_opens_a_new_message(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (view, _rec, cx) = open_with(cx, store_with_mail());
+    for subject in ["Hi", "Other"] {
+        let link = format!("mailto:bart@example.net?subject={subject}&body=Hello");
+        crate::open_request::leave(dir.path(), &crate::open_request::OpenRequest::Link(link)).unwrap();
+        view.update(cx, |v, cx| v.open_waiting(dir.path(), cx));
+        cx.run_until_parked();
+    }
+    let fields = compose_of(&view, cx).unwrap().read_with(cx, |c, cx| c.fields(cx));
+    assert_eq!((fields.0.as_str(), fields.2.as_str()), ("bart@example.net", "Hi"));
+    assert!(fields.3.starts_with("Hello"));
+}

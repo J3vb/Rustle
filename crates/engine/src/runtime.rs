@@ -404,6 +404,7 @@ impl Engine {
                                     let ms = i64::try_from(submitted.elapsed().as_millis()).unwrap_or(i64::MAX);
                                     *until = until.saturating_add(ms);
                                 }
+                                me.pool.add_original(&mut draft, &attachments);
                                 me.cfg
                                     .store
                                     .outbox_add_with_attachments(account, &draft, source.as_deref(), &attachments)

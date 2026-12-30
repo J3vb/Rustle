@@ -2,6 +2,8 @@
 
 mod rules;
 pub use rules::{Rule, RuleAction, RuleField, RuleId, actions_for};
+mod quoted;
+pub use quoted::{InlinePicture, QuotedOriginal};
 mod folder_label;
 mod image;
 mod scam;
@@ -96,6 +98,9 @@ pub struct DraftContent {
     pub references: Vec<String>,
     pub replying_to: Option<MessageId>,
     pub attachments_from: Option<MessageId>,
+    /// The mail whose quote the body started with, for keeping its formatting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quoted: Option<MessageId>,
     /// With no source these are unavailable legacy attachments awaiting review.
     pub attachment_names: Vec<String>,
     /// Immutable copies from an earlier send, retained across local saves.
@@ -872,6 +877,13 @@ pub struct OutgoingDraft {
     /// Only needed to admit a server draft job. Never part of saved mail or retries.
     #[serde(skip)]
     pub upload_revision: Option<String>,
+    /// The mail answered or forwarded, when its quote was left as it was: the engine
+    /// puts the mail's own formatting under the new text when it queues the message.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quoted: Option<QuotedOriginal>,
+    /// Pictures the HTML shows from inside the message.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pictures: Vec<InlinePicture>,
 }
 
 impl OutgoingDraft {

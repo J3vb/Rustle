@@ -108,6 +108,14 @@ Type a search you use often (for example `from:bank has:attachment`), then click
 
 Above an open mail sits one row of buttons, each with an icon, in groups: **Save to file**, answer (**Reply**, **Reply all**, **Forward**), mark (**Mark read**, **Flag**, **Copy text**) and file (**Archive**, **Spam**, **Move to…**, **Delete**). The row always stays on one line. When the reading pane gets narrow the words go and the icons stay, first in the mark group, then in the file group, then in the answer group. In a very narrow pane only Save to file, Reply, Reply all, Forward and Delete stay, and **⋯** (More) opens a menu with all the rest. Hold the mouse over a button to see its name and its key. The flag is orange on a flagged mail. With several mails selected the row has the buttons that work on all of them.
 
+## Replying and forwarding
+
+In the write window the old mail shows as plain text. What is sent keeps its own look: bold, colours, tables and pictures, under what you wrote. Leave the quoted part as it is for that. If you change anything in it (cut lines, answer between them), the mail goes out as plain text, exactly as you see it. The copy in your server's Drafts folder is plain text too.
+
+## Rustle as your mail program
+
+On Windows, Rustle adds itself to the list of mail programs when it starts. To pick it: Windows **Settings > Apps > Default apps > Rustle**, then choose Rustle for **MAILTO** and **.eml**. After that, clicking an email address on a website starts a new message in Rustle, and double-clicking an .eml file opens it. If Rustle is locked, this happens once you unlock it.
+
 ## Mail rules
 
 Rules sort new mail in the Inbox by themselves. Right-click a mail and pick **Make a rule…** (the sender is filled in), or right-click an account and pick **Mail rules…**. A rule says: if the sender, the receiver or the subject has some text, then mark it read, flag it, move it to Trash or move it to a folder. Upper and lower case do not matter. Rules run top to bottom after each sync; a rule that moves a mail is the last one for that mail. When a move cannot be done right now (the connection broke off, or the server said no), the mail stays in the Inbox and no later rule touches it. Rustle tries the rule again at its next looks at the Inbox, three times in all. If it still does not work, you get the normal new-mail notice for that mail, and a **Rule did not run** card says which folder the rule could not move it to. The same card shows when a rule's folder cannot take mail at all, or when a rule cannot mark or flag a mail. It comes once per problem each time Rustle runs, and the line stays in the problem list (⚠ in the status bar). Mail a rule moves away or marks read gives no new-mail notice. **Run on Inbox now** runs the rules on what is already in the Inbox. **Turn off** keeps a rule without using it. A rule that moves to a folder goes away when that folder is deleted.

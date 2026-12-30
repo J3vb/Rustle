@@ -70,6 +70,25 @@ impl SessionPool {
         self.prepare_outgoing(account, draft).await.map(|_| ())
     }
 
+    /// Put the original's formatting under a reply or forward, while the original is
+    /// still here. Without it the message goes out as written.
+    pub(crate) fn add_original(&self, draft: &mut OutgoingDraft, attachments: &[OutgoingAttachment]) {
+        let Some(quoted) = &draft.quoted else { return };
+        let used: usize = attachments.iter().map(|a| a.data.len()).sum();
+        match self.store.forward_source(quoted.message) {
+            Ok(Some(raw)) => {
+                let room = MAX_ATTACHMENTS.saturating_sub(used);
+                if let Some((html, pictures)) = rustle_protocol::quoting::with_original(quoted, &raw, room) {
+                    info!(pictures = pictures.len(), "the original's formatting goes along");
+                    draft.html = Some(html);
+                    draft.pictures = pictures;
+                }
+            }
+            Ok(None) => info!("the quoted mail is gone: sent without its formatting"),
+            Err(e) => warn!(error = %e, "could not read the quoted mail: sent without its formatting"),
+        }
+    }
+
     /// Take a bounded copy before acknowledging the send. A scheduled message
     /// and every retry use these bytes even if a file or the original mail moves.
     pub(crate) async fn prepare_outgoing(
@@ -137,10 +156,11 @@ impl SessionPool {
     pub async fn send_then(
         &self,
         account: AccountId,
-        draft: OutgoingDraft,
+        mut draft: OutgoingDraft,
         gone_out: impl FnOnce() + Send,
     ) -> Result<SendReport, EngineError> {
         let attachments = self.prepare_outgoing(account, &draft).await?;
+        self.add_original(&mut draft, &attachments);
         self.send_prepared(account, draft, attachments, |_| {
             gone_out();
             None

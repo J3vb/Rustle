@@ -16,6 +16,7 @@ pub mod mime;
 pub mod net;
 pub mod original;
 pub mod people;
+pub mod quoting;
 pub mod raster;
 pub mod rich;
 mod rows;

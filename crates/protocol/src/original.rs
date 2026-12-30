@@ -19,6 +19,7 @@ mod links;
 mod parts;
 mod print_media;
 mod print_rules;
+mod quote;
 mod rule_budget;
 mod stable;
 
@@ -28,6 +29,7 @@ use links::extract_links_from_dom;
 pub use links::{link_texts, normalized_link_key};
 pub(crate) use parts::safe_parts;
 pub(crate) use print_media::{matches_media, may_match_pc};
+pub(crate) use quote::quotable;
 
 /// Keep an image-only ticket. If it cannot be verified on paper, isolate the
 /// escaped alternative in its own part so sender styles cannot hide it.

@@ -76,7 +76,7 @@ mod quick_filter;
 mod read_aloud;
 mod reader;
 mod save_as;
-pub use reader::{quit_from_anywhere, set_main_window};
+pub use reader::{main_view, quit_from_anywhere, set_main_window};
 mod activity;
 mod body;
 mod dialogs;
