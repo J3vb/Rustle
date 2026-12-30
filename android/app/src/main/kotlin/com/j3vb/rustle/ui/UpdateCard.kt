@@ -130,7 +130,7 @@ fun AboutCard(version: String, state: Update, check: () -> Unit, actions: Update
 
 /** Without [onClick] it waits. The finger gets 48 high. */
 @Composable
-private fun UpdateButton(text: String, modifier: Modifier = Modifier, filled: Boolean = true, onClick: (() -> Unit)?) =
+internal fun UpdateButton(text: String, modifier: Modifier = Modifier, filled: Boolean = true, onClick: (() -> Unit)?) =
     Box(
         modifier
             .clip(BUTTON)

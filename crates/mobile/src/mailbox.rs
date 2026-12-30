@@ -20,13 +20,15 @@ use tracing::{info, warn};
 
 use crate::CoreError;
 use crate::events::{CoreListener, Events, SYNC_EVERY};
-use crate::prefetch;
 use crate::reading::Opened;
 use crate::secrets::{Keystore, PhoneSecrets};
 use crate::types::{AccountInfo, Filter, FolderInfo, MailList, MailRow, Servers, SyncStatus};
 
 /// How many of the newest messages of a folder the first sync fetches.
 const FIRST_SYNC_WINDOW: usize = 500;
+
+/// Bigger mail, mostly mail with files, waits until it is opened.
+pub(crate) const FETCH_AHEAD: u32 = 250 * 1024;
 
 #[derive(uniffi::Object)]
 pub struct Mailbox {
@@ -239,7 +241,7 @@ impl Mailbox {
             secrets,
             authorizer: Arc::new(BrowserAuthorizer::new(oauth).with_browser(phone_browser(listener.clone()))),
             sync_interval: Some(SYNC_EVERY),
-            sync_options: SyncOptions { initial_window: window, ..Default::default() },
+            sync_options: SyncOptions { initial_window: window, fetch_ahead: Some(FETCH_AHEAD), ..Default::default() },
             updates: None,
             watch: Some(WatchOptions::default()),
             outbox: Default::default(),
@@ -257,23 +259,12 @@ impl Mailbox {
             opened: Mutex::default(),
         });
         let weak = Arc::downgrade(&mailbox);
-        let (synced, rounds) = std::sync::mpsc::channel();
-        let ahead = Arc::downgrade(&mailbox);
-        std::thread::Builder::new()
-            .name("rustle-ahead".into())
-            .spawn(move || prefetch::run(ahead, rounds))
-            .map_err(CoreError::new)?;
         std::thread::Builder::new()
             .name("rustle-events".into())
             .spawn(move || {
                 while let Ok(event) = incoming.recv_blocking() {
                     let unsent = matches!(event, Event::OutboxChanged | Event::SendFailed { kept: Kept::Stopped, .. });
-                    let new_mail = matches!(event, Event::SyncFinished { .. } | Event::OlderLoaded { .. });
                     events.handle(event);
-                    if new_mail {
-                        // The thread only ends when this sender is gone.
-                        let _ = synced.send(());
-                    }
                     if unsent
                         && let Some(mailbox) = weak.upgrade()
                         && let Err(e) = mailbox.bring_back_stopped()

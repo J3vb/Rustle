@@ -296,7 +296,9 @@ impl Store {
             .optional()
             .map_err(StoreError::from)?
             .ok_or_else(|| StoreError::NotFound(id.to_string()))?;
-        stage_and_commit(tx, id, Some((expected, previous_revision)), remove_secrets)
+        stage_and_commit(tx, id, Some((expected, previous_revision)), remove_secrets)?;
+        crate::update_backup::forget(&conn);
+        Ok(())
     }
 
     /// Other addresses this account can send as.

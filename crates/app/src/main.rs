@@ -670,6 +670,8 @@ fn real_setup(paths: &AppPaths, key: &DbKey) -> Result<(Store, EngineConfig)> {
         authorizer: Arc::new(BrowserAuthorizer::new(oauth)),
         sync_interval: Some(Duration::from_secs(5 * 60)),
         sync_options: SyncOptions {
+            // Mail with bigger files waits until it is opened.
+            fetch_ahead: Some(2 * 1024 * 1024),
             // RUSTLE_FULL_SYNC=1: compare every folder on every sync, as a way out if a folder ever looks stale.
             skip_unchanged: std::env::var_os("RUSTLE_FULL_SYNC").is_none(),
             ..Default::default()

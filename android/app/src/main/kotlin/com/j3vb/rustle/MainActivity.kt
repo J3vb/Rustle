@@ -44,6 +44,7 @@ import com.j3vb.rustle.core.PhoneUpdater
 import com.j3vb.rustle.core.SharedCore
 import com.j3vb.rustle.core.phoneCore
 import com.j3vb.rustle.core.updateFile
+import com.j3vb.rustle.core.writeLogs
 import com.j3vb.rustle.mailpage.MailWebView
 import com.j3vb.rustle.ui.AboutApp
 import com.j3vb.rustle.ui.FileActions
@@ -86,6 +87,8 @@ internal var background: (Context, Boolean) -> Unit = ::scheduleMailCheck
 internal var makeUpdater: (Context) -> Updater = ::PhoneUpdater
 
 /** Keeps the open mail and the list when the phone is turned. */
+internal var makeLogs: (Context, File) -> Unit = ::writeLogs
+
 class MainModel(app: Application) : AndroidViewModel(app) {
     private val file = PhoneSettings.of(app)
 
@@ -191,6 +194,36 @@ class MainModel(app: Application) : AndroidViewModel(app) {
         app.say("Getting the file…")
     }
 
+    fun shareLogs() {
+        viewModelScope.launch {
+            try {
+                fetched.send(shareIntent(getApplication<Application>(), logs()))
+            } catch (e: IOException) {
+                app.say(e.message.orEmpty())
+            }
+        }
+    }
+
+    /** [place] is null when the person chose no folder. */
+    fun saveLogs(place: Uri?) {
+        if (place == null) return
+        val phone = getApplication<Application>().contentResolver
+        viewModelScope.launch {
+            try {
+                val logs = logs()
+                withContext(Dispatchers.IO) { saveTo(phone, logs, place) }
+                app.say("The log file is saved.")
+            } catch (e: IOException) {
+                notSaved(phone, place, e.message.orEmpty())
+            }
+        }
+    }
+
+    private suspend fun logs(): File = withContext(Dispatchers.IO) {
+        val phone = getApplication<Application>()
+        freshLogs(File(phone.cacheDir, "logs-out")) { makeLogs(phone, it) }
+    }
+
     fun attach(uris: List<Uri>) {
         if (uris.isEmpty()) return
         viewModelScope.launch {
@@ -223,6 +256,9 @@ class MainActivity : ComponentActivity() {
         // No kind here, or the phone could change the end of the name.
         ActivityResultContracts.CreateDocument("application/octet-stream"),
     ) { main.save(it) }
+    private val logSaver = registerForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) {
+        main.saveLogs(it)
+    }
     private val asker = registerForActivityResult(ActivityResultContracts.RequestPermission()) { allowed ->
         if (!allowed) main.app.say("To see new mail, allow notifications for Rustle in the settings of the phone.")
     }
@@ -234,7 +270,7 @@ class MainActivity : ComponentActivity() {
             Configuration.UI_MODE_NIGHT_YES
         dress(main.app.settings.settings.value.theme.isLight(phoneIsDark))
         val version = packageManager.getPackageInfo(packageName, 0).versionName.orEmpty()
-        val about = AboutApp(version, ::confirm, ::openLink, ::install)
+        val about = AboutApp(version, ::confirm, ::openLink, ::install, main::shareLogs, ::saveLogs)
         phoneLock.hideInOpenApps(main.app.settings.settings.value.lock)
         lifecycleScope.launch {
             main.app.settings.settings.map { it.lock }.distinctUntilChanged().collect(phoneLock::hideInOpenApps)
@@ -349,6 +385,14 @@ class MainActivity : ComponentActivity() {
             startActivity(installIntent(this, updateFile(this)))
         } catch (_: ActivityNotFoundException) {
             main.app.say("This phone can not install the download.")
+        }
+    }
+
+    private fun saveLogs() {
+        try {
+            logSaver.launch(logFileName())
+        } catch (_: ActivityNotFoundException) {
+            main.app.say("No app on this phone can choose a folder.")
         }
     }
 

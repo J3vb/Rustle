@@ -66,6 +66,8 @@ pub(crate) struct Watcher {
     pub events: Sender<Event>,
     /// The engine's connections, for what the mail rules do to new mail (not the watch's own).
     pub rules: Arc<crate::actions::SessionPool>,
+    /// Told about new mail, so it is downloaded ahead of time.
+    pub ahead: Arc<tokio::sync::Notify>,
 }
 
 impl Watcher {
@@ -149,6 +151,9 @@ impl Watcher {
                     "inbox changed"
                 );
                 let _ = self.events.send(Event::FoldersRefreshed { account }).await;
+            }
+            if report.new_messages > 0 {
+                self.ahead.notify_one();
             }
             let mut left_inbox = false;
             // Mail found in the Inbox again while the rules' folders were looked at goes

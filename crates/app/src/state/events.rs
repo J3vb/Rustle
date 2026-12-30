@@ -100,10 +100,13 @@ impl MailState {
                     self.status = Status::Error(format!("Update: {error}"));
                 }
             }
+            // An open search may now match the text of the mail that just came in.
+            Event::FetchedAhead if self.search.is_some() => self.reload_messages(),
             Event::ContactsSynced { changed: true, .. } => self.refresh_contact_filter(),
             Event::CalendarSynced { .. }
             | Event::DraftCopyChanged
             | Event::MailAnnounced { .. }
+            | Event::FetchedAhead
             | Event::ContactsSynced { changed: false, .. }
             | Event::WebCalendarAdded { .. }
             | Event::WebCalendarsChanged { .. }
