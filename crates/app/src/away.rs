@@ -1,5 +1,5 @@
 //! Lock when away: with an unlock password, Rustle locks itself after a while without
-//! keyboard or mouse, and when Windows locks or the PC sleeps. Locking closes the mail
+//! keyboard or mouse, and when the screen is locked or the PC sleeps. Locking closes the mail
 //! window and stops the engine, so the database key and the mail leave memory; the
 //! unlock screen then asks for the password again.
 //!
@@ -14,6 +14,11 @@ use std::time::{Duration, Instant};
 
 use crate::settings::Settings;
 
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::{screen_locked as windows_locked, time_asleep};
+
 /// How often the main window looks whether the user is away.
 pub const CHECK_EVERY: Duration = Duration::from_secs(2);
 
@@ -26,7 +31,7 @@ pub const SLEEP_GAP: Duration = Duration::from_secs(5);
 pub enum Why {
     /// No keyboard or mouse for the time set in Settings.
     Idle,
-    /// Windows was locked (Win+L, or the screen saver asked for the Windows password).
+    /// The screen was locked (on Windows: Win+L, or the screen saver asked for the password).
     WindowsLocked,
     /// The PC was asleep or hibernated.
     Slept,
@@ -53,6 +58,8 @@ pub struct Probes {
     pub windows_locked: fn() -> bool,
     pub slept: fn() -> Option<Duration>,
     pub suspended: fn() -> bool,
+    /// Time asleep that `Instant` does not count, so key presses alone would miss it.
+    pub uncounted_sleep: fn() -> Option<Duration>,
 }
 
 impl Probes {
@@ -61,10 +68,17 @@ impl Probes {
         windows_locked,
         slept: time_asleep,
         suspended: rustle_winshell::tray::take_suspended,
+        uncounted_sleep,
     };
     /// Nothing from the computer: idle time comes from key presses in Rustle only.
     #[cfg(test)]
-    pub const NONE: Probes = Probes { idle: || None, windows_locked: || false, slept: || None, suspended: || false };
+    pub const NONE: Probes = Probes {
+        idle: || None,
+        windows_locked: || false,
+        slept: || None,
+        suspended: || false,
+        uncounted_sleep: || None,
+    };
 }
 
 /// The main window's watch.
@@ -77,12 +91,21 @@ pub struct Away {
     last_slept: Option<Duration>,
     /// Where `system_idle` is not known: the last key press in a Rustle window.
     pub last_key: Instant,
+    /// `uncounted_sleep` at that moment.
+    key_sleep: Option<Duration>,
     pub probes: Probes,
 }
 
 impl Default for Away {
     fn default() -> Self {
-        Self { password_set: false, locking: false, last_slept: None, last_key: Instant::now(), probes: Probes::SYSTEM }
+        Self {
+            password_set: false,
+            locking: false,
+            last_slept: None,
+            last_key: Instant::now(),
+            key_sleep: None,
+            probes: Probes::SYSTEM,
+        }
     }
 }
 
@@ -110,10 +133,33 @@ impl Away {
         settings.lock_after().filter(|after| seen.idle >= *after).map(|_| Why::Idle)
     }
 
+    /// A key press or mouse move in Rustle: the user is here.
+    pub fn here(&mut self) {
+        let asleep = (self.probes.uncounted_sleep)();
+        // After a sleep that no check has seen yet, this may be the first touch on waking:
+        // the clock stays, so that check can still lock.
+        if let (Some(now), Some(seen)) = (asleep, self.last_slept)
+            && now.saturating_sub(seen) >= SLEEP_GAP
+        {
+            return;
+        }
+        self.last_key = Instant::now();
+        self.key_sleep = asleep;
+    }
+
+    /// Time since the last key press in Rustle, sleep included.
+    fn since_last_key(&self) -> Duration {
+        let slept = match ((self.probes.uncounted_sleep)(), self.key_sleep) {
+            (Some(now), Some(then)) => now.saturating_sub(then),
+            _ => Duration::ZERO,
+        };
+        self.last_key.elapsed() + slept
+    }
+
     /// Look at the computer now.
     pub fn look(&self) -> Seen {
         Seen {
-            idle: (self.probes.idle)().unwrap_or_else(|| self.last_key.elapsed()),
+            idle: (self.probes.idle)().unwrap_or_else(|| self.since_last_key()),
             windows_locked: (self.probes.windows_locked)(),
             slept: (self.probes.slept)(),
             suspended: (self.probes.suspended)(),
@@ -157,7 +203,12 @@ pub fn time_asleep() -> Option<Duration> {
     Some(Duration::from_millis(total_ms.saturating_sub(awake_100ns / 10_000)))
 }
 
-#[cfg(not(windows))]
+/// `Instant` on Windows counts the time asleep; on Linux it stops.
+fn uncounted_sleep() -> Option<Duration> {
+    if cfg!(windows) { None } else { time_asleep() }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn time_asleep() -> Option<Duration> {
     None
 }
@@ -228,7 +279,7 @@ pub fn windows_locked() -> bool {
     locked
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn windows_locked() -> bool {
     false
 }
@@ -320,6 +371,33 @@ mod tests {
         let seen = away.look();
         assert!(seen.idle >= Duration::from_secs(90));
         assert!(!seen.windows_locked && seen.slept.is_none() && !seen.suspended);
+    }
+
+    /// Linux: `Instant` stops during sleep, so a night asleep looked like no time at all.
+    #[test]
+    fn idle_time_includes_sleep_even_when_the_mouse_moves_first() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static ASLEEP: AtomicU64 = AtomicU64::new(0);
+        let asleep = || Some(Duration::from_secs(ASLEEP.load(Ordering::SeqCst)));
+        let settings = Settings { lock_after_minutes: 15, lock_with_windows: false, ..Default::default() };
+        let probes = Probes { slept: asleep, uncounted_sleep: asleep, ..Probes::NONE };
+        let mut away = Away { probes, ..with_password() };
+        away.here();
+        assert_eq!(away.check(away.look(), &settings), None);
+
+        ASLEEP.store(8 * 3600, Ordering::SeqCst);
+        away.here();
+        assert!(away.look().idle >= Duration::from_secs(8 * 3600), "the night counts");
+        assert_eq!(away.check(away.look(), &settings), Some(Why::Idle));
+        // Once a check has seen the sleep, a key press counts again.
+        away.here();
+        assert!(away.look().idle < Duration::from_secs(60));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_says_how_long_it_slept() {
+        assert!((Probes::SYSTEM.slept)().is_some());
     }
 
     #[test]

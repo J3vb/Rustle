@@ -27,7 +27,15 @@ pub fn reason(e: &anyhow::Error) -> (String, &'static str) {
     } else if has(&["database key is damaged"]) {
         ("The saved key to your mail is damaged.", "Restart the PC, then try again.")
     } else if has(&["database key could not be read"]) {
-        ("Windows did not give Rustle the key to your mail.", "Sign out of Windows and in again.")
+        if cfg!(windows) {
+            ("Windows did not give Rustle the key to your mail.", "Sign out of Windows and in again.")
+        } else {
+            // The keyring is only looked for once per run, so "Try again" is not enough.
+            (
+                "The system keyring did not give Rustle the key to your mail.",
+                "Unlock GNOME Keyring or KWallet, then close Rustle and open it again.",
+            )
+        }
     } else if has(&["access is denied", "permission denied", "readonly database", "unable to open database"]) {
         ("Rustle may not use its folder.", "Check your antivirus and folder access, then try again.")
     } else {
@@ -181,6 +189,14 @@ mod tests {
         assert_eq!(why("database error: database disk image is malformed"), "The mail database is damaged.");
         assert_eq!(why("the saved database key is damaged: short"), "The saved key to your mail is damaged.");
         assert_eq!(why("something odd"), "something odd");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_missing_keyring_does_not_give_windows_advice() {
+        let (why, do_this) = reason(&anyhow::anyhow!("the database key could not be read or saved"));
+        assert!(!format!("{why} {do_this}").contains("Windows"), "{why} {do_this}");
+        assert!(do_this.contains("keyring") || do_this.contains("Keyring"), "{do_this}");
     }
 
     #[gpui::test]

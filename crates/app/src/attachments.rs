@@ -28,6 +28,15 @@ fn hides_the_real_name(c: char) -> bool {
 
 /// Maximum characters kept in a sanitized attachment file name (fits Windows path limits).
 const MAX_SAFE_NAME_CHARS: usize = 200;
+/// Linux also counts bytes (255 at most); this leaves room for " (2)". Windows counts
+/// characters only.
+const MAX_SAFE_NAME_BYTES: usize = if cfg!(windows) { 1024 } else { 240 };
+
+/// The longest start of `text` within both limits.
+fn start_of(text: &str, chars: usize, bytes: usize) -> &str {
+    let end = text.char_indices().take(chars).map(|(at, c)| at + c.len_utf8()).take_while(|end| *end <= bytes).last();
+    &text[..end.unwrap_or(0)]
+}
 
 /// An attachment name as it may be shown: without direction marks, invisible or control characters.
 pub fn display_name(name: &str) -> String {
@@ -47,14 +56,14 @@ pub fn safe_file_name(name: &str) -> String {
         out.pop();
     }
     let mut out = out.trim_start().to_string();
-    if out.chars().count() > MAX_SAFE_NAME_CHARS {
+    if out.chars().count() > MAX_SAFE_NAME_CHARS || out.len() > MAX_SAFE_NAME_BYTES {
         let truncated = match out.rsplit_once('.') {
             Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() && ext.chars().count() <= 20 => {
-                let keep = MAX_SAFE_NAME_CHARS.saturating_sub(ext.chars().count() + 1);
-                let head: String = stem.chars().take(keep).collect();
+                let chars = MAX_SAFE_NAME_CHARS.saturating_sub(ext.chars().count() + 1);
+                let head = start_of(stem, chars, MAX_SAFE_NAME_BYTES.saturating_sub(ext.len() + 1));
                 format!("{}.{ext}", head.trim_end_matches(['.', ' ']))
             }
-            _ => out.chars().take(MAX_SAFE_NAME_CHARS).collect(),
+            _ => start_of(&out, MAX_SAFE_NAME_CHARS, MAX_SAFE_NAME_BYTES).to_string(),
         };
         out = truncated.trim_end_matches(['.', ' ']).to_string();
     }
@@ -236,6 +245,21 @@ pub fn replace_download(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_long_name_in_another_script_can_still_be_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [format!("{}.pdf", "請".repeat(150)), "é".repeat(200)] {
+            let safe = safe_file_name(&name);
+            assert!(safe.len() <= MAX_SAFE_NAME_BYTES, "{}", safe.len());
+            assert_eq!(safe.ends_with(".pdf"), name.ends_with(".pdf"));
+            // Twice: the second gets " (2)".
+            for _ in 0..2 {
+                create_unique_file(dir.path(), &safe, b"x").unwrap();
+            }
+        }
+    }
 
     #[test]
     fn the_log_gets_the_kind_of_failure_and_never_the_file_name() {

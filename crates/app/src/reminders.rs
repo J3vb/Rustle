@@ -192,7 +192,7 @@ impl Reminder {
         SystemNotification {
             tag: self.tag().into(),
             title: if private { "Calendar reminder".into() } else { self.shown_title().to_string().into() },
-            body: body.into(),
+            body: crate::notify::body_text(body),
             actions: vec![
                 SystemNotificationAction {
                     id: ACTION_SNOOZE.into(),

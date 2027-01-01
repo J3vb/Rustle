@@ -6550,6 +6550,7 @@ dependencies = [
  "open",
  "qrcodegen",
  "roxmltree",
+ "rustix",
  "rustle-accounts",
  "rustle-calendar",
  "rustle-domain",
@@ -6572,6 +6573,7 @@ dependencies = [
  "windows 0.101.0",
  "windows-sys 0.101.0",
  "winresource",
+ "zbus 5.19.3",
  "zeroize",
  "zip",
 ]

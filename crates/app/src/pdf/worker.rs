@@ -20,8 +20,8 @@ use super::{MAX_BYTES, PdfPreview, render_preview, wire};
 pub const WORKER_ARG: &str = "--pdf-worker";
 /// How long one PDF may take before its helper is stopped.
 pub const TIME_LIMIT: Duration = Duration::from_secs(20);
-/// Most memory a helper may use (Windows enforces it).
-#[cfg_attr(not(windows), expect(dead_code, reason = "only Windows enforces it"))]
+/// Most memory a helper may use (Windows and Linux enforce it).
+#[cfg_attr(not(any(windows, target_os = "linux")), expect(dead_code, reason = "only Windows and Linux enforce it"))]
 pub const MEMORY_LIMIT: usize = 1024 * 1_048_576;
 /// Most bytes a helper may send back: every page at the pixel cap as 4 bytes a
 /// pixel (a PNG that does not compress at all), plus room for the headers.
@@ -62,8 +62,23 @@ fn drop_rights() -> Rights {
     }
     #[cfg(not(windows))]
     {
+        // Not a sandbox: on Linux the helper keeps the user's rights.
+        #[cfg(target_os = "linux")]
+        if let Err(e) = limit_memory(MEMORY_LIMIT as u64) {
+            warn!(error = %e, "could not limit the PDF helper's memory");
+        }
         Rights::Full
     }
+}
+
+/// Cap what this process can allocate: past it, allocating fails and the helper stops.
+#[cfg(target_os = "linux")]
+fn limit_memory(bytes: u64) -> std::io::Result<()> {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let most = getrlimit(Resource::Data).maximum.map_or(bytes, |m| m.min(bytes));
+    // Data, not address space: mapped files and reserved ranges do not count.
+    setrlimit(Resource::Data, Rlimit { current: Some(most), maximum: Some(most) })?;
+    Ok(())
 }
 
 /// Why a helper gave no usable answer.
@@ -316,6 +331,26 @@ mod tests {
     use super::*;
 
     static NO: AtomicBool = AtomicBool::new(false);
+
+    /// The limit holds for the whole process, so it is set in a copy of the test program.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_helper_has_a_memory_limit() {
+        const CHILD: &str = "RUSTLE_TEST_MEMORY_LIMIT";
+        if std::env::var_os(CHILD).is_some() {
+            drop_rights();
+            assert!(Vec::<u8>::new().try_reserve_exact(MEMORY_LIMIT + 1_048_576).is_err(), "no limit");
+            assert!(Vec::<u8>::new().try_reserve_exact(1_048_576).is_ok());
+            return;
+        }
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "pdf::worker::tests::the_helper_has_a_memory_limit"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains("1 passed"), "{said}");
+    }
 
     fn sh(script: &str) -> HelperCmd {
         HelperCmd { program: "sh".into(), args: vec!["-c".into(), script.into()] }

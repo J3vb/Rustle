@@ -16,6 +16,17 @@ use crate::settings::{
 };
 use crate::theme::{Theme, scaled};
 
+const LOCK_WITH: &str =
+    if cfg!(windows) { "Also when Windows locks or sleeps" } else { "Also when the screen locks or sleeps" };
+/// Only Windows says when keyboard or mouse were last used anywhere on the PC.
+const LOCK_HELP: &str = if cfg!(windows) {
+    "After this long without keyboard or mouse, Rustle closes your mail and asks for the unlock password \
+     again. While it is locked, no new mail comes in and calendar reminders do not show."
+} else {
+    "After this long without keyboard or mouse in Rustle, it closes your mail and asks for the unlock \
+     password again. While it is locked, no new mail comes in and calendar reminders do not show."
+};
+
 mod about;
 mod accounts;
 mod sign_in;
@@ -587,20 +598,14 @@ impl Render for SettingsView {
                 })
                 .collect();
             chips.push(
-                chip("lock-with-windows".into(), "Also when Windows locks or sleeps", s.lock_with_windows)
+                chip("lock-with-windows".into(), LOCK_WITH, s.lock_with_windows)
                     .on_click(cx.listener(|t, _, _, cx| t.change(|s| s.lock_with_windows = !s.lock_with_windows, cx))),
             );
             chips.push(
                 chip("lock-now".into(), "Lock now", false)
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::LockNow))),
             );
-            entry(
-                GROUPS[3],
-                "Lock when away",
-                "After this long without keyboard or mouse, Rustle closes your mail and asks for the unlock \
-                 password again. While it is locked, no new mail comes in and calendar reminders do not show.",
-                chips,
-            )
+            entry(GROUPS[3], "Lock when away", LOCK_HELP, chips)
         });
 
         let sample = div()
