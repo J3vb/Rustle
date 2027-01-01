@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rustle_accounts::{OAuthClients, oauth::ClientConfig};
-use rustle_domain::{AuthKind, Secret};
+use rustle_domain::{AuthKind, Provider, Secret};
 use rustle_engine::Command;
 use rustle_engine::setup::keep_moved_account;
 use rustle_transfer::{Bundle, Limits, MovedAccount, MovedClient, MovedSecret, Receiver, TransferError};
@@ -85,6 +85,19 @@ fn client(moved: MovedClient) -> ClientConfig {
     ClientConfig { client_id: moved.client_id, client_secret: moved.client_secret.map(|s| s.expose().to_string()) }
 }
 
+/// The phone's ids after a transfer. Where an account of that provider is signed in here
+/// already, its id stays: the sign-in was made with it.
+fn sign_in_ids(mut own: OAuthClients, bundle: &Bundle, signed_in: &[Provider]) -> OAuthClients {
+    let keep = |provider, id: &Option<ClientConfig>| id.is_some() && signed_in.contains(&provider);
+    if !keep(Provider::Gmail, &own.google) {
+        own.google = bundle.google.clone().map(client).or(own.google);
+    }
+    if !keep(Provider::Microsoft, &own.microsoft) {
+        own.microsoft = bundle.microsoft.clone().map(client).or(own.microsoft);
+    }
+    own
+}
+
 impl Mailbox {
     /// Also says whether saving failed for one of them, so the computer can tell.
     fn keep_moved(&self, bundle: &Bundle) -> Result<(Moved, bool), CoreError> {
@@ -137,9 +150,15 @@ impl Mailbox {
             return Ok(());
         }
         // A file that cannot be read is replaced.
-        let mut ids = OAuthClients::load(&self.oauth_file).unwrap_or_default();
-        ids.google = bundle.google.clone().map(client).or(ids.google);
-        ids.microsoft = bundle.microsoft.clone().map(client).or(ids.microsoft);
+        let ids = OAuthClients::load(&self.oauth_file).unwrap_or_default();
+        let signed_in: Vec<Provider> = self
+            .store
+            .list_accounts()?
+            .into_iter()
+            .filter(|a| a.config.auth == AuthKind::OAuth2)
+            .map(|a| a.config.provider)
+            .collect();
+        let ids = sign_in_ids(ids, bundle, &signed_in);
         ids.save(&self.oauth_file).map_err(CoreError::new)
     }
 
@@ -154,3 +173,6 @@ impl Mailbox {
         Ok(text.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default())
     }
 }
+
+#[cfg(test)]
+mod tests;

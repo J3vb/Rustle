@@ -35,7 +35,8 @@ pub enum PhoneStep {
     Scan { qr: QrText, works_for: Duration },
     /// A phone scanned it: show the digits and let the user confirm.
     Compare { code: Code, works_for: Duration },
-    /// The phone has the accounts. `sign_in`: the names of those that went without a password.
+    /// The transfer is done. `accounts`: how many the phone adds. `sign_in`: the names of those
+    /// that went without a password or sign-in, which the phone does not add.
     Moved { accounts: usize, sign_in: Vec<String> },
     /// It did not happen. The text of the error is for the user.
     Ended(TransferError),
@@ -131,7 +132,9 @@ async fn move_to_phone(
         return Err(TransferError::Cancelled);
     }
     phone.send(&bundle).await?;
-    Ok(PhoneStep::Moved { accounts: bundle.accounts.len(), sign_in })
+    // The phone only adds an account that came with its password or sign-in.
+    let accounts = bundle.accounts.iter().filter(|a| a.secret.is_some()).count();
+    Ok(PhoneStep::Moved { accounts, sign_in })
 }
 
 /// The picked accounts with everything the phone needs, and the names of those without a secret.

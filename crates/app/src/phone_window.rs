@@ -200,6 +200,7 @@ impl PhoneWindow {
             Stage::Making | Stage::Scan { .. } => "Scan with Rustle on your phone",
             Stage::Compare { .. } => "Is this the number on your phone?",
             Stage::Sending { .. } => "Moving your accounts…",
+            Stage::Moved { accounts: 0, .. } => "The phone is not set up",
             Stage::Moved { .. } => "Your phone is set up",
             Stage::Ended { .. } => "The phone is not set up",
         }
@@ -342,7 +343,7 @@ impl PhoneWindow {
         let (what, change) = if self.secrets {
             ("Passwords and sign-ins included", "Change")
         } else {
-            ("Without passwords: you sign in on the phone", "Include them")
+            ("Without passwords: you add the accounts on the phone", "Include them")
         };
         div()
             .flex()
@@ -395,11 +396,8 @@ impl PhoneWindow {
         let body = div().debug_selector(|| "phone-end".into()).flex().flex_col().gap_2().text_sm();
         match &self.stage {
             Stage::Moved { accounts, sign_in } => {
-                let moved =
-                    if *accounts == 1 { "1 account moved.".into() } else { format!("{accounts} accounts moved.") };
-                Some(body.child(line(moved.into())).when(!sign_in.is_empty(), |d| {
-                    d.child(line(format!("Still sign in on the phone for: {}.", sign_in.join(", ")).into()))
-                }))
+                let (moved, left) = moved_lines(*accounts, sign_in);
+                Some(body.child(line(moved.into())).when_some(left, |d, left| d.child(line(left.into()))))
             }
             Stage::Ended { why, unreached } => Some(
                 body.child(line(why.clone()))
@@ -436,6 +434,17 @@ impl PhoneWindow {
                     .on_click(|_, window, _| window.remove_window()),
             )
     }
+}
+
+/// What came of the transfer: how many accounts the phone adds, and which it does not.
+fn moved_lines(accounts: usize, left: &[String]) -> (String, Option<String>) {
+    let moved = match accounts {
+        0 => "No accounts moved.".into(),
+        1 => "1 account moved.".into(),
+        n => format!("{n} accounts moved."),
+    };
+    let left = (!left.is_empty()).then(|| format!("Not moved. Add on the phone: {}.", left.join(", ")));
+    (moved, left)
 }
 
 const FIREWALL: &str = "Phone cannot connect? Put both on the same Wi-Fi, and if Windows asks about its firewall, \
@@ -610,5 +619,14 @@ mod tests {
             assert_eq!(unit.fract(), 0.);
             assert!(unit >= 4. && edge >= unit * QUIET as f32, "{unit} {edge}");
         }
+    }
+
+    #[test]
+    fn the_end_names_the_accounts_still_to_add_on_the_phone() {
+        assert_eq!(moved_lines(0, &["Work".into()]).0, "No accounts moved.");
+        let (moved, left) = moved_lines(1, &["Work".into(), "Home".into()]);
+        assert_eq!(moved, "1 account moved.");
+        assert_eq!(left.as_deref(), Some("Not moved. Add on the phone: Work, Home."));
+        assert_eq!(moved_lines(2, &[]), ("2 accounts moved.".into(), None));
     }
 }
