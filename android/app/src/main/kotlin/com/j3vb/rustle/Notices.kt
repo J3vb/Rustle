@@ -58,7 +58,8 @@ class Notices(context: Context) {
         if (onScreen) return false
         val file = PhoneSettings.of(app)
         val line = what.replace('\n', ' ')
-        val kept = file.read(UNSAID).orEmpty().lines().filter { it.isNotEmpty() && it != line }
+        val before = file.read(UNSAID).orEmpty().lines()
+        val kept = before.filter { it.isNotEmpty() && it != line }
         file.write(UNSAID, (kept + line).takeLast(5).joinToString("\n"))
         if (allowed()) {
             channel()
@@ -70,6 +71,8 @@ class Notices(context: Context) {
                 .setContentText(text)
                 .setStyle(Notification.BigTextStyle().bigText(text))
                 .setVisibility(Notification.VISIBILITY_PRIVATE)
+                // The same trouble on a later try does not ring again.
+                .setOnlyAlertOnce(line in before)
                 .build()
             manager.notify(PROBLEM, 0, notice)
         }

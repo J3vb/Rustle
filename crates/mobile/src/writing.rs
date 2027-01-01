@@ -297,11 +297,17 @@ impl Mailbox {
         styled::keep(&draft.text, &draft.styled, &mut content);
         content.tail = tail;
         let revision = upload.then(draft_token);
+        // The copy moves along when another account was picked under From.
+        let mut left = None;
         if upload {
-            content.server_token.get_or_insert_with(draft_token);
-            content.server_account.get_or_insert(account);
+            let token = content.server_token.get_or_insert_with(draft_token).clone();
+            let old = content.server_account.replace(account).filter(|old| *old != account);
+            left = old.map(|account| Command::DeleteDraftOnServer { account, token });
         }
         let (id, content) = self.store.save_draft_with_parts(id, account, content, &parts, revision.as_deref())?;
+        if let Some(command) = left {
+            self.send(command)?;
+        }
         if draft.id.is_none()
             && let Some(old) = origin.replaces
         {

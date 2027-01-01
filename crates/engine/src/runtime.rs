@@ -902,11 +902,14 @@ impl Engine {
         if !new_mail.is_empty() {
             let _ = self.events.send(Event::NewMail { account, mail: new_mail }).await;
         }
+        // The server can be reached: mail that waited for a connection goes out now. Before
+        // the announcement, so the phone's background check sees it as due and waits for it.
+        if mail_ok {
+            self.hurry_outbox(account, false);
+        }
         let _ = self.events.send(Event::MailAnnounced { account }).await;
         if mail_ok {
             self.ahead_wake.notify_one();
-            // The server can be reached: mail that waited for a connection goes out now.
-            self.hurry_outbox(account, false);
             self.retry_server_drafts(account);
             self.ensure_watching(account);
             if let Err(e) = self.pool.retry_wakes(account).await {

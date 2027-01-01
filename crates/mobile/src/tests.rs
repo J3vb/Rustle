@@ -522,6 +522,7 @@ async fn another_sender_takes_its_own_signature_and_no_alias() {
     assert_eq!(changed.styled, draft.styled);
     let id = mailbox.save_draft(changed.clone()).unwrap();
     assert!(stored(id).from.is_none());
+    assert_eq!(stored(id).server_account, Some(rustle_domain::AccountId(second)), "the server copy moved");
 
     let back = mailbox.change_from(changed, first).unwrap();
     assert_eq!(back.text, "Hi\n\n-- \nWork");
