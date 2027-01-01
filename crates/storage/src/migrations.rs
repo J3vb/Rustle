@@ -194,8 +194,7 @@ pub const MIGRATIONS: &[&str] = &[
         UPDATE folders SET sync_mark = NULL WHERE id = old.folder_id AND sync_mark IS NOT NULL;
     END;
     "#,
-    // 13: paperclip in the message list, and senders whose web pictures are always shown.
-    // `attachments_checked`: the mail stored before this version got its paperclip marks.
+    // 13: paperclips in the list (`attachments_checked`: older mail got its marks), and shown senders.
     // The update trigger now only fires for changes the server also knows (place and flags),
     // so setting a paperclip mark does not make the next sync compare the whole folder.
     r#"
@@ -997,4 +996,5 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("migrations/forward_sources.sql"),
     include_str!("migrations/rule_moved.sql"),
     include_str!("migrations/web_calendar_health.sql"), // 70
+    include_str!("migrations/quoted_sources.sql"),      // 71
 ];

@@ -421,6 +421,13 @@ pub fn inline_image(raw: &[u8], cid: &str) -> Option<(String, Vec<u8>)> {
     Pictures::of(&MessageParser::default().parse(raw)?).get(&canon)
 }
 
+/// [`inline_image`] for many names of one mail, which is read only once.
+pub(crate) fn with_inline_images<T>(raw: &[u8], f: impl FnOnce(&dyn Fn(&str) -> Option<(String, Vec<u8>)>) -> T) -> T {
+    let msg = MessageParser::default().parse(raw);
+    let pictures = msg.as_ref().map(Pictures::of);
+    f(&|cid| pictures.as_ref()?.get(&canonical_cid(cid)?))
+}
+
 fn is_web_link(url: &str) -> bool {
     // A browser drops tabs and line breaks inside an address (`ht&#9;tp:`), so the checks do too.
     let u: String = url.trim().chars().filter(|c| !matches!(c, '\t' | '\n' | '\r')).collect();

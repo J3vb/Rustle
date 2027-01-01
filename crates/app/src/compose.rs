@@ -195,6 +195,12 @@ impl ComposeView {
         self.seed.attachments_from.or_else(pictures)
     }
 
+    /// The mail this message replies to or forwards, if the send reads it again: kept
+    /// while this is open, also when it moves.
+    pub fn original(&self) -> Option<rustle_domain::MessageId> {
+        self.seed.attachments_from.or(self.seed.quoted)
+    }
+
     /// Open a saved draft again, as it was left.
     pub fn resume(draft: &SavedDraft, senders: Vec<Sender>, cx: &mut Context<Self>) -> Self {
         let c = &draft.content;

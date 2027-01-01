@@ -3,7 +3,7 @@
 //! for it, and a flagged attachment stops the send with the reason in the
 //! compose screen. A forward whose original mail is no longer on this PC is
 //! refused rather than sent unchecked (the engine would download and send it).
-//! While a forward is open, its original stays on this PC even when it moves.
+//! While a reply or forward is open, its original stays on this PC even when it moves.
 
 use super::*;
 use crate::scan::Refusal;
@@ -24,23 +24,25 @@ const STILL_CHECKING: &str =
 impl MailView {
     /// Start the check for a compose that forwards attachments, when it opens.
     pub(super) fn check_forwarded(&mut self, compose: &Entity<ComposeView>, cx: &mut Context<Self>) {
+        if let Some(original) = compose.read(cx).original()
+            && let Err(e) = self.state.store().keep_forward_source(original)
+        {
+            tracing::warn!(error = %e, "could not hold on to the original mail");
+        }
         if let Some(original) = compose.read(cx).forwards_from() {
-            if let Err(e) = self.state.store().keep_forward_source(original) {
-                tracing::warn!(error = %e, "could not hold on to the forwarded mail");
-            }
             self.start_forward_check(original, cx);
         }
     }
 
-    /// A compose closed: the copy kept for its forward goes, unless a draft or another
-    /// open message still forwards the same mail.
+    /// A compose closed: the copy kept for its original goes, unless a draft or another
+    /// open message still needs the same mail.
     pub(super) fn release_forwarded(&mut self, original: MessageId, cx: &App) {
         let open = self.compose.as_deref().into_iter().chain(self.popped.iter().map(|p| &p.compose));
-        if open.into_iter().any(|c| c.read(cx).forwards_from() == Some(original)) {
+        if open.into_iter().any(|c| c.read(cx).original() == Some(original)) {
             return;
         }
         if let Err(e) = self.state.store().release_forward_source(original) {
-            tracing::warn!(error = %e, "could not let go of the forwarded mail");
+            tracing::warn!(error = %e, "could not let go of the original mail");
         }
     }
 
