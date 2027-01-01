@@ -434,6 +434,137 @@ async fn mail_that_cannot_go_out_is_a_draft_again() {
     assert!(drafts[0].content.server_token.is_some(), "its copy goes to the Drafts folder");
 }
 
+/// Review 1 Jan 2027: after Undo the draft was on this phone only, where no screen lists it.
+#[tokio::test]
+async fn a_mail_taken_back_is_in_drafts_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let mailbox = open(dir.path(), Arc::default());
+    with_mail(&mailbox).await;
+    let mut draft = mailbox.new_draft(None).unwrap();
+    draft.to = vec![anna()];
+    draft.subject = "Not yet".into();
+    let sent = mailbox.send_draft(draft, 10).await.unwrap();
+
+    mailbox.take_back(sent).unwrap().expect("still waiting");
+    let drafts = drafts_folder(&mailbox);
+    let there = || mailbox.mails(Some(drafts), Filter::All, 50).unwrap().rows.iter().any(|m| m.subject == "Not yet");
+    eventually("the copy on the server", there);
+}
+
+fn drafts_folder(mailbox: &Mailbox) -> i64 {
+    let account = mailbox.accounts().unwrap()[0].id;
+    let folders = mailbox.folders(account).unwrap();
+    folders.into_iter().find(|f| f.role.as_deref() == Some("drafts")).unwrap().id
+}
+
+/// Review 1 Jan 2027: refused while closing, the mail left the outbox and was never uploaded.
+#[tokio::test]
+async fn mail_refused_while_closing_comes_back_at_the_next_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let phone = Arc::new(Phone::default());
+    let mailbox = open(dir.path(), phone.clone());
+    with_mail(&mailbox).await;
+    let mut draft = mailbox.new_draft(None).unwrap();
+    draft.to = vec![anna()];
+    draft.subject = "Stuck".into();
+    let sent = rustle_domain::OutboxId(mailbox.send_draft(draft, 10).await.unwrap());
+    mailbox.shutdown();
+    mailbox.store.outbox_failed(sent, rustle_domain::OutboxState::Stopped, "refused", 0).unwrap();
+
+    mailbox.bring_back_stopped().unwrap();
+    assert_eq!(mailbox.store.outbox_list().unwrap().len(), 1, "left for the next start");
+    drop(mailbox);
+
+    let again = open(dir.path(), phone);
+    assert!(again.store.outbox_list().unwrap().is_empty());
+    assert_eq!(again.store.list_drafts().unwrap()[0].content.subject, "Stuck");
+}
+
+/// Review 1 Jan 2027: the background check closed the mailbox while mail was still going out.
+#[tokio::test]
+async fn a_check_waits_for_the_outbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let mailbox = open(dir.path(), Arc::default());
+    with_mail(&mailbox).await;
+    let mut draft = mailbox.new_draft(None).unwrap();
+    draft.to = vec![anna()];
+    mailbox.send_draft(draft, 3).await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(20), mailbox.check_mail()).await.unwrap().unwrap();
+    assert!(mailbox.store.outbox_list().unwrap().is_empty());
+}
+
+/// Review 1 Jan 2027: another From kept the first account's signature and alias.
+#[tokio::test]
+async fn another_sender_takes_its_own_signature_and_no_alias() {
+    let dir = tempfile::tempdir().unwrap();
+    let mailbox = open(dir.path(), Arc::default());
+    let list = with_mail(&mailbox).await;
+    let first = mailbox.accounts().unwrap()[0].id;
+    let config = rustle_accounts::preset(rustle_domain::Provider::Gmail, "me@gmail.com", "Me");
+    let second = mailbox.store.insert_account(&config).unwrap().0;
+    mailbox.set_account_signature(first, "Work".into()).unwrap();
+    mailbox.set_account_signature(second, "Home".into()).unwrap();
+    let opened = mailbox.open_mail(list.rows[0].id).await.unwrap();
+    let alias = rustle_domain::Address { name: None, email: opened.to[0].address.clone() };
+    mailbox.store.set_aliases(rustle_domain::AccountId(first), &[alias]).unwrap();
+
+    let mut draft = mailbox.answer(list.rows[0].id, Answer::Reply).await.unwrap();
+    draft.text = format!("Hi{}", draft.text);
+    draft.styled = vec![StyledPart { start: 0, end: 2, bold: true, italic: false, underline: false, link: None }];
+    let stored = |id| mailbox.store.get_draft(rustle_domain::DraftId(id)).unwrap().unwrap().content;
+    draft.id = Some(mailbox.save_draft(draft.clone()).unwrap());
+    assert!(stored(draft.id.unwrap()).from.is_some(), "answered from the alias");
+
+    let changed = mailbox.change_from(draft.clone(), second).unwrap();
+    assert_eq!(changed.account, second);
+    assert_eq!(changed.text, "Hi\n\n-- \nHome");
+    assert_eq!(changed.styled, draft.styled);
+    let id = mailbox.save_draft(changed.clone()).unwrap();
+    assert!(stored(id).from.is_none());
+
+    let back = mailbox.change_from(changed, first).unwrap();
+    assert_eq!(back.text, "Hi\n\n-- \nWork");
+    assert!(stored(mailbox.save_draft(back).unwrap()).from.is_some(), "the alias again");
+}
+
+/// Review 1 Jan 2027: a draft started elsewhere lost its alias and its conversation.
+#[tokio::test]
+async fn a_draft_from_elsewhere_keeps_its_alias_and_conversation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mailbox = open(dir.path(), Arc::default());
+    let list = with_mail(&mailbox).await;
+    let account = rustle_domain::AccountId(mailbox.accounts().unwrap()[0].id);
+    let mail = list.rows[0].id;
+    let summary = mailbox.store.message_summary(rustle_domain::MessageId(mail)).unwrap().unwrap();
+    let alias = summary.from.unwrap();
+    mailbox.store.set_aliases(account, std::slice::from_ref(&alias)).unwrap();
+    let raw = b"Message-ID: <d@x.test>\r\nIn-Reply-To: <b@x.test>\r\n\
+        References: <a@x.test> <b@x.test>\r\nSubject: Re: plans\r\n\r\nYes.\r\n";
+    mailbox.store.save_body(rustle_domain::MessageId(mail), raw).unwrap();
+
+    let mut draft = mailbox.open_draft(mail).await.unwrap();
+    draft.to = vec![anna()];
+    let id = mailbox.save_draft(draft).unwrap();
+    let content = mailbox.store.get_draft(rustle_domain::DraftId(id)).unwrap().unwrap().content;
+    assert_eq!(content.from.map(|a| a.email), Some(alias.email));
+    assert_eq!(content.in_reply_to.as_deref(), Some("<b@x.test>"));
+    assert_eq!(content.references, ["<a@x.test>", "<b@x.test>"]);
+}
+
+/// Review 1 Jan 2027: Throw away left an unchanged draft from elsewhere in Drafts.
+#[tokio::test]
+async fn throwing_away_a_draft_from_elsewhere_moves_it_to_trash() {
+    let dir = tempfile::tempdir().unwrap();
+    let mailbox = open(dir.path(), Arc::default());
+    let list = with_mail(&mailbox).await;
+    let mail = list.rows[0].id;
+    let draft = mailbox.open_draft(mail).await.unwrap();
+
+    mailbox.throw_away_original(draft).unwrap();
+    eventually("gone", || !mailbox.mails(None, Filter::All, 50).unwrap().rows.iter().any(|r| r.id == mail));
+}
+
 #[tokio::test]
 async fn an_account_gets_another_name_colour_and_servers() {
     let dir = tempfile::tempdir().unwrap();

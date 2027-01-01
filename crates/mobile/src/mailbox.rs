@@ -34,7 +34,7 @@ pub(crate) const FETCH_AHEAD: u32 = 250 * 1024;
 pub struct Mailbox {
     /// The app's own connection, so lists do not wait for a sync.
     pub(crate) store: Store,
-    engine: Mutex<Option<EngineHandle>>,
+    pub(crate) engine: Mutex<Option<EngineHandle>>,
     pub(crate) events: Arc<Events>,
     pub(crate) sending: tokio::sync::Mutex<()>,
     pub(crate) secrets: Arc<dyn SecretStore>,
@@ -275,6 +275,10 @@ impl Mailbox {
                 events.close();
             })
             .map_err(CoreError::new)?;
+        // Left over from a close: nothing else would look at it again.
+        if let Err(e) = mailbox.bring_back_stopped() {
+            warn!(error = %e, "could not put unsent mail back in Drafts");
+        }
         info!("mailbox open");
         Ok(mailbox)
     }

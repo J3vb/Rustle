@@ -453,6 +453,7 @@ pub fn all_attachments(raw: &[u8]) -> Vec<OutgoingAttachment> {
 pub struct ThreadInfo {
     pub message_id: Option<String>,
     pub references: Vec<String>,
+    pub in_reply_to: Option<String>,
     /// Where replies should go, if the sender asked for somewhere other than From.
     pub reply_to: Vec<String>,
     pub cc: Vec<String>,
@@ -498,6 +499,7 @@ pub fn thread_info(raw: &[u8]) -> ThreadInfo {
     ThreadInfo {
         message_id: msg.message_id().and_then(clean_message_id),
         references: msg.references().map(|l| l.iter().filter_map(clean_message_id).collect()).unwrap_or_default(),
+        in_reply_to: msg.in_reply_to().and_then(|l| l.iter().find_map(clean_message_id)),
         reply_to: list(msg.reply_to()),
         cc: list(msg.cc()),
     }
