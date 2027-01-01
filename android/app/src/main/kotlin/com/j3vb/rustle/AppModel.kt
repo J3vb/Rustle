@@ -5,6 +5,7 @@ import com.j3vb.rustle.core.Account
 import com.j3vb.rustle.core.Answer
 import com.j3vb.rustle.core.CoreException
 import com.j3vb.rustle.core.Draft
+import com.j3vb.rustle.core.DraftFile
 import com.j3vb.rustle.core.Folder
 import com.j3vb.rustle.core.FolderRole
 import com.j3vb.rustle.core.LinkCheck
@@ -16,6 +17,8 @@ import com.j3vb.rustle.core.OpenMail
 import com.j3vb.rustle.core.Picture
 import com.j3vb.rustle.core.SyncStatus
 import com.j3vb.rustle.core.Tag
+import java.io.File
+import java.io.IOException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -51,7 +54,10 @@ class Notice(
     /** In milliseconds, when it has to stay exactly this long. */
     val stays: Long? = null,
     val onAction: () -> Unit = {},
-)
+) {
+    /** When one that [stays] has to go, in the time of [AppModel]'s clock. */
+    var until = 0L
+}
 
 /** What came back, with the question it answers. */
 data class Shown(val asked: Asked, val list: MailList)
@@ -80,7 +86,7 @@ class AppModel(
     private val scope: CoroutineScope,
     file: SettingsFile = InMemory(),
     updater: Updater = NoUpdates,
-    clock: () -> Long = System::currentTimeMillis,
+    private val clock: () -> Long = System::currentTimeMillis,
 ) {
     val settings = SettingsModel(file)
     val updates = UpdateModel(updater, scope, settings, clock)
@@ -93,6 +99,7 @@ class AppModel(
     private val finding = MutableStateFlow<SearchModel?>(null)
     private val edit = MutableStateFlow<EditAccount?>(null)
     private var opening: Job? = null
+    private var lasting: Notice? = null
     private val odd = MutableStateFlow<LinkCheck?>(null)
     private val notScams = mutableSetOf<Long>()
     private val signing = MutableStateFlow<Long?>(null)
@@ -154,7 +161,41 @@ class AppModel(
     fun say(text: String) = say(Notice(text))
 
     private fun say(notice: Notice) {
+        notice.stays?.let { notice.until = clock() + it }
+        // A newer notice takes the place of the one that was there.
+        lasting = notice.takeIf { it.stays != null }
         said.trySend(notice)
+    }
+
+    /** The notice with a set time that still had time left, for a screen that was made again. */
+    fun held(): Notice? = lasting?.takeIf { left(it) > 0 }
+
+    fun left(notice: Notice): Long = notice.until - clock()
+
+    /** [notice] was answered, or its time is over. */
+    fun done(notice: Notice) {
+        if (lasting === notice) lasting = null
+    }
+
+    /** [copy] brings in the picked files. They go to the mail that was open when they were picked, or nowhere. */
+    fun attach(copy: suspend () -> List<DraftFile>) {
+        val mail = pen.value
+        mail?.adding(true)
+        scope.launch {
+            try {
+                val files = copy()
+                if (mail != null && pen.value === mail && !mail.writing.value.busy) {
+                    mail.attach(files)
+                } else {
+                    files.forEach { file -> file.path?.let { File(it).delete() } }
+                    say("The file was not added. Add it again.")
+                }
+            } catch (e: IOException) {
+                say(e.message ?: PickedFiles.UNREADABLE)
+            } finally {
+                mail?.adding(false)
+            }
+        }
     }
 
     /** A new mail, from the account of the open folder. */
@@ -301,8 +342,11 @@ class AppModel(
         // More mail can have come in, or the next page of it.
         val now = listed()
         if (now.any { it.id == id }) trail = now
-        val at = trail.indexOfFirst { it.id == id }
-        return if (at < 0) null else trail.getOrNull(at + step)
+        var at = trail.indexOfFirst { it.id == id }
+        if (at < 0) return null
+        // A draft is written on, not read: swiping goes past it.
+        do at += step while (at in trail.indices && roleOf(trail[at]) == FolderRole.Drafts)
+        return trail.getOrNull(at)
     }
 
     fun openNeighbour(step: Int) {

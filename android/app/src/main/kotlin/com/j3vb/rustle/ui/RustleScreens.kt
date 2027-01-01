@@ -52,6 +52,8 @@ import com.j3vb.rustle.core.MailRow
 import com.j3vb.rustle.core.OpenMail
 import com.j3vb.rustle.core.SignInProvider
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -95,15 +97,20 @@ fun RustleScreens(
 
     LaunchedEffect(model) {
         // A new notice does not wait for the old one to go.
-        model.notices.collectLatest {
+        // One with a set time can still have time left after the phone was turned.
+        flow {
+            model.held()?.let { emit(it) }
+            emitAll(model.notices)
+        }.collectLatest {
             val answer = if (it.stays == null) {
                 val length = if (it.action == null) SnackbarDuration.Short else SnackbarDuration.Long
                 notices.showSnackbar(it.text, it.action, duration = length)
             } else {
-                withTimeoutOrNull(it.stays) {
+                withTimeoutOrNull(model.left(it)) {
                     notices.showSnackbar(it.text, it.action, duration = SnackbarDuration.Indefinite)
                 }
             }
+            model.done(it)
             if (answer == SnackbarResult.ActionPerformed) it.onAction()
         }
     }

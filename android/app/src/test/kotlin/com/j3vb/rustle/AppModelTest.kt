@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -335,5 +336,18 @@ class AppModelTest {
             assertNull(model.signingAgain.value)
             assertEquals(listOf(account.id, account.id), asked)
         }
+    }
+
+    @Test
+    fun swipingInSearchResultsGoesPastDrafts() = test { model ->
+        model.startSearch()
+        val search = model.search.value!!
+        search.type("Saturday")
+        advanceTimeBy(300)
+        val found = search.found.value!!.list.rows
+        assertTrue(found.any { it.subject == "Re: Saturday plans" })
+        model.open(found.first { it.subject == "Saturday plans" })
+        while (model.neighbour(1) != null) model.openNeighbour(1)
+        assertFalse(model.reading.value!!.row.subject == "Re: Saturday plans")
     }
 }

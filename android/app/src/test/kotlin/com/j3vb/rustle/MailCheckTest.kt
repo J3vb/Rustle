@@ -14,6 +14,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotSame
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Before
 import org.junit.Test
@@ -59,6 +60,37 @@ class MailCheckTest {
         SettingsModel(PhoneSettings.of(app)).notifications(false)
         Notices(app).show(mail)
         assertEquals(emptyList<String>(), titles())
+    }
+
+    @Test
+    fun aProblemWithoutAWindowIsNotifiedAndKeptOnce() {
+        SettingsModel(PhoneSettings.of(app)).lock(false)
+        assertEquals(true, Notices(app).problem("Not sent: refused."))
+        assertEquals(listOf("Rustle"), titles())
+        assertEquals("Not sent: refused.", Notices(app).takeProblems())
+        assertNull(Notices(app).takeProblems())
+        onScreen = true
+        assertEquals(false, Notices(app).problem("Not sent: again."))
+        assertNull(Notices(app).takeProblems())
+    }
+
+    /** An intent with a package is not the launcher's, and starts a second window. */
+    @Test
+    fun aNotificationOnlyBringsTheAppForward() {
+        Notices(app).show(mail)
+        val intents = shadowOf(manager).allNotifications.mapNotNull { it.contentIntent }
+        assertEquals(false, intents.isEmpty())
+        for (intent in intents) assertNull(shadowOf(intent).savedIntent.`package`)
+    }
+
+    @Test
+    fun notificationsAreAskedForOnceUntilSwitchedOnAgain() {
+        val file = InMemory()
+        assertEquals(false, mayAsk(file, on = true, hasAccounts = false))
+        assertEquals(true, mayAsk(file, on = true, hasAccounts = true))
+        assertEquals(false, mayAsk(file, on = true, hasAccounts = true))
+        assertEquals(false, mayAsk(file, on = false, hasAccounts = true))
+        assertEquals(true, mayAsk(file, on = true, hasAccounts = true))
     }
 
     private class Checked(private val fails: Boolean) : MailCore by SampleCore(1_797_000_000) {
