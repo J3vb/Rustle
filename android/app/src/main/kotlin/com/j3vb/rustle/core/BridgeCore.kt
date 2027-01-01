@@ -51,6 +51,8 @@ class BridgeCore(
     private val browse: (String) -> Boolean = { false },
     /** New mail. Done before [checkMail] returns. */
     private val tell: (List<Arrival>) -> Unit = {},
+    /** True when it kept a problem to tell about later, because no window shows. */
+    private val keep: (String) -> Boolean = { false },
 ) : MailCore, CoreListener {
     /** Goes up each time the store changed, so the lists are read again. */
     private val version = MutableStateFlow(0L)
@@ -88,7 +90,7 @@ class BridgeCore(
     override fun openBrowser(url: String): Boolean = browse(url)
 
     override fun failed(what: String) {
-        failures.trySend(what)
+        if (!keep(what)) failures.trySend(what)
     }
 
     private suspend fun <T> ask(question: suspend MailboxInterface.() -> T): T = withContext(io) {
@@ -227,6 +229,11 @@ class BridgeCore(
     }
 
     override suspend fun openDraft(mail: Long): Draft = ask { openDraft(mail).toScreen() }
+
+    override suspend fun changeFrom(draft: Draft, account: Long): Draft =
+        ask { changeFrom(draft.toRust(), account).toScreen() }
+
+    override suspend fun throwAwayOriginal(draft: Draft) = ask { throwAwayOriginal(draft.toRust()) }
 
     override suspend fun saveDraft(draft: Draft): Long = ask { saveDraft(draft.toRust()) }
 

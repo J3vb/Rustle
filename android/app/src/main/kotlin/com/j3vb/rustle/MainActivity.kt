@@ -78,7 +78,12 @@ import kotlinx.coroutines.withContext
 internal var cores = SharedCore(::openPhoneCore)
 
 private fun openPhoneCore(context: Context): MailCore =
-    phoneCore(context, before = { cores.awaitClosed() }, tell = { Notices(context).show(it) })
+    phoneCore(
+        context,
+        before = { cores.awaitClosed() },
+        tell = { Notices(context).show(it) },
+        keep = { Notices(context).problem(it) },
+    )
 
 /** The check for new mail while Rustle is closed. The tests of the window have none. */
 internal var background: (Context, Boolean) -> Unit = ::scheduleMailCheck
@@ -226,15 +231,7 @@ class MainModel(app: Application) : AndroidViewModel(app) {
 
     fun attach(uris: List<Uri>) {
         if (uris.isEmpty()) return
-        viewModelScope.launch {
-            try {
-                val files = withContext(Dispatchers.IO) { picked.copy(uris) }
-                val mail = app.writing.value
-                if (mail != null) mail.attach(files) else withContext(Dispatchers.IO) { picked.clear() }
-            } catch (e: IOException) {
-                app.say(e.message ?: PickedFiles.UNREADABLE)
-            }
-        }
+        app.attach { withContext(Dispatchers.IO) { picked.copy(uris) } }
     }
 }
 
@@ -278,8 +275,10 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             // Asked once there is mail to tell about, and again when the switch is turned on.
             combine(main.app.settings.settings, main.app.accounts) { settings, accounts ->
-                settings.notifications && !accounts.isNullOrEmpty()
-            }.distinctUntilChanged().collect { if (it) askToNotify() }
+                settings.notifications to !accounts.isNullOrEmpty()
+            }.distinctUntilChanged().collect { (on, mail) ->
+                if (mayAsk(PhoneSettings.of(this@MainActivity), on, mail)) askToNotify()
+            }
         }
         lifecycleScope.launch {
             main.app.adding.flatMapLatest { it?.computer ?: flowOf(null) }
@@ -338,6 +337,7 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         onScreen = true
         Notices(this).clear()
+        Notices(this).takeProblems()?.let { main.app.say(it) }
         main.lock.returned()
         main.refresh()
         main.app.updates.lookByItself()

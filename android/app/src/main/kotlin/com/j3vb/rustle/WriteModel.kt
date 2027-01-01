@@ -10,6 +10,7 @@ import com.j3vb.rustle.core.StyledPart
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -18,6 +19,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 enum class Line { To, Cc, Bcc }
 
@@ -38,6 +40,8 @@ data class Writing(
     val linking: Boolean = false,
     /** The sheet that asks whether a file was forgotten is open. */
     val forgotFile: Boolean = false,
+    /** Goes up when the model itself changed the text, so the screen takes it over. */
+    val rewritten: Int = 0,
 )
 
 class WriteModel(
@@ -58,13 +62,39 @@ class WriteModel(
     private var saving: Job? = null
     private var looking: Job? = null
 
+    /** The core has been asked to keep this mail at least once. */
+    private var stored = false
+
+    /** Picks of files that are still being copied. */
+    private var adding = 0
+
+    /** The text with its cursor. Kept here, so it outlives the screen when the phone is turned. */
+    var editor = Editor(start.text, start.styled)
+
     val writing: StateFlow<Writing> = now.asStateFlow()
 
     fun showFields(all: Boolean) = now.update { it.copy(allFields = all) }
 
     fun showCopies() = now.update { it.copy(copies = true) }
 
-    fun from(account: Long) = edit { it.copy(account = account) }
+    /** The core swaps the signature along with the account. */
+    fun from(account: Long) {
+        val asked = now.value
+        if (asked.busy || asked.draft.account == account) return
+        now.update { it.copy(busy = true, error = null) }
+        scope.launch {
+            try {
+                val changed = core.changeFrom(asked.draft, account)
+                now.update { it.copy(busy = false) }
+                // A save that was still running may have given it an id by now.
+                edit { changed.copy(id = it.id) }
+                editor = Editor(changed.text, changed.styled).select(editor.start, editor.end)
+                now.update { it.copy(rewritten = it.rewritten + 1) }
+            } catch (e: CoreException) {
+                now.update { it.copy(busy = false, error = e.message) }
+            }
+        }
+    }
 
     fun subject(text: String) = edit { it.copy(subject = text) }
 
@@ -110,6 +140,11 @@ class WriteModel(
         if (isAddress(text)) add(line, Person(null, text))
     }
 
+    /** Sending waits while files are being copied. */
+    fun adding(more: Boolean) {
+        adding += if (more) 1 else -1
+    }
+
     fun attach(files: List<DraftFile>) {
         if ((now.value.draft.files + files).sumOf { it.size } > MOST_BYTES) {
             files.forEach(::drop)
@@ -131,7 +166,8 @@ class WriteModel(
         looking?.cancel()
         Line.entries.forEach(::leave)
         saving?.cancel()
-        if (now.value.draft.sameAs(first) && typing().isEmpty()) return close()
+        // Once stored, a change that was undone has to be stored too.
+        if (!stored && now.value.draft.sameAs(first) && typing().isEmpty()) return close()
         now.update { it.copy(busy = true, error = null) }
         scope.launch {
             // When it can not be kept, the screen stays open with everything on it.
@@ -156,7 +192,17 @@ class WriteModel(
     fun throwAway() {
         if (now.value.busy) return
         val draft = now.value.draft
-        if (draft.id == null && draft.sameAs(first)) return close()
+        if (draft.id == null && !stored && draft.sameAs(first)) {
+            // A draft written elsewhere is a mail on the server, also when nothing was typed.
+            scope.launch {
+                try {
+                    core.throwAwayOriginal(draft)
+                } catch (e: CoreException) {
+                    say(Notice(e.message))
+                }
+            }
+            return close()
+        }
         say(Notice("Throw this mail away?", "Throw away", onAction = ::reallyThrowAway))
     }
 
@@ -166,7 +212,11 @@ class WriteModel(
         now.update { it.copy(busy = true, error = null) }
         scope.launch {
             try {
-                oneAtATime.withLock { now.value.draft.id?.let { core.deleteDraft(it) } }
+                oneAtATime.withLock {
+                    val last = now.value.draft
+                    val id = last.id
+                    if (id != null) core.deleteDraft(id) else core.throwAwayOriginal(last)
+                }
                 now.value.draft.files.forEach(::drop)
                 close()
             } catch (e: CoreException) {
@@ -179,6 +229,7 @@ class WriteModel(
     fun send(sure: Boolean = false) {
         if (now.value.busy) return
         closeSheet()
+        if (adding > 0) return now.update { it.copy(error = "The file is still being added.") }
         Line.entries.forEach(::leave)
         val writing = now.value
         val half = typing().firstOrNull()
@@ -236,15 +287,19 @@ class WriteModel(
     }
 
     private suspend fun save(): Boolean = oneAtATime.withLock {
-        val draft = now.value.draft
-        try {
-            val id = core.saveDraft(draft)
-            // More can be typed by now: that is not kept yet.
-            now.update { it.copy(draft = it.draft.copy(id = id), saved = it.draft.sameAs(draft)) }
-            true
-        } catch (e: CoreException) {
-            say(Notice(e.message))
-            false
+        // Once started it runs to the end: the core keeps the draft anyway, and its id must not get lost.
+        withContext(NonCancellable) {
+            val draft = now.value.draft
+            stored = true
+            try {
+                val id = core.saveDraft(draft)
+                // More can be typed by now: that is not kept yet.
+                now.update { it.copy(draft = it.draft.copy(id = id), saved = it.draft.sameAs(draft)) }
+                true
+            } catch (e: CoreException) {
+                say(Notice(e.message))
+                false
+            }
         }
     }
 

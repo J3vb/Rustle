@@ -421,6 +421,13 @@ pub fn inline_image(raw: &[u8], cid: &str) -> Option<(String, Vec<u8>)> {
     Pictures::of(&MessageParser::default().parse(raw)?).get(&canon)
 }
 
+/// [`inline_image`] for many names of one mail, which is read only once.
+pub(crate) fn with_inline_images<T>(raw: &[u8], f: impl FnOnce(&dyn Fn(&str) -> Option<(String, Vec<u8>)>) -> T) -> T {
+    let msg = MessageParser::default().parse(raw);
+    let pictures = msg.as_ref().map(Pictures::of);
+    f(&|cid| pictures.as_ref()?.get(&canonical_cid(cid)?))
+}
+
 fn is_web_link(url: &str) -> bool {
     // A browser drops tabs and line breaks inside an address (`ht&#9;tp:`), so the checks do too.
     let u: String = url.trim().chars().filter(|c| !matches!(c, '\t' | '\n' | '\r')).collect();
@@ -453,6 +460,7 @@ pub fn all_attachments(raw: &[u8]) -> Vec<OutgoingAttachment> {
 pub struct ThreadInfo {
     pub message_id: Option<String>,
     pub references: Vec<String>,
+    pub in_reply_to: Option<String>,
     /// Where replies should go, if the sender asked for somewhere other than From.
     pub reply_to: Vec<String>,
     pub cc: Vec<String>,
@@ -498,6 +506,7 @@ pub fn thread_info(raw: &[u8]) -> ThreadInfo {
     ThreadInfo {
         message_id: msg.message_id().and_then(clean_message_id),
         references: msg.references().map(|l| l.iter().filter_map(clean_message_id).collect()).unwrap_or_default(),
+        in_reply_to: msg.in_reply_to().and_then(|l| l.iter().find_map(clean_message_id)),
         reply_to: list(msg.reply_to()),
         cc: list(msg.cc()),
     }

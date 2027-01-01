@@ -63,7 +63,7 @@ A fast email client for Windows, with a companion app for Android. Built in Rust
 - 🔒 **Encrypted on your PC**: mail, attachments and the search index are in one encrypted file. An optional unlock password locks Rustle when you are away.
 - 🎣 **Scam warning**: a red banner on mail that looks like phishing, with the reasons. Checked on your PC, nothing is sent anywhere.
 - 🔗 **Safe links**: hover a link to see where it goes. A link that hides where it really goes asks first.
-- 🦠 **Virus check**: attachments are checked by Windows Security before they open. PDFs are drawn by a locked-down helper.
+- 🦠 **Virus check**: attachments are checked by Windows Security before they open. PDFs are drawn by a separate helper, locked down on Windows.
 - 🛡️ **Pictures from the web** only load when you allow it.
 
 ### Windows
@@ -97,7 +97,7 @@ Gmail and Outlook come along with the QR code. Signing in to them on the phone i
 
 Gmail and Outlook need sign-in ids that you register yourself (see [Gmail and Outlook sign-in](docs/oauth-setup.md)). Gmail can also use an app password, and other IMAP accounts work right away.
 
-**Linux** (early version, from the first release after 0.7.0): get `rustle-linux-x86_64.tar.gz` from the latest release, unpack it and run `./install.sh`. It keeps passwords in GNOME Keyring or KWallet and needs a graphics driver with Vulkan. It does not yet update itself, show HTML mail in its original look, sit in the tray, read aloud, check spelling or check attachments for viruses.
+**Linux** (early version, from the first release after 0.7.0): get `rustle-linux-x86_64.tar.gz` from the latest release, unpack it and run `./install.sh`. It keeps passwords in GNOME Keyring or KWallet and needs a graphics driver with Vulkan. It does not yet update itself, show HTML mail in its original look, sit in the tray, read aloud, check spelling or check attachments for viruses. The PDF preview runs in its own process with a memory limit, but is not locked down: it has the same rights as you. Lock when away counts keys and mouse in Rustle only, and locks with the screen where the desktop tells the system about it (GNOME, KDE).
 
 **Build it yourself** (Windows app; for Android see [Developing](docs/development.md#android-app)): you need Rust 1.100 or newer. With rustup, the first `cargo` command gets the right version for you.
 

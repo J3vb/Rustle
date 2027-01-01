@@ -127,6 +127,18 @@ mod tests {
     }
 
     #[test]
+    fn a_replys_draft_holds_the_copy_and_lets_go_of_it() {
+        let (store, account, [replied, _]) = two_forwards();
+        let reply = DraftContent { quoted: Some(replied), ..Default::default() };
+        let reply = store.save_draft(None, account, &reply).unwrap();
+        store.delete_uids(store.list_folders(account).unwrap()[0].id, &[1, 2]).unwrap();
+        store.release_unused_forward_sources().unwrap();
+        assert_eq!(rows(&store), 1);
+        store.delete_draft(reply).unwrap();
+        assert_eq!(rows(&store), 0, "sent or thrown away");
+    }
+
+    #[test]
     fn removing_the_account_removes_its_copies() {
         let (store, account, _) = two_forwards();
         store.delete_account(account).unwrap();

@@ -86,7 +86,7 @@ async fn picked_accounts_arrive_with_their_settings_and_secrets() {
     let w = world();
     let (done, got) = run(&w, Some(w.pick(&[w.gmail, w.own, w.telenet], true))).await;
     let got = got.unwrap();
-    assert_eq!(done, Ok(PhoneStep::Moved { accounts: 3, sign_in: vec!["Telenet".into()] }), "that one has no password");
+    assert_eq!(done, Ok(PhoneStep::Moved { accounts: 2, sign_in: vec!["Telenet".into()] }), "that one has no password");
     let names: Vec<&str> = got.accounts.iter().map(|a| a.config.display_name.as_str()).collect();
     assert_eq!(names, ["Gmail", "Own", "Telenet"], "the order of the folder list");
     assert_eq!(got.accounts[0].secret, Some(MovedSecret::RefreshToken(Secret::new("rt-1"))));
@@ -112,7 +112,7 @@ async fn without_passwords_none_is_sent() {
     let w = world();
     let (done, got) = run(&w, Some(w.pick(&[w.own, w.gmail], false))).await;
     assert!(got.unwrap().accounts.iter().all(|a| a.secret.is_none()));
-    assert_eq!(done, Ok(PhoneStep::Moved { accounts: 2, sign_in: vec!["Own".into(), "Gmail".into()] }));
+    assert_eq!(done, Ok(PhoneStep::Moved { accounts: 0, sign_in: vec!["Own".into(), "Gmail".into()] }));
 }
 
 /// Without the user's own ids a sign-in cannot be renewed on the phone, so it does not leave.
@@ -122,7 +122,7 @@ async fn a_sign_in_without_its_ids_is_not_sent() {
     let pick = PhonePick { clients: OAuthClients::default(), ..w.pick(&[w.gmail], true) };
     let (done, got) = run(&w, Some(pick)).await;
     assert_eq!(got.unwrap().accounts[0].secret, None);
-    assert_eq!(done, Ok(PhoneStep::Moved { accounts: 1, sign_in: vec!["Gmail".into()] }));
+    assert_eq!(done, Ok(PhoneStep::Moved { accounts: 0, sign_in: vec!["Gmail".into()] }));
 }
 
 /// The servers were changed and the password still belongs to the old ones.

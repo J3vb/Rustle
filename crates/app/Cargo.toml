@@ -74,6 +74,14 @@ windows = { workspace = true, features = [
     "Win32_System_Diagnostics_Debug",
 ] }
 
+# Lock when away (screen lock through logind) and the PDF helper's memory limit.
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix.workspace = true
+zbus.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+zbus = { workspace = true, features = ["p2p"] }
+
 [dev-dependencies]
 rustle-transfer = { workspace = true, features = ["test-support"] }
 tokio.workspace = true

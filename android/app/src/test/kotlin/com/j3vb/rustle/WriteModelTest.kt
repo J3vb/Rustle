@@ -10,12 +10,17 @@ import com.j3vb.rustle.core.Person
 import com.j3vb.rustle.core.StyledPart
 import com.j3vb.rustle.sample.SampleCore
 import java.io.File
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -49,7 +54,15 @@ class WriteModelTest {
             deleted += id
             sample.deleteDraft(id)
         }
+
+        override suspend fun changeFrom(draft: Draft, account: Long) =
+            draft.copy(account = account, text = "-- \nthe other one")
+
+        override suspend fun throwAwayOriginal(draft: Draft) {
+            originals += draft
+        }
     }
+    private val originals = mutableListOf<Draft>()
     private val sofie = Person("Sofie Maes", "sofie@example.com")
 
     private fun test(body: suspend TestScope.(AppModel) -> Unit) = runTest(UnconfinedTestDispatcher()) {
@@ -318,5 +331,92 @@ class WriteModelTest {
         model.pen.send()
         assertEquals(listOf(copies[0].path), sent.single().files.map { it.path })
         assertFalse(copies[0].exists())
+    }
+
+    /** Like the bridge: the core keeps it even when the caller has given up, and then the id is not heard. */
+    @Test
+    fun aSaveThatIsRunningDoesNotLoseItsId() = runTest(UnconfinedTestDispatcher()) {
+        val gate = CompletableDeferred<Unit>()
+        val slow = object : MailCore by core {
+            override suspend fun saveDraft(draft: Draft): Long {
+                val id = core.saveDraft(draft)
+                withContext(NonCancellable) { gate.await() }
+                currentCoroutineContext().ensureActive()
+                return id
+            }
+        }
+        val model = AppModel(slow, backgroundScope)
+        model.write()
+        model.pen.text("Hel")
+        advanceTimeBy(2_100)
+        model.pen.text("Hello")
+        gate.complete(Unit)
+        advanceTimeBy(2_100)
+        assertEquals(2, kept.size)
+        assertNotNull("the same draft again", kept.last().id)
+    }
+
+    @Test
+    fun aChangeThatWasUndoneIsKeptToo() = test { model ->
+        model.write()
+        model.pen.text("Wrong")
+        advanceTimeBy(2_100)
+        model.pen.text("")
+        model.pen.back()
+        assertEquals(listOf("Wrong", ""), kept.map { it.text })
+    }
+
+    @Test
+    fun anotherSenderShowsTheTextOfTheCore() = test { model ->
+        model.write()
+        val before = model.pen.now.rewritten
+        model.pen.from(2)
+        assertEquals("-- \nthe other one", model.pen.now.draft.text)
+        assertEquals("-- \nthe other one", model.pen.editor.text)
+        assertEquals(before + 1, model.pen.now.rewritten)
+        assertFalse(model.pen.now.busy)
+    }
+
+    @Test
+    fun throwingAwayAnUntouchedDraftTellsTheCore() = test { model ->
+        model.write()
+        model.pen.throwAway()
+        assertNull(model.writing.value)
+        assertEquals(1, originals.size)
+    }
+
+    @Test
+    fun aSlowFileGoesToItsOwnMailOrNowhere() = test { model ->
+        val copy = File.createTempFile("rustle", null)
+        val file = DraftFile("slow.txt", "text/plain", 1, copy.path)
+        val first = CompletableDeferred<List<DraftFile>>()
+        model.write()
+        model.pen.add(Line.To, sofie)
+        model.attach { first.await() }
+        model.pen.send()
+        assertEquals("The file is still being added.", model.pen.now.error)
+        assertEquals(emptyList<Draft>(), sent)
+        model.pen.back()
+        model.write()
+        first.complete(listOf(file))
+        assertEquals(emptyList<DraftFile>(), model.pen.now.draft.files)
+        assertFalse(copy.exists())
+        model.attach { listOf(file) }
+        assertEquals(listOf(file), model.pen.now.draft.files)
+    }
+
+    @Test
+    fun theUndoNoticeIsStillThereForANewScreen() = runTest(UnconfinedTestDispatcher()) {
+        var time = 1_000L
+        val model = AppModel(core, backgroundScope, clock = { time })
+        model.write()
+        model.pen.add(Line.To, sofie)
+        model.pen.send()
+        time += 4_000
+        val held = model.held()!!
+        assertEquals("Undo", held.action)
+        assertEquals(6_000L, model.left(held))
+        time += 6_000
+        assertNull(model.held())
     }
 }

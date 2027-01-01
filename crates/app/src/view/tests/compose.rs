@@ -786,3 +786,29 @@ fn a_forward_keeps_its_original_after_the_row_is_gone(cx: &mut TestAppContext) {
     }
     assert!(!store.has_forward_source(id).unwrap(), "nothing left once sent or thrown away");
 }
+
+/// A reply's original that moves while the reply is written is kept too, so the send
+/// can still put its formatting under the reply.
+#[gpui::test]
+fn a_reply_keeps_its_original_after_the_row_is_gone(cx: &mut TestAppContext) {
+    let (view, rec, cx) = open_with(cx, store_with_mail());
+    let (id, folder, uid) =
+        view.read_with(cx, |v, _| (v.state.messages[0].id, v.state.messages[0].folder_id, v.state.messages[0].uid));
+    let store = view.read_with(cx, |v, _| v.state.store().clone());
+    store.save_body(id, b"Subject: x\r\nContent-Type: text/html\r\n\r\n<p><b>Bold</b></p>\r\n").unwrap();
+    cx.simulate_keystrokes("down ctrl-r");
+    cx.run_until_parked();
+    cx.simulate_input("Fine by me");
+    store.delete_uids(folder, &[uid]).unwrap();
+    assert!(store.forward_source(id).unwrap().is_some(), "kept for the send");
+    rec.take();
+    cx.simulate_keystrokes("ctrl-enter");
+    assert!(matches!(&rec.take()[..], [.., Command::Send { .. }]));
+
+    let compose = view.read_with(cx, |v, _| v.compose.as_deref().cloned().unwrap());
+    view.update(cx, |v, cx| v.close_compose_of(&compose, cx));
+    for draft in store.list_drafts().unwrap() {
+        store.delete_draft(draft.id).unwrap();
+    }
+    assert!(!store.has_forward_source(id).unwrap(), "nothing left once sent or thrown away");
+}

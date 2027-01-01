@@ -54,6 +54,27 @@ pub(crate) fn keep(text: &str, parts: &[StyledPart], content: &mut DraftContent)
     content.links = links;
 }
 
+/// The parts of `old` where they stand in `new`, which differs from it in one stretch.
+/// A part that reaches into the stretch is cut short there.
+pub(crate) fn moved(parts: &[StyledPart], old: &str, new: &str) -> Vec<StyledPart> {
+    let (old, new): (Vec<u16>, Vec<u16>) = (old.encode_utf16().collect(), new.encode_utf16().collect());
+    let head = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+    let room = old.len().min(new.len()) - head;
+    let tail = old.iter().rev().zip(new.iter().rev()).take(room).take_while(|(a, b)| a == b).count();
+    let after = old.len() - tail;
+    let shift = |at: usize| at - after + (new.len() - tail);
+    let move_one = |part: &StyledPart| {
+        let (mut start, mut end) = (part.start as usize, part.end as usize);
+        if start >= after {
+            (start, end) = (shift(start), shift(end));
+        } else {
+            end = end.min(head);
+        }
+        (start < end).then(|| StyledPart { start: start as u32, end: end as u32, ..part.clone() })
+    };
+    parts.iter().filter_map(move_one).collect()
+}
+
 /// The links of a stored body, without those that do not fit it.
 pub(crate) fn links(content: &DraftContent) -> Vec<Link> {
     let body = &content.body;

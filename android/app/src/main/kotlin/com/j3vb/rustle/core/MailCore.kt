@@ -82,6 +82,12 @@ interface MailCore {
     /** A mail of the Drafts folder, to go on with it. */
     suspend fun openDraft(mail: Long): Draft
 
+    /** [draft] from another account: its signature takes the place of the old one. */
+    suspend fun changeFrom(draft: Draft, account: Long): Draft
+
+    /** A draft written elsewhere and never saved here goes to Trash. Nothing happens for any other. */
+    suspend fun throwAwayOriginal(draft: Draft)
+
     /** Keep it in Drafts, in place of the last time. Gives its [Draft.id]. */
     suspend fun saveDraft(draft: Draft): Long
 

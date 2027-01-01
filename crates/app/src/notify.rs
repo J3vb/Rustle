@@ -62,9 +62,18 @@ pub fn notice(account: AccountId, account_label: Option<&str>, mail: &[NewMail])
     Some(SystemNotification {
         tag: tag(account).into(),
         title: title.into(),
-        body: lines.join("\n").into(),
+        body: body_text(lines.join("\n")),
         actions: Vec::new(),
     })
+}
+
+/// A notice's body as the system shows it. Linux desktops may read it as markup (links
+/// included), so there it is escaped; Windows takes it as plain text.
+pub fn body_text(text: String) -> gpui::SharedString {
+    if cfg!(target_os = "linux") {
+        return text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").into();
+    }
+    text.into()
 }
 
 /// The notice without sender, subject or account, for when details are hidden.
@@ -156,6 +165,14 @@ mod tests {
 
     fn mail(n: i64, from: &str, subject: &str) -> NewMail {
         NewMail { message: MessageId(n), folder: FolderId(1), from: from.into(), subject: subject.into() }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_subject_cannot_add_markup_to_a_linux_notice() {
+        let subject = "<a href=\"https://bad.example\">Open & pay</a>";
+        let n = notice(AccountId(1), None, &[mail(1, "Anna", subject)]).unwrap();
+        assert_eq!(n.body.as_ref(), "&lt;a href=\"https://bad.example\"&gt;Open &amp; pay&lt;/a&gt;");
     }
 
     #[test]

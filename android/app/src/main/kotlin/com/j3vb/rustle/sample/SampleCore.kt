@@ -190,6 +190,11 @@ class SampleCore(private val now: Long) : MailCore {
         return Draft(mail, found.row.folder / 10, to, subject = found.row.subject, text = plain(found.html))
     }
 
+    /** The made-up drafts have no signature to swap. */
+    override suspend fun changeFrom(draft: Draft, account: Long) = draft.copy(account = account)
+
+    override suspend fun throwAwayOriginal(draft: Draft) = Unit
+
     override suspend fun saveDraft(draft: Draft): Long {
         val id = draft.id ?: (mails.value.maxOf { it.row.id } + 1)
         val folder = draft.account * 10 + FolderRole.Drafts.ordinal

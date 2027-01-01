@@ -79,11 +79,12 @@ fun WriteScreen(
     model: WriteModel,
     onAttach: () -> Unit,
 ) = Box(Modifier.fillMaxSize()) {
-    var editor by remember { mutableStateOf(Editor(writing.draft.text, writing.draft.styled)) }
+    var editor by remember(writing.rewritten) { mutableStateOf(model.editor) }
     val body = remember { FocusRequester() }
     // Always from the newest text: the keyboard can send two changes before the screen is drawn again.
     val change = { step: (Editor) -> Editor ->
         editor = step(editor)
+        model.editor = editor
         model.text(editor.text, editor.parts)
     }
     // The mail behind a sheet is not there for a screen reader.

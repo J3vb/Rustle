@@ -9,6 +9,9 @@ use super::css::reader::{Piece, Reader};
 use super::{View, cleaned, rule_budget};
 
 const CLASS: &str = "rustle-quoted";
+/// Holds what the mail lays out by itself (`position:absolute`, negative margins) inside the
+/// quote, off what the user wrote. The mail's sheet has no way to select this box.
+const FENCE: &str = "<div style=\"position:relative;overflow:auto;contain:paint\">";
 
 /// One part of a mail for quoting, cleaned like the page Rustle shows. Pictures are
 /// still named `/pic?src=…`.
@@ -29,16 +32,55 @@ fn child(node: &Handle, tag: &str) -> Option<Handle> {
 fn take_sheets(node: &Handle, sheets: &mut String) {
     node.children.borrow_mut().retain(|c| {
         if element(c, "style") {
+            let mut css = String::new();
             for text in c.children.borrow().iter() {
                 if let NodeData::Text { contents } = &text.data {
-                    sheets.push_str(&scoped(&contents.borrow()));
+                    css.push_str(&contents.borrow());
                 }
+            }
+            match media(c) {
+                Media::All => sheets.push_str(&scoped(&css)),
+                Media::Only(condition) => sheets.push_str(&format!("@media {condition}{{{}}}", scoped(&css))),
+                Media::Unreadable => {}
             }
             return false;
         }
         take_sheets(c, sheets);
         true
     });
+}
+
+enum Media {
+    All,
+    Only(String),
+    /// A browser takes such a sheet for none at all.
+    Unreadable,
+}
+
+/// When a `<style media="...">` sheet applies.
+fn media(style: &Handle) -> Media {
+    let NodeData::Element { attrs, .. } = &style.data else { return Media::All };
+    let attrs = attrs.borrow();
+    let Some(media) = attrs.iter().find(|a| &*a.name.local == "media") else { return Media::All };
+    let media = media.value.trim();
+    let mut open = 0i32;
+    for c in media.chars() {
+        match c {
+            '(' => open += 1,
+            ')' => open -= 1,
+            c if c.is_ascii_alphanumeric() || c.is_ascii_whitespace() || ",:-./".contains(c) => {}
+            _ => return Media::Unreadable,
+        }
+        if open < 0 {
+            return Media::Unreadable;
+        }
+    }
+    match media {
+        _ if open != 0 => Media::Unreadable,
+        "" => Media::All,
+        _ if media.eq_ignore_ascii_case("all") => Media::All,
+        _ => Media::Only(media.to_string()),
+    }
 }
 
 fn block(dom: &RcDom) -> Option<String> {
@@ -61,9 +103,10 @@ fn block(dom: &RcDom) -> Option<String> {
     if !sheets.is_empty() {
         out = format!("<style>{sheets}</style>");
     }
+    out.push_str(FENCE);
     out.push_str(&wrapper(&[&root, &body]));
     out.push_str(&content);
-    out.push_str("</div>");
+    out.push_str("</div></div>");
     Some(out)
 }
 
@@ -108,11 +151,14 @@ fn scoped(css: &str) -> String {
 fn rules(reader: &mut Reader<'_>, out: &mut String, depth: usize) {
     let mut selectors = vec![String::new()];
     let (mut at, mut round) = (None, 0usize);
+    // After a `}` that closes nothing, the browser drops the rule that follows.
+    let mut stray = false;
     while let Some(piece) = reader.read() {
         let last = selectors.len() - 1;
         match piece {
             Piece::Comment => selectors[last].push(' '),
-            Piece::Mark(b'}') if round == 0 => return,
+            Piece::Mark(b'}') if round == 0 && depth > 0 => return,
+            Piece::Mark(b'}') if round == 0 => stray = true,
             Piece::Mark(b';') if round == 0 => {
                 selectors = vec![String::new()];
                 at = None;
@@ -120,6 +166,7 @@ fn rules(reader: &mut Reader<'_>, out: &mut String, depth: usize) {
             Piece::Mark(b',') if round == 0 && at.is_none() => selectors.push(String::new()),
             Piece::Mark(b'{') if round == 0 => {
                 match &at {
+                    _ if std::mem::take(&mut stray) => declarations(reader, None),
                     None => {
                         let held: Vec<_> = selectors.iter().map(|s| held(s)).collect();
                         out.push_str(&held.join(","));
@@ -153,19 +200,40 @@ fn rules(reader: &mut Reader<'_>, out: &mut String, depth: usize) {
     }
 }
 
-/// The inside of a block, up to the `}` that closes it. `None` drops it.
+/// The inside of a block, up to the `}` that closes it. `None` drops it. Blocks nested in
+/// it (CSS nesting) are left out: their selectors are not held inside the quote.
 fn declarations(reader: &mut Reader<'_>, mut out: Option<&mut String>) {
-    let mut depth = 0usize;
+    // The closing mark of every bracket we are in.
+    let mut open: Vec<u8> = Vec::new();
+    // The declaration being read, and whether it turned out to be a nested block.
+    let (mut one, mut nested) = (String::new(), false);
     while let Some(piece) = reader.read() {
         match piece {
-            Piece::Mark(b'{') => depth += 1,
-            Piece::Mark(b'}') if depth == 0 => return,
-            Piece::Mark(b'}') => depth -= 1,
+            Piece::Mark(b'}') if open.is_empty() => break,
+            Piece::Mark(b'{') => {
+                nested |= open.is_empty();
+                open.push(b'}');
+            }
+            Piece::Function | Piece::Mark(b'(') => open.push(b')'),
+            Piece::Mark(b'[') => open.push(b']'),
+            Piece::Mark(b) if open.last() == Some(&b) => {
+                open.pop();
+            }
             _ => {}
         }
-        if let Some(out) = out.as_deref_mut() {
-            reader.write(piece, out);
+        reader.write(piece, &mut one);
+        let ends_block = nested && open.is_empty() && piece == Piece::Mark(b'}');
+        let ends_declaration = !nested && open.is_empty() && piece == Piece::Mark(b';');
+        if ends_block || ends_declaration {
+            if ends_declaration && let Some(out) = out.as_deref_mut() {
+                out.push_str(&one);
+            }
+            one.clear();
+            nested = false;
         }
+    }
+    if !nested && let Some(out) = out {
+        out.push_str(&one);
     }
 }
 
@@ -211,6 +279,42 @@ mod tests {
         }
         assert!(!out.contains("font-face"), "{out}");
         assert!(out.contains(".rustle-quoted a[title="), "{out}");
+    }
+
+    #[test]
+    fn nested_rules_do_not_reach_out_of_the_quote() {
+        let out = scoped("p{color:red; html:has(&) div{display:none} margin:0; @media print{div{top:0}}} b{top:0}");
+        assert_eq!(out, ".rustle-quoted p{color:red; margin:0;}.rustle-quoted b{top:0}");
+        assert_eq!(scoped("p{a:url(\"x;{\");b:(;{})}"), ".rustle-quoted p{a:url(\"x;{\");b:(;{})}");
+    }
+
+    #[test]
+    fn a_stray_closing_brace_costs_one_rule_only() {
+        let out = scoped("a{color:red}} .lost{top:0} .title{font-size:20px} @media screen{td{top:0}} }");
+        assert!(out.contains(".rustle-quoted .title{font-size:20px}"), "{out}");
+        assert!(out.contains("@media screen{.rustle-quoted td{top:0}}"), "{out}");
+        assert!(!out.contains("lost"), "{out}");
+    }
+
+    #[test]
+    fn a_sheet_keeps_its_media_condition() {
+        let (html, _) = quotable(
+            "<html><head><style media=\"print\">.nav{display:none}</style>\
+             <style media=\"(max-width: 600px)\">td{width:1px}</style><style media=\"all\">i{top:0}</style>\
+             <style media=\"x{\">u{top:0}</style></head><body><p>Text</p></body></html>",
+        )
+        .unwrap();
+        assert!(html.contains("@media print{.rustle-quoted .nav{display:none}}"), "{html}");
+        assert!(html.contains("@media (max-width: 600px){.rustle-quoted td{width:1px}}"), "{html}");
+        assert!(html.contains(".rustle-quoted i{top:0}") && !html.contains("u{top"), "{html}");
+    }
+
+    #[test]
+    fn the_quote_is_fenced_off_from_what_the_user_wrote() {
+        let (html, _) = quotable("<div style=\"position:absolute;top:0\">over</div>").unwrap();
+        let fence = html.find(FENCE).expect("the fence");
+        assert!(fence < html.find("rustle-quoted").unwrap() && fence < html.find("over").unwrap(), "{html}");
+        assert!(html.ends_with("</div></div></div>"), "{html}");
     }
 
     #[test]

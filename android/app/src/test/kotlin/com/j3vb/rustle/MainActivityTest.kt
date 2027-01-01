@@ -150,6 +150,15 @@ class MainActivityTest {
     }
 
     @Test
+    fun turningThePhoneKeepsTheCursor() {
+        compose.onNodeWithContentDescription("Write mail").performClick()
+        compose.onNodeWithContentDescription("Your mail").performTextInput("One")
+        compose.activityRule.scenario.recreate()
+        compose.onNodeWithContentDescription("Your mail").performTextInput(" two")
+        compose.onNodeWithText("One two", substring = true).assertExists()
+    }
+
+    @Test
     fun addingAFileOpensThePickerOfThePhone() {
         compose.onNodeWithContentDescription("Write mail").performClick()
         compose.onNodeWithContentDescription("Add a file").performClick()

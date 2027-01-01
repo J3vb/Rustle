@@ -1,6 +1,7 @@
 //! Writing mail: a new message, a reply or a forward, keeping it as a draft, sending it
 //! and taking it back. The text rules are those of the desktop (`rustle_protocol::compose`).
 
+use std::sync::PoisonError;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustle_domain::{
@@ -20,7 +21,7 @@ use crate::styled::{self, StyledPart};
 use crate::types::Person;
 
 /// The longest a sent mail may wait to be taken back.
-const MAX_UNDO_SECONDS: u32 = 30;
+pub(crate) const MAX_UNDO_SECONDS: u32 = 30;
 /// Most mail servers take no more than this.
 const MAX_FILES: u64 = 25 * 1_048_576;
 
@@ -67,6 +68,8 @@ pub struct Draft {
 #[derive(Default, Serialize, Deserialize)]
 struct Origin {
     content: DraftContent,
+    /// The account `content.from` is an address of.
+    account: i64,
     /// A draft written elsewhere that this one takes the place of.
     replaces: Option<i64>,
 }
@@ -79,7 +82,7 @@ impl Origin {
         }
     }
 
-    fn pack(content: &DraftContent, replaces: Option<i64>) -> Option<String> {
+    fn pack(content: &DraftContent, account: AccountId, replaces: Option<i64>) -> Option<String> {
         let hidden = DraftContent {
             to: String::new(),
             cc: String::new(),
@@ -92,7 +95,7 @@ impl Origin {
             saved_attachments: Vec::new(),
             ..content.clone()
         };
-        serde_json::to_string(&Self { content: hidden, replaces }).ok()
+        serde_json::to_string(&Self { content: hidden, account: account.0, replaces }).ok()
     }
 }
 
@@ -117,7 +120,7 @@ fn line(people: &[Person]) -> String {
     people.iter().filter(|p| !p.address.trim().is_empty()).map(entry).collect::<Vec<_>>().join(", ")
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
@@ -159,6 +162,14 @@ fn to_server(content: &DraftContent) -> OutgoingDraft {
         compose::split_recipients(text).into_iter().filter(ok).collect()
     };
     outgoing(content, usable(&content.to), usable(&content.cc), usable(&content.bcc))
+}
+
+fn upload_command(id: DraftId, content: &DraftContent, revision: Option<String>) -> Option<Command> {
+    let (account, token) = (content.server_account?, content.server_token.clone()?);
+    let mut copy = to_server(content);
+    copy.upload_revision = revision;
+    info!(draft = id.0, %account, "draft goes to the server's Drafts folder");
+    Some(Command::SaveDraftOnServer { account, draft: Box::new(copy), token })
 }
 
 impl Mailbox {
@@ -214,7 +225,7 @@ impl Mailbox {
                 .into_iter()
                 .map(|p| DraftFile { name: p.filename, mime: p.mime, size: p.data.len() as u64, path: None })
                 .collect(),
-            origin: Origin::pack(&content, None),
+            origin: Origin::pack(&content, saved.account, None),
         })
     }
 
@@ -272,7 +283,10 @@ impl Mailbox {
             Some(id) => self.store.get_draft(id)?.map(|d| d.content),
             None => None,
         };
+        // An alias belongs to one account: after another one was picked under From it does not count.
+        let from = origin.content.from.clone().filter(|_| origin.account == account.0);
         let mut content = stored.unwrap_or(origin.content);
+        content.from = from;
         let parts = self.files_of(draft, &content)?;
         let tail = draft.quote.as_ref().map(|q| format!("\n\n{}", q.text)).unwrap_or_default();
         content.to = line(&draft.to);
@@ -283,11 +297,17 @@ impl Mailbox {
         styled::keep(&draft.text, &draft.styled, &mut content);
         content.tail = tail;
         let revision = upload.then(draft_token);
+        // The copy moves along when another account was picked under From.
+        let mut left = None;
         if upload {
-            content.server_token.get_or_insert_with(draft_token);
-            content.server_account.get_or_insert(account);
+            let token = content.server_token.get_or_insert_with(draft_token).clone();
+            let old = content.server_account.replace(account).filter(|old| *old != account);
+            left = old.map(|account| Command::DeleteDraftOnServer { account, token });
         }
         let (id, content) = self.store.save_draft_with_parts(id, account, content, &parts, revision.as_deref())?;
+        if let Some(command) = left {
+            self.send(command)?;
+        }
         if draft.id.is_none()
             && let Some(old) = origin.replaces
         {
@@ -297,13 +317,22 @@ impl Mailbox {
     }
 
     fn upload(&self, id: DraftId, content: &DraftContent, revision: Option<String>) -> Result<(), CoreError> {
-        let (Some(account), Some(token)) = (content.server_account, content.server_token.clone()) else {
-            return Ok(());
-        };
-        let mut copy = to_server(content);
-        copy.upload_revision = revision;
-        info!(draft = id.0, %account, "draft goes to the server's Drafts folder");
-        self.send(Command::SaveDraftOnServer { account, draft: Box::new(copy), token })
+        match upload_command(id, content, revision) {
+            Some(command) => self.send(command),
+            None => Ok(()),
+        }
+    }
+
+    /// Mark a draft that just came out of the outbox, and give the command that puts it
+    /// on the server. Without that it would be on this phone only, where no screen lists it.
+    fn marked_again(&self, id: DraftId) -> Result<Option<Command>, CoreError> {
+        let Some(saved) = self.store.get_draft(id)? else { return Ok(None) };
+        let mut content = saved.content;
+        content.server_token = Some(draft_token());
+        content.server_account = Some(saved.account);
+        let revision = Some(draft_token());
+        self.store.save_draft_with_revision(Some(id), saved.account, &content, revision.as_deref())?;
+        Ok(upload_command(id, &content, revision))
     }
 
     fn forget_server_copy(&self, content: &DraftContent, account: AccountId) -> Result<(), CoreError> {
@@ -321,20 +350,23 @@ impl Mailbox {
     }
 
     /// The phone has no Outbox screen, so mail that cannot go out returns to Drafts.
+    /// While closing it stays in the outbox: the next start does this.
     pub(crate) fn bring_back_stopped(&self) -> Result<(), CoreError> {
         for item in self.store.outbox_list()? {
             if !matches!(item.state, OutboxState::Stopped | OutboxState::SignIn) {
                 continue;
             }
+            // Held until the upload is in the engine's queue, so closing cannot come between.
+            let engine = self.engine.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(handle) = engine.as_ref() else { return Ok(()) };
             let Some(id) = self.back_to_draft(item.id)? else { continue };
             warn!(outbox = item.id.0, draft = id.0, "unsent mail is a draft again");
-            let Some(saved) = self.store.get_draft(id)? else { continue };
-            let mut content = saved.content;
-            content.server_token = Some(draft_token());
-            content.server_account = Some(saved.account);
-            let revision = Some(draft_token());
-            self.store.save_draft_with_revision(Some(id), saved.account, &content, revision.as_deref())?;
-            self.upload(id, &content, revision)?;
+            if let Some(command) = self.marked_again(id)?
+                && !handle.offer(command)
+            {
+                warn!(draft = id.0, "the engine did not take the draft upload");
+            }
+            drop(engine);
             let why = item.last_error.unwrap_or_else(|| "Rustle closed while sending".into());
             self.events.failed(format!("Not sent: {why}. It is back in Drafts; check Sent before sending again."));
         }
@@ -356,7 +388,7 @@ impl Mailbox {
             styled: styled::parts(&content, content.body.len()),
             quote,
             files: Vec::new(),
-            origin: Origin::pack(&content, replaces),
+            origin: Origin::pack(&content, account, replaces),
         })
     }
 }
@@ -450,8 +482,16 @@ impl Mailbox {
             }
         }
         let files = all_attachments(&raw);
+        let own = self.own_addresses(account)?;
+        let from = summary
+            .from
+            .as_ref()
+            .and_then(|from| own.iter().skip(1).find(|alias| alias.email.eq_ignore_ascii_case(&from.email)).cloned());
         let content = DraftContent {
             kind: "new".into(),
+            from,
+            in_reply_to: thread.in_reply_to.clone(),
+            references: thread.references.clone(),
             to: summary.to.iter().map(compose::fmt).collect::<Vec<_>>().join(", "),
             cc: thread.cc.join(", "),
             bcc: compose::bcc_of(&raw).iter().map(compose::fmt).collect::<Vec<_>>().join(", "),
@@ -466,6 +506,27 @@ impl Mailbox {
             .map(|f| DraftFile { name: f.filename, mime: f.mime, size: f.data.len() as u64, path: None })
             .collect();
         Ok(draft)
+    }
+
+    /// Send `draft` from `account` instead: the signature changes along.
+    pub fn change_from(&self, draft: Draft, account: i64) -> Result<Draft, CoreError> {
+        let old = self.store.signature(AccountId(draft.account))?;
+        let new = self.store.signature(AccountId(account))?;
+        let text = compose::swap_signature(&draft.text, "", &old, &new);
+        let styled = styled::moved(&draft.styled, &draft.text, &text);
+        Ok(Draft { account, text, styled, ..draft })
+    }
+
+    /// A draft written elsewhere was thrown away before it was ever saved here: the
+    /// mail it stands for goes to Trash.
+    pub fn throw_away_original(&self, draft: Draft) -> Result<(), CoreError> {
+        if draft.id.is_none()
+            && let Some(mail) = Origin::of(&draft)?.replaces
+        {
+            info!(mail, "draft from elsewhere thrown away");
+            self.send(Command::Delete(vec![MessageId(mail)]))?;
+        }
+        Ok(())
     }
 
     /// Keep it in Drafts, here and on the server. The picked files are taken in before
@@ -526,7 +587,14 @@ impl Mailbox {
 
     /// `None` when it is already on its way.
     pub fn take_back(&self, sent: i64) -> Result<Option<Draft>, CoreError> {
+        // Converted while closing, the draft could not be put on the server any more.
+        self.with_engine(|_| ())?;
         let Some(id) = self.back_to_draft(OutboxId(sent))? else { return Ok(None) };
+        if let Some(command) = self.marked_again(id)?
+            && let Err(e) = self.send(command)
+        {
+            warn!(draft = id.0, error = %e, "the draft stays on this phone for now");
+        }
         info!(outbox = sent, draft = id.0, "mail taken back");
         self.events.changed();
         self.draft_of(id).map(Some)

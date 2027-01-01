@@ -29,9 +29,17 @@ impl OpenRequest {
         if text.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("mailto:")) {
             return Some(Self::Link(text.to_string()));
         }
-        let path = Path::new(text);
+        if text.starts_with('-') {
+            return None;
+        }
+        // Linux file managers may pass `file:///home/me/a%20b.eml` instead of a path.
+        let path = if text.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("file://")) {
+            url::Url::parse(text).ok()?.to_file_path().ok()?
+        } else {
+            PathBuf::from(text)
+        };
         let eml = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("eml"));
-        (eml && !text.starts_with('-')).then(|| Self::File(path.to_path_buf()))
+        eml.then_some(Self::File(path))
     }
 
     fn text(&self) -> Option<&str> {
@@ -114,6 +122,16 @@ mod tests {
         for other in ["--demo", "--background", "notes.txt", "https://example.org/x"] {
             assert_eq!(from_args(args(other)), None, "{other}");
         }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_file_address_from_a_file_manager_is_the_file() {
+        assert_eq!(
+            from_args(args("file:///home/me/a%20b%C3%A9.eml")),
+            Some(OpenRequest::File("/home/me/a bé.eml".into()))
+        );
+        assert_eq!(from_args(args("file:///home/me/notes.txt")), None);
     }
 
     #[test]

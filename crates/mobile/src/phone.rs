@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rustle_accounts::{OAuthClients, oauth::ClientConfig};
-use rustle_domain::{AuthKind, Secret};
+use rustle_domain::{AuthKind, Provider, Secret};
 use rustle_engine::Command;
 use rustle_engine::setup::keep_moved_account;
 use rustle_transfer::{Bundle, Limits, MovedAccount, MovedClient, MovedSecret, Receiver, TransferError};
@@ -85,15 +85,48 @@ fn client(moved: MovedClient) -> ClientConfig {
     ClientConfig { client_id: moved.client_id, client_secret: moved.client_secret.map(|s| s.expose().to_string()) }
 }
 
+/// The phone's ids after a transfer. Where an account of that provider is signed in here
+/// already, its id stays: the sign-in was made with it.
+fn sign_in_ids(mut own: OAuthClients, bundle: &Bundle, signed_in: &[Provider]) -> OAuthClients {
+    let keep = |provider, id: &Option<ClientConfig>| id.is_some() && signed_in.contains(&provider);
+    if !keep(Provider::Gmail, &own.google) {
+        own.google = bundle.google.clone().map(client).or(own.google);
+    }
+    if !keep(Provider::Microsoft, &own.microsoft) {
+        own.microsoft = bundle.microsoft.clone().map(client).or(own.microsoft);
+    }
+    own
+}
+
+/// Whether a sign-in of `provider` from the computer cannot work here: it was made with
+/// an id other than the one the phone keeps.
+fn other_id(kept: &OAuthClients, bundle: &Bundle, provider: Provider) -> bool {
+    let (kept, moved) = match provider {
+        Provider::Gmail => (&kept.google, &bundle.google),
+        Provider::Microsoft => (&kept.microsoft, &bundle.microsoft),
+        _ => return false,
+    };
+    matches!((kept, moved), (Some(k), Some(m)) if k.client_id != m.client_id)
+}
+
 impl Mailbox {
     /// Also says whether saving failed for one of them, so the computer can tell.
-    fn keep_moved(&self, bundle: &Bundle) -> Result<(Moved, bool), CoreError> {
-        self.keep_sign_in_ids(bundle)?;
+    pub(crate) fn keep_moved(&self, bundle: &Bundle) -> Result<(Moved, bool), CoreError> {
+        let ids = self.keep_sign_in_ids(bundle)?;
+        let here: Vec<String> = self.store.list_accounts()?.into_iter().map(|a| a.config.email).collect();
         let mut colours = self.colours()?;
         let mut moved = Moved { added: 0, missed: Vec::new() };
         let mut failed = false;
         for account in &bundle.accounts {
             let name = &account.config.email;
+            if account.config.auth == AuthKind::OAuth2
+                && !here.iter().any(|h| h.eq_ignore_ascii_case(name))
+                && other_id(&ids, bundle, account.config.provider)
+            {
+                failed |= account.secret.is_some();
+                moved.missed.push(format!("{name} uses another sign-in id on the computer. Add it here yourself."));
+                continue;
+            }
             match self.keep_one(account) {
                 Ok(Some(())) => {
                     moved.added += 1;
@@ -132,15 +165,22 @@ impl Mailbox {
     }
 
     /// The user's own Google and Microsoft ids: a moved sign-in only works with these.
-    fn keep_sign_in_ids(&self, bundle: &Bundle) -> Result<(), CoreError> {
+    fn keep_sign_in_ids(&self, bundle: &Bundle) -> Result<OAuthClients, CoreError> {
         if bundle.google.is_none() && bundle.microsoft.is_none() {
-            return Ok(());
+            return Ok(OAuthClients::default());
         }
         // A file that cannot be read is replaced.
-        let mut ids = OAuthClients::load(&self.oauth_file).unwrap_or_default();
-        ids.google = bundle.google.clone().map(client).or(ids.google);
-        ids.microsoft = bundle.microsoft.clone().map(client).or(ids.microsoft);
-        ids.save(&self.oauth_file).map_err(CoreError::new)
+        let ids = OAuthClients::load(&self.oauth_file).unwrap_or_default();
+        let signed_in: Vec<Provider> = self
+            .store
+            .list_accounts()?
+            .into_iter()
+            .filter(|a| a.config.auth == AuthKind::OAuth2)
+            .map(|a| a.config.provider)
+            .collect();
+        let ids = sign_in_ids(ids, bundle, &signed_in);
+        ids.save(&self.oauth_file).map_err(CoreError::new)?;
+        Ok(ids)
     }
 
     pub(crate) fn keep_colours(&self, colours: &BTreeMap<String, String>) -> Result<(), CoreError> {
@@ -154,3 +194,6 @@ impl Mailbox {
         Ok(text.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default())
     }
 }
+
+#[cfg(test)]
+mod tests;

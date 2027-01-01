@@ -112,12 +112,7 @@ impl MailView {
                 first.from.as_ref().map(|a| a.name.clone().unwrap_or_else(|| a.email.clone())).unwrap_or_default();
             let subject =
                 if first.subject.trim().is_empty() { "(no subject)".to_string() } else { first.subject.clone() };
-            let body = match (self.hide_notice_details(), back.len()) {
-                (true, 1) => "1 message".to_string(),
-                (true, n) => format!("{n} messages"),
-                (false, 1) => format!("{from}: {subject}"),
-                (false, n) => format!("{from}: {subject}\nand {} more", n - 1),
-            };
+            let body = back_body(self.hide_notice_details(), &from, &subject, back.len());
             if let Some(old) = self.noticed.keys().find(|tag| tag.starts_with(BACK_PREFIX)).cloned() {
                 self.noticed.remove(&old);
                 cx.dismiss_system_notification(&old).detach();
@@ -127,7 +122,7 @@ impl MailView {
             cx.show_system_notification(SystemNotification {
                 tag: tag.into(),
                 title: "Snoozed mail is back".into(),
-                body: body.into(),
+                body,
                 actions: Vec::new(),
             });
         }
@@ -266,5 +261,25 @@ impl MailView {
             );
         }
         pane
+    }
+}
+
+fn back_body(hide: bool, from: &str, subject: &str, count: usize) -> gpui::SharedString {
+    crate::notify::body_text(match (hide, count) {
+        (true, 1) => "1 message".to_string(),
+        (true, n) => format!("{n} messages"),
+        (false, 1) => format!("{from}: {subject}"),
+        (false, n) => format!("{from}: {subject}\nand {} more", n - 1),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_back_notice_goes_through_the_markup_guard() {
+        let body = super::back_body(false, "Eve", "<a href=x>pay</a>", 1);
+        assert_eq!(body, crate::notify::body_text("Eve: <a href=x>pay</a>".into()));
+        #[cfg(target_os = "linux")]
+        assert!(!body.contains('<'));
     }
 }

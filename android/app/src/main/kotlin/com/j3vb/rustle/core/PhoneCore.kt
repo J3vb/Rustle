@@ -8,7 +8,12 @@ import android.net.Uri
 import java.io.File
 import uniffi.rustle_mobile.Mailbox
 
-fun phoneCore(context: Context, before: () -> Unit = {}, tell: (List<Arrival>) -> Unit = {}): MailCore {
+fun phoneCore(
+    context: Context,
+    before: () -> Unit = {},
+    tell: (List<Arrival>) -> Unit = {},
+    keep: (String) -> Boolean = { false },
+): MailCore {
     val app = context.applicationContext
     CrashFile.keep(File(app.filesDir, "logs"))
     return BridgeCore(
@@ -19,6 +24,7 @@ fun phoneCore(context: Context, before: () -> Unit = {}, tell: (List<Arrival>) -
         },
         browse = { url -> openInBrowser(app, url) },
         tell = tell,
+        keep = keep,
     )
 }
 
