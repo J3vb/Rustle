@@ -111,7 +111,7 @@ fn other_id(kept: &OAuthClients, bundle: &Bundle, provider: Provider) -> bool {
 
 impl Mailbox {
     /// Also says whether saving failed for one of them, so the computer can tell.
-    fn keep_moved(&self, bundle: &Bundle) -> Result<(Moved, bool), CoreError> {
+    pub(crate) fn keep_moved(&self, bundle: &Bundle) -> Result<(Moved, bool), CoreError> {
         let ids = self.keep_sign_in_ids(bundle)?;
         let here: Vec<String> = self.store.list_accounts()?.into_iter().map(|a| a.config.email).collect();
         let mut colours = self.colours()?;
@@ -123,7 +123,7 @@ impl Mailbox {
                 && !here.iter().any(|h| h.eq_ignore_ascii_case(name))
                 && other_id(&ids, bundle, account.config.provider)
             {
-                failed = true;
+                failed |= account.secret.is_some();
                 moved.missed.push(format!("{name} uses another sign-in id on the computer. Add it here yourself."));
                 continue;
             }

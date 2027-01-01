@@ -169,6 +169,46 @@ async fn a_check_tells_about_new_mail_before_it_returns() {
     assert!(mailbox.check_mail().await.is_err(), "a closed mailbox says so");
 }
 
+/// An account sent without its sign-in is nothing the phone failed to save.
+#[test]
+fn a_missing_sign_in_is_not_reported_to_the_computer_as_a_failure() {
+    use rustle_transfer::{Bundle, MovedAccount, MovedClient};
+    let dir = tempfile::tempdir().unwrap();
+    let mailbox = open(dir.path(), Arc::default());
+    mailbox.save_sign_in_ids(SignInProvider::Google, "phone-g".into(), None).unwrap();
+    let config = |email: &str| rustle_domain::AccountConfig {
+        display_name: "Demo".into(),
+        email: email.into(),
+        provider: rustle_domain::Provider::Gmail,
+        imap: rustle_domain::ServerConfig {
+            host: "imap.invalid".into(),
+            port: 993,
+            security: rustle_domain::Security::Tls,
+        },
+        smtp: rustle_domain::ServerConfig {
+            host: "smtp.invalid".into(),
+            port: 465,
+            security: rustle_domain::Security::Tls,
+        },
+        auth: rustle_domain::AuthKind::OAuth2,
+        username: email.into(),
+    };
+    mailbox.store.insert_account(&config("here@gmail.com")).unwrap();
+    let account = MovedAccount {
+        config: config("new@gmail.com"),
+        signature: String::new(),
+        aliases: Vec::new(),
+        colour: None,
+        secret: None,
+    };
+    let google = Some(MovedClient { client_id: "computer-g".into(), client_secret: None });
+    let bundle = Bundle { accounts: vec![account], google, ..Default::default() };
+
+    let (moved, failed) = mailbox.keep_moved(&bundle).unwrap();
+    assert_eq!((moved.added, moved.missed.len()), (0, 1));
+    assert!(!failed);
+}
+
 #[tokio::test]
 async fn an_unknown_address_without_servers_is_refused() {
     let dir = tempfile::tempdir().unwrap();
