@@ -66,7 +66,7 @@ base64 = "0.23.1"
 imagesize = "0.15"
 png = "0.18.1"
 open = { version = "5", features = ["shellexecute-on-windows"] }
-rpassword = "7.5"
+rpassword = "8.0"
 # Linux: the memory limit of the PDF helper.
 rustix = { version = "1", features = ["process"] }
 rusqlite = { version = "0.44", features = ["bundled-sqlcipher"] }
